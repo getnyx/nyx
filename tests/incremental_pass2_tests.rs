@@ -603,6 +603,24 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
     );
     check(provider, 0);
 
+    let record = "type Choice struct{ Label string; Note string }";
+    project.write(
+        "provider/types.go",
+        &format!("package provider\n{record}\n"),
+    );
+    let separate = provider.replace(record, "");
+    check(&separate, 0);
+    check(
+        &separate.replace("return in,\"standard\"", "return \"standard\",in"),
+        1,
+    );
+    project.write(
+        "provider/types.go",
+        &format!("//go:build special\n\npackage provider\n{record}\n"),
+    );
+    check(&separate, 1);
+    project.write("provider/types.go", "package provider\n");
+
     let mutable = r#"package provider
 type Catalog struct{}
 type Choice struct{ Label string; Note string }
