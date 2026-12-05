@@ -43,6 +43,8 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    let _macro_operands = matches!(lang, "c" | "cpp")
+        .then(|| c_identifier_macros::FileScope::enter(tree.root_node(), code));
     let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _session_fields = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
@@ -160,9 +162,18 @@ pub(crate) fn build_cfg_with_mongo<'a>(
             .and_then(|p| p.import_path(std::path::Path::new(file_path)))
             .or_else(|| go_mongo::pkg(tree.root_node(), code))
             .unwrap_or_default();
+        let imports = go_imports(tree.root_node(), code);
+        let websocket_destinations = go_mongo::websocket::destinations(
+            tree.root_node(),
+            code,
+            &imports,
+            packages,
+            std::path::Path::new(file_path),
+        );
         super::imports::with_go_file_imports(
-            go_imports(tree.root_node(), code),
+            imports,
             package,
+            websocket_destinations,
             build_top_level,
         )
     } else if !js_imports.is_empty() {
