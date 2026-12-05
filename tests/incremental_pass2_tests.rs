@@ -621,6 +621,13 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
     check(&separate, 1);
     project.write("provider/types.go", "package provider\n");
 
+    check(
+        &provider
+            .replace("type Catalog struct{}", "type Catalog int")
+            .replace("type Choice struct", "type Choice = struct"),
+        0,
+    );
+
     let branches = r#"package provider
 type Choice struct {Label string; Note string}
 type Catalog struct{}

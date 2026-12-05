@@ -546,8 +546,8 @@ fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> O
         }
     }
     let mut results = Results::new();
-    if !records.is_empty() {
-        for (bytes, tree) in &sources {
+    for (bytes, tree) in &sources {
+        if !records.is_empty() || bytes.windows(6).any(|w| w == b"struct") {
             collect(tree.root_node(), bytes, package, &records, &mut results);
         }
     }
