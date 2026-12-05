@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[path = "go_returned_records.rs"]
+mod returned_records;
+
 #[derive(Default, Clone)]
 enum Value {
     #[default]
@@ -100,7 +103,9 @@ impl<'a, 't> Functions<'a, 't> {
             }
             active.push(f.id());
         }
-        let result = self.return_values(f, budget);
+        let result = self
+            .return_values(f, budget)
+            .or_else(|| self.returned_records(f, budget));
         self.active.borrow_mut().pop();
         result
     }
@@ -575,7 +580,7 @@ fn collect(
             continue;
         }
         let Some(Value::Record(fields)) = funcs
-            .returns(*f, &mut 4096)
+            .returns(*f, &mut 12288)
             .and_then(|v| v.into_iter().next())
         else {
             continue;
