@@ -26,14 +26,6 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Source line reported on a taint finding (from `evidence.source.line`).
-fn source_line_of(d: &Diag) -> Option<u32> {
-    d.evidence
-        .as_ref()
-        .and_then(|e| e.source.as_ref())
-        .map(|s| s.line)
-}
-
 /// Sink snippet (e.g. `child_process.exec`) reported on a taint finding.
 fn sink_snippet_of(d: &Diag) -> Option<String> {
     d.evidence
@@ -65,89 +57,44 @@ fn two_call_sites_get_distinct_source_attributions() {
         diags.iter().map(|d| &d.id).collect::<Vec<_>>()
     );
 
-    let exec_finding = taint
-        .iter()
-        .find(|d| {
-            sink_snippet_of(d)
-                .unwrap_or_default()
-                .contains("child_process.exec")
-        })
-        .expect("missing child_process.exec finding for call site 1");
-    let write_finding = taint
-        .iter()
-        .find(|d| {
-            sink_snippet_of(d)
-                .unwrap_or_default()
-                .contains("fs.writeFileSync")
-        })
-        .expect("missing fs.writeFileSync finding for call site 2");
-
-    let exec_src = source_line_of(exec_finding).expect("exec finding missing source line");
-    let write_src = source_line_of(write_finding).expect("write finding missing source line");
-
-    #[cfg(feature = "dynamic")]
-    // Lines come from app.js:
-    //   16: const sourceA = process.env.USER_INPUT;   (call site 1 source)
-    //   21: const sourceB = process.env.OTHER_INPUT;  (call site 2 source)
-    //
-    // The critical assertion is inequality, a naive cache would report
-    // the FIRST-cached caller's source line on both findings (baking in
-    // `VarTaint.origins` from whichever call fired first during
-    // traversal).  We also pin the exact expected lines so a silent
-    // shift in attribution logic doesn't quietly pass.
-    assert_ne!(
-        exec_src, write_src,
-        "origin attribution was conflated: both findings point to the same source line {}.\n\
-         exec  finding: {:#?}\n\
-         write finding: {:#?}",
-        exec_src, exec_finding, write_finding
-    );
-
-    #[cfg(not(feature = "dynamic"))]
-    // Lines come from app.js:
-    //   16: const sourceA = req.query.USER_INPUT;   (call site 1 source)
-    //   21: const sourceB = req.query.OTHER_INPUT;  (call site 2 source)
-    //
-    // The critical assertion is inequality, a naive cache would report
-    // the FIRST-cached caller's source line on both findings (baking in
-    // `VarTaint.origins` from whichever call fired first during
-    // traversal).  We also pin the exact expected lines so a silent
-    // shift in attribution logic doesn't quietly pass.
-    assert_ne!(
-        exec_src, write_src,
-        "origin attribution was conflated: both findings point to the same source line {}.\n\
-         exec  finding: {:#?}\n\
-         write finding: {:#?}",
-        exec_src, exec_finding, write_finding
-    );
-
-    #[cfg(feature = "dynamic")]
-    assert_eq!(
-        exec_src, 16,
-        "expected exec call site source at line 16 (process.env.USER_INPUT); got {}",
-        exec_src
-    );
-
-    #[cfg(not(feature = "dynamic"))]
-    assert_eq!(
-        exec_src, 16,
-        "expected exec call site source at line 16 (req.query.USER_INPUT); got {}",
-        exec_src
-    );
-
-    #[cfg(feature = "dynamic")]
-    assert_eq!(
-        write_src, 21,
-        "expected write call site source at line 21 (process.env.OTHER_INPUT); got {}",
-        write_src
-    );
-
-    #[cfg(not(feature = "dynamic"))]
-    assert_eq!(
-        write_src, 21,
-        "expected write call site source at line 21 (req.query.OTHER_INPUT); got {}",
-        write_src
-    );
+    let fixture =
+        std::fs::read_to_string(dir.join("app.js")).expect("read cache attribution fixture");
+    for (sink, field, statement) in [
+        (
+            "child_process.exec",
+            "req.query.first",
+            "const firstInput = req.query.first;",
+        ),
+        (
+            "fs.writeFileSync",
+            "req.query.second",
+            "const secondInput = req.query.second;",
+        ),
+    ] {
+        let mut matching = taint
+            .iter()
+            .filter(|d| sink_snippet_of(d).is_some_and(|snippet| snippet.contains(sink)))
+            .peekable();
+        assert!(matching.peek().is_some(), "missing {sink} finding");
+        for finding in matching {
+            let source = finding
+                .evidence
+                .as_ref()
+                .and_then(|e| e.source.as_ref())
+                .expect("missing taint source");
+            let source_statement = source
+                .line
+                .checked_sub(1)
+                .and_then(|index| fixture.lines().nth(index as usize))
+                .map(str::trim);
+            assert_eq!(source_statement, Some(statement), "{sink} source location");
+            assert_eq!(
+                source.snippet.as_deref(),
+                Some(field),
+                "{sink} source expression"
+            );
+        }
+    }
 }
 
 #[test]
@@ -210,8 +157,59 @@ fn returned_record_reads_selected_field() {
             ("{log: {}, get route() {return req.query.color;}}", "", true),
             ("{log: {}, ...req.query}", "", true),
             ("{log: {}, ...req.query, route: 'fixed'}", "", false),
+            ("{log: {}, route: 'fixed', ...req.query}", "", true),
+            (
+                "{log: {}, ...req.query, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
+            (
+                "{log: {}, get route() {return req.query.color;}, route: 'fixed'}",
+                "",
+                false,
+            ),
+            (
+                "{log: {}, get shade() {return req.query.color;}, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
             (
                 "{log: {}, get color() {return req.query.color;}, route: 'fixed'}",
+                "",
+                false,
+            ),
+            (
+                "{log: {}, get route(){ return req.query.color; }, route: 'first'}",
+                "const ref = record; ref.route = 'last';",
+                false,
+            ),
+            (
+                "{log: {}, ...req.query, ['route']: 'fixed'}",
+                "record.color = req.query.color;",
+                false,
+            ),
+            (
+                "{log: {}, ...req.query, get route() {return req.query.color;}}",
+                "",
+                true,
+            ),
+            (
+                "{log: {}, get ['route']() {return 'fixed';}}",
+                "record.color = req.query.color;",
+                false,
+            ),
+            (
+                "{log: {}, color: 'fixed', get route(){return this.color;}}",
+                "const alias=record; alias.color=req.query.color;",
+                true,
+            ),
+            (
+                "{log: {}, color: req.query.color, get route(){return record.color;}}",
+                "record.color='final';",
+                false,
+            ),
+            (
+                "{log: {}, get route(){return 'fixed';}, ...inspect({}, req.query.color)}",
                 "",
                 false,
             ),
@@ -304,6 +302,38 @@ fn record_redirect_lines(extension: &str, src: &str) -> Vec<u64> {
     lines.sort_unstable();
     lines.dedup();
     lines
+}
+
+#[test]
+fn returned_record_resolves_captured_parameters_and_constant_keys() {
+    for ext in ["js", "ts"] {
+        for (field, input, key, expected) in [
+            ("get route() {return val;}", "source", "'other'", true),
+            ("get route() {return val;}", "'constant'", "'other'", false),
+            ("route:'constant', [key]:val", "source", "'route'", true),
+            ("route:'constant', [key]:val", "source", "'other'", false),
+        ] {
+            let src = format!(
+                "const app=require('express')();
+function build(val, key) {{
+ const r={{log:{{}}, {field}}};
+ r.log.level='info';
+ return r;
+}}
+function view(req,res) {{
+ const source=req.query.next;
+ const row=build({input}, {key});
+ res.redirect(row.route);
+}}
+app.get('/sample',view);"
+            );
+            assert_eq!(
+                record_redirect_lines(ext, &src).contains(&10),
+                expected,
+                "{ext}: {src}"
+            );
+        }
+    }
 }
 
 #[test]

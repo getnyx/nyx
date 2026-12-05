@@ -1308,3 +1308,321 @@ fn ruby_system_interp_argv_form() {
         );
     }
 }
+
+#[test]
+fn uninit_checks_the_constructor_and_inner_representation() {
+    let root = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "primitive",
+            "use core::mem::MaybeUninit as Slot;",
+            "Slot::<u32>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "nested",
+            "",
+            "std::mem::MaybeUninit::<[[u16; 3]; 2]>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "initialized",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::new(23u16).assume_init()",
+            false,
+        ),
+        (
+            "empty",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<[u64; 0]>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "wrapper",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<MaybeUninit<u32>>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "unit",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<()>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "custom",
+            "use crate::app::MaybeUninit;",
+            "MaybeUninit::<u16>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "shadow",
+            "use std::mem::MaybeUninit; type u16 = ();",
+            "MaybeUninit::<u16>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "macro_type",
+            "use core::mem::MaybeUninit; macro_rules! alias {() => {type u16 = ();}} alias!();",
+            "MaybeUninit::<u16>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "raw",
+            "use core::mem::MaybeUninit as r#slot;",
+            "r#slot::<u8>::uninit().r#assume_init()",
+            true,
+        ),
+        (
+            "reexport",
+            "mod api { pub use ::core::mem::MaybeUninit as Slot; } use self::api as slots;",
+            "slots::Slot::<u8>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "other_reexport",
+            "mod api { pub struct Slot<T>(T); impl<T: Default> Slot<T> { pub fn uninit() -> Self { Self(T::default()) } pub fn assume_init(self) -> T { self.0 } } }",
+            "api::Slot::<u8>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "qualified_primitive",
+            "type u8 = ();",
+            "std::mem::MaybeUninit::<core::primitive::u8>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "primitive_alias",
+            "use core::primitive::i32 as Word;",
+            "std::mem::MaybeUninit::<[Word; 0x10_usize]>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "empty_hex",
+            "",
+            "std::mem::MaybeUninit::<[i32; 0x0_usize]>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "parens_comments",
+            "",
+            "(std::mem::MaybeUninit::< /* type */ i32>::uninit(/* empty */)).assume_init(/* empty */)",
+            true,
+        ),
+        (
+            "nonempty",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<[u8; 2]>::uninit().assume_init()",
+            true,
+        ),
+    ];
+    for (name, decl, call, _) in cases {
+        std::fs::write(
+            root.path().join(format!("{name}.rs")),
+            format!("{decl}\nfn inspect() {{ unsafe {{ {call}; }} }}"),
+        )
+        .unwrap();
+    }
+    let ds = common::scan_fixture_dir(root.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, expected) in cases {
+        assert_eq!(
+            ds.iter().any(|d| d.id == "rs.memory.uninit"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    == Some(name)),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn uninit_checks_crate_root_bindings_and_textual_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = "pub mod mem { pub struct MaybeUninit<T>(T); impl<T: Default> MaybeUninit<T> { pub fn uninit() -> Self { Self(T::default()) } pub fn assume_init(self) -> T { self.0 } } }";
+    let files = [
+        (
+            "root_alias",
+            "extern crate core as runtime; mod piece;".to_owned(),
+            "runtime",
+            true,
+        ),
+        (
+            "root_shadow",
+            format!("extern crate self as core; {fake} mod piece;"),
+            "core",
+            false,
+        ),
+        (
+            "include",
+            r#"type u8 = (); include!("piece.rs");"#.to_owned(),
+            "core",
+            false,
+        ),
+        (
+            "separate",
+            "type u8 = (); mod piece;".to_owned(),
+            "core",
+            true,
+        ),
+        ("dependency_alias", "mod piece;".to_owned(), "core", false),
+    ];
+    let storage = tmp.path().join("storage");
+    std::fs::create_dir(&storage).unwrap();
+    std::fs::write(storage.join("Cargo.toml"), "[package]\nname = \"storage\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
+    std::fs::write(storage.join("lib.rs"), fake).unwrap();
+    for (name, root, krate, _) in &files {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), root).unwrap();
+        if *name == "dependency_alias" {
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\ncore = { package = \"storage\", path = \"../storage\" }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("piece.rs"), format!("fn inspect() {{ unsafe {{ ::{krate}::mem::MaybeUninit::<u8>::uninit().assume_init(); }} }}")).unwrap();
+    }
+    let diags =
+        common::scan_fixture_dir(tmp.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, expected) in files {
+        let file = tmp.path().join(name).join("piece.rs");
+        assert_eq!(
+            diags
+                .iter()
+                .any(|d| d.id == "rs.memory.uninit" && std::path::Path::new(&d.path) == file),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn rust_parsed_integer_address_requires_a_memory_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let samples = [
+        (
+            "numeric",
+            "let n: usize = text.parse().unwrap(); unsafe { *(n as *const u8) };",
+            true,
+        ),
+        (
+            "method",
+            "unsafe { (text.parse::<usize>().unwrap_or(0) as *const u8).read() };",
+            true,
+        ),
+        (
+            "ptr",
+            "let n = usize::from_str_radix(text, 10).unwrap(); unsafe { core::ptr::read(n as *const u8) };",
+            true,
+        ),
+        (
+            "roundtrip",
+            "let n = text.as_ptr() as usize; unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "unused",
+            "let n: usize = text.parse().unwrap(); let _ptr = n as *mut u8;",
+            false,
+        ),
+        (
+            "constant",
+            "let n: usize = \"4\".parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "shadow",
+            "let n: usize = text.parse().unwrap(); { let n = text.as_ptr() as usize; unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "local",
+            "mod ptr { pub fn read(_: *const u8) {} } let n:usize=text.parse().unwrap(); ptr::read(n as *const u8);",
+            false,
+        ),
+        (
+            "standard_import",
+            "use std::io::Read; let n:usize = text.trim().parse().unwrap(); unsafe { (n as *const u8).read() };",
+            true,
+        ),
+        (
+            "literal_write",
+            "let n:usize = text.parse().unwrap(); unsafe { (n as *mut u8).write(0) };",
+            true,
+        ),
+        (
+            "owned_trait",
+            "trait Parse { fn parse(self) -> Result<usize, ()>; } impl Parse for String { fn parse(self) -> Result<usize, ()> { static BYTE: u8 = 0; Ok(&BYTE as *const u8 as usize) } } fn inspect_owned(text: String) { let n:usize = text.parse().unwrap(); unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "stored",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; unsafe { p.read() };",
+            true,
+        ),
+        (
+            "shadowed_import",
+            "mod std { pub trait ptr { fn parse(self) -> Result<usize, ()>; } impl ptr for String { fn parse(self) -> Result<usize, ()> { static BYTE:u8 = 0; Ok(&BYTE as *const u8 as usize) } } } use std::ptr; fn inspect_owned(text:String) { let n:usize=text.parse().unwrap(); unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "macro_shadow",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; { macro_rules! bind { ($name:ident) => { let $name = text.as_ptr(); } } bind!(p); unsafe { p.read() }; }",
+            false,
+        ),
+        (
+            "stored_shadow",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; { let p = text.as_ptr(); unsafe { p.read() }; }",
+            false,
+        ),
+        (
+            "constant_local",
+            "let value = \"42\"; let n:usize = value.parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "constant_radix",
+            "const TEXT: &str = \"ff\"; let n = usize::from_str_radix(TEXT,16).unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "custom_parser",
+            "struct Token; impl Token { fn parse(&self) -> Result<usize, ()> { static BYTE: u8 = 0; Ok(&BYTE as *const u8 as usize) } } let token = Token; let n:usize = token.parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "borrow_place",
+            "let n:usize=text.parse().unwrap(); let _ = &raw const *(n as *const u8);",
+            false,
+        ),
+        (
+            "custom_method",
+            "trait Mark { fn write(self, _: u8); } impl Mark for *const u8 { fn write(self, _: u8) {} } let n:usize=text.parse().unwrap(); (n as *const u8).write(0);",
+            false,
+        ),
+    ];
+    for (label, body, _) in samples {
+        std::fs::write(
+            tmp.path().join(format!("{label}.rs")),
+            format!("fn inspect(text: &str) {{ {body} }}"),
+        )
+        .unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let diags = nyx_scanner::scan_no_index(tmp.path(), &cfg).unwrap();
+    for (label, _, expected) in samples {
+        assert_eq!(
+            diags.iter().any(|d| d.id == "rs.memory.int_to_ptr"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    == Some(label)),
+            expected,
+            "{label}"
+        );
+    }
+}
