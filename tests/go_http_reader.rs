@@ -222,6 +222,11 @@ func retained(r *web.Response, q *web.Request) {
         .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
     {
         let origin = finding.evidence.as_ref().unwrap().source.as_ref().unwrap();
+        if finding.line == 34 {
+            let sink = finding.evidence.as_ref().unwrap().sink.as_ref().unwrap();
+            let line = code.lines().nth(33).unwrap();
+            assert_eq!(sink.col as usize, line.find("decode(").unwrap() + 1);
+        }
         origins.push((
             finding.line,
             origin.line,

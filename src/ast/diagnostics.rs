@@ -177,6 +177,35 @@ fn go_reader_source(
     Some((start, index))
 }
 
+/// A summarised call can be both the sink and the carrier of a nested source.
+/// Its selector span belongs to the source. The surrounding callee owns the sink.
+fn go_outer_sink_byte(
+    info: &crate::cfg::NodeInfo,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<usize> {
+    let outer = info.call.outer_callee.as_deref()?;
+    let (start, end) = info.call.callee_span?;
+    let member = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    if member.kind() != "selector_expression"
+        || member.utf8_text(src).ok() != info.call.callee.as_deref()
+    {
+        return None;
+    }
+    std::iter::successors(member.parent(), |n| n.parent())
+        .take_while(|n| n.start_byte() >= info.ast.span.0 && n.end_byte() <= info.ast.span.1)
+        .find_map(|n| {
+            let args = n.child_by_field_name("arguments")?;
+            let function = n.child_by_field_name("function")?;
+            (args.start_byte() <= start
+                && end <= args.end_byte()
+                && function.utf8_text(src).ok()? == outer)
+                .then(|| function.start_byte())
+        })
+}
+
 /// Build a [`Diag`] from a taint [`Finding`], the CFG that produced it,
 /// the parsed tree (for byte→line/col conversion) and the file path.
 ///
@@ -193,7 +222,11 @@ pub(super) fn build_taint_diag(
     scan_root: Option<&Path>,
     lang: Lang,
 ) -> Option<Diag> {
-    let call_site_byte = cfg_graph[finding.sink].classification_span().0;
+    let sink_info = &cfg_graph[finding.sink];
+    let outer_sink = (lang == Lang::Go)
+        .then(|| go_outer_sink_byte(sink_info, tree, src))
+        .flatten();
+    let call_site_byte = outer_sink.unwrap_or_else(|| sink_info.classification_span().0);
     let call_site_point = byte_offset_to_point(tree, call_site_byte);
     // `finding.source` should be a NodeIndex valid in this body's CFG, but
     // cross-body / cross-file inline analysis has historically leaked
@@ -371,8 +404,14 @@ pub(super) fn build_taint_diag(
         .enumerate()
         .map(|(i, raw)| {
             let member_read = member_source_byte.filter(|_| i == 0);
-            let step_byte =
-                member_read.unwrap_or_else(|| cfg_graph[raw.cfg_node].classification_span().0);
+            let step_byte = member_read
+                .or_else(|| {
+                    outer_sink.filter(|_| {
+                        raw.cfg_node == finding.sink
+                            && matches!(raw.op_kind, crate::evidence::FlowStepKind::Sink)
+                    })
+                })
+                .unwrap_or_else(|| cfg_graph[raw.cfg_node].classification_span().0);
             let point = byte_offset_to_point(tree, step_byte);
             let snippet = extract_line_snippet(src, step_byte);
             let info = &cfg_graph[raw.cfg_node];
