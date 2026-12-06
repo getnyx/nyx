@@ -204,6 +204,12 @@ func decode(r *web.Response) {
     json.Unmarshal(read, &output)
 }
 func assemble(q *web.Request) { decode(&web.Response{Body:q.Body}) }
+func retained(r *web.Response, q *web.Request) {
+    stream := q.Body
+    read, _ := io.ReadAll(io.MultiReader(r.Body, stream))
+    var output map[string]any
+    json.Unmarshal(read, &output)
+}
 "#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.go"), code).unwrap();
@@ -230,7 +236,8 @@ func assemble(q *web.Request) { decode(&web.Response{Body:q.Body}) }
             (8, 6, 9, Some("incoming.Body")),
             (19, 17, 27, Some("r.Body")),
             (27, 25, 9, Some("input.Body")),
-            (34, 34, 59, Some("q.Body"))
+            (34, 34, 59, Some("q.Body")),
+            (39, 36, 15, Some("q.Body"))
         ]
     );
 }

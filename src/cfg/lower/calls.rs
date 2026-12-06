@@ -430,14 +430,19 @@ fn emit_call_arg_sources(
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
+            let go_member = reader
+                || lang == "go"
+                    && member_label.is_some_and(|(_, member)| {
+                        crate::cfg::imports::go_aliased_request_selector(member)
+                    });
             let source_member = member_label
                 .filter(|(_, member)| {
-                    reader || js && helpers::js_callback_returned_member(*child) == Some(*member)
+                    go_member || js && helpers::js_callback_returned_member(*child) == Some(*member)
                 })
                 .map(|(_, member)| member);
             let member_span = source_member.map(|n| (n.start_byte(), n.end_byte()));
             let span = log_source
-                .or(member_span.filter(|_| reader))
+                .or(member_span.filter(|_| go_member))
                 .unwrap_or_else(|| (child.start_byte(), child.end_byte()));
             let member_text = if h3_query.is_some() {
                 Some(js_http_route_proof::h3::SOURCE.to_owned())

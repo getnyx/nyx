@@ -986,18 +986,19 @@ pub(super) fn go_response_body(selector: Node, candidate: &str) -> bool {
 
 /// Resolve a request imported under an explicit alias at its actual selector.
 pub(super) fn go_request_member(selector: Node, candidate: &str) -> Option<String> {
+    let (_, field) = candidate.split_once('.')?;
+    go_aliased_request_selector(selector).then(|| format!("Request.{field}"))
+}
+
+pub(super) fn go_aliased_request_selector(selector: Node) -> bool {
     GO_IMPORT_VIEW.with_borrow(|s| {
-        if s.response_bodies.requests.is_empty() {
-            return None;
-        }
-        let (_, field) = candidate.split_once('.')?;
-        std::iter::successors(Some(selector), |n| match n.kind() {
-            "selector_expression" => n.child_by_field_name("operand"),
-            "call_expression" => n.child_by_field_name("function"),
-            _ => None,
-        })
-        .any(|n| s.response_bodies.requests.contains(&n.id()))
-        .then(|| format!("Request.{field}"))
+        !s.response_bodies.requests.is_empty()
+            && std::iter::successors(Some(selector), |n| match n.kind() {
+                "selector_expression" => n.child_by_field_name("operand"),
+                "call_expression" => n.child_by_field_name("function"),
+                _ => None,
+            })
+            .any(|n| s.response_bodies.requests.contains(&n.id()))
     })
 }
 

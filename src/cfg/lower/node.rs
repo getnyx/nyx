@@ -804,9 +804,10 @@ pub(in crate::cfg) fn push_node<'a>(
             // origin even when an earlier argument is a client response body.
             let reader_source = lang == "go"
                 && hoisted_is_source
-                && scope
-                    .and_then(|s| find_call_node(s, lang))
-                    .is_some_and(|c| go_http::is_read_all(c, code));
+                && (crate::cfg::imports::go_aliased_request_selector(member)
+                    || scope
+                        .and_then(|s| find_call_node(s, lang))
+                        .is_some_and(|c| go_http::is_read_all(c, code)));
             let specific_source = callback_source || reader_source;
             let text_node = if specific_source { member } else { ast };
             if let Some(member_text) = first_member_text(text_node, code, hoisted_is_source) {
