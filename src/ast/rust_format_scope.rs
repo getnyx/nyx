@@ -204,10 +204,112 @@ pub(crate) fn unambiguous_response_module(
     false
 }
 
+/// An inner macro_use on an out-of-line module can export its textual macros
+/// to subsequent items in its parent. Comments and inner attributes of nested
+/// modules do not export anything to that parent.
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn may_export_macros(path: &Path) -> bool {
+    check_source(
+        path,
+        |_| true,
+        |scope, bytes| {
+            scope.named_children(&mut scope.walk()).any(|item| {
+                // An inner procedural attribute can replace the whole module.
+                item.kind() == "inner_attribute_item"
+                    && crate::rust_resolve::uncertain_attribute(item, bytes)
+                    || item.kind() == "shebang"
+            })
+        },
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn declared_siblings(
+    scope: Node,
+    bytes: &[u8],
+    dir: &Path,
+    names: &[&str],
+    owner: &str,
+    scopes: &super::RustCrateScopes,
+) -> bool {
+    let Some((&child, parents)) = names.split_last() else {
+        return false;
+    };
+    if crate::rust_resolve::uncertain_module_body(scope, bytes) {
+        return false;
+    }
+    if parents.is_empty() && declaration(scope, &[owner], bytes) != Declaration::External {
+        return false;
+    }
+    let mut cursor = scope.walk();
+    for item in scope.named_children(&mut cursor) {
+        if item.kind() == "attribute_item"
+            && crate::rust_resolve::uncertain_attribute(item, bytes)
+            && !item
+                .named_child(0)
+                .and_then(|attr| attr.named_child(0))
+                .is_some_and(|name| name.utf8_text(bytes) == Ok("cfg"))
+        {
+            return false;
+        }
+        if item.kind() != "mod_item" {
+            continue;
+        }
+        let Some(name) = crate::patterns::rust::name_field(item, "name", bytes) else {
+            return false;
+        };
+        let body = item.child_by_field_name("body");
+        if name != child {
+            if body.is_none() && !scopes.plain_format_module(dir, name)
+                || body.is_some_and(|body| crate::rust_resolve::uncertain_module_body(body, bytes))
+            {
+                return false;
+            }
+            continue;
+        }
+        if crate::rust_resolve::has_uncertain_attribute(item, bytes) {
+            return false;
+        }
+        if parents.is_empty() {
+            return declaration(scope, &[child], bytes) == Declaration::External;
+        }
+        let subdir = dir.join(name);
+        if let Some(body) = body {
+            return declared_siblings(body, bytes, &subdir, parents, owner, scopes);
+        }
+        if declaration(scope, &[child], bytes) != Declaration::External {
+            return false;
+        }
+        let flat = subdir.with_extension("rs");
+        let nested = subdir.join("mod.rs");
+        let path = match (flat.is_file(), nested.is_file()) {
+            (true, false) => flat,
+            (false, true) => nested,
+            _ => return false,
+        };
+        let mut proven = false;
+        check_source(
+            &path,
+            |_| true,
+            |body, bytes| {
+                proven = declared_siblings(body, bytes, &subdir, parents, owner, scopes);
+                false
+            },
+        );
+        return proven;
+    }
+    false
+}
+
 /// Both siblings must be declared by the same compiled library. A source
 /// directory by itself cannot establish which macro its caller inherits.
 #[cfg(not(feature = "dynamic"))]
-pub(super) fn direct_library_siblings(file: &Path, getter: &Path, root: &Path) -> bool {
+pub(super) fn direct_library_siblings(
+    file: &Path,
+    getter: &Path,
+    root: &Path,
+    scopes: &super::RustCrateScopes,
+) -> bool {
     crate::summary::deps::note_opaque();
     let Some(package) = crate::rust_resolve::find_crate_root(file, Some(root)) else {
         return false;
@@ -224,6 +326,7 @@ pub(super) fn direct_library_siblings(file: &Path, getter: &Path, root: &Path) -
     };
     if !package.starts_with(root)
         || matches!(route, "lib" | "main" | "mod")
+        || file.with_extension("").join("mod.rs").exists()
         || !getter.is_file()
         || getter.with_extension("").join("mod.rs").exists()
         || src.join("lib.rs") == getter
@@ -258,12 +361,8 @@ pub(super) fn direct_library_siblings(file: &Path, getter: &Path, root: &Path) -
         &src.join("lib.rs"),
         |_| true,
         |scope, bytes| {
-            if !unknown_attribute(scope, bytes)
-                && declaration(scope, &names, bytes) == Declaration::External
-            {
-                names[0] = owner;
-                both = declaration(scope, &names, bytes) == Declaration::External;
-            }
+            both =
+                names.len() <= 32 && declared_siblings(scope, bytes, &src, &names, owner, scopes);
             false
         },
     );

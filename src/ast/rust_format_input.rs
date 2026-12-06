@@ -1,24 +1,23 @@
 //! Confirm the getter and the module that supplies the format macro before
 //! attaching a source label to the formatted binding.
 use super::parsed_file::ParsedFile;
-use crate::cfg::FileCfg;
+use crate::cfg::{BodyCfg, BodyId};
 use crate::labels::{DataLabel, classify};
 use crate::summary::GlobalSummaries;
 use crate::utils::Config;
-use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
-pub(super) fn with_sources<'a>(
-    parsed: &'a ParsedFile<'_>,
+pub(super) fn refined_bodies(
+    parsed: &ParsedFile<'_>,
     cfg: &Config,
     globals: Option<&GlobalSummaries>,
     namespace: &str,
     root: Option<&Path>,
-) -> Cow<'a, FileCfg> {
-    let mut result = Cow::Borrowed(parsed.file_cfg.as_ref());
+) -> HashMap<BodyId, BodyCfg> {
+    let mut result = HashMap::new();
     let file = parsed.source.path;
-    if parsed.source.lang_slug != "rust" || !parsed.source.bytes.windows(6).any(|s| s == b"format")
-    {
+    if parsed.source.lang_slug != "rust" {
         return result;
     }
     let (Some(globals), Some(root), Some(scopes), Some(includes)) = (
@@ -31,52 +30,61 @@ pub(super) fn with_sources<'a>(
     };
     let complete = std::cell::LazyCell::new(|| {
         !includes.contains(file)
-            && scopes.standard_format_scope(file)
+            && scopes.standard_map_scope(file)
             && !super::rust_format_scope::inherits_format(file, Some(root))
     });
     let mut confirmed_modules = std::collections::HashMap::new();
-    for (body_id, body) in parsed.file_cfg.bodies.iter().enumerate() {
-        for idx in body.graph.node_indices() {
-            let Some(input) = body.graph[idx].format_input.as_deref() else {
-                continue;
-            };
-            let Some(module) = input
-                .accessor
-                .receiver_type
-                .strip_prefix("super::")
-                .and_then(|s| s.split_once("::"))
-                .filter(|(_, ty)| !ty.contains("::"))
-                .map(|(m, _)| m)
-            else {
-                continue;
-            };
-            if !*complete
-                || !crate::cfg::rust_format_dirs::accessor_forwards_string(
-                    &input.accessor,
-                    globals,
-                    namespace,
-                )
-            {
-                continue;
-            }
-            let Some(dir) = file.parent() else { continue };
-            if !*confirmed_modules.entry(module).or_insert_with(|| {
-                let sibling = dir.join(module).with_extension("rs");
-                !includes.contains(&sibling)
-                    && super::rust_format_scope::direct_library_siblings(file, &sibling, root)
-            }) {
-                continue;
-            }
-            let Some(source @ DataLabel::Source(_)) =
-                classify("rust", &format!("Request.{}", input.accessor.method), None)
-            else {
-                continue;
-            };
-            let node = &mut result.to_mut().bodies[body_id].graph[idx];
-            node.taint.labels.push(source);
-            node.call.outer_callee = node.call.callee.replace(input.callee.clone());
-            node.call.callee_span = Some(input.span);
+    for body in &parsed.file_cfg.bodies {
+        let Some(input) = body.meta.format_input.as_deref() else {
+            continue;
+        };
+        let Some((module, owner)) = input
+            .accessor
+            .receiver_type
+            .strip_prefix("super::")
+            .and_then(|path| path.split_once("::"))
+            .filter(|(_, owner)| !owner.contains("::"))
+        else {
+            continue;
+        };
+        if !*complete {
+            continue;
         }
+        let expected = Path::new(namespace)
+            .with_file_name(module)
+            .with_extension("rs");
+        let qualified = format!("{owner}::{}", input.accessor.method);
+        let mut methods = globals
+            .keys_qualified(crate::symbol::Lang::Rust, &qualified)
+            .iter()
+            .filter(|key| Path::new(&key.namespace) == expected);
+        let Some(method) = methods.next() else {
+            continue;
+        };
+        if methods.next().is_some()
+            || !crate::cfg::rust_format_dirs::forwards_string(globals, method)
+        {
+            continue;
+        }
+        let Some(dir) = file.parent() else { continue };
+        if !*confirmed_modules.entry(module).or_insert_with(|| {
+            let sibling = dir.join(module).with_extension("rs");
+            !includes.contains(&sibling)
+                && super::rust_format_scope::direct_library_siblings(file, &sibling, root, scopes)
+        }) {
+            continue;
+        }
+        let Some(source @ DataLabel::Source(_)) =
+            classify("rust", &format!("Request.{}", input.accessor.method), None)
+        else {
+            continue;
+        };
+        let mut refined = body.clone();
+        let node = &mut refined.graph[input.node];
+        node.taint.labels.push(source);
+        node.call.outer_callee = node.call.callee.replace(input.callee.clone());
+        node.call.callee_span = Some(input.span);
+        result.insert(body.meta.id, refined);
     }
     result
 }

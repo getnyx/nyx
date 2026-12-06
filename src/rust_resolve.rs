@@ -107,6 +107,8 @@ pub(crate) fn rust_source_scopes(
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
     let mut uses_vector_arguments = false;
+    #[cfg(not(feature = "dynamic"))]
+    let mut possible_macro_exports = Vec::new();
     let mut uses_format_input = false;
 
     #[cfg(not(feature = "dynamic"))]
@@ -126,6 +128,15 @@ pub(crate) fn rust_source_scopes(
             }
             uses_vector_arguments =
                 uses_vector_arguments || text.contains("args") && text.contains("vec");
+            #[cfg(not(feature = "dynamic"))]
+            if bytes.contains(&b'!')
+                && bytes.split(|b| *b == b'#').skip(1).any(|tail| {
+                    tail.first()
+                        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'!' | b'/'))
+                })
+            {
+                possible_macro_exports.push(path);
+            }
             uses_format_input = uses_format_input
                 || cfg!(not(feature = "dynamic"))
                     && text.contains("super::")
@@ -206,6 +217,10 @@ pub(crate) fn rust_source_scopes(
     }
     if uses_vector_arguments {
         crate_scopes.collect_vector_modules(root, &macro_files);
+    }
+    #[cfg(not(feature = "dynamic"))]
+    if uses_format_input {
+        crate_scopes.collect_format_modules(files, &possible_macro_exports);
     }
     let crates = ((uses_crate_scopes || uses_vector_arguments || uses_format_input)
         && crate_scopes.has_bindings())

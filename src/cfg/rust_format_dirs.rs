@@ -295,18 +295,23 @@ pub(crate) fn accessor_forwards_string(
     globals: &crate::summary::GlobalSummaries,
     namespace: &str,
 ) -> bool {
-    method_key(accessor, globals, namespace).is_some_and(|key| {
-        globals
-            .get(key)
-            .is_some_and(|s| s.param_names.first().is_some_and(|p| p == "self"))
-            && globals
-                .get_ssa(key)
-                .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
-            && globals
-                .get_body_shape(key)
-                .and_then(|body| body.node_meta.get(&0))
-                .is_some_and(|entry| entry.info.rust_forwards_text)
-    })
+    method_key(accessor, globals, namespace).is_some_and(|key| forwards_string(globals, key))
+}
+
+pub(crate) fn forwards_string(
+    globals: &crate::summary::GlobalSummaries,
+    key: &crate::symbol::FuncKey,
+) -> bool {
+    globals
+        .get(key)
+        .is_some_and(|s| s.param_names.first().is_some_and(|p| p == "self"))
+        && globals
+            .get_ssa(key)
+            .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
+        && globals
+            .get_body_shape(key)
+            .and_then(|body| body.node_meta.get(&0))
+            .is_some_and(|entry| entry.info.rust_forwards_text)
 }
 
 pub(super) fn method_key<'a>(

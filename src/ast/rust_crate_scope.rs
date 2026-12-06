@@ -30,7 +30,7 @@ pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
     #[cfg(not(feature = "dynamic"))]
-    inherited_macro_packages: BTreeSet<PathBuf>,
+    plain_format_modules: BTreeSet<PathBuf>,
     #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
     #[cfg(not(feature = "dynamic"))]
@@ -192,17 +192,6 @@ impl RustCrateScopes {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
-        // A child module can export a macro into its parent using an inner
-        // macro_use attribute. The attribute need not appear in the parent.
-        #[cfg(not(feature = "dynamic"))]
-        if text.contains("#!")
-            && text.contains("macro_use")
-            && let Some(package) = file
-                .ancestors()
-                .find(|p| self.dependencies.contains_key(*p))
-        {
-            self.inherited_macro_packages.insert(package.to_owned());
-        }
         if !(entrypoint || text.contains("extern") && text.contains("mod")) {
             return;
         }
@@ -301,11 +290,30 @@ impl RustCrateScopes {
     }
 
     #[cfg(not(feature = "dynamic"))]
-    pub(super) fn standard_format_scope(&self, file: &Path) -> bool {
-        !file
-            .ancestors()
-            .any(|p| self.inherited_macro_packages.contains(p))
-            && self.standard_map_scope(file)
+    pub(crate) fn collect_format_modules(
+        &mut self,
+        files: &[PathBuf],
+        possible_exports: &[&PathBuf],
+    ) {
+        self.plain_format_modules.extend(
+            files
+                .iter()
+                .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
+                .cloned(),
+        );
+        for file in possible_exports {
+            if super::rust_format_scope::may_export_macros(file) {
+                self.plain_format_modules.remove(file.as_path());
+            }
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn plain_format_module(&self, dir: &Path, name: &str) -> bool {
+        let module = dir.join(name);
+        self.plain_format_modules
+            .contains(&module.with_extension("rs"))
+            || self.plain_format_modules.contains(&module.join("mod.rs"))
     }
 
     pub(crate) fn standard_vector_scope(&self, file: &Path) -> bool {

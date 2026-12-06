@@ -1522,6 +1522,41 @@ impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() }
     )
     .unwrap();
     assert!(scan(dir.path()).is_empty());
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("# /* gap */ ! [macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), format!("{lib}\nmod macros;")).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
+    std::fs::write(src.join("macros.rs"), "// Example: #![macro_use]\n").unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(
+        src.join("route.rs"),
+        route.replace("    let label", "    let _index = 1;\n    let label"),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(5, 9, 7, 18)]);
+    std::fs::write(src.join("macros.rs"), "#![allow(unused)]\n").unwrap();
+    assert_eq!(scan(dir.path()), [(5, 9, 7, 18)]);
+    // The macro expansion could replace this module and its textual exports.
+    std::fs::write(src.join("macros.rs"), "#![custom::rewrite_module]\n").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("macros.rs"), "").unwrap();
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    std::fs::create_dir(src.join("route")).unwrap();
+    std::fs::write(src.join("route/mod.rs"), "").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::remove_file(src.join("route/mod.rs")).unwrap();
+    std::fs::write(src.join("lib.rs"), format!("pub mod sibling;\n{lib}")).unwrap();
+    std::fs::write(
+        src.join("sibling.rs"),
+        getter.replace("self.label.clone()", r#""fixed".to_owned()"#),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
     std::fs::write(src.join("macros.rs"), "").unwrap();
     std::fs::write(src.join("lib.rs"), lib).unwrap();
     std::fs::write(
