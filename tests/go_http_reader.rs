@@ -167,3 +167,55 @@ func foreign(r *http.Response) {
         assert_eq!(origin.snippet.as_deref(), Some("incoming.Body"));
     }
 }
+
+#[test]
+fn aliased_and_repeated_reader_operands_keep_their_own_origin() {
+    let code = r#"package records
+import ("io"; web "net/http"; "encoding/json")
+func read(r *web.Response, incoming *web.Request) {
+    read, _ := io.ReadAll(io.MultiReader(r.Body,
+        r.Body,
+        incoming.Body))
+    var output map[string]any
+    json.Unmarshal(read, &output) // inbound
+}
+func outbound(r *web.Response) {
+    read, _ := io.ReadAll(io.MultiReader(r.Body, r.Body))
+    var output map[string]any
+    json.Unmarshal(read, &output)
+}
+func possibleAlias(r, other *web.Response, incoming *web.Request) {
+    other.Body = incoming.Body
+    read, _ := io.ReadAll(r.Body)
+    var output map[string]any
+    json.Unmarshal(read, &output) // mutated
+}
+func forward(r *web.Response, q *web.Request) { possibleAlias(r,r,q) }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.go"), code).unwrap();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let findings = scan_no_index(dir.path(), &config).unwrap();
+    let mut origins = Vec::new();
+    for finding in findings
+        .iter()
+        .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+    {
+        let origin = finding.evidence.as_ref().unwrap().source.as_ref().unwrap();
+        origins.push((
+            finding.line,
+            origin.line,
+            origin.col,
+            origin.snippet.as_deref(),
+        ));
+    }
+    origins.sort_unstable();
+    assert_eq!(
+        origins,
+        [
+            (8, 6, 9, Some("incoming.Body")),
+            (19, 17, 27, Some("r.Body"))
+        ]
+    );
+}
