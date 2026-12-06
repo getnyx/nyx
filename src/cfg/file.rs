@@ -387,7 +387,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         }
         #[cfg(not(feature = "dynamic"))]
         if local_imports.values().any(|module| module == "react") {
-            js_react_state::mark(&mut bodies, tree, code);
+            js_react_state::mark(&mut bodies, tree, code, lang, extra);
         }
         if local_imports
             .values()

@@ -10,15 +10,21 @@ use petgraph::visit::EdgeRef;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
-struct Hooks<'a> {
+type Declarations<'a> = HashMap<std::borrow::Cow<'a, str>, Vec<(Node<'a>, Node<'a>)>>;
+
+struct Hooks<'a, 'r> {
     code: &'a [u8],
-    bindings: HashMap<&'a str, Vec<(Node<'a>, Node<'a>)>>,
+    lang: &'r str,
+    extra: Option<&'r [crate::labels::RuntimeLabelRule]>,
+    bindings: Declarations<'a>,
     namespaces: HashSet<(usize, usize)>,
 }
 
-impl<'a> Hooks<'a> {
+impl<'a> Hooks<'a, '_> {
     fn binding(&self, site: Node<'a>) -> Option<Node<'a>> {
-        let declarations = self.bindings.get(node_str(site, self.code)?)?;
+        let declarations = self
+            .bindings
+            .get(super::js_package_calls::js_spelling(node_str(site, self.code)?)?.as_ref())?;
         declarations
             .iter()
             .filter(|(region, _)| {
@@ -164,6 +170,66 @@ impl<'a> Hooks<'a> {
         };
         global.kind() == "identifier" && self.binding(global).is_none()
     }
+
+    fn initializer(&self, read: Node<'a>) -> Option<Node<'a>> {
+        let binding = self.binding(read)?;
+        let decl = binding.parent()?;
+        (decl.kind() == "variable_declarator"
+            && decl.child_by_field_name("name") == Some(binding)
+            && decl.parent()?.child_by_field_name("kind")?.kind() == "const"
+            && decl.end_byte() <= read.start_byte())
+        .then(|| decl.child_by_field_name("value"))
+        .flatten()
+    }
+
+    // Follow operands that contribute characters to the setter value. A source
+    // mentioned elsewhere in the same expression need not supply its result.
+    fn text_origin(&self, value: Node<'a>, depth: u8) -> Option<(Node<'a>, DataLabel)> {
+        let depth = depth.checked_sub(1)?;
+        let read = unwrap_ts_expression_wrappers(value);
+        let origin = |n| self.text_origin(n, depth);
+        match read.kind() {
+            "identifier" => origin(self.initializer(read)?),
+            "member_expression" | "subscript_expression"
+                if self.location(read)
+                    || super::literals::js_known_string_receiver(read, self.code) =>
+            {
+                let (label, node) = super::helpers::first_member_label_with_node(
+                    read, self.lang, self.code, self.extra,
+                )?;
+                (node == read && matches!(label, DataLabel::Source(_))).then_some((read, label))
+            }
+            "call_expression"
+                if read.child_by_field_name("function").is_some_and(|callee| {
+                    node_str(callee, self.code) == Some("String")
+                        && self.binding(callee).is_none()
+                        && super::literals::is_unshadowed_string(callee, self.code)
+                }) =>
+            {
+                origin(sole_argument(read)?)
+            }
+            "template_string" => read
+                .named_children(&mut read.walk())
+                .filter(|n| n.kind() == "template_substitution")
+                .filter_map(|n| n.named_children(&mut n.walk()).find(|v| !v.is_extra()))
+                .find_map(origin),
+            "binary_expression" if read.child_by_field_name("operator")?.kind() == "+" => {
+                origin(read.child_by_field_name("left")?)
+                    .or_else(|| origin(read.child_by_field_name("right")?))
+            }
+            "ternary_expression" => {
+                let test = read.child_by_field_name("condition")?;
+                let yes = read.child_by_field_name("consequence")?;
+                let no = read.child_by_field_name("alternative")?;
+                match super::js_template_compilers::literal_truth(test, self.code) {
+                    Some(true) => origin(yes),
+                    Some(false) => origin(no),
+                    None => origin(yes).or_else(|| origin(no)),
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 struct Cell<'a> {
@@ -182,7 +248,13 @@ fn call_at(node: Node) -> Option<Node> {
     (call.kind() == "call_expression").then_some(call)
 }
 
-pub(super) fn mark<'a>(bodies: &mut [BodyCfg], tree: &'a Tree, code: &'a [u8]) {
+pub(super) fn mark<'a>(
+    bodies: &mut [BodyCfg],
+    tree: &'a Tree,
+    code: &'a [u8],
+    lang: &str,
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) {
     if std::str::from_utf8(code)
         .is_ok_and(|source| !source.contains("useState") || !source.contains("useEffect"))
     {
@@ -191,6 +263,8 @@ pub(super) fn mark<'a>(bodies: &mut [BodyCfg], tree: &'a Tree, code: &'a [u8]) {
     let root = tree.root_node();
     let mut hooks = Hooks {
         code,
+        lang,
+        extra,
         bindings: HashMap::new(),
         namespaces: super::js_package_calls::namespace_calls(
             tree,
@@ -206,7 +280,7 @@ pub(super) fn mark<'a>(bodies: &mut [BodyCfg], tree: &'a Tree, code: &'a [u8]) {
             n.kind(),
             "identifier" | "type_identifier" | "shorthand_property_identifier_pattern"
         ) && let Some(scope) = value_binding_region(n, code)
-            && let Some(name) = node_str(n, code)
+            && let Some(name) = node_str(n, code).and_then(super::js_package_calls::js_spelling)
         {
             hooks.bindings.entry(name).or_default().push((scope, n));
         }
@@ -313,12 +387,18 @@ pub(super) fn mark<'a>(bodies: &mut [BodyCfg], tree: &'a Tree, code: &'a [u8]) {
             ..Default::default()
         };
         let name = node_str(cell.read, code).unwrap();
+        let Some(spelling) = super::js_package_calls::js_spelling(name) else {
+            continue;
+        };
         read.taint.defines = Some(
-            if hooks.bindings[name].iter().any(|(scope, binding)| {
-                *binding != cell.read
-                    && body.meta.span.0 <= scope.start_byte()
-                    && scope.end_byte() <= body.meta.span.1
-            }) {
+            if hooks.bindings[spelling.as_ref()]
+                .iter()
+                .any(|(scope, binding)| {
+                    *binding != cell.read
+                        && body.meta.span.0 <= scope.start_byte()
+                        && scope.end_byte() <= body.meta.span.1
+                })
+            {
                 // The ordinary SSA name can be overwritten by a block-local declaration.
                 // Read the captured state through its lexical identity on this render.
                 let alias = format!("@react-read-{}", cell.read.start_byte());
@@ -454,33 +534,10 @@ type LastWrites = BTreeMap<usize, (Vec<(NodeIndex, NodeInfo)>, bool)>;
 fn last_writes<'a>(
     body: &BodyCfg,
     root: Node<'a>,
-    hooks: &Hooks<'a>,
+    hooks: &Hooks<'a, '_>,
     cells: &BTreeMap<usize, Cell>,
     owner: usize,
 ) -> LastWrites {
-    let mut sources = HashMap::new();
-    for info in body.graph.node_weights() {
-        if let Some(label) = info
-            .taint
-            .labels
-            .iter()
-            .find(|l| matches!(l, DataLabel::Source(_)))
-        {
-            let (start, end) = info.ast.span;
-            if let Some(ast) = root.descendant_for_byte_range(start, end) {
-                let read = single_binding_name_value(ast).map_or(ast, |(_, value)| value);
-                let read = unwrap_ts_expression_wrappers(read);
-                sources.insert((read.start_byte(), read.end_byte()), *label);
-                if let Some(arg) = call_at(ast)
-                    .and_then(sole_argument)
-                    .map(unwrap_ts_expression_wrappers)
-                    && hooks.location(arg)
-                {
-                    sources.insert((arg.start_byte(), arg.end_byte()), *label);
-                }
-            }
-        }
-    }
     let mut writes = BTreeMap::<_, HashMap<_, _>>::new();
     let dead = dead_branch_edges(body, root, hooks.code);
     let graph = petgraph::visit::EdgeFiltered::from_fn(&body.graph, |e| !dead.contains(&e.id()));
@@ -503,9 +560,9 @@ fn last_writes<'a>(
         else {
             continue;
         };
-        if !cells
+        if cells
             .get(&setter.start_byte())
-            .is_some_and(|c| c.body == owner)
+            .is_none_or(|c| c.body != owner)
         {
             continue;
         }
@@ -514,50 +571,19 @@ fn last_writes<'a>(
         };
         let arg = unwrap_ts_expression_wrappers(arg);
         let value = if arg.kind() == "identifier" {
-            hooks
-                .binding(arg)
-                .and_then(|binding| {
-                    let decl = binding.parent()?;
-                    (decl.kind() == "variable_declarator"
-                        && decl.child_by_field_name("name") == Some(binding)
-                        && decl.parent()?.child_by_field_name("kind")?.kind() == "const"
-                        && decl.end_byte() <= arg.start_byte())
-                    .then(|| decl.child_by_field_name("value"))
-                    .flatten()
-                })
-                .map(unwrap_ts_expression_wrappers)
+            hooks.initializer(arg).map(unwrap_ts_expression_wrappers)
         } else {
             Some(arg)
         };
-        let mut store = None;
-        if let Some(read) = value {
-            let span = (read.start_byte(), read.end_byte());
-            if (hooks.location(read) || super::literals::js_known_string_receiver(read, hooks.code))
-                && let Some(&label) = sources.get(&span)
-            {
-                let mut origin = NodeInfo {
-                    ast: info.ast.clone(),
-                    ..Default::default()
-                };
-                origin.ast.span = span;
-                origin.taint.labels.push(label);
-                store = Some(origin);
-            } else if arg.kind() == "identifier"
-                && !matches!(read.kind(), "string" | "template_string")
-                && super::literals::js_known_string_receiver(arg, hooks.code)
-            {
-                let mut operand = NodeInfo {
-                    ast: info.ast.clone(),
-                    ..Default::default()
-                };
-                operand.ast.span = span;
-                operand
-                    .taint
-                    .uses
-                    .push(node_str(arg, hooks.code).unwrap_or_default().to_owned());
-                store = Some(operand);
-            }
-        }
+        let store = hooks.text_origin(arg, 16).map(|(origin, label)| {
+            let mut store = NodeInfo {
+                ast: info.ast.clone(),
+                ..Default::default()
+            };
+            store.ast.span = (origin.start_byte(), origin.end_byte());
+            store.taint.labels.push(label);
+            store
+        });
         writes.entry(setter.start_byte()).or_default().insert(
             at,
             Write {

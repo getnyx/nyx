@@ -253,6 +253,31 @@ fn registered_effects_publish_the_last_reachable_write() {
             false,
         ),
         (
+            "template_live",
+            effect("const text = `${true ? window.location.hash : 'fixed'}`; write(text);"),
+            true,
+        ),
+        (
+            "template_dead",
+            effect("const text = `${false ? window.location.hash : 'fixed'}`; write(text);"),
+            false,
+        ),
+        (
+            "template_shadow",
+            effect("const window = local; const text = `${window.location.hash}`; write(text);"),
+            false,
+        ),
+        (
+            "coerced_shadow",
+            effect("const window = local; const text = String(window.location.hash); write(text);"),
+            false,
+        ),
+        (
+            "escaped_shadow",
+            effect(r"{ const w\u0072ite = observe; write(window.location.hash); }"),
+            false,
+        ),
+        (
             "last_effect_raw",
             format!("{}\n{}", effect(FIXED), effect(RAW)),
             true,
