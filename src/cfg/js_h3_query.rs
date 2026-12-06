@@ -245,7 +245,7 @@ impl<'t> Bindings<'t, '_> {
     }
 }
 
-fn write_target(mut target: Node) -> bool {
+pub(in crate::cfg) fn write_target(mut target: Node) -> bool {
     while let Some(parent) = target.parent() {
         match parent.kind() {
             "parenthesized_expression" | "object_pattern" | "array_pattern" | "rest_pattern" => {}

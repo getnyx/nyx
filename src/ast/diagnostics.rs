@@ -422,6 +422,8 @@ pub(super) fn build_taint_diag(
                 snippet,
                 variable: if state_write.is_some() {
                     state_source_name.map(str::to_owned)
+                } else if info.cross_body_operand == crate::cfg::CrossBodyOperand::StateRead {
+                    info.taint.uses.first().cloned()
                 } else {
                     raw.var_name.clone()
                 },

@@ -245,7 +245,7 @@ fn client(call: Node, imports: &[RawJsImport], code: &[u8]) -> Option<Client> {
     }
 }
 
-fn namespace_uses_are_calls(binding: Node, name: &str, code: &[u8]) -> bool {
+pub(super) fn namespace_uses_are_calls(binding: Node, name: &str, code: &[u8]) -> bool {
     file_root(binding).is_some_and(|root| {
         descendants(root).all(|node| {
             if !is_name(node, name, code) || node == binding {

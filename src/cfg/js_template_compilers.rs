@@ -136,7 +136,7 @@ fn has_fixed_source(call: Node, code: &[u8]) -> bool {
 
 /// Nested sink nodes are emitted before their enclosing expression. Skip arms
 /// that a literal JavaScript condition prevents from evaluating.
-fn can_evaluate(mut node: Node, code: &[u8]) -> bool {
+pub(super) fn can_evaluate(mut node: Node, code: &[u8]) -> bool {
     while let Some(parent) = node.parent() {
         match parent.kind() {
             "function_expression"
@@ -188,7 +188,7 @@ fn can_evaluate(mut node: Node, code: &[u8]) -> bool {
     true
 }
 
-fn literal_truth(node: Node, code: &[u8]) -> Option<bool> {
+pub(super) fn literal_truth(node: Node, code: &[u8]) -> Option<bool> {
     let node = super::helpers::unwrap_ts_expression_wrappers(node);
     match node.kind() {
         "true" | "object" | "array" => Some(true),

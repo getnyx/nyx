@@ -165,3 +165,198 @@ export function Preview() {{
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn registered_effects_publish_the_last_reachable_write() {
+    const IMPORTS: &str = "import React, {useState, useEffect} from 'react';";
+    const RAW: &str = "write(window.location.hash);";
+    const FIXED: &str = "write('fixed');";
+    let setup = "const [value, write] = useState('');";
+    let effect = |body: &str| format!("useEffect(() => {{ {body} }}, []);");
+    let cases = [
+        (
+            "raw_binding",
+            effect(
+                "const text =\n      window.location.hash; { const text = 'fixed'; observe(text); } write(text);",
+            ),
+            true,
+        ),
+        (
+            "fixed_binding",
+            effect(
+                "const text = 'fixed'; { const text = window.location.hash; observe(text); } write(text);",
+            ),
+            false,
+        ),
+        (
+            "registered",
+            format!("const load = () => {{ {RAW} }}; useEffect(load, []);"),
+            true,
+        ),
+        (
+            "nested",
+            format!("function unused() {{ {} }}", effect(RAW)),
+            false,
+        ),
+        (
+            "other_callback",
+            format!(
+                "const load = () => {{ {RAW} }}; {{ const load = () => {{}}; useEffect(load, []); }}"
+            ),
+            false,
+        ),
+        (
+            "reassigned",
+            format!("function load() {{ {RAW} }} load = () => {{}}; useEffect(load, []);"),
+            false,
+        ),
+        (
+            "never_registered",
+            format!("if (false) {{ {} }}", effect(RAW)),
+            false,
+        ),
+        (
+            "unreachable_write",
+            effect(&format!("if (false) {{ {RAW} }}")),
+            false,
+        ),
+        (
+            "early_return",
+            effect(&format!("{RAW} if (flag) return; {FIXED}")),
+            true,
+        ),
+        (
+            "last_effect_fixed",
+            format!("{}\n{}", effect(RAW), effect(FIXED)),
+            false,
+        ),
+        (
+            "wrapped",
+            effect("write((window.location.hash as string)!);"),
+            true,
+        ),
+        (
+            "always_fixed",
+            effect(&format!("{RAW} if (true) {{ {FIXED} }}")),
+            false,
+        ),
+        (
+            "after_guard",
+            format!("if (!flag) return null; {} {}", effect(RAW), effect(FIXED)),
+            false,
+        ),
+        (
+            "same_deps",
+            format!(
+                "useEffect(() => {{ {RAW} }}, [flag]); useEffect(() => {{ {FIXED} }}, [flag]);"
+            ),
+            false,
+        ),
+        (
+            "last_effect_raw",
+            format!("{}\n{}", effect(FIXED), effect(RAW)),
+            true,
+        ),
+        (
+            "maybe_fixed",
+            format!(
+                "{}\n{}",
+                effect(RAW),
+                effect(&format!("if (flag) {{ {FIXED} }}"))
+            ),
+            true,
+        ),
+        (
+            "different_schedule",
+            format!("useEffect(() => {{ {RAW} }}, [flag]);\n{}", effect(FIXED)),
+            true,
+        ),
+        (
+            "mixed_import",
+            format!("React.useEffect(() => {{ {RAW} }}, []);"),
+            true,
+        ),
+        (
+            "mutated_import",
+            format!("React.useEffect = other; React.useEffect(() => {{ {RAW} }}, []);"),
+            false,
+        ),
+        (
+            "unchanged_update",
+            effect(&format!("{RAW} write(previous => previous);")),
+            true,
+        ),
+        (
+            "literal_replacement",
+            effect(&format!("{RAW} write(null);")),
+            false,
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for (name, update, found) in cases {
+        let path = format!("{name}.tsx");
+        let code = format!(
+            "{IMPORTS}\nexport function Preview(flag) {{\n  {setup}\n  {update}\n  return <section dangerouslySetInnerHTML={{{{__html: value}}}} />;\n}}"
+        );
+        if found {
+            let before = &code[..code.find("window.location.hash").unwrap()];
+            let line = before.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+            let col = before.rsplit('\n').next().unwrap().len() as u32 + 1;
+            expected.insert((path.clone(), line, col));
+        }
+        std::fs::write(dir.path().join(path), code).unwrap();
+    }
+    let findings =
+        nyx_scanner::scan_no_index(dir.path(), &test_config(AnalysisMode::Full)).unwrap();
+    let mut actual = BTreeSet::new();
+    for f in findings {
+        let Some(ev) = f
+            .evidence
+            .filter(|e| e.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        else {
+            continue;
+        };
+        let origin = ev.source.unwrap();
+        let start = &ev.flow_steps[0];
+        assert_eq!((start.line, start.col), (origin.line, origin.col));
+        let file = std::path::Path::new(&f.path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        actual.insert((file.to_owned(), origin.line, origin.col));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn render_reads_its_lexical_state_after_an_inner_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, render) in [
+        (
+            "inside",
+            "{ const value = 'fixed'; return <div dangerouslySetInnerHTML={{__html: value}} />; }",
+        ),
+        (
+            "outside",
+            "{ const value = 'fixed'; observe(value); } return <div dangerouslySetInnerHTML={{__html: value}} />;",
+        ),
+    ] {
+        std::fs::write(dir.path().join(format!("{file}.tsx")), format!("import {{ useState, useEffect }} from 'react';\nexport function Card() {{\n  const [value, update] = useState('');\n  useEffect(() => {{ update(window.location.search); }}, []);\n  {render}\n}}")).unwrap();
+    }
+    let found = nyx_scanner::scan_no_index(dir.path(), &test_config(AnalysisMode::Full)).unwrap();
+    let html: Vec<_> = found
+        .iter()
+        .filter_map(|d| {
+            d.evidence
+                .as_ref()
+                .filter(|e| e.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        })
+        .collect();
+    assert_eq!(html.len(), 1);
+    let source = html[0].source.as_ref().unwrap();
+    assert!(source.path.ends_with("outside.tsx"));
+    assert_eq!((source.line, source.col), (4, 28));
+    assert_eq!(html[0].flow_steps[1].variable.as_deref(), Some("value"));
+}
