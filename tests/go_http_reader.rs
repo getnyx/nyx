@@ -191,6 +191,19 @@ func possibleAlias(r, other *web.Response, incoming *web.Request) {
     json.Unmarshal(read, &output) // mutated
 }
 func forward(r *web.Response, q *web.Request) { possibleAlias(r,r,q) }
+func mixedClient(c *web.Client, remote, input *web.Request) {
+    r, _ := c.Do(remote)
+    read, _ := io.ReadAll(io.MultiReader(r.Body,
+        input.Body))
+    var output map[string]any
+    json.Unmarshal(read, &output)
+}
+func decode(r *web.Response) {
+    read, _ := io.ReadAll(r.Body)
+    var output map[string]any
+    json.Unmarshal(read, &output)
+}
+func assemble(q *web.Request) { decode(&web.Response{Body:q.Body}) }
 "#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.go"), code).unwrap();
@@ -215,7 +228,9 @@ func forward(r *web.Response, q *web.Request) { possibleAlias(r,r,q) }
         origins,
         [
             (8, 6, 9, Some("incoming.Body")),
-            (19, 17, 27, Some("r.Body"))
+            (19, 17, 27, Some("r.Body")),
+            (27, 25, 9, Some("input.Body")),
+            (34, 34, 59, Some("q.Body"))
         ]
     );
 }

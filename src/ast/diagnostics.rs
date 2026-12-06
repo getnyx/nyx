@@ -142,6 +142,41 @@ fn request_member_source_byte(
     }
 }
 
+/// A reader can use a previously bound response beside an inbound stream.
+/// The trace may visit that binding before the classified source operand.
+fn go_reader_source(
+    finding: &crate::taint::Finding,
+    cfg: &crate::cfg::Cfg,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<(usize, usize)> {
+    let origin = cfg.node_weight(finding.source)?;
+    let name = origin.call.callee.as_deref()?;
+    let (start, end) = origin.call.callee_span?;
+    let member = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    if member.kind() != "selector_expression"
+        || member.utf8_text(src).ok()? != name
+        || !std::iter::successors(member.parent(), |n| n.parent())
+            .take_while(|n| {
+                !matches!(
+                    n.kind(),
+                    "func_literal" | "function_declaration" | "method_declaration"
+                )
+            })
+            .any(|n| crate::cfg::go_http::is_read_all(n, src))
+    {
+        return None;
+    }
+    let index = finding.flow_steps.iter().position(|step| {
+        cfg.node_weight(step.cfg_node).is_some_and(|info| {
+            info.call.callee_span == Some((start, end)) && info.call.callee.as_deref() == Some(name)
+        })
+    })?;
+    Some((start, index))
+}
+
 /// Build a [`Diag`] from a taint [`Finding`], the CFG that produced it,
 /// the parsed tree (for byte→line/col conversion) and the file path.
 ///
@@ -184,7 +219,12 @@ pub(super) fn build_taint_diag(
         .or(finding.source_span)
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
-    let member_source_byte = request_member_source_byte(lang, finding, cfg_graph, tree, src);
+    let member_source = if lang == Lang::Go {
+        go_reader_source(finding, cfg_graph, tree, src)
+    } else {
+        request_member_source_byte(lang, finding, cfg_graph, tree, src).map(|byte| (byte, 1))
+    };
+    let member_source_byte = member_source.map(|(byte, _)| byte);
     let source_point = byte_offset_to_point(tree, member_source_byte.unwrap_or(source_byte));
 
     // Prefer the source CFG node's callee string when it's a call expression
@@ -325,11 +365,7 @@ pub(super) fn build_taint_diag(
     // see both the call site and the final sink in the trace.
     // The entry seed and its immediately following member read describe one
     // source. Display the read once and retain the remaining operations.
-    let raw_steps = if member_source_byte.is_some() {
-        &finding.flow_steps[1..]
-    } else {
-        &finding.flow_steps
-    };
+    let raw_steps = &finding.flow_steps[member_source.map_or(0, |(_, skip)| skip)..];
     let mut flow_steps: Vec<FlowStep> = raw_steps
         .iter()
         .enumerate()

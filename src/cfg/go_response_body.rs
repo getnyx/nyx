@@ -289,7 +289,8 @@ fn writes_body(
         _ => None,
     };
     target.is_some_and(|target| {
-        descendants(target).any(|part| {
+        let choose = |part: Node| {
+            let part = crate::patterns::go_jwt::unparen(part);
             let projection = part.kind() == "selector_expression"
                 && part
                     .child_by_field_name("field")
@@ -310,7 +311,13 @@ fn writes_body(
                 .and_then(|id| declarations.binding(id, node_str(id, code)?, code))
                 .and_then(|id| id.parent()?.child_by_field_name("type"))
                 .is_some_and(|ty| http_type(ty, opposite, imports, code))
-        })
+        };
+        if target.kind() == "expression_list" {
+            target.named_children(&mut target.walk()).any(choose)
+        } else {
+            let mut choose = choose;
+            choose(target)
+        }
     })
 }
 
