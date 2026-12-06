@@ -131,8 +131,9 @@ pub(crate) fn rust_source_scopes(
             #[cfg(not(feature = "dynamic"))]
             if bytes.contains(&b'!')
                 && bytes.split(|b| *b == b'#').skip(1).any(|tail| {
-                    tail.first()
-                        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'!' | b'/'))
+                    tail.first().is_some_and(|b| {
+                        !b.is_ascii() || b.is_ascii_whitespace() || matches!(b, b'!' | b'/')
+                    })
                 })
             {
                 possible_macro_exports.push(path);

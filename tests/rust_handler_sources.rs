@@ -1528,6 +1528,12 @@ impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() }
     )
     .unwrap();
     assert!(scan(dir.path()).is_empty());
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#\u{200e}! [macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
     std::fs::write(src.join("lib.rs"), format!("{lib}\nmod macros;")).unwrap();
     assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
     std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
