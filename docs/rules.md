@@ -86,7 +86,7 @@ These structural findings have Low confidence, except `client_controlled_authori
 
 Each language ships a tree-sitter pattern registry. Structural match on the pattern, no dataflow. Some patterns also have a Tier B heuristic guard (e.g. SQL execute must receive a concatenation, not a literal) noted in the registry.
 
-The tables below are generated from `src/patterns/<lang>.rs` by [`tools/docgen`](https://github.com/nyx-sec/nyx/tree/master/tools/docgen). Run `cargo run --features docgen --bin nyx-docgen` after changing the registry to refresh them.
+The tables below are generated from `src/patterns/<lang>.rs` by [`tools/docgen`](https://github.com/getnyx/nyx/tree/master/tools/docgen). Run `cargo run --features docgen --bin nyx-docgen` after changing the registry to refresh them.
 
 In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow_cast` and `java.reflection.method_invoke`.
 
@@ -293,7 +293,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 
 ### EJS templates
 
-The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Medium severity and confidence. It skips template comments, partial includes, and recognized layout placeholders. [EJS rule](https://github.com/nyx-sec/nyx/blob/master/src/patterns/ejs.rs)
+The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Medium severity and confidence. It skips template comments, partial includes, and recognized layout placeholders. [EJS rule](https://github.com/getnyx/nyx/blob/master/src/patterns/ejs.rs)
 
 ## Capability list for custom rules
 
@@ -303,4 +303,4 @@ The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Me
 
 The CLI also accepts `data_exfiltration` for `data_exfil`, `ldapi` for `ldap_injection`, `xpathi` for `xpath_injection`, `crlf` and `response_splitting` for `header_injection`, `redirect` for `open_redirect`, `template_injection` for `ssti`, `proto_pollution` for `prototype_pollution`.
 
-Source for both the enum and the `to_cap` mapping: [`src/labels/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/mod.rs) (`Cap` and `CAP_RULE_REGISTRY`) and [`src/utils/config.rs`](https://github.com/nyx-sec/nyx/blob/master/src/utils/config.rs) (`CapName`).
+Source for both the enum and the `to_cap` mapping: [`src/labels/mod.rs`](https://github.com/getnyx/nyx/blob/master/src/labels/mod.rs) (`Cap` and `CAP_RULE_REGISTRY`) and [`src/utils/config.rs`](https://github.com/getnyx/nyx/blob/master/src/utils/config.rs) (`CapName`).

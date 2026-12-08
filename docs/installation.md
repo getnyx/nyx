@@ -1,6 +1,6 @@
 # Installation
 
-Download a [prebuilt release archive](https://github.com/nyx-sec/nyx/releases) for your platform and add the executable to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can fetch and install the release binary.
+Download a [prebuilt release archive](https://github.com/getnyx/nyx/releases) for your platform and add the executable to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can fetch and install the release binary.
 
 ```bash
 cargo binstall nyx-scanner
@@ -26,7 +26,7 @@ On Linux and macOS the archive contains `target/<target>/release/nyx`. Extract i
 The release workflow publishes `SHA256SUMS`, Sigstore bundles, and GitHub build attestations. For example, verify the Linux x86_64 archive with GitHub CLI:
 
 ```bash
-gh attestation verify nyx-x86_64-unknown-linux-gnu.zip --repo nyx-sec/nyx
+gh attestation verify nyx-x86_64-unknown-linux-gnu.zip --repo getnyx/nyx
 ```
 
 To check the download against `SHA256SUMS`, compare the line for your archive with the output of `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or `Get-FileHash <archive> -Algorithm SHA256` in PowerShell.
@@ -50,13 +50,13 @@ cargo install --locked nyx-scanner
 To build from a checkout:
 
 ```bash
-git clone https://github.com/nyx-sec/nyx.git
+git clone https://github.com/getnyx/nyx.git
 cd nyx
 cargo build --locked --release --bin nyx
 # Binary at target/release/nyx
 ```
 
-Release binaries and the published crate include the browser UI. In a source checkout, Cargo embeds the assets in `src/server/assets/dist/`. If they are missing, the build attempts to generate them with npm and otherwise embeds a placeholder. See [Contributing](https://github.com/nyx-sec/nyx/blob/master/CONTRIBUTING.md) for the frontend build.
+Release binaries and the published crate include the browser UI. In a source checkout, Cargo embeds the assets in `src/server/assets/dist/`. If they are missing, the build attempts to generate them with npm and otherwise embeds a placeholder. See [Contributing](https://github.com/getnyx/nyx/blob/master/CONTRIBUTING.md) for the frontend build.
 
 Optional features:
 

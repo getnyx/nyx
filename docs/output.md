@@ -267,7 +267,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Scan with Nyx
         id: nyx
-        uses: nyx-sec/nyx@v0.9.0
+        uses: getnyx/nyx@v0.9.0
         with:
           args: --no-verify
       - name: Upload SARIF

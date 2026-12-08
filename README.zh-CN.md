@@ -6,8 +6,10 @@
 [![crates.io](https://img.shields.io/crates/v/nyx-scanner.svg)](https://crates.io/crates/nyx-scanner)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
-[![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
+[![CI](https://img.shields.io/github/actions/workflow/status/getnyx/nyx/ci.yml?branch=master)](https://github.com/getnyx/nyx/actions)
+[![Docs](https://img.shields.io/badge/docs-getnyx.io%2Fdocs%2Fnyx-blue)](https://getnyx.io/docs/nyx)
+
+[网站](https://getnyx.io) · [文档](https://getnyx.io/docs/nyx) · [基准测试](https://benchmark.getnyx.io) · [在线演示](https://demo.getnyx.io)
 
 [English](./README.md) · 简体中文
 </div>
@@ -24,7 +26,7 @@
 
 ## 快速开始
 
-可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/nyx-sec/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)
+可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/getnyx/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner
