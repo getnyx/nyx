@@ -612,6 +612,181 @@ mod inherited;"#,
 }
 
 #[test]
+fn returned_html_templates_report_every_markup_context() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+}
+pub fn escape(value: &str) -> String { value.replace('<', "&lt;") }
+"#,
+    )
+    .unwrap();
+    // (file, format arguments, reported rule ids)
+    let markup: &[&str] = &["rs.html.request_markup"];
+    let both: &[&str] = &["rs.html.request_markup", "rs.redirect.meta_refresh"];
+    let none: &[&str] = &[];
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "quoted_attribute",
+            r#""<a href='{}'>open</a>", value"#,
+            markup,
+        ),
+        (
+            "unquoted_attribute",
+            r#""<img alt=photo src={}>", value"#,
+            markup,
+        ),
+        ("escaped_quotes", r#""<input value=\"{}\">", value"#, markup),
+        (
+            "event_handler",
+            r#""<button onclick='save(\"{}\")'>Save</button>", value"#,
+            markup,
+        ),
+        (
+            "script",
+            r#""<script>const draft = \"{}\";</script>", value"#,
+            markup,
+        ),
+        (
+            "style",
+            r#""<style>p {{ color: {} }}</style>", value"#,
+            markup,
+        ),
+        (
+            "comment",
+            r#""<html><!-- note: {} --><body></body></html>", value"#,
+            markup,
+        ),
+        (
+            "attributed_text",
+            r#""<section class='note'>{}</section>", value"#,
+            markup,
+        ),
+        (
+            "svg_text",
+            r#""<svg><text x='4'>{}</text></svg>", value"#,
+            markup,
+        ),
+        (
+            "multiline",
+            "\n    \"<ul>\\n<li>{}</li>\\n</ul>\",\n    value\n",
+            markup,
+        ),
+        ("capture", r#""<em>{value}</em>""#, markup),
+        (
+            "raw_string",
+            r##"r#"<td title="{}">x</td>"#, value"##,
+            markup,
+        ),
+        (
+            "refresh",
+            r#""<meta http-equiv=\"refresh\" content=\"0;url={}\">", value"#,
+            both,
+        ),
+        (
+            "refresh_document",
+            r#""<html><head><meta http-equiv='refresh' content='0; url={}'></head></html>", value"#,
+            both,
+        ),
+        (
+            "refresh_fixed_path",
+            r#""<meta http-equiv='refresh' content='0; url=/notes/{}'>", value"#,
+            markup,
+        ),
+        (
+            "refresh_comment",
+            r#""<!-- <meta http-equiv=refresh content='0;url={}'> --><p>moved</p>", value"#,
+            markup,
+        ),
+        ("xml", r#""<note><body>{}</body></note>", value"#, none),
+        (
+            "soap",
+            r#""<soap:Envelope><soap:Body><p>{}</p></soap:Body></soap:Envelope>", value"#,
+            none,
+        ),
+        (
+            "xml_declaration",
+            r#""<?xml version=\"1.0\"?><p>{}</p>", value"#,
+            none,
+        ),
+        (
+            "feed",
+            r#""<item><title>{}</title><link>/n</link></item>", value"#,
+            none,
+        ),
+        ("json", r#""{{\"html\": \"<p>{}</p>\"}}", value"#, none),
+        ("comparison", r#""total < limit: {}", value"#, none),
+        ("location", r#""Location: {}", value"#, none),
+        (
+            "escaped",
+            r#""<p>{}</p>", super::web::escape(&value)"#,
+            none,
+        ),
+        (
+            "closed_set",
+            r#""<p>{}</p>", match value.as_str() { "open" => "open", _ => "closed" }"#,
+            none,
+        ),
+    ];
+    for (name, arguments, _) in cases {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!(
+                "fn render(req: &super::web::InboxRequest) -> super::web::PageResponse {{\nlet value = req.param(\"note\");\nlet page = format!({arguments});\nsuper::web::PageResponse::ok(&page)\n}}"
+            ),
+        )
+        .unwrap();
+    }
+    // The same document returned as a plain String is never served by this handler.
+    std::fs::write(
+        root.join("unserved.rs"),
+        "fn render(req: &super::web::InboxRequest) -> String {\nlet value = req.param(\"note\");\nlet page = format!(\"<a href='{}'>open</a>\", value);\npage\n}",
+    )
+    .unwrap();
+    std::fs::write(root.join("lib.rs"), "mod web;").unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.html.request_markup" || d.id == "rs.redirect.meta_refresh")
+        .map(|d| {
+            let evidence = d.evidence.as_ref().unwrap();
+            assert_eq!(evidence.source.as_ref().unwrap().line, 2);
+            (
+                std::path::Path::new(&d.path)
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                d.id.clone(),
+                d.line,
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = cases
+        .iter()
+        .flat_map(|(name, _, ids)| {
+            ids.iter()
+                .map(move |id| ((*name).to_owned(), (*id).to_owned(), 3))
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn request_selected_refresh_requires_a_framework_html_response() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1119,9 +1294,10 @@ fn ordinary_credential_equality_requires_a_keyed_request_read_and_an_authenticat
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("review.rs"), r#"
 use std::collections::HashMap;
-pub struct DeskRequest { pub headers: HashMap<String, String>, pub title: String }
+pub struct DeskRequest { pub headers: HashMap<String, String>, pub cookies: HashMap<String, String>, pub title: String }
 impl DeskRequest {
     pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
     pub fn display(&self, _: &str) -> String { self.title.clone() }
     pub fn pinned(&self, _: &str) -> String { self.headers.get("Display").cloned().unwrap_or_default() }
 }
@@ -1195,6 +1371,79 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
 "#
         );
         if name == "membership" {
+            let cookie = source.replace(
+                r#"header("Authorization")"#,
+                r#"cookie("__Host-authToken")"#,
+            );
+            let lookup = cookie
+                .replace("configured()", "configured(reference: &str)")
+                .replace(
+                    "let stored = configured(reference: &str);",
+                    "let stored = configured(&value);",
+                )
+                .replace(
+                    r#"{ "sample-key-for-unit-test""#,
+                    r#"{ let _ = reference; "sample-key-for-unit-test""#,
+                );
+            for (case, variant) in [
+                ("session_cookie", cookie.clone()),
+                ("fixed_lookup", lookup.clone()),
+                (
+                    "preference",
+                    cookie.replace("__Host-authToken", "displayMode"),
+                ),
+                (
+                    "token_flag",
+                    cookie.replace("__Host-authToken", "sessionTokenEnabled"),
+                ),
+                (
+                    "cookie_in_header",
+                    cookie.replace("request.cookie", "request.header"),
+                ),
+                (
+                    "header_in_cookie",
+                    cookie.replace("__Host-authToken", "X-Api-Key"),
+                ),
+                (
+                    "echoed_lookup",
+                    lookup.replace(
+                        r#"let _ = reference; "sample-key-for-unit-test".to_string()"#,
+                        "reference.to_string()",
+                    ),
+                ),
+                ("noncredential_body", cookie.replace("::close(", "::done(")),
+                (
+                    "wildcard_lookup",
+                    lookup
+                        .replace("configured(reference: &str)", "configured(_: &str)")
+                        .replace("let _ = reference; ", ""),
+                ),
+                (
+                    "computed_argument",
+                    lookup.replace("configured(&value)", "configured(value.trim())"),
+                ),
+                (
+                    "inline_lookup",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace("value == stored", "value == configured(&value)"),
+                ),
+                (
+                    "returning_argument",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace(
+                            "value == stored",
+                            r#"value == configured({ return super::review::DeskResponse::done("early"); })"#,
+                        ),
+                ),
+                (
+                    "one_word_cookie",
+                    cookie.replace("__Host-authToken", "ACCESSTOKEN"),
+                ),
+            ] {
+                std::fs::write(dir.path().join(format!("{case}.rs")), variant).unwrap();
+            }
             let success = r#"super::review::DeskResponse::done("ready")"#;
             let wrapped = format!(
                 "fn finish() -> super::review::DeskResponse {{ {success} }}\n{}",
@@ -1222,7 +1471,7 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                 ),
                 (
                     "raw_receiver_shadow",
-                    source.replace("let value =", "let r#request = &super::review::DeskRequest { headers: Default::default(), title: String::new() }; let value ="),
+                    source.replace("let value =", "let r#request = &super::review::DeskRequest { headers: Default::default(), cookies: Default::default(), title: String::new() }; let value ="),
                 ),
                 (
                     "both_reject",
@@ -1277,6 +1526,12 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                 "membership".into(),
                 "other_order".into(),
                 "no_content_success".into(),
+                "session_cookie".into(),
+                "fixed_lookup".into(),
+                "wildcard_lookup".into(),
+                "computed_argument".into(),
+                "inline_lookup".into(),
+                "one_word_cookie".into(),
                 "wrapped_success".into(),
                 "wrapped_refusal".into()
             ])
