@@ -33,7 +33,7 @@ use crate::auth_analysis::model::ClientOrigin;
 use crate::rust_resolve::{has_uncertain_attribute, uncertain_module_body};
 use crate::summary::GlobalSummaries;
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tree_sitter::Node;
 
 /// What a concrete inherent method does, recorded on its summary.
@@ -167,6 +167,9 @@ pub struct Decision {
     checked: Vec<Read>,
     denied: StringAccessor,
     accepted: Vec<StringAccessor>,
+    /// Every method called on a request formal the handler may mutate. Each
+    /// must be a getter, so no call writes the value the decision reads.
+    getters: Vec<StringAccessor>,
     pub uses_format: bool,
     pub source: usize,
     pub site: usize,
@@ -201,12 +204,30 @@ impl Decision {
                 .iter()
                 .all(|a| role(a) == Some(MethodRole::Success))
             || !self.checked.iter().any(|r| origin(r).is_some())
+            || !self.getters.iter().all(|g| {
+                matches!(
+                    role(g),
+                    Some(MethodRole::Header | MethodRole::Cookie | MethodRole::Query)
+                )
+            })
         {
             return None;
         }
         let mut origins = Vec::with_capacity(self.reads.len());
         for read in &self.reads {
             origins.push(origin(read)?);
+        }
+        // An authenticating proxy sets its identity headers after signing
+        // the user in, so a switch on them alone is the deployment's login.
+        if matches!(self.kind, Kind::VerifyBypass { .. })
+            && self.reads.iter().zip(&origins).all(|(read, origin)| {
+                *origin == ClientOrigin::Header
+                    && crate::auth_analysis::extract::common::is_proxy_identity_header(
+                        &read.key.to_ascii_lowercase(),
+                    )
+            })
+        {
+            return None;
         }
         let first = self.reads.first()?;
         let (origin, place) = match origins.first()? {
@@ -483,9 +504,60 @@ struct Scope<'a> {
     code: &'a [u8],
     /// Names bound by patterns inside the body, computed on first use.
     bound: Option<BTreeSet<&'a str>>,
+    /// For each `&mut` request formal, whether every use calls a method
+    /// with one literal key, the only calls pass 2 can confirm as getters.
+    mutable: BTreeMap<&'a str, bool>,
+    /// The methods those calls name.
+    getters: Vec<StringAccessor>,
 }
 
 impl<'a> Scope<'a> {
+    fn keyed_calls_only(&mut self, formal: &'a str, ty: &str) -> bool {
+        if let Some(&known) = self.mutable.get(formal) {
+            return known;
+        }
+        let code = self.code;
+        let mut only = true;
+        let mut stack: Vec<Node<'a>> = self
+            .function
+            .child_by_field_name("body")
+            .into_iter()
+            .collect();
+        while let Some(n) = stack.pop() {
+            if n.kind() == "identifier"
+                && node_str(n, code).map(|s| s.trim_start_matches("r#")) == Some(formal)
+            {
+                let call = n
+                    .parent()
+                    .filter(|f| {
+                        f.kind() == "field_expression"
+                            && f.child_by_field_name("value").map(|v| v.id()) == Some(n.id())
+                    })
+                    .and_then(|f| f.parent())
+                    .filter(|c| c.kind() == "call_expression");
+                match call.and_then(|c| {
+                    let (_, name, args) = method(c, code)?;
+                    literal(one(args)?, code)?;
+                    Some(name)
+                }) {
+                    Some(name) => {
+                        let getter = StringAccessor {
+                            receiver_type: ty.to_owned(),
+                            method: name.to_owned(),
+                        };
+                        if !self.getters.contains(&getter) {
+                            self.getters.push(getter);
+                        }
+                    }
+                    None => only = false,
+                }
+            }
+            stack.extend(n.named_children(&mut n.walk()));
+        }
+        self.mutable.insert(formal, only);
+        only
+    }
+
     fn formal_rebound(&mut self, name: &str) -> bool {
         let (function, code) = (self.function, self.code);
         self.bound
@@ -517,7 +589,11 @@ impl<'a> Scope<'a> {
                     == Some(formal)
             })?;
         let mut ty = param.child_by_field_name("type")?;
+        let mut mutable = false;
         if ty.kind() == "reference_type" {
+            mutable = ty
+                .children(&mut ty.walk())
+                .any(|c| c.kind() == "mutable_specifier");
             ty = ty.child_by_field_name("type")?;
         }
         let ty = node_str(ty, code)?;
@@ -532,6 +608,7 @@ impl<'a> Scope<'a> {
                 .all(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'))
             || !super::rust_request::is_handler_request_type(self.function, ty)
             || self.formal_rebound(formal)
+            || (mutable && !self.keyed_calls_only(formal, ty))
         {
             return None;
         }
@@ -857,6 +934,8 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Decision> {
             function,
             code,
             bound: None,
+            mutable: BTreeMap::new(),
+            getters: Vec::new(),
         };
         if let Some(found) =
             client_privilege(&mut scope, &helpers).or_else(|| verify_bypass(&mut scope, &helpers))
@@ -927,6 +1006,7 @@ fn client_privilege<'a>(
         reads: vec![read],
         denied,
         accepted: vec![accepted],
+        getters: scope.getters.clone(),
         uses_format: deny_format || accept_format,
     })
 }
@@ -1138,6 +1218,7 @@ fn verify_bypass<'a>(
             checked: checked.clone(),
             denied: denied.clone(),
             accepted: vec![accepted.clone(), early_ctor],
+            getters: scope.getters.clone(),
             uses_format: deny_format || accept_format || early_format,
         });
     }

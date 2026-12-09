@@ -922,7 +922,7 @@ pub(crate) fn deployment_key(origin: ClientOrigin, key: &str) -> bool {
 /// Identity headers of authenticating proxies and gateways: oauth2-proxy,
 /// Authelia, Pomerium, Google IAP, Azure App Service, Cloudflare Access,
 /// AWS ALB, Kong, Apache and nginx `REMOTE_USER` setups.
-fn is_proxy_identity_header(lower: &str) -> bool {
+pub(crate) fn is_proxy_identity_header(lower: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "x-remote-",
         "remote-",

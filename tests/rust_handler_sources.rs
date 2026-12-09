@@ -1487,6 +1487,7 @@ impl DeskRequest {
     pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
     pub fn arg(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
     pub fn attribute(&self, name: &str) -> String { self.attributes.get(name).cloned().unwrap_or_default() }
+    pub fn set_header(&mut self, name: &str, value: &str) { self.headers.insert(name.to_owned(), value.to_owned()); }
 }
 pub struct DeskResponse { pub status: u16, pub body: String }
 impl DeskResponse {
@@ -1632,6 +1633,22 @@ pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
                 "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {\n    let _ = request;\n    let request = &super::desk::DeskRequest { headers: Default::default(), cookies: Default::default(), query: Default::default(), attributes: Default::default() };",
             ),
         ),
+        // A handler that may mutate the request is reported only when it
+        // reads it through getters; here the server overwrites the header.
+        (
+            "mutable_read",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("request: &super::desk::DeskRequest", "request: &mut super::desk::DeskRequest"),
+        ),
+        (
+            "mutable_overwrite",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("request: &super::desk::DeskRequest", "request: &mut super::desk::DeskRequest")
+                .replace(
+                    "    if request.header",
+                    "    let role = lookup_role(&request.cookie(\"session\"));\n    let _ = request.set_header(\"X-Role\", &role);\n    if request.header",
+                ),
+        ),
     ];
     let actual = desk_findings(&cases, "rs.auth.client_controlled_authorization");
     let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
@@ -1643,6 +1660,7 @@ pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
             "cookie_flag",
             "permission_level",
             "signed_in_cookie",
+            "mutable_read",
         ]
         .into_iter()
         .map(String::from)
@@ -1727,15 +1745,38 @@ pub fn sign_in(request: &super::desk::DeskRequest) -> super::desk::DeskResponse 
                 "    if request.arg(\"mode\") == \"plain\" {\n        return granted(&user);\n    }\n    let user = canonical(&user);",
             ),
         ),
+        // An authenticating proxy's identity header is the deployment's
+        // sign-in, unless another request switch can pass on its own.
+        (
+            "proxy_login",
+            handler(
+                r#"    if !request.header("X-Forwarded-User").is_empty() {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "proxy_or_debug",
+            handler(
+                r#"    if request.header("X-Forwarded-User") != "" || request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
     ];
     let actual = desk_findings(&cases, "rs.authn.verify_bypass");
     let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
         BTreeSet::new()
     } else {
-        ["debug_header", "empty_password", "fixed_password"]
-            .into_iter()
-            .map(String::from)
-            .collect()
+        [
+            "debug_header",
+            "empty_password",
+            "fixed_password",
+            "proxy_or_debug",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
     };
     assert_eq!(actual, expected);
 }
