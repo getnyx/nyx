@@ -101,6 +101,7 @@ mod literals;
 mod module_consts;
 mod nested_calls;
 mod params;
+mod python_argv;
 pub(crate) mod python_bindings;
 mod python_configparser;
 #[cfg(not(feature = "dynamic"))]
