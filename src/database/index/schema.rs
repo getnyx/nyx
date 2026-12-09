@@ -370,8 +370,10 @@ pub(super) const SCHEMA: &str = r#"
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
 /// * `21` and `22` (static-only builds), rebuild React effect state writes and their scalar origins.
+/// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
+/// * `24` (static-only builds), rebuild React effect state writes together with the `23` lookups.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
 } else {
-    "22"
+    "24"
 };

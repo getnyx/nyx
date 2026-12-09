@@ -5,7 +5,7 @@
 type Handler = (req: unknown) => void;
 
 function makeHandler(): Handler {
-    const tainted: string = process.env.USER_INPUT as string;
+    const tainted: string = req.query.USER_INPUT as string;
     return (req: unknown): void => {
         require('child_process').exec(tainted);
     };

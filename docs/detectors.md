@@ -73,6 +73,6 @@ Every finding gets a deterministic score, and findings sort by descending score 
 | Dynamic verdict | Confirmed +20, PartiallyConfirmed +8, NotConfirmed with recorded attempts −5 |
 | Engine limits | −8 for a bail or possible over-report, −3 for a possible under-report. Only the worst applicable penalty counts |
 
-The JSON `rank_reason` field records the components applied to a finding. [Ranking implementation](https://github.com/nyx-sec/nyx/blob/master/src/rank.rs)
+The JSON `rank_reason` field records the components applied to a finding. [Ranking implementation](https://github.com/getnyx/nyx/blob/master/src/rank.rs)
 
 For the engine's runtime model (passes, summaries, SCC fixed-point), see [how-it-works.md](how-it-works.md).

@@ -329,6 +329,27 @@ pub(super) fn is_nonprod_path(path: &Path) -> bool {
         "js_tests",
         "fixtures",
         "vendor",
+        // Code only an operator runs: schema and data migrations, version
+        // upgrade steps, seeders and release tooling.
+        "migrations",
+        "upgrades",
+        "seeders",
+        "RELEASING",
+        // Command-line tools and launch scripts.  Go's `cmd/` is left out:
+        // many Go servers keep their whole HTTP layer there (minio).
+        "bin",
+        "cli",
+        // Demo and example apps that ship beside the product.
+        "playground",
+        "playgrounds",
+        "example",
+        "demo",
+        "demos",
+        // Browser and end-to-end test harnesses and mocks.
+        "e2e",
+        "cypress",
+        "cypress-tests",
+        "__mocks__",
     ];
     static NONPROD_FILES: &[&str] = &["build.rs"];
 
@@ -338,16 +359,44 @@ pub(super) fn is_nonprod_path(path: &Path) -> bool {
         return true;
     }
 
+    let mut previous: Option<&str> = None;
     for component in path.components() {
         if let std::path::Component::Normal(c) = component
             && let Some(s) = c.to_str()
-            && NONPROD_DIRS.contains(&s)
         {
-            return true;
+            // Rust keeps a crate's main binaries in `src/bin/`: that is the
+            // product, not a launch script.
+            let rust_binary = s == "bin" && previous == Some("src");
+            if NONPROD_DIRS.contains(&s) && !rust_binary {
+                return true;
+            }
+            previous = Some(s);
         }
     }
 
-    is_test_file(path) || is_spec_tree_path(path)
+    is_cli_command_path(path) || is_test_file(path) || is_spec_tree_path(path)
+}
+
+/// Console commands registered with a framework's CLI, which only an
+/// operator runs: Django `management/commands/`, Laravel
+/// `Console/Commands/`, and Symfony-style PHP `Command/` directories.  A bare
+/// `commands/` is not enough: some apps keep request-time business logic
+/// there (Superset's `superset/commands/`).
+fn is_cli_command_path(path: &Path) -> bool {
+    let dirs: Vec<&str> = dir_components(path).collect();
+    if dirs.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            ("management", "commands") | ("Console", "Commands")
+        )
+    }) {
+        return true;
+    }
+    let php = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("php"));
+    php && dirs.iter().any(|d| matches!(*d, "Command" | "Commands"))
 }
 
 /// Whether a Rust file only runs under cargo on the developer's or CI's
@@ -412,6 +461,41 @@ mod tests {
             "server/contest/handler.js",
         ] {
             assert!(!is_js_test_module_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn operator_and_demo_paths_are_nonprod() {
+        for path in [
+            "superset/migrations/shared/catalogs.py",
+            "src/upgrades/1.1.0/dismiss_flags.js",
+            "ghost/core/server/data/seeders/schema.ts",
+            "RELEASING/changelog.py",
+            "bin/decrypt_names.py",
+            "packages/cli/src/kernel/connection.ts",
+            "playground/nextjs/src/pages/api/fcm.ts",
+            "packages/convex/example/trigger/artifacts.ts",
+            "cypress-tests/cypress/config/cloudTasks.js",
+            "apps/web/modules/auth/lib/__mocks__/verify.ts",
+            "cms/management/commands/startcmsproject.py",
+            "application/Espo/Core/Console/Commands/Upgrade.php",
+            "app/Command/BackupDbCommand.php",
+        ] {
+            assert!(is_nonprod_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            // Superset's request-time business logic lives in `commands/`.
+            "superset/commands/dashboard/update.py",
+            // Go servers keep their HTTP layer under `cmd/`.
+            "cmd/object-handlers.go",
+            // An HTTP route named for migration is still a route.
+            "apps/web/pages/api/v1/migration/index.ts",
+            // A JS `commands/` directory (bot or editor commands) is app code.
+            "src/commands/run.js",
+            // Rust's main binaries live in `src/bin/`.
+            "crates/server/src/bin/server.rs",
+        ] {
+            assert!(!is_nonprod_path(Path::new(path)), "{path}");
         }
     }
 

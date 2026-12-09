@@ -9,7 +9,7 @@ import subprocess
 
 
 def make_handler():
-    tainted = os.environ["USER_INPUT"]
+    tainted = input()
 
     def handler(req):
         subprocess.run(tainted, shell=True)

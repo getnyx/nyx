@@ -12,7 +12,7 @@ It looks for these authorization patterns in the function body and flags the cal
 - An ownership-equality check on a row reference: `if owner_id != user.id { return 403 }` or any `field_id != self_actor` shape. The check writes `AuthCheck` evidence back to the row-fetch arguments via `AnalysisUnit.row_field_vars`.
 - A self-actor reference: `let user = require_auth(...).await?` followed by use of `user.id`, `user.user_id`, `user.uid`. The actor is recognised from typed extractor params (`Extension<Session>`, `CurrentUser`, etc.) and from typed helper bindings.
 - A typed extractor wrapper that proves route-level capability/policy enforcement, meilisearch-style `GuardedData<ActionPolicy<X>, _>`. Recognised by outer wrapper name (last segment, case-insensitive `starts_with`), so `GuardedData<ActionPolicy<X>, Data<AuthController>>` is classified by the outer `GuardedData` rather than by whether an inner generic arg substring-matches `auth`. Configured via `policy_guard_names` (Rust default: `["Guarded"]`), and kept distinct from authentication-only wrappers so the pattern doesn't pollute regular call recognition.
-- A SQL query that joins through an ACL table or filters by `user_id` predicate. Detected without a SQL parser via [`sql_semantics.rs`](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/sql_semantics.rs); the authorized result variable propagates through `let row = ...prepare(LIT)...`, `for row in result`, `let id = row.get(...)`.
+- A SQL query that joins through an ACL table or filters by `user_id` predicate. Detected without a SQL parser via [`sql_semantics.rs`](https://github.com/getnyx/nyx/blob/master/src/auth_analysis/sql_semantics.rs); the authorized result variable propagates through `let row = ...prepare(LIT)...`, `for row in result`, `let id = row.get(...)`.
 - A helper-summary lift: handler calls `validate_target(db, widget_id, user.id)` whose body contains a `require_*_member` call. Cross-function summaries are merged at fixed-point (capped at 4 iterations).
 
 Handlers registered through attribute macros (`#[get("/path")]`, `#[routes::path(...)]`) or external service-config builders are also walked for typed-extractor guards, complementing the `.route(...)` registration path.
@@ -23,7 +23,7 @@ Handlers registered through attribute macros (`#[get("/path")]`, `#[routes::path
 
 ## What counts as an identifier
 
-A subject is a scoped id when its name reads as one: `id`, `user_id`, `userId`, `userID`, `UserIDs`, `userid`, `uuid`. The match is made on word boundaries, so ordinary words that end in the letters "id" (`grid`, `valid`, `paid`, `android`, `void`, `fluid`) are not ids. A single lowercase token such as `docid` is accepted unless the whole word is plain English; the list lives in [`naming.rs`](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/naming.rs).
+A subject is a scoped id when its name reads as one: `id`, `user_id`, `userId`, `userID`, `UserIDs`, `userid`, `uuid`. The match is made on word boundaries, so ordinary words that end in the letters "id" (`grid`, `valid`, `paid`, `android`, `void`, `fluid`) are not ids. A single lowercase token such as `docid` is accepted unless the whole word is plain English; the list lives in [`naming.rs`](https://github.com/getnyx/nyx/blob/master/src/auth_analysis/naming.rs).
 
 A `uid` is treated as a possible schema selector. Strapi, for one, passes a content-type UID such as `api::article.article` to `strapi.getModel(uid)` and `db.query(uid)`. Outside a route handler a bare `uid` is not a subject and a `uid` parameter does not make a helper an entry point. In a route handler, or when it is read off a request chain, it stays a subject.
 
@@ -139,7 +139,7 @@ When a private helper is called only from authorized route handlers in the same 
 
 - Iterated to a small fixpoint so transitive chains (route to mid_helper to leaf_helper) are covered.
 - Refuses to authorize helpers with no in-file caller, helpers called from a mix of authorized and unauthorized callers, and helpers called only from un-lifted helpers.
-- In full mode, a helper in another file can inherit checks across one call when every observed caller has a qualifying route-level authorization check. A route whose check becomes visible only after cross-file router resolution cannot establish that fact in pass 1. [Cross-file caller-scope tests](https://github.com/nyx-sec/nyx/blob/master/tests/auth_cross_file_caller_scope_tests.rs)
+- In full mode, a helper in another file can inherit checks across one call when every observed caller has a qualifying route-level authorization check. A route whose check becomes visible only after cross-file router resolution cannot establish that fact in pass 1. [Cross-file caller-scope tests](https://github.com/getnyx/nyx/blob/master/tests/auth_cross_file_caller_scope_tests.rs)
 
 This closes the FastAPI / Django / Flask shape where a route authenticates via decorator or dependency, then delegates to a private helper that performs the sink.
 
@@ -207,7 +207,7 @@ Matched as last-segment + case-insensitive `starts_with`, so a single entry `"Gu
 
 ### Recognised actor names
 
-Recognised by default: `user.id`, `user.user_id`, `user.uid`, `session.user_id`, `current_user.id`, plus typed extractor parameters with `CurrentUser`, `SessionUser`, `AuthUser`, `Extension<...>` shapes. To add a custom binding pattern, file an issue or add a fixture; the heuristic lives in [`src/auth_analysis/extract/common.rs`](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/extract/common.rs) under the `*self_actor*` helpers (`collect_self_actor_binding`, `collect_typed_extractor_self_actor`, `is_self_actor_type_text`).
+Recognised by default: `user.id`, `user.user_id`, `user.uid`, `session.user_id`, `current_user.id`, plus typed extractor parameters with `CurrentUser`, `SessionUser`, `AuthUser`, `Extension<...>` shapes. To add a custom binding pattern, file an issue or add a fixture; the heuristic lives in [`src/auth_analysis/extract/common.rs`](https://github.com/getnyx/nyx/blob/master/src/auth_analysis/extract/common.rs) under the `*self_actor*` helpers (`collect_self_actor_binding`, `collect_typed_extractor_self_actor`, `is_self_actor_type_text`).
 
 ### Suppress
 
@@ -231,4 +231,4 @@ Standalone auth findings show the rule, operation, and recorded location in the 
 
 ## Benchmark corpus
 
-The benchmark includes auth cases for each supported auth language. The Rust cases exercise ownership checks, typed extractors, and the project-level web-framework gate. Framework regression tests also exercise caller-scoped queries, route middleware, and role guards. [Benchmark manifest](https://github.com/nyx-sec/nyx/blob/master/tests/benchmark/ground_truth.json) · [Framework tests](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/framework_tests.rs)
+The benchmark includes auth cases for each supported auth language. The Rust cases exercise ownership checks, typed extractors, and the project-level web-framework gate. Framework regression tests also exercise caller-scoped queries, route middleware, and role guards. [Benchmark manifest](https://github.com/getnyx/nyx/blob/master/tests/benchmark/ground_truth.json) · [Framework tests](https://github.com/getnyx/nyx/blob/master/src/auth_analysis/framework_tests.rs)

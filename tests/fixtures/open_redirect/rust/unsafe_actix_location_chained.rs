@@ -5,9 +5,9 @@
 // the outer `.finish()` swallows classification and the inner `.header`
 // open-redirect gate never fires.
 use actix_web::HttpResponse;
-use std::env;
+use http::HeaderMap;
 
-fn bounce() -> HttpResponse {
-    let next = env::var("NEXT").unwrap_or_default();
+fn bounce(headers: &HeaderMap) -> HttpResponse {
+    let next = headers.get("next").unwrap().to_str().map(str::to_string).unwrap_or_default();
     HttpResponse::Found().header("Location", next).finish()
 }

@@ -306,14 +306,32 @@ fn pick_tainted_operand(
     origin: &crate::taint::domain::TaintOrigin,
     ssa: &SsaBody,
 ) -> Option<SsaValue> {
-    // Prefer operand defined at the origin node
-    for &op in operands {
-        if ssa.def_of(op).cfg_node == origin.node {
-            return Some(op);
-        }
-    }
-    // Fallback: pick first (heuristic)
-    operands.first().copied()
+    // Prefer an operand defined at the origin node.  Several values can
+    // share that node: a parameter source sits on the function's entry
+    // node, and so does every synthetic `Param` lowering adds for a name
+    // the body uses but does not define (the callee `build_cmd` in
+    // `cmd = build_cmd(name)`).  A synthetic external only names that
+    // outer symbol, so a real operand that leads back to the origin wins
+    // over it; otherwise the flow would be shown as starting at the
+    // callee's name.
+    let at_origin = |op: &SsaValue| ssa.def_of(*op).cfg_node == origin.node;
+    let synthetic = |op: &SsaValue| ssa.synthetic_externals.contains(op);
+    operands
+        .iter()
+        .find(|op| at_origin(op) && !synthetic(op))
+        .or_else(|| {
+            if operands.iter().any(&at_origin) {
+                operands
+                    .iter()
+                    .find(|op| !synthetic(op) && reaches_origin(**op, origin.node, ssa))
+            } else {
+                None
+            }
+        })
+        .or_else(|| operands.iter().find(|op| at_origin(op)))
+        // Fallback: pick first (heuristic)
+        .or_else(|| operands.first())
+        .copied()
 }
 
 /// Pick the phi operand to follow.  Only one operand flows on a given path,

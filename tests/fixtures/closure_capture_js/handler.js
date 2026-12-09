@@ -5,7 +5,7 @@
 // inner arrow references `tainted` from `makeHandler` — and surface a
 // taint-unsanitised-flow finding from env to exec.
 function makeHandler() {
-    const tainted = process.env.USER_INPUT;
+    const tainted = req.query.USER_INPUT;
     return (req) => {
         require('child_process').exec(tainted);
     };
