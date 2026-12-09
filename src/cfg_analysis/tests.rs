@@ -4697,6 +4697,8 @@ fn go_formatted_request_value_stays_unguarded() {
     for body in [
         "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", dir)\n    db.Query(q)\n",
         "    o := strings.ToUpper(dir)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+        // `Scan(&name)` writes the row into `name`, which SSA does not see.
+        "    var name string\n    db.QueryRow(\"SELECT name FROM u LIMIT 1\").Scan(&name)\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", name)\n    db.Query(q)\n",
         // A local named like the package is a value, not the package.
         "    fmt := newFormatter(dir)\n    q := fmt.Sprintf(\"SELECT %s FROM t\", \"id\")\n    db.Query(q)\n",
     ] {

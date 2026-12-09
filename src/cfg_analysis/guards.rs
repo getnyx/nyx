@@ -1200,7 +1200,42 @@ fn go_pure_string_call_name(
         }
         seen = true;
     }
-    seen
+    // `rows.Scan(&name)` writes a name the SSA form keeps at its declared
+    // value, so a node reading such a name gets no help here.
+    seen && !reads_go_address_taken_name(ctx, n)
+}
+
+/// Whether a plain name node `n` reads has its address taken (`&name`)
+/// anywhere in the function that contains `n`.
+fn reads_go_address_taken_name(ctx: &AnalysisContext, n: NodeIndex) -> bool {
+    let func = ctx.cfg[n].ast.enclosing_func.as_deref();
+    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let texts: Vec<&[u8]> = ctx
+        .cfg
+        .node_indices()
+        .filter(|&i| ctx.cfg[i].ast.enclosing_func.as_deref() == func)
+        .map(|i| node_text(ctx.cfg, ctx.source_bytes, i))
+        .collect();
+    ctx.cfg[n].taint.uses.iter().any(|name| {
+        !name.is_empty()
+            && name.bytes().all(|b| ident(&b))
+            && texts.iter().any(|text| {
+                let mut from = 0;
+                while let Some(off) = find_subslice(&text[from..], name.as_bytes()) {
+                    let start = from + off;
+                    let end = start + name.len();
+                    from = end;
+                    let head = text[..start].trim_ascii_end();
+                    if !text.get(end).is_some_and(ident)
+                        && head.ends_with(b"&")
+                        && !head.ends_with(b"&&")
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+    })
 }
 
 /// True when `name` is a use the CFG recorded only because of Rust syntax
