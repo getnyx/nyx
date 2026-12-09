@@ -421,6 +421,113 @@ pub(crate) fn sole_binding<'t>(
     (before && inside).then_some(binding)
 }
 
+/// Every Go local the declaration, assignment or formal `n` binds, with
+/// what it is bound to.  Nodes that bind nothing call `bind` never.
+pub(crate) fn node_bindings<'t>(
+    n: Node<'t>,
+    code: &'t [u8],
+    mut bind: impl FnMut(&'t str, Binding<'t>),
+) {
+    let text = |n: Node<'t>| n.utf8_text(code).unwrap_or("");
+    match n.kind() {
+        "parameter_declaration" | "variadic_parameter_declaration" => {
+            let binding = match n.child_by_field_name("type") {
+                Some(t) if n.kind() == "parameter_declaration" => Binding::Param(t),
+                _ => Binding::Opaque,
+            };
+            let mut seen: SmallVec<[&str; 2]> = SmallVec::new();
+            let mut w = n.walk();
+            for id in n.children_by_field_name("name", &mut w) {
+                if !seen.contains(&text(id)) {
+                    seen.push(text(id));
+                    bind(text(id), binding);
+                }
+            }
+        }
+        "inc_statement" | "dec_statement" => {
+            if let Some(t) = n.named_child(0) {
+                bind(text(unparen(t)), Binding::Opaque);
+            }
+        }
+        "short_var_declaration" | "assignment_statement" => {
+            let (Some(left), right) = (
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            ) else {
+                return;
+            };
+            let plain = n.kind() == "short_var_declaration"
+                || n.child_by_field_name("operator")
+                    .is_some_and(|op| text(op) == "=");
+            let targets = list_items(left);
+            let values = right.map(list_items).unwrap_or_default();
+            for (i, t) in targets.iter().enumerate() {
+                if unparen(*t).kind() != "identifier" {
+                    continue;
+                }
+                bind(
+                    text(unparen(*t)),
+                    match values.as_slice() {
+                        _ if !plain => Binding::Opaque,
+                        [one] if targets.len() > 1 => Binding::Result(*one, i),
+                        _ if values.len() == targets.len() => Binding::Value(values[i]),
+                        _ => Binding::Opaque,
+                    },
+                );
+            }
+        }
+        "var_spec" | "const_spec" => {
+            let mut w = n.walk();
+            let names: SmallVec<[Node; 2]> = n.children_by_field_name("name", &mut w).collect();
+            let values = n
+                .child_by_field_name("value")
+                .map(list_items)
+                .unwrap_or_default();
+            for (i, id) in names.iter().enumerate() {
+                bind(
+                    text(*id),
+                    if values.len() == names.len() {
+                        Binding::Value(values[i])
+                    } else if let [one] = values.as_slice() {
+                        Binding::Result(*one, i)
+                    } else if values.is_empty()
+                        && let Some(t) = n.child_by_field_name("type")
+                    {
+                        Binding::Declared(t)
+                    } else {
+                        Binding::Opaque
+                    },
+                );
+            }
+        }
+        "range_clause" | "receive_statement" => {
+            if let Some(left) = n.child_by_field_name("left") {
+                let mut seen: SmallVec<[&str; 2]> = SmallVec::new();
+                for t in list_items(left) {
+                    if t.kind() == "identifier" && !seen.contains(&text(t)) {
+                        seen.push(text(t));
+                        bind(text(t), Binding::Opaque);
+                    }
+                }
+            }
+        }
+        "type_switch_statement" => {
+            let mut seen: SmallVec<[&str; 2]> = SmallVec::new();
+            let mut w = n.walk();
+            for t in n
+                .children_by_field_name("alias", &mut w)
+                .flat_map(list_items)
+            {
+                if !seen.contains(&text(t)) {
+                    seen.push(text(t));
+                    bind(text(t), Binding::Opaque);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn with_scope<'t, R>(at: Node<'t>, code: &'t [u8], f: impl FnOnce(&Ctx<'t, 't>) -> R) -> Option<R> {
     let scope = outer_function(at)?;
     if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
@@ -728,93 +835,11 @@ where
     fn bindings(&self, name: &str) -> SmallVec<[Binding<'t>; 2]> {
         let mut out = SmallVec::new();
         for n in descendants(self.scope) {
-            match n.kind() {
-                "parameter_declaration" | "variadic_parameter_declaration" => {
-                    let mut w = n.walk();
-                    if n.children_by_field_name("name", &mut w)
-                        .any(|id| self.text(id) == name)
-                    {
-                        out.push(match n.child_by_field_name("type") {
-                            Some(t) if n.kind() == "parameter_declaration" => Binding::Param(t),
-                            _ => Binding::Opaque,
-                        });
-                    }
+            node_bindings(n, self.code, |bound, binding| {
+                if bound == name {
+                    out.push(binding);
                 }
-                "inc_statement" | "dec_statement"
-                    if n.named_child(0)
-                        .is_some_and(|t| self.text(unparen(t)) == name) =>
-                {
-                    out.push(Binding::Opaque)
-                }
-                "short_var_declaration" | "assignment_statement" => {
-                    let (Some(left), right) = (
-                        n.child_by_field_name("left"),
-                        n.child_by_field_name("right"),
-                    ) else {
-                        continue;
-                    };
-                    let plain = n.kind() == "short_var_declaration"
-                        || n.child_by_field_name("operator")
-                            .is_some_and(|op| self.text(op) == "=");
-                    let targets = list_items(left);
-                    let values = right.map(list_items).unwrap_or_default();
-                    for (i, t) in targets.iter().enumerate() {
-                        if unparen(*t).kind() != "identifier" || self.text(unparen(*t)) != name {
-                            continue;
-                        }
-                        out.push(match values.as_slice() {
-                            _ if !plain => Binding::Opaque,
-                            [one] if targets.len() > 1 => Binding::Result(*one, i),
-                            _ if values.len() == targets.len() => Binding::Value(values[i]),
-                            _ => Binding::Opaque,
-                        });
-                    }
-                }
-                "var_spec" | "const_spec" => {
-                    let mut w = n.walk();
-                    let names: SmallVec<[Node; 2]> =
-                        n.children_by_field_name("name", &mut w).collect();
-                    let values = n
-                        .child_by_field_name("value")
-                        .map(list_items)
-                        .unwrap_or_default();
-                    for (i, id) in names.iter().enumerate() {
-                        if self.text(*id) != name {
-                            continue;
-                        }
-                        out.push(if values.len() == names.len() {
-                            Binding::Value(values[i])
-                        } else if let [one] = values.as_slice() {
-                            Binding::Result(*one, i)
-                        } else if values.is_empty()
-                            && let Some(t) = n.child_by_field_name("type")
-                        {
-                            Binding::Declared(t)
-                        } else {
-                            Binding::Opaque
-                        });
-                    }
-                }
-                "range_clause" | "receive_statement" => {
-                    if let Some(left) = n.child_by_field_name("left")
-                        && list_items(left)
-                            .iter()
-                            .any(|t| t.kind() == "identifier" && self.text(*t) == name)
-                    {
-                        out.push(Binding::Opaque);
-                    }
-                }
-                "type_switch_statement" => {
-                    let mut w = n.walk();
-                    if n.children_by_field_name("alias", &mut w)
-                        .flat_map(list_items)
-                        .any(|t| self.text(t) == name)
-                    {
-                        out.push(Binding::Opaque);
-                    }
-                }
-                _ => {}
-            }
+            });
         }
         out
     }
