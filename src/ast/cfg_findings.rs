@@ -366,25 +366,27 @@ impl ParsedFile<'_> {
                 .iter()
                 .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
             {
-                // The candidate body has a single request read and one use of
-                // that value. Prefer a modeled sink of the same kind when it consumes that input.
-                if consumed.contains(&(
-                    body.meta.id,
-                    candidate.source,
-                    candidate.kind.capability().bits(),
-                )) || !candidate.confirmed(global_summaries, &namespace)
-                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
-                        && *inherited_format)
-                {
-                    continue;
+                for &kind in candidate.kinds {
+                    // The candidate body has a single request read and one use of
+                    // that value. Prefer a modeled sink of the same kind when it consumes that input.
+                    if consumed.contains(&(
+                        body.meta.id,
+                        candidate.source,
+                        kind.capability().bits(),
+                    )) || !candidate.confirmed(kind, global_summaries, &namespace)
+                        || (kind != crate::cfg::rust_returned_text::TemplateKind::Sql
+                            && *inherited_format)
+                    {
+                        continue;
+                    }
+                    emit(
+                        candidate.source,
+                        candidate.construction,
+                        "construction",
+                        kind.id(),
+                        kind.message(),
+                    );
                 }
-                emit(
-                    candidate.source,
-                    candidate.construction,
-                    "construction",
-                    candidate.kind.id(),
-                    candidate.kind.message(),
-                );
             }
         }
         // Drain the path-safe-suppressed sink-span set published by the
