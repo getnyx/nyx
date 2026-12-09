@@ -15,6 +15,7 @@ use crate::patterns::Severity;
 use crate::ssa::const_prop::ConstLattice;
 use crate::ssa::type_facts::TypeFactResult;
 use crate::ssa::{SsaOp, SsaValue};
+use crate::summary::ssa_summary::TaintTransform;
 use crate::symbol::Lang;
 use crate::taint::path_state::{PredicateKind, classify_condition};
 use petgraph::graph::NodeIndex;
@@ -4994,6 +4995,105 @@ fn elem_read_pinned(cfg: &crate::cfg::Cfg, sink_info: &crate::cfg::NodeInfo, v: 
     !sink_info.elem_base_unstable && defs <= 1
 }
 
+/// True when every value reaching the sink's payload positions comes, through
+/// copies, string building and joins, from calls to project functions whose
+/// summaries sanitize all of `sink_caps`, or is a constant.  At least one such
+/// call must be found.  The taint engine applies the helper's summary at the
+/// call and drops the flow; this keeps the structural rule from reporting the
+/// same sink as unguarded when the sanitizer runs inside the helper rather
+/// than inline (`cmd = build_cmd(name); subprocess.run(cmd, shell=True)`).
+///
+/// Without `sink_payload_args` every positional argument counts.  `false`
+/// whenever the SSA view of the sink or the SSA summaries are missing.
+fn sink_payload_from_sanitizing_callee(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    sink_caps: Cap,
+) -> bool {
+    let Some(facts) = ctx.body_const_facts else {
+        return false;
+    };
+    let ssa = &facts.ssa;
+    let Some(&sink_val) = ssa.cfg_node_map.get(&sink) else {
+        return false;
+    };
+    let Some(inst) = find_inst(ssa, sink_val) else {
+        return false;
+    };
+    let SsaOp::Call { args, .. } = &inst.op else {
+        return false;
+    };
+    let arity = ctx.cfg[sink].call.arg_uses.len().min(args.len());
+    let positions: Vec<usize> = match &ctx.cfg[sink].call.sink_payload_args {
+        Some(p) if !p.is_empty() => p.clone(),
+        _ => (0..arity).collect(),
+    };
+    if positions.is_empty() {
+        return false;
+    }
+
+    // The helper's SSA summary says what it returns: every parameter reaches
+    // the return with the sink's caps stripped, and the return adds no
+    // source.  The local summary's sanitizer caps only say that a sanitizer
+    // is called somewhere in the body, not that its result is returned.
+    let Some(ssa_summaries) = ctx.ssa_summaries else {
+        return false;
+    };
+    let sanitizes = |callee: &str| {
+        let leaf = callee_leaf_name(callee);
+        ssa_summaries.iter().any(|(k, s)| {
+            k.lang == ctx.lang
+                && k.name == leaf
+                && s.source_caps.is_empty()
+                && !s.param_to_return.is_empty()
+                && s.param_to_return.iter().all(|(_, t)| {
+                    matches!(t, TaintTransform::StripBits(c) if (sink_caps & !*c).is_empty())
+                })
+        })
+    };
+
+    const MAX_VALUES: usize = 64;
+    let mut seen: HashSet<SsaValue> = HashSet::new();
+    let mut found = false;
+    let mut stack: Vec<SsaValue> = Vec::new();
+    for pos in positions {
+        match args.get(pos) {
+            Some(group) => stack.extend(group.iter().copied()),
+            None => return false,
+        }
+    }
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > MAX_VALUES {
+            return false;
+        }
+        if matches!(
+            facts.const_values.get(&v),
+            Some(
+                ConstLattice::Str(_)
+                    | ConstLattice::Int(_)
+                    | ConstLattice::Bool(_)
+                    | ConstLattice::Null
+            )
+        ) {
+            continue;
+        }
+        let Some(def) = find_inst(ssa, v) else {
+            return false;
+        };
+        match &def.op {
+            SsaOp::Const(_) => {}
+            SsaOp::Call { callee, .. } if sanitizes(callee) => found = true,
+            SsaOp::Assign(uses) => stack.extend(uses.iter().copied()),
+            SsaOp::Phi(operands) => stack.extend(operands.iter().map(|(_, v)| *v)),
+            _ => return false,
+        }
+    }
+    found
+}
+
 impl CfgAnalysis for UnguardedSink {
     fn run(&self, ctx: &AnalysisContext) -> Vec<CfgFinding> {
         let doms = dominators::compute_dominators(ctx.cfg, ctx.entry);
@@ -5068,6 +5168,13 @@ impl CfgAnalysis for UnguardedSink {
                     false
                 }
             });
+
+            // Sanitizer inside a project helper whose result is bound first
+            // (`cmd = build_cmd(name)`, where `build_cmd` returns
+            // `shlex.quote(name)`).  The helper's summary covers the sink's
+            // caps, and nothing else non-constant reaches the payload.
+            let has_interprocedural_sanitizer = has_interprocedural_sanitizer
+                || sink_payload_from_sanitizing_callee(ctx, *sink, sink_caps);
 
             // Library sanitizer wrapping an argument (`res.send(escapeHtml(x))`,
             // `shell_exec('wc -l ' . escapeshellarg($f))`): the taint engine
