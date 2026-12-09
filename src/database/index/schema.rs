@@ -369,6 +369,7 @@ pub(super) const SCHEMA: &str = r#"
 /// * `18` (static-only builds), retain physical package sink paths and refresh property-key summaries.
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
+/// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
