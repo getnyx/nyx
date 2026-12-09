@@ -141,6 +141,18 @@ pub(in crate::cfg) fn spawn_argv_use(
         let Some(function) = call.child_by_field_name("function") else {
             return false;
         };
+        // A method on what a proven chain returns (`.status().unwrap()`,
+        // `.output().expect(..)`) works on the exit status or the output.
+        // Only the start call can be such a receiver: any other method on a
+        // chain call is part of the chain or fails it.
+        if function.fkind() == "field_expression"
+            && function
+                .child_by_field_name("value")
+                .map(strip_parens)
+                .is_some_and(|receiver| chain_ids.contains(&receiver.id()))
+        {
+            return true;
+        }
         // An aliased constructor may also start a process in the selector
         // or a sibling stream argument. Its receiver is outside this chain.
         if has_fixed_choice
@@ -437,6 +449,16 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool, bool)
             _ => return None,
         }
     }
+}
+
+fn strip_parens(mut node: Node) -> Node {
+    while node.fkind() == "parenthesized_expression" {
+        match only_child(node) {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
 }
 
 fn only_child(node: Node) -> Option<Node> {
