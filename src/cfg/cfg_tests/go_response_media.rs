@@ -144,6 +144,64 @@ out:
 }
 
 #[test]
+fn functions_the_file_calls_directly_are_not_proven() {
+    let src = r#"package p
+import "net/http"
+type site struct{}
+func Called(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte(r.FormValue("a")))
+}
+func (s *site) Method(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte(r.FormValue("b")))
+}
+func Registered(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte(r.FormValue("c")))
+}
+func Routes(mux *http.ServeMux, s *site) {
+	mux.HandleFunc("/r", Registered)
+	mux.HandleFunc("/l", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte(r.FormValue("d")))
+	})
+	mux.HandleFunc("/c", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("<p>"))
+		Called(w, r)
+		s.Method(w, r)
+	})
+	var bound = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte(r.FormValue("e")))
+	}
+	mux.HandleFunc("/b", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		bound(w, r)
+	})
+}
+"#;
+    let file = go_file(src);
+    // Only `Registered` and the `/l` literal reach net/http uncommitted
+    // as far as the file shows; the others are called after a commit.
+    let mut proven: Vec<String> = file
+        .function_bodies()
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter(|n| n.non_html_response_write)
+        .map(|n| src[n.ast.span.0..n.ast.span.1].to_string())
+        .collect();
+    proven.sort();
+    assert_eq!(
+        proven,
+        [
+            r#"w.Write([]byte(r.FormValue("c")))"#,
+            r#"w.Write([]byte(r.FormValue("d")))"#
+        ]
+    );
+}
+
+#[test]
 fn media_types_that_can_render_markup_are_not_proven() {
     let non_html = crate::cfg::helpers::non_html_media_type;
     for value in [

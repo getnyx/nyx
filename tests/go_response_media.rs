@@ -218,6 +218,16 @@ func InnerCall(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	fmt.Fprintf(w, "%s", decorate(w, r.FormValue("note"))) // report
 }
+
+func plainNote(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func AfterCommit(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("<p>"))
+	plainNote(w, r)
+}
 "#;
     assert_eq!(html_lines("notes.go", code), marked(code));
 }
@@ -268,4 +278,43 @@ func startShadowed() *httptest.Server {
 }
 "#;
     assert_eq!(html_lines("server_test.go", code), marked(code));
+}
+
+#[test]
+fn writes_nested_in_a_proven_write_keep_reporting() {
+    let code = r#"package notes
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+type mirror struct{ out http.ResponseWriter }
+
+func copyTo(out http.ResponseWriter, s string) int {
+	out.Write([]byte(s))
+	return len(s)
+}
+
+func (m *mirror) Inline(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	fmt.Fprintln(w, m.out.Write([]byte(r.FormValue("note")))) // report
+}
+
+func (m *mirror) Helper(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	fmt.Fprintln(w, copyTo(m.out, r.FormValue("note"))) // report
+}
+
+type notes struct{}
+
+func (n *notes) Get(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	q := r.URL.Query()
+	fmt.Fprintf(w, "%s %s", q.Get("note"), strings.ToUpper(r.FormValue("x")))
+	w.Write([]byte(r.URL.Query().Get("tail")))
+}
+"#;
+    assert_eq!(html_lines("mirror.go", code), marked(code));
 }

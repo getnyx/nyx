@@ -16,8 +16,9 @@
 //! helper call, a header map handle or a capture can change the header
 //! unseen, so any other mention withdraws the proof for the whole body.
 //! The proof assumes the writer arrives uncommitted, which holds for a
-//! function with the `http.HandlerFunc` shape that net/http calls; summaries
-//! and inline analysis keep the label (see the taint emission gate).
+//! function with the `http.HandlerFunc` shape that net/http calls.  A
+//! function the same file calls directly gets no proof, and summaries and
+//! inline analysis keep the label (see the taint emission gate).
 
 use super::fast_kind::FastKind;
 use super::go_http::{is_writer_type, only_child, selector_call, string_literal};
@@ -216,6 +217,158 @@ fn writer_formal<'c>(function: Node, code: &'c [u8]) -> Option<&'c str> {
     writer.filter(|w| request && *w != "_")
 }
 
+/// Facts about the whole file, gathered once when a body first needs them.
+struct FileFacts<'c> {
+    /// Functions called by name (`serve(w, r)`).
+    called: BTreeSet<&'c str>,
+    /// Methods called with a named argument (`h.serve(w, r)`).
+    called_methods: BTreeSet<&'c str>,
+    /// Call names of the file's functions that take an `http.ResponseWriter`.
+    writer_takers: BTreeSet<&'c str>,
+}
+
+impl<'c> FileFacts<'c> {
+    fn new(root: Node, code: &'c [u8]) -> Self {
+        let mut facts = FileFacts {
+            called: BTreeSet::new(),
+            called_methods: BTreeSet::new(),
+            writer_takers: BTreeSet::new(),
+        };
+        for node in crate::patterns::go_jwt::descendants(root) {
+            match node.fkind() {
+                "call_expression" => {
+                    let Some(name) = callee_name(node, code) else {
+                        continue;
+                    };
+                    match node.child_by_field_name("function").map(|f| f.fkind()) {
+                        Some("identifier") => {
+                            facts.called.insert(name);
+                        }
+                        _ if passes_a_value(node) => {
+                            facts.called_methods.insert(name);
+                        }
+                        _ => {}
+                    }
+                }
+                "function_declaration" | "method_declaration" | "func_literal"
+                    if takes_writer(node, code) =>
+                {
+                    if let Some(name) = call_name(node, code) {
+                        facts.writer_takers.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        facts
+    }
+}
+
+/// The identifier or selector field a call names its callee by.
+fn callee_name<'c>(call: Node, code: &'c [u8]) -> Option<&'c str> {
+    let callee = call.child_by_field_name("function")?;
+    match callee.fkind() {
+        "identifier" => text(callee, code),
+        "selector_expression" => text(callee.child_by_field_name("field")?, code),
+        _ => None,
+    }
+}
+
+fn takes_writer(function: Node, code: &[u8]) -> bool {
+    function
+        .child_by_field_name("parameters")
+        .is_some_and(|parameters| {
+            parameters
+                .named_children(&mut parameters.walk())
+                .filter_map(|decl| decl.child_by_field_name("type"))
+                .any(|ty| is_writer_type(ty, code).is_some())
+        })
+}
+
+/// Whether a call nested in the arguments of `write` may write a response
+/// of its own.  The taint engine reports such a statement at the outer
+/// write, so a proof for the outer write would hide the inner one.
+fn nests_another_write(write: Node, facts: &FileFacts, code: &[u8]) -> bool {
+    let Some(args) = write.child_by_field_name("arguments") else {
+        return true;
+    };
+    crate::patterns::go_jwt::descendants(args)
+        .filter(|n| n.fkind() == "call_expression")
+        .any(|call| {
+            let Some(callee) = call.child_by_field_name("function") else {
+                return true;
+            };
+            match callee.fkind() {
+                // Conversions such as `[]byte(s)`.
+                "slice_type" | "array_type" => false,
+                "identifier" | "selector_expression" => {
+                    callee_name(call, code).is_none_or(|name| {
+                        WRITE_CALLS.contains(&name)
+                            || (facts.writer_takers.contains(name) && passes_a_value(call))
+                    })
+                }
+                _ => true,
+            }
+        })
+}
+
+/// Whether a call passes a named value, which could be a writer.
+fn passes_a_value(call: Node) -> bool {
+    call.child_by_field_name("arguments").is_some_and(|args| {
+        args.named_children(&mut args.walk())
+            .any(|a| matches!(a.fkind(), "identifier" | "selector_expression"))
+    })
+}
+
+/// Methods and package functions that write to a writer they are given.
+const WRITE_CALLS: &[&str] = &[
+    "Write",
+    "WriteString",
+    "WriteHeader",
+    "WriteTo",
+    "ReadFrom",
+    "Fprint",
+    "Fprintf",
+    "Fprintln",
+    "Copy",
+    "CopyN",
+    "CopyBuffer",
+    "Execute",
+    "ExecuteTemplate",
+    "Encode",
+];
+
+/// The name a direct call to `function` would use: the declared name, or
+/// the variable a function literal is bound to (`serve := func(..) {..}`).
+fn call_name<'c>(function: Node, code: &'c [u8]) -> Option<&'c str> {
+    if function.fkind() != "func_literal" {
+        return text(function.child_by_field_name("name")?, code);
+    }
+    let values = function
+        .parent()
+        .filter(|p| p.fkind() == "expression_list")?;
+    let index = values
+        .named_children(&mut values.walk())
+        .position(|v| v == function)?;
+    let binding = values.parent()?;
+    let names: Vec<Node> = match binding.fkind() {
+        "short_var_declaration" | "assignment_statement"
+            if binding.child_by_field_name("right") == Some(values) =>
+        {
+            let left = binding.child_by_field_name("left")?;
+            left.named_children(&mut left.walk()).collect()
+        }
+        "var_spec" if binding.child_by_field_name("value") == Some(values) => binding
+            .children_by_field_name("name", &mut binding.walk())
+            .collect(),
+        _ => return None,
+    };
+    names
+        .get(index)
+        .filter(|n| n.fkind() == "identifier")
+        .and_then(|n| text(*n, code))
+}
+
 /// Every operation on the writer in `function`, or `None` when one mention
 /// is not a known operation or the body has jumps the CFG may not follow.
 fn operations<'t>(
@@ -338,6 +491,7 @@ fn proven_writes(body: &BodyCfg, ops: &[(Node, Op)], code: &[u8]) -> Option<Vec<
 
 pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     let imports = go_imports(root, code);
+    let mut facts: Option<FileFacts> = None;
     for body in bodies {
         let graph = &body.graph;
         // Only bodies that set a header or call `http.Error` and hold an
@@ -368,9 +522,26 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
         let Some(writer) = writer_formal(function, code) else {
             continue;
         };
-        let Some(ops) = operations(function, writer, &imports, code) else {
+        let facts = facts.get_or_insert_with(|| FileFacts::new(root, code));
+        // A function the file calls directly may get a writer its caller
+        // already committed.
+        let called = if function.fkind() == "method_declaration" {
+            &facts.called_methods
+        } else {
+            &facts.called
+        };
+        if call_name(function, code).is_some_and(|name| called.contains(name)) {
+            continue;
+        }
+        let Some(mut ops) = operations(function, writer, &imports, code) else {
             continue;
         };
+        // Such a write still commits the response but is not proven.
+        for (call, op) in &mut ops {
+            if *op == Op::Write && nests_another_write(*call, facts, code) {
+                *op = Op::Commit;
+            }
+        }
         let Some(writes) = proven_writes(body, &ops, code) else {
             continue;
         };
