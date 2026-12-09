@@ -745,6 +745,11 @@ impl ParsedSource<'_> {
                     )
                 })?;
         }
+        // The two Rust memory proofs above can lower the severity below the
+        // threshold checked earlier.
+        if severity > cfg.scanner.min_severity {
+            return None;
+        }
         if meta.id == "rs.memory.transmute"
             && let Some(call) = vuln_node
             && !crate::patterns::rust::standard_transmute_path(call, self.bytes)

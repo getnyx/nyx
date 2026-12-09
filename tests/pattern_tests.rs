@@ -897,6 +897,21 @@ fn rust_new_vector_growth_to_a_runtime_length() {
             "fn spare(n: usize) -> Vec<std::mem::MaybeUninit<u8>> { let mut out: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(n); unsafe { out.set_len(n); } out }",
             None,
         ),
+        (
+            "zero_item",
+            "const NONE: usize = 0; fn none() -> Vec<u8> { let mut out: Vec<u8> = Vec::with_capacity(4); unsafe { out.set_len(NONE); } out }",
+            None,
+        ),
+        (
+            "width_item",
+            "const WIDTH: usize = 8; fn row() -> Vec<u8> { let mut out: Vec<u8> = Vec::with_capacity(WIDTH); unsafe { out.set_len(WIDTH); } out }",
+            Some(Severity::High),
+        ),
+        (
+            "path_item",
+            "fn none() -> Vec<u8> { let mut out: Vec<u8> = Vec::with_capacity(4); unsafe { out.set_len(usize::MIN); } out }",
+            None,
+        ),
     ];
     for (name, source, _) in cases {
         std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
@@ -916,6 +931,52 @@ fn rust_new_vector_growth_to_a_runtime_length() {
             .map(|d| d.severity)
             .collect();
         assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[test]
+fn rust_lowered_memory_severity_respects_the_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("filled.rs"),
+        "fn table(n: usize) -> Vec<u64> { let mut out: Vec<u64> = Vec::with_capacity(n); unsafe { out.set_len(n); let p = out.as_mut_ptr(); for i in 0..n { *p.add(i) = i as u64; } } out }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("unknown.rs"),
+        "fn inspect(text: &str) { let n: usize = text.parse().unwrap(); let bytes = text.as_bytes(); let _s = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), n) }; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("fixed.rs"),
+        "fn inspect(text: &str) { let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) }; }",
+    )
+    .unwrap();
+    for (threshold, expected) in [
+        (Severity::Medium, vec!["filled", "fixed", "unknown"]),
+        (Severity::High, vec!["fixed"]),
+    ] {
+        let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+        cfg.scanner.verify = false;
+        cfg.scanner.min_severity = threshold;
+        let diags = nyx_scanner::scan_no_index(dir.path(), &cfg).unwrap();
+        let mut found: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.id.as_str(),
+                    "rs.memory.uninit" | "rs.memory.parsed_extent"
+                )
+            })
+            .filter_map(|d| {
+                Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{threshold:?}");
     }
 }
 

@@ -110,19 +110,83 @@ fn grown_length(call: Node, name: &str, length: Node, capacity: Node, bytes: &[u
     if usize_literal(length, bytes).is_some()
         || fixed_integer(length, bytes, 0).is_some()
         || mentions(length, name, bytes)
+        || length.kind() == "scoped_identifier"
     {
         return None;
     }
     if length.kind() == "identifier" {
         let local = length.utf8_text(bytes).ok()?.trim_start_matches("r#");
-        if let Some(value) = local_value(call, local, bytes)?
-            && (usize_literal(value, bytes).is_some_and(|n| n as u16 == 0)
-                || fixed_integer(value, bytes, 0) == Some(0))
-        {
-            return None;
+        match local_value(call, local, bytes)? {
+            Some(value) => {
+                if usize_literal(value, bytes).is_some_and(|n| n as u16 == 0)
+                    || fixed_integer(value, bytes, 0) == Some(0)
+                {
+                    return None;
+                }
+            }
+            // Any other name is a parameter, or a constant whose value is
+            // known only when its item is in view and folds.
+            None => match item_value(call, local, bytes) {
+                Some(value) => {
+                    if !value.is_some_and(|v| positive_integer(v, bytes)) {
+                        return None;
+                    }
+                }
+                None if !parameter(call, local, bytes) => return None,
+                None => {}
+            },
         }
     }
     Some(())
+}
+
+/// The value of a `const` or `static` item named `name` in a scope enclosing
+/// the call. `Some(None)` when such an item exists but its value is unknown.
+fn item_value<'tree>(call: Node<'tree>, name: &str, bytes: &[u8]) -> Option<Option<Node<'tree>>> {
+    for scope in std::iter::successors(call.parent(), |n| n.parent())
+        .filter(|n| matches!(n.kind(), "block" | "declaration_list" | "source_file"))
+    {
+        let mut items = scope
+            .named_children(&mut scope.walk())
+            .filter(|item| matches!(item.kind(), "const_item" | "static_item"))
+            .filter(|item| {
+                name_field(*item, "name", bytes).is_some_and(|n| n.trim_start_matches("r#") == name)
+            })
+            .collect::<Vec<_>>();
+        match items.pop() {
+            Some(item) if items.is_empty() && !super::conditional_item(item, bytes) => {
+                return Some(item.child_by_field_name("value"));
+            }
+            Some(_) => return Some(None),
+            None => {}
+        }
+    }
+    None
+}
+
+/// `name` is a parameter of the function or closure that contains the call.
+fn parameter(call: Node, name: &str, bytes: &[u8]) -> bool {
+    let Some(owner) = std::iter::successors(call.parent(), |n| n.parent())
+        .find(|n| matches!(n.kind(), "function_item" | "closure_expression"))
+    else {
+        return false;
+    };
+    let Some(parameters) = owner.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = parameters.walk();
+    parameters.named_children(&mut cursor).any(|p| {
+        let pattern = if p.kind() == "parameter" {
+            p.child_by_field_name("pattern")
+        } else {
+            Some(p)
+        };
+        pattern.is_some_and(|p| {
+            p.kind() == "identifier"
+                && p.utf8_text(bytes)
+                    .is_ok_and(|t| t.trim_start_matches("r#") == name)
+        })
+    })
 }
 
 fn mentions(n: Node, name: &str, bytes: &[u8]) -> bool {
