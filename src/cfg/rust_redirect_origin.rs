@@ -1,5 +1,5 @@
 //! Literal origin prefixes tested against an immutable standard string.
-use super::{helpers::node_str, rust_shell_words, rust_std_names};
+use super::{helpers::node_str, rust_response_sinks, rust_shell_words, rust_std_names};
 use tree_sitter::Node;
 
 // Return the sole non-comment child of a statement, block, or argument list.
@@ -18,57 +18,105 @@ fn expression(statement: Node) -> Option<Node> {
     }
 }
 
-fn previous(node: Node) -> Option<Node> {
+/// The statement before `node`, passing over `let` declarations whose
+/// pattern does not bind `target`.
+fn previous<'t>(node: Node<'t>, target: &str, code: &[u8]) -> Option<Node<'t>> {
     std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
-        .find(|n| !n.is_extra())
+        .filter(|n| !n.is_extra())
+        .find(|n| {
+            n.kind() != "let_declaration"
+                || n.child_by_field_name("pattern")
+                    .is_none_or(|p| binds(p, target, code))
+        })
 }
 
-/// A direct redirect on the passing arm, or immediately after a rejecting
-/// return. Check the argument at the sink: taking a substring of a validated
-/// URL can discard its origin.
+fn binds(pattern: Node, name: &str, code: &[u8]) -> bool {
+    if matches!(pattern.kind(), "identifier" | "shorthand_field_identifier") {
+        fn unraw(s: &str) -> &str {
+            s.strip_prefix("r#").unwrap_or(s)
+        }
+        return node_str(pattern, code).is_some_and(|bound| unraw(bound) == unraw(name));
+    }
+    let mut cursor = pattern.walk();
+    pattern
+        .children(&mut cursor)
+        .any(|child| binds(child, name, code))
+}
+
+/// A direct redirect on the passing arm, or after a rejecting return with
+/// only declarations in between. Check the argument at the sink: taking a
+/// substring of a validated URL can discard its origin.
 pub(super) fn checked_destination(call: Node, code: &[u8]) -> Option<()> {
     if call.kind() != "call_expression" || !rust_std_names::redirect_methods_available() {
         return None;
     }
     let function = call.child_by_field_name("function")?;
     let args = call.child_by_field_name("arguments")?;
-    let mut arg = if function.kind() == "field_expression" {
-        // `insert_header((LOCATION, target))` or `raw_header("Location",
-        // target)` on a response builder: the destination is the value.
-        let holder = match node_str(function.child_by_field_name("field")?, code)? {
+    let target = if function.kind() == "field_expression" {
+        let arg = match node_str(function.child_by_field_name("field")?, code)? {
+            // `insert_header((LOCATION, target))` or `raw_header("Location",
+            // target)` on a response builder: the destination is the value.
             "insert_header" | "append_header" => {
-                only_child(args).filter(|pair| pair.kind() == "tuple_expression")?
+                pair_value(only_child(args).filter(|pair| pair.kind() == "tuple_expression")?)?
             }
-            "raw_header" => args,
+            "raw_header" => pair_value(args)?,
+            // A raw redirect written to a stream names its destination in
+            // the text's only format hole.
+            "write_all" | "write" => {
+                let (target, read_at) = rust_response_sinks::raw_redirect_target(call, code)?;
+                return checked_from(call, &target, read_at, code);
+            }
             _ => return None,
         };
-        if holder.named_child_count() != 2 {
+        (identifier_text(arg, code)?, arg)
+    } else {
+        // `Redirect::to(target)`, through any path to the type.
+        let (owner, method) = node_str(function, code)?.rsplit_once("::")?;
+        if owner.rsplit("::").next() != Some("Redirect") {
             return None;
         }
-        holder.named_child(1)?
-    } else if matches!(
-        node_str(function, code)?,
-        "Redirect::to"
-            | "Redirect::temporary"
-            | "Redirect::permanent"
-            | "Redirect::found"
-            | "Redirect::moved"
-            | "Redirect::other"
-            | "Redirect::see_other"
-            | "Redirect::moved_permanent"
-            | "Redirect::new"
-    ) {
-        only_child(args)?
-    } else {
-        return None;
+        let arg = match method {
+            "to" | "temporary" | "permanent" | "found" | "moved" | "other" | "see_other"
+            | "moved_permanent" | "new" => only_child(args)?,
+            // salvo `Redirect::with_status_code(status, target)`.
+            "with_status_code" => pair_value(args)?,
+            _ => return None,
+        };
+        (identifier_text(arg, code)?, arg)
     };
+    checked_from(call, target.0, target.1, code)
+}
+
+/// The second of exactly two elements of a tuple or argument list.
+fn pair_value(holder: Node) -> Option<Node> {
+    let mut cursor = holder.walk();
+    let elements: Vec<Node> = holder
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .collect();
+    match elements.as_slice() {
+        [_, value] => Some(*value),
+        _ => None,
+    }
+}
+
+/// The name `arg` reads, through one `&`.
+fn identifier_text<'a>(mut arg: Node, code: &'a [u8]) -> Option<&'a str> {
     if arg.kind() == "reference_expression" {
         arg = only_child(arg)?;
     }
     if arg.kind() != "identifier" {
         return None;
     }
-    let target = node_str(arg, code)?;
+    node_str(arg, code)
+}
+
+/// Whether the redirect `call` to `target`, read at `read_at`, runs only
+/// after `target` passed an absolute origin check: on the passing arm of the
+/// check, or after it returned on failure, with only declarations that leave
+/// `target` bound in between.  A read outside the redirect statement must
+/// see the checked declaration of `target`.
+fn checked_from(call: Node, target: &str, read_at: Node, code: &[u8]) -> Option<()> {
     let mut stmt = call;
     while let Some(parent) = stmt.parent() {
         match parent.kind() {
@@ -83,7 +131,7 @@ pub(super) fn checked_destination(call: Node, code: &[u8]) -> Option<()> {
             _ => return None,
         }
     }
-    let (guard, passing_true) = if let Some(previous) = previous(stmt) {
+    let (guard, passing_true) = if let Some(previous) = previous(stmt, target, code) {
         let guard = expression(previous)?;
         let reject = guard.child_by_field_name("consequence")?;
         if expression(only_child(reject)?)?.kind() != "return_expression" {
@@ -104,11 +152,19 @@ pub(super) fn checked_destination(call: Node, code: &[u8]) -> Option<()> {
     if guard.kind() != "if_expression" || guard.has_error() {
         return None;
     }
-    let (subject, negated) = origin_guard(guard, code)?;
-    (target == subject && passing_true != negated).then_some(())
+    let (subject, negated, declaration) = origin_guard(guard, code)?;
+    // A read inside the statement sees the checked declaration.  A text
+    // formatted elsewhere must name that same declaration.
+    let read_inside =
+        stmt.start_byte() <= read_at.start_byte() && read_at.end_byte() <= stmt.end_byte();
+    let same_declaration = read_inside
+        || rust_shell_words::immutable_local(read_at, target, code)
+            .and_then(|value| value.parent())
+            .is_some_and(|read| read.id() == declaration.id());
+    (target == subject && passing_true != negated && same_declaration).then_some(())
 }
 
-fn origin_guard<'a>(ast: Node, code: &'a [u8]) -> Option<(&'a str, bool)> {
+fn origin_guard<'t, 'a>(ast: Node<'t>, code: &'a [u8]) -> Option<(&'a str, bool, Node<'t>)> {
     let mut condition = ast.child_by_field_name("condition")?;
     let mut negated = false;
     for _ in 0..8 {
@@ -145,7 +201,7 @@ fn origin_guard<'a>(ast: Node, code: &'a [u8]) -> Option<(&'a str, bool)> {
         ty,
         "String" | "std::string::String" | "::std::string::String" | "&str"
     )
-    .then_some((subject, negated))
+    .then_some((subject, negated, declaration))
 }
 
 fn absolute_origin_prefix(prefix: &str) -> bool {

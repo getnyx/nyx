@@ -200,18 +200,58 @@ fn is_redirect_status(n: Node, code: &[u8]) -> bool {
 /// whose fixed text is a redirect whose only interpolated value starts the
 /// `Location` header.
 fn writes_redirect_text(call: Node, code: &[u8]) -> bool {
-    method_call(call, code)
-        .and_then(|(_, _, args)| only_child(args))
-        .and_then(|arg| written_format(arg, code, 0))
-        .and_then(|mac| {
-            let mut c = mac.walk();
-            let tt = mac
-                .named_children(&mut c)
-                .find(|n| n.fkind() == "token_tree")?;
-            let segments = super::expressions::numeric_values::split_format_macro_segments(tt);
-            template(segments.first()?, code)
-        })
-        .is_some_and(|t| redirect_response_text(&t))
+    redirect_format(call, code).is_some()
+}
+
+/// The `format!` invocation a raw redirect written by `call` comes from, its
+/// decoded template and the segments of its arguments, the template first.
+type RedirectFormat<'t> = (Node<'t>, String, Vec<Vec<Node<'t>>>);
+
+fn redirect_format<'t>(call: Node<'t>, code: &[u8]) -> Option<RedirectFormat<'t>> {
+    let (_, _, args) = method_call(call, code)?;
+    let mac = written_format(only_child(args)?, code, 0)?;
+    let mut c = mac.walk();
+    let tt = mac
+        .named_children(&mut c)
+        .find(|n| n.fkind() == "token_tree")?;
+    let segments = super::expressions::numeric_values::split_format_macro_segments(tt);
+    let text = template(segments.first()?, code)?;
+    redirect_response_text(&text).then_some((mac, text, segments))
+}
+
+/// The local whose value a raw redirect written by `call` puts in its
+/// `Location` header, and the node that reads it: the sole `format!`
+/// argument when it is a plain name (or `&name`), else the name the sole
+/// hole captures, read at the macro.
+pub(super) fn raw_redirect_target<'t>(call: Node<'t>, code: &[u8]) -> Option<(String, Node<'t>)> {
+    let (mac, text, segments) = redirect_format(call, code)?;
+    match &segments[1..] {
+        [arg] => {
+            let name = match arg.as_slice() {
+                [name] => *name,
+                [amp, name] if amp.kind() == "&" => *name,
+                _ => return None,
+            };
+            (name.fkind() == "identifier")
+                .then(|| Some((node_str(name, code)?.to_string(), name)))?
+        }
+        [] => {
+            let mut rest = text.as_str();
+            let hole = loop {
+                let at = rest.find('{')?;
+                rest = &rest[at + 1..];
+                match rest.strip_prefix('{') {
+                    Some(after) => rest = after,
+                    None => break &rest[..rest.find('}')?],
+                }
+            };
+            let name = hole.split(':').next()?;
+            (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .then(|| (name.to_string(), mac))
+        }
+        _ => None,
+    }
 }
 
 /// The `format!` invocation whose text `n` writes: through `&`,
@@ -316,7 +356,9 @@ fn redirect_response_text(text: &str) -> bool {
     }) else {
         return false;
     };
-    let (code, reason) = status.split_at(status.len().min(3));
+    // `get` keeps a status line with non-ASCII text from splitting a char.
+    let code = status.get(..3).unwrap_or(status);
+    let reason = &status[code.len()..];
     if !matches!(code, "301" | "302" | "303" | "307" | "308")
         || !(reason.is_empty() || reason.starts_with(' '))
     {
@@ -341,7 +383,56 @@ fn redirect_response_text(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_literal, redirect_response_text};
+    use super::{decode_literal, raw_redirect_target, redirect_response_text};
+
+    /// The name each `write_all` call of `src` puts in its `Location` header.
+    fn targets(src: &str) -> Vec<Option<String>> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_rust::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let mut calls = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "call_expression"
+                && n.child_by_field_name("function")
+                    .and_then(|f| f.child_by_field_name("field"))
+                    .is_some_and(|f| f.utf8_text(src.as_bytes()) == Ok("write_all"))
+            {
+                calls.push(n);
+            }
+            let mut c = n.walk();
+            stack.extend(n.children(&mut c));
+        }
+        calls.sort_by_key(|n| n.start_byte());
+        calls
+            .into_iter()
+            .map(|call| raw_redirect_target(call, src.as_bytes()).map(|(name, _)| name))
+            .collect()
+    }
+
+    #[test]
+    fn raw_redirect_target_names_the_location_value() {
+        let src = r#"fn f() {
+            let a = format!("HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n", next);
+            s.write_all(a.as_bytes());
+            s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n", &next).as_bytes());
+            s.write_all(format!("HTTP/1.1 302 Found\r\nX: {{v}}\r\nLocation: {next:?}\r\n\r\n").as_bytes());
+            s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n", base.join(&next)).as_bytes());
+            s.write_all(format!("HTTP/1.1 200 OK\r\nLocation: {}\r\n\r\n", next).as_bytes());
+        }"#;
+        assert_eq!(
+            targets(src),
+            vec![
+                Some("next".to_string()),
+                Some("next".to_string()),
+                Some("next".to_string()),
+                None,
+                None
+            ]
+        );
+    }
 
     #[test]
     fn literal_escapes_and_continuations_decode() {
@@ -385,5 +476,14 @@ mod tests {
             "HTTP/1.1 3020 Found\r\nLocation: {}\r\n\r\n"
         ));
         assert!(!redirect_response_text("Location: {}\r\n\r\n"));
+        assert!(!redirect_response_text(
+            "HTTP/1.1 ééé\r\nLocation: {}\r\n\r\n"
+        ));
+        assert!(!redirect_response_text(
+            "HTTP/1.1 3\u{1f600}\r\nLocation: {}\r\n\r\n"
+        ));
+        assert!(!redirect_response_text(
+            "HTTP/1.1 30\r\nLocation: {}\r\n\r\n"
+        ));
     }
 }

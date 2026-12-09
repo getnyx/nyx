@@ -154,6 +154,41 @@ fn redirect_responses_report_a_request_controlled_location() {
             false,
         ),
         (
+            "status_code",
+            "Redirect::with_status_code(StatusCode::FOUND, value);",
+            true,
+        ),
+        (
+            "status_code_checked",
+            "if value.starts_with(\"https://portal.example/\") { return Redirect::with_status_code(StatusCode::FOUND, value); }",
+            false,
+        ),
+        (
+            "qualified_checked",
+            "if !value.starts_with(\"https://portal.example/\") { return local::Reply::done(); } salvo::prelude::Redirect::other(value).unwrap();",
+            false,
+        ),
+        (
+            "checked_then_shadowed",
+            "if !value.starts_with(\"https://portal.example/\") { return local::Reply::done(); } let value: String = r.param(\"back\"); Redirect::found(value);",
+            true,
+        ),
+        (
+            "raw_checked",
+            r#"if !value.starts_with("https://portal.example/") { return local::Reply::done(); } let text = format!("HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n", value); stream.write_all(text.as_bytes()).unwrap();"#,
+            false,
+        ),
+        (
+            "raw_formatted_before_shadow",
+            r#"let text = format!("HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n", value); let value: String = String::from("https://portal.example/a"); if !value.starts_with("https://portal.example/") { return local::Reply::done(); } stream.write_all(text.as_bytes()).unwrap();"#,
+            true,
+        ),
+        (
+            "raw_non_ascii_status",
+            r#"stream.write_all(format!("HTTP/1.1 ééé\r\nLocation: {}\r\n\r\n", value).as_bytes()).unwrap();"#,
+            false,
+        ),
+        (
             "raw_body",
             r#"let text = format!("HTTP/1.1 302 Found\r\nLocation: /home\r\n\r\n{}", value); stream.write_all(text.as_bytes()).unwrap();"#,
             false,
