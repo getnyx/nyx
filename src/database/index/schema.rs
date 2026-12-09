@@ -370,8 +370,10 @@ pub(super) const SCHEMA: &str = r#"
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
 /// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
+/// * `12` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
+///   an object property selected by query input, as static-only builds have since `20`.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "11"
+    "12"
 } else {
     "23"
 };

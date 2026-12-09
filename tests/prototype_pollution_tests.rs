@@ -353,6 +353,22 @@ fn inherited_selection_keeps_the_key_and_the_written_receiver_distinct() {
             write,
             false,
         ),
+        (
+            "allowed_names",
+            "params.get('group')",
+            "{notes: {}, forms: {}}",
+            "if (!['notes', 'forms'].includes(name)) return catalog; const part = catalog[name];",
+            write,
+            false,
+        ),
+        (
+            "map_lookup",
+            "params.get('group')",
+            "new Map([['notes', {}]])",
+            "const part = catalog.get(name) || {};",
+            write,
+            false,
+        ),
     ] {
         let source = template
             .replace("KEY", key)
@@ -365,11 +381,7 @@ fn inherited_selection_keeps_the_key_and_the_written_receiver_distinct() {
         let reported = findings
             .iter()
             .any(|f| f.line == 7 && f.id.starts_with("taint-prototype-pollution"));
-        assert_eq!(
-            reported,
-            expected && !cfg!(feature = "dynamic"),
-            "{case}: {findings:#?}"
-        );
+        assert_eq!(reported, expected, "{case}: {findings:#?}");
     }
 }
 
@@ -435,7 +447,7 @@ fn selected_record_requires_a_native_query_value_at_the_read() {
             findings
                 .iter()
                 .any(|f| f.line == 6 && f.id.starts_with("taint-prototype-pollution")),
-            expected && !cfg!(feature = "dynamic"),
+            expected,
             "{replacement}: {findings:#?}"
         );
     }
@@ -465,8 +477,38 @@ update({source});"
             findings
                 .iter()
                 .any(|f| f.line == 8 && f.id.starts_with("taint-prototype-pollution")),
-            expected && !cfg!(feature = "dynamic"),
+            expected,
             "{source}: {findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn selected_record_reports_typescript_writes() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    for (record, expected) in [
+        ("{ plain: {}, bold: {} }", true),
+        ("Object.create(null)", false),
+    ] {
+        let ts = format!(
+            "export function recolor(tint: string) {{
+    const query = new URLSearchParams(window.location.search);
+    const shelf = query.get('shelf');
+    const shelves: Record<string, any> = {record};
+    const entry = shelves[shelf];
+    entry.tint = tint;
+    return shelves;
+}}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("palette.ts"), ts).unwrap();
+        let findings = common::scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        assert_eq!(
+            findings
+                .iter()
+                .any(|f| f.line == 6 && f.id.starts_with("taint-prototype-pollution")),
+            expected,
+            "{record}: {findings:#?}"
         );
     }
 }
