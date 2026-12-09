@@ -30,14 +30,38 @@ pub(super) fn checked_destination(call: Node, code: &[u8]) -> Option<()> {
     if call.kind() != "call_expression" || !rust_std_names::redirect_methods_available() {
         return None;
     }
-    let callee = node_str(call.child_by_field_name("function")?, code)?;
-    if !matches!(
-        callee,
-        "Redirect::to" | "Redirect::temporary" | "Redirect::permanent"
+    let function = call.child_by_field_name("function")?;
+    let args = call.child_by_field_name("arguments")?;
+    let mut arg = if function.kind() == "field_expression" {
+        // `insert_header((LOCATION, target))` or `raw_header("Location",
+        // target)` on a response builder: the destination is the value.
+        let holder = match node_str(function.child_by_field_name("field")?, code)? {
+            "insert_header" | "append_header" => {
+                only_child(args).filter(|pair| pair.kind() == "tuple_expression")?
+            }
+            "raw_header" => args,
+            _ => return None,
+        };
+        if holder.named_child_count() != 2 {
+            return None;
+        }
+        holder.named_child(1)?
+    } else if matches!(
+        node_str(function, code)?,
+        "Redirect::to"
+            | "Redirect::temporary"
+            | "Redirect::permanent"
+            | "Redirect::found"
+            | "Redirect::moved"
+            | "Redirect::other"
+            | "Redirect::see_other"
+            | "Redirect::moved_permanent"
+            | "Redirect::new"
     ) {
+        only_child(args)?
+    } else {
         return None;
-    }
-    let mut arg = only_child(call.child_by_field_name("arguments")?)?;
+    };
     if arg.kind() == "reference_expression" {
         arg = only_child(arg)?;
     }
@@ -50,6 +74,10 @@ pub(super) fn checked_destination(call: Node, code: &[u8]) -> Option<()> {
         match parent.kind() {
             "return_expression" | "expression_statement" | "parenthesized_expression" => {
                 stmt = parent
+            }
+            // The rest of a builder chain (`.finish()`) keeps the destination.
+            "field_expression" if parent.child_by_field_name("value") == Some(stmt) => {
+                stmt = parent.parent().filter(|p| p.kind() == "call_expression")?;
             }
             "block" => break,
             _ => return None,
