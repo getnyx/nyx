@@ -2744,6 +2744,41 @@ fn c_string_length_overflow_and_safe_twins() {
     );
 }
 
+/// A call through a local function pointer whose every value is one known
+/// function (`f` or `&f`, in this file or declared here and defined in
+/// another) is a call to that function, so taint reaches the sink inside it.
+/// The cross-file flow is reported at the sink, as for a direct call.  A
+/// twin whose function ignores its argument stays quiet.
+#[test]
+fn c_function_pointer_calls_reach_their_proven_target() {
+    let dir = fixture_path("c_function_pointers");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    for name in [
+        "local_pointer.c",
+        "local_pointer_safe.c",
+        "deref_pointer.c",
+        "local_pointer.cpp",
+        "cross_file_caller.c",
+        "cross_file_callee.c",
+        "variadic_pointer.c",
+        "variadic_pointer_safe.c",
+    ] {
+        let marked: HashSet<usize> = std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("VULN"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        let reported: HashSet<usize> = diags
+            .iter()
+            .filter(|d| d.id.starts_with("taint-unsanitised-flow") && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(reported, marked, "taint lines in {name}");
+    }
+}
+
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every
 /// `reinterpret_cast<T>(x)` syntactically — including the canonical
 /// well-defined-by-aliasing-rules targets: byte-pointer family

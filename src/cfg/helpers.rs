@@ -3668,19 +3668,42 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether a C / C++ call `name(..)` goes through a variable or parameter
-/// named `name` declared in the enclosing function (a function pointer),
-/// rather than naming a function.
-pub(super) fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8]) -> bool {
+/// The pointer name when a C / C++ call `name(..)` or `(*name)(..)`, whose
+/// callee text is `callee`, goes through a variable or parameter named
+/// `name` declared in the enclosing function (a function pointer), rather
+/// than naming a function.
+pub(super) fn c_callee_local_pointer<'a>(
+    call: Node<'_>,
+    callee: &'a str,
+    code: &'a [u8],
+) -> Option<&'a str> {
     if call.fkind() != "call_expression" {
-        return false;
+        return None;
     }
-    let Some(f) = call.child_by_field_name("function") else {
-        return false;
+    let f = call.child_by_field_name("function")?;
+    let name = match f.fkind() {
+        "identifier" => callee,
+        "parenthesized_expression" if f.utf8_text(code).ok()? == callee => {
+            let deref = f.named_child(0)?;
+            let arg = deref.child_by_field_name("argument")?;
+            if deref.fkind() != "pointer_expression"
+                || !deref
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "*")
+                || arg.fkind() != "identifier"
+            {
+                return None;
+            }
+            arg.utf8_text(code).ok()?
+        }
+        _ => return None,
     };
-    if f.fkind() != "identifier" {
-        return false;
-    }
+    c_callee_is_local_pointer(call, name, code).then_some(name)
+}
+
+/// Whether a C / C++ call through the identifier `name` goes through a
+/// variable or parameter named `name` declared in the enclosing function.
+fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8]) -> bool {
     let mut func = call;
     while func.fkind() != "function_definition" {
         match func.parent() {
