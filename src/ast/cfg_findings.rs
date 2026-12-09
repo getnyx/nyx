@@ -318,7 +318,12 @@ impl ParsedFile<'_> {
                 }
                 sites
             });
-            let mut emit = |source_byte, sink_byte, sink_kind, id: &str, message: &str| {
+            let mut emit = |source_byte,
+                            sink_byte,
+                            sink_kind,
+                            id: &str,
+                            message: &str,
+                            severity: crate::patterns::Severity| {
                 let location = |offset, kind: &str| {
                     let point = byte_offset_to_point(&self.source.tree, offset);
                     SpanEvidence {
@@ -335,7 +340,7 @@ impl ParsedFile<'_> {
                     line: construction.line as usize,
                     col: construction.col as usize,
                     id: id.to_owned(),
-                    severity: crate::patterns::Severity::Medium,
+                    severity,
                     category: FindingCategory::Security,
                     message: Some(message.to_owned()),
                     confidence: Some(crate::evidence::Confidence::Medium),
@@ -373,6 +378,21 @@ impl ParsedFile<'_> {
                             "comparison",
                             id,
                             message,
+                            crate::patterns::Severity::Medium,
+                        );
+                    }
+                }
+                for decision in &self.file_cfg.rust_client_decisions {
+                    if let Some((id, message)) = decision.confirmed(globals, &namespace)
+                        && (!decision.uses_format || !*inherited_format)
+                    {
+                        emit(
+                            decision.source,
+                            decision.site,
+                            "comparison",
+                            id,
+                            &message,
+                            crate::patterns::Severity::High,
                         );
                     }
                 }
@@ -402,6 +422,7 @@ impl ParsedFile<'_> {
                         "construction",
                         kind.id(),
                         kind.message(),
+                        crate::patterns::Severity::Medium,
                     );
                 }
             }

@@ -1725,6 +1725,64 @@ mod goto_succ_propagation_tests {
     }
 
     #[test]
+    fn shell_rejection_clears_only_the_full_set_and_never_a_whole_command() {
+        use crate::labels::Cap;
+        use crate::state::lattice::Lattice;
+        use crate::state::symbol::SymbolInterner;
+        use crate::taint::path_state::shell_metachars_rejected;
+        let caps = Cap::SHELL_ESCAPE | Cap::SQL_QUERY;
+        let ssa = ssa_body_with_named_value("host");
+        let mut interner = SymbolInterner::new();
+        interner.intern("host");
+        let vars = ["host".to_string()];
+        let apply = |st: &mut SsaTaintState, text: &str, runs_whole: bool| {
+            super::super::apply_shell_rejection(
+                st,
+                &vars,
+                shell_metachars_rejected(text),
+                crate::taint::path_state::is_dash_prefix_rejection(text),
+                &interner,
+                &ssa,
+                None,
+                |_| runs_whole,
+            )
+        };
+        let caps_of = |st: &SsaTaintState| st.get(SsaValue(0)).map(|t| t.caps);
+        let first = "host.contains(';') || host.contains('&') || host.contains('|')";
+        let rest = "host.contains('$') || host.contains('`') || host.contains('\\n') \
+                    || host.contains('>') || host.contains('<')";
+
+        // Part of the set leaves `$(..)`, backticks and newlines open.
+        let mut st = tainted_state_with_abstract(caps);
+        apply(&mut st, first, false);
+        assert_eq!(caps_of(&st), Some(caps));
+
+        // The two rejections together cover it; only the shell cap goes.
+        apply(&mut st, rest, false);
+        assert_eq!(caps_of(&st), Some(Cap::SQL_QUERY));
+
+        // A whole command or script keeps its taint under any denylist.
+        let mut st = tainted_state_with_abstract(caps);
+        apply(&mut st, first, true);
+        apply(&mut st, rest, true);
+        assert_eq!(caps_of(&st), Some(caps));
+
+        // The dash-prefix argv check keeps its own credit.
+        let mut st = tainted_state_with_abstract(caps);
+        apply(&mut st, "host[0] == '-'", true);
+        assert_eq!(caps_of(&st), Some(Cap::SQL_QUERY));
+
+        // Facts from two paths meet by intersection.
+        let mut a = tainted_state_with_abstract(caps);
+        apply(&mut a, first, false);
+        let mut b = tainted_state_with_abstract(caps);
+        apply(&mut b, rest, false);
+        let mut joined = a.join(&b);
+        apply(&mut joined, rest, false);
+        assert_eq!(caps_of(&joined), Some(caps));
+    }
+
+    #[test]
     fn path_rejection_single_axis_validates_nothing() {
         // `if (name.includes("..")) return; db.query("..." + name)`: a path
         // shape check says nothing about SQL / shell / HTML and, on one axis
