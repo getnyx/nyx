@@ -17,7 +17,7 @@ All ten languages have input sources that can carry every taint category and
 registered sink rules that inspect individual arguments. The table counts
 distinct sink categories in each language’s built-in `RULES` table. Categories
 added only by argument-aware or framework-specific rules are outside this
-count. [Language rules](https://github.com/nyx-sec/nyx/tree/master/src/labels)
+count. [Language rules](https://github.com/getnyx/nyx/tree/master/src/labels)
 
 | Language | Base sink classes | Scored cases | Examples of library or framework coverage |
 | --- | ---: | ---: | --- |
@@ -32,13 +32,13 @@ count. [Language rules](https://github.com/nyx-sec/nyx/tree/master/src/labels)
 | C | 6 | 66 | stdio, libcurl |
 | C++ | 6 | 38 | STL containers, libcurl |
 
-The 0.9.0 default-build benchmark had 1,265 scored cases and 14 disabled cases. At both file and rule level, Nyx flagged all 655 expected positives and kept all 610 expected negatives quiet. The separate static-only corpus had 1,557 scored cases, all passing at file and rule level, with three location-level misses. These figures measure agreement with fixture expectations. [Release benchmark results](https://github.com/nyx-sec/nyx/actions/runs/46314990388/job/141509741024) · [Static-only results](https://github.com/nyx-sec/nyx/pull/136)
+The 0.9.0 default-build benchmark had 1,265 scored cases and 14 disabled cases. At both file and rule level, Nyx flagged all 655 expected positives and kept all 610 expected negatives quiet. The separate static-only corpus had 1,557 scored cases, all passing at file and rule level, with three location-level misses. These figures measure agreement with fixture expectations. [Release benchmark results](https://github.com/getnyx/nyx/actions/runs/46314990388/job/141509741024) · [Static-only results](https://github.com/getnyx/nyx/pull/136)
 
 The SSA equivalence suite lowers fixtures in all ten languages and checks
 structural invariants. Each language also has a scored case that follows a
 path check across a function call. Together these exercise both the internal
 representation and the findings a user sees.
-[SSA equivalence tests](https://github.com/nyx-sec/nyx/blob/master/tests/ssa_equivalence_tests.rs) · [Benchmark manifest](https://github.com/nyx-sec/nyx/blob/master/tests/benchmark/ground_truth.json)
+[SSA equivalence tests](https://github.com/getnyx/nyx/blob/master/tests/ssa_equivalence_tests.rs) · [Benchmark manifest](https://github.com/getnyx/nyx/blob/master/tests/benchmark/ground_truth.json)
 
 ---
 
@@ -140,7 +140,7 @@ Nyx models argument roles in calls such as `fprintf`, where the format
 string and its arguments serve different purposes. A control-flow regression
 test checks that Nyx distinguishes a call through a local function pointer
 from a direct call to a function of the same name. The pointer’s target can
-still be unresolved. [Control-flow tests](https://github.com/nyx-sec/nyx/blob/master/src/cfg/cfg_tests.rs)
+still be unresolved. [Control-flow tests](https://github.com/getnyx/nyx/blob/master/src/cfg/cfg_tests.rs)
 
 #### C++
 

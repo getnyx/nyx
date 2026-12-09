@@ -701,6 +701,67 @@ router.get('/notes/:id', (req, res) => {
         assert_eq!(js(src), vec![6]);
     }
 
+    // --- the call is the check ---------------------------------------------
+
+    #[test]
+    fn privilege_lookup_is_the_check_not_an_access() {
+        let src = r#"
+const express = require('express');
+const router = express.Router();
+
+router.get('/topic/:topic_id.rss', async (req, res) => {
+  const userPrivileges = await privileges.topics.get(req.params.topic_id, req.uid);
+  const allowed = await canViewChat(req.params.topic_id, req.uid);
+  res.json({ userPrivileges, allowed });
+});
+"#;
+        assert!(js(src).is_empty(), "{:?}", js(src));
+    }
+
+    #[test]
+    fn scope_qualified_finders_bind_the_caller() {
+        let src = r#"
+const express = require('express');
+const router = express.Router();
+
+router.get('/chats/:id', async (req, res) => {
+  const chat = await Chats.getChatByIdAndUserId(req.params.id, req.user.id);
+  const cipher = await Cipher.find_by_uuid_and_org(req.params.id, req.user.orgId);
+  res.json({ chat, cipher });
+});
+"#;
+        assert!(js(src).is_empty(), "{:?}", js(src));
+    }
+
+    #[test]
+    fn scope_qualified_finder_with_a_request_scope_still_fires() {
+        let src = r#"
+const express = require('express');
+const router = express.Router();
+
+router.get('/chats/:id', async (req, res) => {
+  const chat = await Chats.getChatByIdAndUserId(req.params.id, req.query.uid);
+  res.json({ chat });
+});
+"#;
+        assert_eq!(js(src), vec![6]);
+    }
+
+    #[test]
+    fn unscoped_finder_next_to_a_scoped_one_still_fires() {
+        let src = r#"
+const express = require('express');
+const router = express.Router();
+
+router.get('/chats/:id', async (req, res) => {
+  const scoped = await Chats.getChatByIdAndUserId(req.params.id, req.user.id);
+  const chat = await Chats.getChatById(req.params.id);
+  res.json({ scoped, chat });
+});
+"#;
+        assert_eq!(js(src), vec![7]);
+    }
+
     // --- actors ------------------------------------------------------------
 
     #[test]

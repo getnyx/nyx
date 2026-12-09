@@ -7,10 +7,10 @@
 // `forbidden_findings` assertion forces whoever adds the coverage to
 // update this expectation.
 #![allow(unused)]
-use std::env;
+use http::HeaderMap;
 
-async fn fetch_and_exec() {
-    let cmd = env::var("CMD").unwrap_or_default();
+async fn fetch_and_exec(headers: &HeaderMap) {
+    let cmd = headers.get("cmd").unwrap().to_str().map(str::to_string).unwrap_or_default();
     tokio::process::Command::new("sh")
         .arg("-c")
         .arg(&cmd)
@@ -19,7 +19,7 @@ async fn fetch_and_exec() {
         .ok();
 }
 
-#[tokio::main]
-async fn main() {
-    fetch_and_exec().await;
+pub async fn handle(headers: &HeaderMap) {
+    fetch_and_exec(headers).await;
 }
+

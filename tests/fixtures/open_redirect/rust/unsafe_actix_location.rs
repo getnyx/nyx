@@ -2,10 +2,10 @@
 // `HttpResponse::Found().header("Location", url)` builder.  Without an
 // allowlist check, a tainted URL is the actix open-redirect vector.
 use actix_web::HttpResponse;
-use std::env;
+use http::HeaderMap;
 
-fn bounce() -> HttpResponse {
-    let next = env::var("NEXT").unwrap_or_default();
+fn bounce(headers: &HeaderMap) -> HttpResponse {
+    let next = headers.get("next").unwrap().to_str().map(str::to_string).unwrap_or_default();
     let resp = HttpResponse::Found().header("Location", next);
     resp.finish()
 }

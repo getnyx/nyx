@@ -267,7 +267,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Scan with Nyx
         id: nyx
-        uses: nyx-sec/nyx@v0.9.0
+        uses: getnyx/nyx@v0.9.0
         with:
           args: --no-verify
       - name: Upload SARIF
@@ -329,6 +329,9 @@ By default, findings in non-production files are downgraded by one tier:
 A file counts as non-production when its path **relative to the scan root** has:
 
 - a directory such as `tests/`, `test/`, `__tests__/`, `fixtures/`, `vendor/`, `build/`, `scripts/`, `docs/`, `examples/`, `benches/` or `benchmarks/`;
+- a directory for code only an operator runs: `migrations/`, `upgrades/`, `seeders/`, `RELEASING/`, `bin/` (except Rust's `src/bin/`) or `cli/`; Go's `cmd/` is not one, since Go servers often keep their HTTP layer there;
+- a framework console command: Django `management/commands/`, Laravel `Console/Commands/`, or a PHP file under `Command/` or `Commands/`;
+- a demo or test-harness directory: `example/`, `demo/`, `demos/`, `playground/`, `playgrounds/`, `e2e/`, `cypress/`, `cypress-tests/` or `__mocks__/`;
 - for Ruby and JS/TS files, a `spec/` directory (RSpec, Jasmine); for Ruby files, Cucumber's `features/step_definitions/` or `features/support/`;
 - a test file name: `_test.go`, `_spec.rb`, `_test.rb`, `*.test.ts`, `*.spec.js`, `test_*.py`, `*_test.py`, `conftest.py`, `*Test.java`, `*Test.php`, and the other language conventions.
 

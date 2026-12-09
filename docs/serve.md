@@ -35,7 +35,7 @@ Release binaries include the browser app. It reads scan results and triage decis
 
 The server accepts loopback addresses only. Every request needs a loopback `Host` header. A port in that header must match the listening port. Mutating requests with an external origin are rejected.
 
-Local API clients get the per-process `csrf_token` from `GET /api/session` and send it in the `x-nyx-csrf` header on mutations. `GET /api/health` returns the server status, version, and active scan root. [Request checks](https://github.com/nyx-sec/nyx/blob/master/src/server/security.rs) · [API routes](https://github.com/nyx-sec/nyx/tree/master/src/server/routes)
+Local API clients get the per-process `csrf_token` from `GET /api/session` and send it in the `x-nyx-csrf` header on mutations. `GET /api/health` returns the server status, version, and active scan root. [Request checks](https://github.com/getnyx/nyx/blob/master/src/server/security.rs) · [API routes](https://github.com/getnyx/nyx/tree/master/src/server/routes)
 
 ## Pages
 
@@ -122,7 +122,7 @@ State writes are persisted to SQLite immediately, and (when `[server].triage_syn
 git add .nyx/triage.json
 ```
 
-It carries decisions across machines so a teammate's local scan reflects yours. The format is documented in [`src/server/triage_sync.rs`](https://github.com/nyx-sec/nyx/blob/master/src/server/triage_sync.rs); the schema is stable and round-trip-safe with `nyx serve` re-imports.
+It carries decisions across machines so a teammate's local scan reflects yours. The format is documented in [`src/server/triage_sync.rs`](https://github.com/getnyx/nyx/blob/master/src/server/triage_sync.rs); the schema is stable and round-trip-safe with `nyx serve` re-imports.
 
 ### Explorer
 

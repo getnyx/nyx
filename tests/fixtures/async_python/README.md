@@ -1,7 +1,7 @@
 # async_python
 
 ## Purpose
-Python async flow — env → subprocess.run through asyncio.gather.
+Python async flow — input() → subprocess.run through asyncio.gather.
 
 ## Expectations
 - **required**: `taint-unsanitised-flow` (≥1)

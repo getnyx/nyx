@@ -14,7 +14,7 @@
 //!
 //! A bound may also read the length of a string: `strlen(src) + 1`, or a
 //! local assigned from it.  The length comes from the string length facts
-//! of local buffers ([`lengths`]), proven only where something wrote a known
+//! of local buffers (`lengths`), proven only where something wrote a known
 //! string (a literal, `memset` and a terminator, `strcpy` of a known
 //! string, `snprintf`).
 //!
