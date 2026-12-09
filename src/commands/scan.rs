@@ -1537,7 +1537,7 @@ fn flows_from_go_test_files_are_dropped_at_the_promoted_sink() {
     std::fs::write(
         root.join("helper.go"),
         "package app\n\nimport \"net/http\"\n\n\
-         func Echo(w http.ResponseWriter, v string) {\n\tw.Header().Set(\"X-Echo\", v)\n}\n",
+         func Echo(w http.ResponseWriter, v string) {\n\tw.Header().Set(\"Location\", v)\n}\n",
     )
     .unwrap();
     let test_src = "package app\n\nimport (\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"testing\"\n)\n\n\
