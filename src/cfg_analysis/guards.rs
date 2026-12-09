@@ -5113,6 +5113,13 @@ impl CfgAnalysis for UnguardedSink {
                     acc
                 }
             });
+            // Go logging needs evidence that outside input reaches the
+            // record. A missing guard on its own is ordinary logging.
+            let sink_caps = if ctx.lang == Lang::Go {
+                sink_caps.difference(Cap::LOG_INJECTION)
+            } else {
+                sink_caps
+            };
             if sink_caps.is_empty() {
                 continue;
             }

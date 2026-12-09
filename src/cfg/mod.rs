@@ -51,6 +51,7 @@ mod go_append_log;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_http;
+mod go_log;
 mod go_mongo;
 mod go_redirect_origin;
 mod go_text_template;
@@ -60,6 +61,7 @@ mod go_peer_values;
 
 mod helpers;
 mod hierarchy;
+mod html_template;
 mod imports;
 pub(crate) mod java_cookie;
 #[cfg(not(feature = "dynamic"))]
