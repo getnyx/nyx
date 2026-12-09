@@ -689,6 +689,7 @@ fn rust_fixed_program_argv_spawn_is_argv_only() {
         r#"let _ = Command::new("/usr/bin/ls").arg("-l").args([&e]).status();"#,
         r#"let _ = (Command::new("wc").arg(&e)).output();"#,
         r#"let _ = Command::new("ls").args(["-l", &e]).stdout(std::process::Stdio::piped()).output();"#,
+        r#"Command::new("cat").arg(&e).status().unwrap();"#,
     ] {
         assert!(rust_spawn_is_argv_only(body), "{body} should be argv only");
     }
@@ -702,6 +703,18 @@ fn rust_direct_echo_only_affects_output() {
             !rust_body_nodes(&body)
                 .iter()
                 .any(|n| has_sink(n, Cap::SHELL_ESCAPE))
+        );
+    }
+    // What the started process returns is not a command.
+    for body in [
+        r#"Command::new("echo").arg(&raw).status().unwrap();"#,
+        r#"let _ = (Command::new("echo").arg(&raw)).output().expect("echo");"#,
+    ] {
+        assert!(
+            !rust_body_nodes(body)
+                .iter()
+                .any(|n| has_sink(n, Cap::SHELL_ESCAPE)),
+            "{body}"
         );
     }
     // The nested dynamic program retains the containing node's command sink.
