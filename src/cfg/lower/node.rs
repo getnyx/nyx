@@ -2476,6 +2476,22 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    // Go `x := m[k]` from a fresh local map whose reachable stores are all
+    // literals. A literal key reads no input. Go keeps `x := "lit"`
+    // non-constant, so no literal text is recorded either.
+    let go_map_read = if lang == "go"
+        && labels.is_empty()
+        && let Some(name) = defines.as_deref()
+        && extra_defines.is_empty()
+        && rmw.is_none()
+    {
+        crate::cfg::go_fixed_map_slots::binding_read(ast, name, code)
+    } else {
+        None
+    };
+    if go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Slot) {
+        uses.clear();
+    }
     // Preserve literal text for constant assignments and returns. The SSA
     // constant operation also exposes the literal to collection analysis.
     let const_text = if let Some(literal) = collection_literal {
@@ -3488,7 +3504,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3658,7 +3676,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
