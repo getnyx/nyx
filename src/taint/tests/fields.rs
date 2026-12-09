@@ -833,3 +833,53 @@ fn rust_collection_written_outside_the_heap_stays_tainted() {
         assert_taint_fires("rust", &rust_fixture("", body));
     }
 }
+
+#[test]
+fn python_in_memory_buffer_carries_written_text() {
+    let src = r#"
+import io
+from io import BytesIO
+from flask import request
+
+def written():
+    buf = io.StringIO()
+    buf.write("/srv/")
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+
+def written_lines():
+    buf = BytesIO()
+    buf.writelines([b"/srv/", request.args.get("name").encode()])
+    return open(buf.getvalue())
+
+def read_back():
+    buf = io.StringIO()
+    buf.write(request.args.get("name"))
+    buf.seek(0)
+    return open(buf.read())
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [10, 15, 21]);
+}
+
+#[test]
+fn python_in_memory_buffer_keeps_other_buffers_and_earlier_reads_clean() {
+    let src = r#"
+import io
+from flask import request
+
+def other_buffer():
+    dirty = io.StringIO()
+    dirty.write(request.args.get("name"))
+    clean = io.StringIO()
+    clean.write("/srv/index")
+    return open(clean.getvalue())
+
+def read_before_write():
+    buf = io.StringIO()
+    buf.write("/srv/index")
+    path = buf.getvalue()
+    buf.write(request.args.get("name"))
+    return open(path)
+"#;
+    assert_taint_clean("python", src);
+}

@@ -149,6 +149,28 @@ pub(in crate::cfg) fn extract_shell_array_payload_idents(
             }
         }
     }
+    // Python: the argv is a local list filled statement by statement
+    // (`argv = ["sh"]; argv.append("-c"); argv.append(cmd)`).  Any value it
+    // can hold at the call that has the shell-array shape makes the call a
+    // shell sink, as the literal would.  The gate reads the list itself:
+    // in a matching value every word up to the flag is a constant.
+    if out.is_empty()
+        && let Some(argv) = crate::cfg::python_argv::built_argv(call_node, code)
+        && argv.values.iter().any(|value| {
+            let nodes: Vec<Node> = value.iter().map(|e| e.node).collect();
+            shell_array_code(&nodes, code).is_some_and(|(_, payload)| {
+                let flag_at = nodes.len() - payload.len() - 1;
+                !value[..=flag_at].iter().any(|e| e.opaque)
+                    && shell_payload_idents(payload, code).is_some()
+            })
+        })
+    {
+        out.push(ShellArrayMatch {
+            arg_position: argv.position,
+            dockerode_command: false,
+            payload_idents: vec![argv.name],
+        });
+    }
     out
 }
 

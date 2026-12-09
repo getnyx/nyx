@@ -380,3 +380,134 @@ fn reading_process_output_keeps_the_next_call_independent() {
             .any(|f| f.id.starts_with("taint-unsanitised-flow"))
     );
 }
+
+#[test]
+fn python_shell_argv_built_in_place_is_a_shell_sink() {
+    let src = r#"
+import os
+import subprocess
+from subprocess import Popen
+from flask import request
+
+def appended():
+    word = request.args.get("w")
+    argv = []
+    argv.append("sh")
+    argv.append("-c")
+    argv.append("echo " + word)
+    subprocess.run(argv)
+
+def extended():
+    word = request.args.get("w")
+    argv = ["bash"]
+    argv.extend(["-c", word])
+    Popen(argv)
+
+def added():
+    word = request.args.get("w")
+    argv = ["sh", "-c"]
+    argv += [word]
+    subprocess.call(argv)
+
+def inserted():
+    word = request.args.get("w")
+    argv = ["sh", word]
+    argv.insert(1, "-c")
+    subprocess.run(args=argv)
+
+def branched(windows):
+    word = request.args.get("w")
+    argv = []
+    if windows:
+        argv.append("cmd.exe")
+        argv.append("/c")
+    else:
+        argv.append("sh")
+        argv.append("-c")
+    argv.append(f"echo {word}")
+    subprocess.run(argv)
+
+def exec_image():
+    word = request.args.get("w")
+    argv = ["sh", "-c"]
+    argv.append(word)
+    os.execv("/bin/sh", argv)
+
+def held_literal():
+    word = request.args.get("w")
+    argv = ["sh", "-c", word]
+    subprocess.run(argv)
+
+def elif_chain(mode):
+    word = request.args.get("w")
+    argv = []
+    if mode == "a":
+        argv.append("git")
+    elif mode == "b":
+        argv.append("sh")
+        argv.append("-c")
+    else:
+        argv.append("true")
+    argv.append(word)
+    subprocess.run(argv)
+"#;
+    assert_eq!(
+        lang_taint_sink_lines(src, "python"),
+        [13, 19, 25, 31, 43, 49, 54, 67]
+    );
+}
+
+#[test]
+fn python_argv_built_in_place_without_a_shell_command_is_not_a_sink() {
+    let src = r#"
+import subprocess
+from flask import request
+
+def fixed_program():
+    word = request.args.get("w")
+    argv = ["git", "log"]
+    argv.append(word)
+    subprocess.run(argv)
+
+def constant_script():
+    word = request.args.get("w")
+    argv = ["sh", "-c"]
+    argv.append("uptime")
+    subprocess.run(argv)
+    print(word)
+
+def other_list():
+    word = request.args.get("w")
+    notes = []
+    notes.append(word)
+    argv = ["sh", "-c", "uptime"]
+    subprocess.run(argv)
+    print(notes)
+
+def unknown_program(extra):
+    word = request.args.get("w")
+    argv = []
+    argv.extend(extra)
+    argv.append(word)
+    subprocess.run(argv)
+
+def shell_branch_returns(use_shell):
+    word = request.args.get("w")
+    argv = []
+    if use_shell:
+        argv.append("sh")
+        argv.append("-c")
+        return None
+    argv.append("ls")
+    argv.append(word)
+    subprocess.run(argv)
+
+def flag_after_payload():
+    word = request.args.get("w")
+    argv = ["sh"]
+    argv.append(word)
+    argv.append("-c")
+    subprocess.run(argv)
+"#;
+    assert_taint_clean("python", src);
+}

@@ -454,8 +454,29 @@ pub(in crate::taint::ssa_transfer) fn java_builder_store_op(
         return None;
     }
     crate::ssa::pointsto::classify_java_builder_op(crate::labels::bare_method_name(callee))?;
+    if !matches!(
+        receiver_type_kind(info, receiver, transfer, state),
+        Some(TypeKind::StringBuilder)
+    ) {
+        return None;
+    }
+    Some(ContainerOp::Store {
+        value_args: (0..args.len()).collect(),
+        index_arg: None,
+    })
+}
+
+/// The receiver's type from the SSA type facts, the path environment, or the
+/// declared type of the receiver.
+fn receiver_type_kind(
+    info: &NodeInfo,
+    receiver: &Option<SsaValue>,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> Option<crate::ssa::type_facts::TypeKind> {
+    use crate::ssa::type_facts::TypeKind;
     let rv = (*receiver)?;
-    let kind = transfer
+    transfer
         .type_facts
         .and_then(|tf| tf.get_type(rv))
         .cloned()
@@ -466,12 +487,40 @@ pub(in crate::taint::ssa_transfer) fn java_builder_store_op(
                 .and_then(|env| env.get(rv).types.as_singleton())
         })
         .filter(|k| !matches!(k, TypeKind::Unknown))
-        .or_else(|| info.call.receiver_decl_type.clone());
-    if !matches!(kind, Some(TypeKind::StringBuilder)) {
+        .or_else(|| info.call.receiver_decl_type.clone())
+}
+
+/// Python `buf.write(x)` / `buf.writelines(xs)` on an in-memory buffer
+/// (`io.StringIO`, `io.BytesIO`): the text is written into the buffer, and
+/// `getvalue()` / `read()` return the receiver's taint through the plain
+/// call propagation.  Only a receiver typed by its constructor qualifies, so
+/// a file, socket or user class with a `write` method keeps the default
+/// call propagation.
+fn python_buffer_store_op(
+    receiver: &Option<SsaValue>,
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    info: &NodeInfo,
+    state: &SsaTaintState,
+) -> Option<crate::ssa::pointsto::ContainerOp> {
+    use crate::ssa::pointsto::ContainerOp;
+    use crate::ssa::type_facts::TypeKind;
+    if transfer.lang != Lang::Python
+        || !matches!(
+            crate::labels::bare_method_name(callee),
+            "write" | "writelines"
+        )
+    {
+        return None;
+    }
+    if !matches!(
+        receiver_type_kind(info, receiver, transfer, state),
+        Some(TypeKind::StringBuilder)
+    ) {
         return None;
     }
     Some(ContainerOp::Store {
-        value_args: (0..args.len()).collect(),
+        value_args: SmallVec::from_slice(&[0]),
         index_arg: None,
     })
 }
@@ -571,7 +620,10 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 is_builder_store = true;
                 op
             }
-            None => return false,
+            None => match python_buffer_store_op(receiver, transfer, callee, info, state) {
+                Some(op) => op,
+                None => return false,
+            },
         },
     };
 

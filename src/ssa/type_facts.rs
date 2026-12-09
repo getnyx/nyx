@@ -938,6 +938,13 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             } else if suffix == "open" && !callee.contains('.') {
                 // Bare `open()` is file I/O in Python
                 Some(TypeKind::FileHandle)
+            } else if matches!(
+                callee,
+                "io.StringIO" | "io.BytesIO" | "StringIO" | "BytesIO"
+            ) {
+                // In-memory text and byte buffers: `write` appends to the
+                // value `getvalue()` returns, like a Java `StringBuilder`.
+                Some(TypeKind::StringBuilder)
             } else if callee == "Path"
                 || callee == "pathlib.Path"
                 || callee == "PurePath"
