@@ -115,6 +115,7 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Finding> {
         facts: HashMap::new(),
         splits: HashMap::new(),
         active: HashSet::new(),
+        lets: HashMap::new(),
         imports: OnceCell::new(),
     };
     let mut out = Vec::new();
@@ -221,6 +222,9 @@ enum Step<'t> {
     Arg(Node<'t>),
     Receiver(Node<'t>, &'t str),
     Bind(Node<'t>),
+    /// The value is matched by a `match` or an `if let`: what it decides
+    /// is what the arms do with the names their patterns bind.
+    Scrutinee(Node<'t>),
     Condition,
     Return,
     Stop,
@@ -241,6 +245,9 @@ struct Cx<'t, 'c> {
     /// Functions that split a value on `.` themselves.
     splits: HashMap<usize, bool>,
     active: HashSet<usize>,
+    /// Origins of `let` values by statement and search depth, so a chain of
+    /// bindings whose calls take many arguments is searched once.
+    lets: HashMap<(usize, u8), Option<Origin<'t>>>,
     imports: OnceCell<RustUseMap>,
 }
 
@@ -370,6 +377,17 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
                 Some(Callee::Method { receiver, name }) => {
                     if matches!(name, "split" | "splitn") {
                         self.split(f, call, receiver, name, &args, &mut out);
+                    } else if split_name(name)
+                        && args
+                            .last()
+                            .is_some_and(|sep| matches!(self.text(*sep), "'.'" | "\".\""))
+                    {
+                        // `rsplit_once('.')` and its kin take the signature
+                        // off a token to check it; their parts are not
+                        // followed, so the token counts as checked.
+                        if let Some(o) = self.origin(f, receiver, 0) {
+                            out.verified.push(o.root);
+                        }
                     } else if !harmless_method(name)
                         && let Some(o) = self.origin(f, receiver, 0)
                         && !(o.object && accessor_method(name))
@@ -662,6 +680,8 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
         loop {
             match climb(cur, self.code) {
                 Step::Up(n) => cur = n,
+                // Whether a decode failed says nothing about the claims.
+                Step::Receiver(_, "is_ok" | "is_err") => return (false, false),
                 Step::Receiver(call, _) | Step::Arg(call) => cur = call,
                 Step::Bind(stmt) if depth < 6 => {
                     let mut acc = (false, false);
@@ -673,11 +693,118 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
                     }
                     return acc;
                 }
-                Step::Condition => return (false, true),
+                // `match decode(..) { Ok(c) => .., Err(_) => .. }` and
+                // `if let Ok(c) = decode(..)` test only that decoding worked;
+                // the claims decide something only where the bound names do.
+                Step::Scrutinee(s) if depth < 6 && self.shape_only(s) => {
+                    let mut acc = (false, false);
+                    for u in self.pattern_uses(s) {
+                        let (r, d) = self.decide(f, u, depth + 1);
+                        acc = (acc.0 || r, acc.1 || d);
+                    }
+                    return acc;
+                }
+                Step::Scrutinee(_) | Step::Condition => return (false, true),
                 Step::Return => return (true, false),
                 _ => return (false, false),
             }
         }
+    }
+
+    /// The patterns that match a scrutinee `s` (a `match` or a `let`
+    /// condition), each with the arm or branch that sees its bindings.
+    fn scrutinee_patterns(&self, s: Node<'t>) -> Vec<(Node<'t>, Node<'t>)> {
+        if s.kind() == "let_condition" {
+            let Some(pattern) = s.child_by_field_name("pattern") else {
+                return Vec::new();
+            };
+            let owner = std::iter::successors(s.parent(), |n| n.parent())
+                .find(|n| matches!(n.kind(), "if_expression" | "while_expression" | "match_arm"));
+            return owner.map(|o| vec![(pattern, o)]).unwrap_or_default();
+        }
+        let Some(arms) = s.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        named(arms)
+            .into_iter()
+            .filter(|arm| arm.kind() == "match_arm")
+            .filter_map(|arm| {
+                let matched = arm.child_by_field_name("pattern")?;
+                let condition = matched.child_by_field_name("condition");
+                let pattern = named(matched).into_iter().find(|p| Some(*p) != condition)?;
+                Some((pattern, arm))
+            })
+            .collect()
+    }
+
+    /// Whether every pattern on `s` only takes a `Result` or `Option`
+    /// apart (`Ok(c)`, `Err(_)`, `Some(c)`, `None`, names, wildcards and
+    /// destructuring).  A literal or another variant tests the value itself.
+    fn shape_only(&self, s: Node<'t>) -> bool {
+        self.scrutinee_patterns(s).into_iter().all(|(pattern, _)| {
+            let mut stack = vec![pattern];
+            while let Some(n) = stack.pop() {
+                let kind = n.kind();
+                if kind.ends_with("_literal") || kind == "scoped_identifier" {
+                    return false;
+                }
+                if kind == "identifier"
+                    && n.parent().and_then(|p| p.child_by_field_name("type")) == Some(n)
+                    && !matches!(self.text(n), "Ok" | "Err" | "Some")
+                {
+                    return false;
+                }
+                stack.extend(n.named_children(&mut n.walk()));
+            }
+            true
+        })
+    }
+
+    /// Uses of the names that the patterns on `s` bind, inside the arm or
+    /// branch that sees them.
+    fn pattern_uses(&self, s: Node<'t>) -> Vec<Node<'t>> {
+        let mut found = Vec::new();
+        for (pattern, scope) in self.scrutinee_patterns(s) {
+            let mut names = Vec::new();
+            let mut stack = vec![pattern];
+            while let Some(n) = stack.pop() {
+                if matches!(n.kind(), "identifier" | "shorthand_field_identifier") {
+                    if n.parent().and_then(|p| p.child_by_field_name("type")) != Some(n)
+                        && let Some(name) = node_str(n, self.code)
+                    {
+                        names.push(name);
+                    }
+                    continue;
+                }
+                if !matches!(n.kind(), "scoped_identifier" | "generic_type") {
+                    stack.extend(n.named_children(&mut n.walk()));
+                }
+            }
+            if names.is_empty() {
+                continue;
+            }
+            let mut stack = vec![scope];
+            while let Some(n) = stack.pop() {
+                if n.end_byte() <= pattern.end_byte()
+                    || n.kind() == "function_item"
+                    || n.kind() == "else_clause"
+                {
+                    continue;
+                }
+                if n.kind() == "identifier" {
+                    let text = self.text(n);
+                    if names.iter().any(|m| same_name(m, text))
+                        && binding(n, text, self.code).is_none()
+                    {
+                        found.push(n);
+                    }
+                    continue;
+                }
+                stack.extend(n.named_children(&mut n.walk()));
+            }
+        }
+        found.sort_by_key(|n| n.start_byte());
+        found
     }
 
     /// The request read or parameter a token value comes from.  Splitting
@@ -758,8 +885,18 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
                         }
                     }
                     Binding::Let(stmt) => {
-                        let mut o =
-                            self.origin(f, stmt.child_by_field_name("value")?, depth + 1)?;
+                        let key = (stmt.id(), depth);
+                        let value = match self.lets.get(&key) {
+                            Some(known) => *known,
+                            None => {
+                                let found = stmt
+                                    .child_by_field_name("value")
+                                    .and_then(|v| self.origin(f, v, depth + 1));
+                                self.lets.insert(key, found);
+                                found
+                            }
+                        };
+                        let mut o = value?;
                         o.credential |= credential_name(name);
                         Some(o)
                     }
@@ -900,9 +1037,26 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
             return Some(Returns::Bool);
         }
         let (head, rest) = declared.split_once('<')?;
-        (head.rsplit("::").next() == Some("Result")
-            && (rest.starts_with("bool,") || rest == "bool>"))
-            .then_some(Returns::ResultBool)
+        if head.rsplit("::").next() != Some("Result")
+            || !(rest.starts_with("bool,") || rest == "bool>")
+        {
+            return None;
+        }
+        // A check that answers only `Ok(true)` and denies with `Err` is
+        // enforced by `?`; its `bool` carries nothing.
+        let answers: Vec<Node> = calls(target.child_by_field_name("body")?)
+            .into_iter()
+            .filter(|c| {
+                matches!(self.callee(*c), Some(Callee::Plain { path, leaf: "Ok" }) if path.kind() == "identifier")
+            })
+            .collect();
+        let always_true = !answers.is_empty()
+            && answers.iter().all(|c| {
+                c.child_by_field_name("arguments")
+                    .map(named)
+                    .is_some_and(|a| matches!(a.as_slice(), [v] if self.text(*v) == "true"))
+            });
+        (!always_true).then_some(Returns::ResultBool)
     }
 
     /// Password verification functions of the hashing crates, by path.
@@ -957,8 +1111,58 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
             }
             _ => false,
         };
-        (thrown && stmt.parent()?.kind() == "block" && next_statement(stmt).is_some())
-            .then_some(stmt)
+        (thrown
+            && stmt.parent()?.kind() == "block"
+            && next_statement(stmt).is_some()
+            && !self.timing_decoy(call, stmt))
+        .then_some(stmt)
+    }
+
+    /// `let _ = verify(password, DUMMY_HASH); return Err(..)`: a check run
+    /// against a constant on a path that returns right after, so that a
+    /// missing account takes as long to refuse as a wrong password.
+    fn timing_decoy(&self, call: Node<'t>, stmt: Node<'t>) -> bool {
+        let constant = call
+            .child_by_field_name("arguments")
+            .map(named)
+            .unwrap_or_default()
+            .into_iter()
+            .map(peel_reference)
+            .any(|a| match a.kind() {
+                "string_literal" | "raw_string_literal" => true,
+                "identifier" | "scoped_identifier" => {
+                    let leaf = if a.kind() == "identifier" {
+                        Some(a)
+                    } else {
+                        a.child_by_field_name("name")
+                    }
+                    .map(|n| self.text(n))
+                    .unwrap_or_default();
+                    leaf.chars().any(|c| c.is_ascii_uppercase())
+                        && leaf
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                        && (a.kind() == "scoped_identifier"
+                            || binding(a, leaf, self.code).is_none())
+                }
+                _ => false,
+            });
+        if !constant {
+            return false;
+        }
+        let Some(block) = stmt.parent() else {
+            return false;
+        };
+        let let_else = block.parent().is_some_and(|p| {
+            p.kind() == "let_declaration" && p.child_by_field_name("alternative") == Some(block)
+        });
+        let_else
+            || std::iter::successors(next_statement(stmt), |n| next_statement(*n)).any(|n| {
+                n.kind() == "return_expression"
+                    || n.kind() == "expression_statement"
+                        && n.named_child(0)
+                            .is_some_and(|e| e.kind() == "return_expression")
+            })
     }
 
     /// `if !check(..) { <no effect> }` as a statement.  The caller has made
@@ -1236,7 +1440,9 @@ fn climb<'t>(n: Node<'t>, code: &'t [u8]) -> Step<'t> {
             _ => Step::Stop,
         },
         "let_declaration" if p.child_by_field_name("value") == Some(n) => Step::Bind(p),
-        "let_condition" => Step::Condition,
+        "let_condition" if p.child_by_field_name("value") == Some(n) => Step::Scrutinee(p),
+        "let_condition" | "let_chain" => Step::Condition,
+        "match_pattern" if p.child_by_field_name("condition") == Some(n) => Step::Condition,
         "if_expression" | "while_expression" => {
             if p.child_by_field_name("condition") == Some(n) {
                 Step::Condition
@@ -1244,7 +1450,7 @@ fn climb<'t>(n: Node<'t>, code: &'t [u8]) -> Step<'t> {
                 Step::Up(p)
             }
         }
-        "match_expression" if p.child_by_field_name("value") == Some(n) => Step::Condition,
+        "match_expression" if p.child_by_field_name("value") == Some(n) => Step::Scrutinee(p),
         "match_arm" if p.child_by_field_name("value") == Some(n) => {
             match p.parent().and_then(|b| b.parent()) {
                 Some(m) => Step::Up(m),
@@ -1571,8 +1777,11 @@ fn reports_failure(name: &str) -> bool {
 
 /// Whether a call named `name` checks a credential or a permission.
 fn check_domain(name: &str) -> Option<Domain> {
+    // `is` alone does not verify: `is_jwt` and `is_password_strong` test a
+    // shape, `is_token_valid` and `is_logged_in` decide.
     const VERIFY: &[&str] = &[
-        "verify", "verified", "check", "validate", "valid", "is", "confirm", "compare",
+        "verify", "verified", "check", "validate", "valid", "confirm", "compare", "correct",
+        "matches",
     ];
     const ASK: &[&str] = &[
         "verify", "check", "validate", "is", "has", "can", "may", "ensure", "require",
@@ -1590,6 +1799,13 @@ fn check_domain(name: &str) -> Option<Domain> {
         "enabled",
         "supported",
         "set",
+        // Password policy and token shape tests.
+        "strength",
+        "strong",
+        "weak",
+        "complexity",
+        "length",
+        "format",
     ];
     const CREDENTIALS: &[&str] = &[
         "password",
@@ -1614,6 +1830,46 @@ fn check_domain(name: &str) -> Option<Domain> {
         "login",
         "logged",
         "secret",
+    ];
+    const ACTIONS: &[&str] = &[
+        "view",
+        "see",
+        "read",
+        "list",
+        "edit",
+        "write",
+        "update",
+        "modify",
+        "change",
+        "delete",
+        "remove",
+        "create",
+        "add",
+        "manage",
+        "administer",
+        "access",
+        "publish",
+        "post",
+        "comment",
+        "upload",
+        "download",
+        "invite",
+        "approve",
+        "moderate",
+        "ban",
+        "kick",
+        "execute",
+        "perform",
+        "act",
+        "share",
+        "transfer",
+        "assign",
+        "impersonate",
+        "archive",
+        "restore",
+        "export",
+        "import",
+        "configure",
     ];
     const PERMISSIONS: &[&str] = &[
         "permission",
@@ -1653,6 +1909,7 @@ fn check_domain(name: &str) -> Option<Domain> {
         .iter()
         .any(|w| matches!(w.as_str(), "authenticate" | "authenticated"))
         || has(VERIFY) && has(CREDENTIALS)
+        || has(&["logged", "signed"]) && has(&["in"])
     {
         return Some(Domain::Authentication);
     }
@@ -1664,7 +1921,10 @@ fn check_domain(name: &str) -> Option<Domain> {
     let authorize = words
         .iter()
         .any(|w| matches!(w.as_str(), "authorize" | "authorise"));
-    let modal = words.len() >= 2 && matches!(words[0].as_str(), "can" | "may");
+    // `can_edit` asks for a permission, `can_cache` and `can_retry` do not.
+    let modal = words.len() >= 2
+        && matches!(words[0].as_str(), "can" | "may")
+        && ACTIONS.contains(&words[1].as_str());
     (authorize || modal || has(ASK) && has(PERMISSIONS)).then_some(Domain::Authorization)
 }
 
@@ -1679,6 +1939,9 @@ mod tests {
             "verify_password",
             "is_authenticated",
             "checkToken",
+            "is_logged_in",
+            "is_token_valid",
+            "is_password_correct",
         ] {
             assert_eq!(check_domain(name), Some(Domain::Authentication), "{name}");
         }
@@ -1687,6 +1950,7 @@ mod tests {
             "is_admin",
             "has_role",
             "can_edit",
+            "can_view_document",
             "authorize",
         ] {
             assert_eq!(check_domain(name), Some(Domain::Authorization), "{name}");
@@ -1699,6 +1963,11 @@ mod tests {
             "is_empty",
             "has_access_token",
             "is_token_present",
+            "is_jwt",
+            "is_password_strong",
+            "check_password_strength",
+            "can_cache",
+            "can_retry",
         ] {
             assert_eq!(check_domain(name), None, "{name}");
         }

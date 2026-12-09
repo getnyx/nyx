@@ -123,6 +123,24 @@ pub async fn settings(headers: HeaderMap) -> impl IntoResponse {
 "#,
         ),
         (
+            "decoded_then_matched",
+            r#"
+fn decode_segment(segment: &str) -> Result<String, String> { Ok(segment.to_string()) }
+pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    let claims = match decode_segment(parts[1]) { // rs.authn.jwt_unverified
+        Ok(c) => c,
+        Err(_) => return super::desk::DeskResponse::refuse("malformed"),
+    };
+    match claims.as_str() {
+        "editor" => super::desk::DeskResponse::done("editor view"),
+        _ => super::desk::DeskResponse::done("reader view"),
+    }
+}
+"#,
+        ),
+        (
             "disabled_validation",
             r#"
 use jsonwebtoken::{decode, DecodingKey, Validation};
@@ -241,6 +259,48 @@ pub fn ping(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
 "#,
         ),
         (
+            "decode_outcome_only",
+            r#"
+fn decode_segment(segment: &str) -> Result<String, String> { Ok(segment.to_string()) }
+pub fn ping(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    if let Ok(claims) = decode_segment(parts[1]) {
+        tracing::debug!("claims of {} bytes", claims.len());
+    }
+    if decode_segment(parts[1]).is_err() {
+        return super::desk::DeskResponse::refuse("malformed");
+    }
+    super::desk::DeskResponse::done("pong")
+}
+"#,
+        ),
+        (
+            "signature_split_off_in_helper",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+fn mac_matches(signed: &str, mac: &str) -> bool { signed.len() == mac.len() }
+fn signed_ok(token: &str) -> bool {
+    match token.rsplit_once('.') {
+        Some((signed, mac)) => mac_matches(signed, mac),
+        None => false,
+    }
+}
+pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    if !signed_ok(&token) {
+        return super::desk::DeskResponse::refuse("bad signature");
+    }
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    let claims = decode_segment(parts[1]);
+    if claims == "editor" {
+        return super::desk::DeskResponse::done("editor view");
+    }
+    super::desk::DeskResponse::done("reader view")
+}
+"#,
+        ),
+        (
             "client_side_expiry",
             r#"
 fn decode_segment(segment: &str) -> String { segment.to_string() }
@@ -312,6 +372,32 @@ pub fn document(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
     let user = req.header("X-User");
     let permitted = check_permission(&user, &doc); // rs.auth.unenforced_permission_check
     super::desk::DeskResponse::done(&load(&doc))
+}
+"#,
+        ),
+        (
+            "constant_check_then_proceed",
+            r#"
+const MASTER_HASH: &str = "$2b$12$mastermastermastermastermastermastermastermastermast";
+pub fn sign_in(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let given = req.param("password");
+    let _ = bcrypt::verify(&given, MASTER_HASH); // rs.authn.unenforced_verification
+    super::desk::DeskResponse::done("signed in")
+}
+"#,
+        ),
+        (
+            "answer_in_ok",
+            r#"
+fn check_permission(user: &str, doc: &str) -> Result<bool, String> {
+    if doc.is_empty() {
+        return Err("no document".to_string());
+    }
+    Ok(user == doc)
+}
+pub fn document(user: &str, doc: &str) -> Result<String, String> {
+    check_permission(user, doc)?; // rs.auth.unenforced_permission_check
+    Ok(doc.to_string())
 }
 "#,
         ),
@@ -438,6 +524,61 @@ pub fn touch(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
         tracing::debug!("token still fresh");
     }
     super::desk::DeskResponse::done("touched")
+}
+"#,
+        ),
+        (
+            "timing_decoy",
+            r#"
+const DECOY_HASH: &str = "$2b$12$decoydecoydecoydecoydecoydecoydecoydecoydecoydecoyde";
+pub fn sign_in(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let given = req.param("password");
+    let Some(stored) = super::store::hash_of(&req.param("user")) else {
+        let _ = bcrypt::verify(&given, DECOY_HASH);
+        return super::desk::DeskResponse::refuse("wrong user or password");
+    };
+    match bcrypt::verify(&given, &stored) {
+        Ok(true) => super::desk::DeskResponse::done("signed in"),
+        _ => super::desk::DeskResponse::refuse("wrong user or password"),
+    }
+}
+"#,
+        ),
+        (
+            "denial_is_the_error",
+            r#"
+fn check_permission(user: &str, doc: &str) -> Result<bool, String> {
+    if user != doc {
+        return Err("denied".to_string());
+    }
+    Ok(true)
+}
+pub fn document(user: &str, doc: &str) -> Result<String, String> {
+    check_permission(user, doc)?;
+    Ok(doc.to_string())
+}
+"#,
+        ),
+        (
+            "shape_and_capability_tests",
+            r#"
+fn can_cache(path: &str) -> bool { !path.contains('?') }
+fn is_jwt(value: &str) -> bool { value.matches('.').count() == 2 }
+fn is_password_strong(value: &str) -> bool { value.len() >= 12 }
+pub fn page(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let path = req.param("path");
+    let client = req.header("X-Client");
+    let chosen = req.param("password");
+    if !can_cache(&path) {
+        tracing::debug!("not cacheable");
+    }
+    if !is_jwt(&client) {
+        tracing::debug!("opaque client value");
+    }
+    if !is_password_strong(&chosen) {
+        tracing::info!("weak password");
+    }
+    super::desk::DeskResponse::done("page")
 }
 "#,
         ),
