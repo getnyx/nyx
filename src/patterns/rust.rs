@@ -94,6 +94,26 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
     Pattern {
+        id: "rs.memory.parsed_extent",
+        description: "A parsed integer sets the length or offset of a raw memory access without a bound",
+        query: r#"(call_expression
+                     function: [(scoped_identifier name: (identifier) @method)
+                                (generic_function function: (scoped_identifier name: (identifier) @method))]
+                     arguments: (arguments (_) (_))
+                     (#any-of? @method "from_raw_parts" "from_raw_parts_mut" "copy" "write_bytes"
+                                       "r#from_raw_parts" "r#from_raw_parts_mut" "r#copy" "r#write_bytes")) @vuln
+                   (call_expression
+                     function: (field_expression field: (field_identifier) @method)
+                     arguments: (arguments (_))
+                     (#any-of? @method "add" "sub" "offset" "byte_add" "byte_sub" "byte_offset"
+                                       "wrapping_add" "wrapping_sub" "wrapping_offset"
+                                       "r#add" "r#sub" "r#offset")) @vuln"#,
+        severity: Severity::High,
+        tier: PatternTier::A,
+        category: PatternCategory::MemorySafety,
+        confidence: Confidence::Medium,
+    },
+    Pattern {
         id: "rs.memory.copy_nonoverlapping",
         description: "ptr::copy_nonoverlapping is a raw pointer memcpy",
         query: r#"(call_expression
@@ -637,19 +657,24 @@ fn requires_initialized_bytes(
         .is_some_and(|path| resolves_to_std_path(ty, bytes, path, StandardPath::Primitive, scope))
 }
 
-/// The receiver must be a freshly constructed standard MaybeUninit<T>.
+/// The receiver must be a freshly constructed standard MaybeUninit<T>, or a
+/// fresh standard vector whose length grows. Returns the finding's severity.
 pub(crate) fn assumes_fresh_uninit(
     call: tree_sitter::Node<'_>,
     bytes: &[u8],
     scope: CrateScope,
-) -> bool {
+) -> Option<Severity> {
     if call
         .child_by_field_name("function")
         .and_then(|field| name_field(field, "field", bytes))
         == Some("set_len")
     {
-        return vector_init::exposes_fresh_storage(call, bytes, scope).is_some();
+        return vector_init::exposes_fresh_storage(call, bytes, scope);
     }
+    fresh_maybe_uninit(call, bytes, scope).then_some(Severity::High)
+}
+
+fn fresh_maybe_uninit(call: tree_sitter::Node<'_>, bytes: &[u8], scope: CrateScope) -> bool {
     let Some(mut receiver) = call
         .child_by_field_name("function")
         .and_then(|f| f.child_by_field_name("value"))

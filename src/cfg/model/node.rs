@@ -697,6 +697,52 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    /// Whether a shell or process sink on this node receives `name` as a
+    /// whole command, program or interpreter script: an argument that is
+    /// exactly that name at a payload position (`os.system(cmd)`,
+    /// `exec.Command("sh", "-c", cmd)`), a payload element of a
+    /// `[<shell>, "-c", ..]` array, or a Rust spawn chain word recorded in
+    /// [`CallMeta::whole_command_names`].  A value with no shell
+    /// metacharacters still chooses the command there.
+    pub(crate) fn runs_shell_text_whole(&self, name: &str) -> bool {
+        let shell_label = self
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
+        let shell_gates = || {
+            self.call
+                .gate_filters
+                .iter()
+                .filter(|g| g.label_caps.contains(Cap::SHELL_ESCAPE))
+        };
+        if !shell_label && shell_gates().next().is_none() {
+            return false;
+        }
+        if self.call.whole_command_names.iter().any(|n| n == name) {
+            return true;
+        }
+        let bare_at = |i: usize| {
+            i < 64
+                && self.call.arg_bare_names & (1u64 << i) != 0
+                && self
+                    .call
+                    .arg_uses
+                    .get(i)
+                    .is_some_and(|uses| uses.len() == 1 && uses[0] == name)
+        };
+        let label_positions = shell_label
+            && match self.call.sink_payload_args.as_deref() {
+                Some(positions) => positions.iter().any(|&i| bare_at(i)),
+                None => (0..self.call.arg_uses.len()).any(bare_at),
+            };
+        label_positions
+            || shell_gates().any(|g| match g.destination_uses.as_deref() {
+                Some(names) => names.iter().any(|n| n == name),
+                None => g.payload_args.iter().any(|&i| bare_at(i)),
+            })
+    }
+
     pub(crate) fn arg_propagation(
         &self,
         lang: &str,

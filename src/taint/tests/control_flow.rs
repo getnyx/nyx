@@ -1567,11 +1567,11 @@ fn rust_guard_on_an_arm_value_covers_the_bound_copy() {
     let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // The arm copies `s` into `cmd`, so a guard on `s` covers the value the
     // sink reads through `cmd`, before or after the binding.  `{v}` is the
-    // guarded name.
+    // guarded name.  A metacharacter denylist is no guard here: the sink
+    // runs `cmd` as the program, and any program name is free of them.
     let guards = [
         r#"if !{v}.chars().all(|c| c.is_ascii_alphanumeric()) { return; }"#,
         r#"if !["ls", "date"].contains(&{v}) { return; }"#,
-        r#"if {v}.contains(';') || {v}.contains('|') || {v}.contains('&') || {v}.contains('$') { return; }"#,
     ];
     let binds = [
         "let cmd = if verbose { s } else { return; };",

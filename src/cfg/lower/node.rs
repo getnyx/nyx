@@ -1134,8 +1134,18 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
+    // Go plain-text log records: appends to a named log file, the standard
+    // logger and its writer. A definition or return whose whole value cannot
+    // carry a line break clears the capability.
     let go_log_positions = if lang == "go" {
-        call_ast.and_then(super::super::imports::go_log_payload)
+        if crate::cfg::go_log::clean_definition(ast, code) {
+            labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
+        }
+        call_ast.and_then(|call| {
+            super::super::imports::go_log_payload(call).or_else(|| {
+                crate::cfg::go_log::payload(call, code).filter(|positions| !positions.is_empty())
+            })
+        })
     } else {
         None
     };
@@ -1935,6 +1945,7 @@ pub(in crate::cfg) fn push_node<'a>(
             crate::ssa::type_facts::is_go_writer_sink_callee(&text)
                 && go_writer_arg_is_non_response(cn, code)
                 || go_writes_to_fresh_digest(cn, code)
+                || crate::cfg::go_log::writes_log_stream(cn, code)
         })
     {
         for label in labels.iter_mut() {
@@ -3425,6 +3436,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3591,6 +3603,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
