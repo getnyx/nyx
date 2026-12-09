@@ -119,7 +119,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 16 patterns
+### Go: 17 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -129,6 +129,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.cmdi.exec_command` | High | A | High |
 | `go.transport.insecure_skip_verify` | High | A | High |
 | `go.auth.jwt_unpinned_algorithm` | Medium | B | Medium |
+| `go.crypto.static_iv` | Medium | A | High |
 | `go.crypto.weak_cipher` | Medium | A | High |
 | `go.deser.gob_decode` | Medium | A | High |
 | `go.memory.unsafe_pointer` | Medium | A | High |
@@ -242,15 +243,18 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rb.ssrf.open_uri` | Medium | A | High |
 | `rb.crypto.md5` | Low | A | Medium |
 
-### Rust: 13 patterns
+### Rust: 16 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
 | `rs.memory.copy_nonoverlapping` | High | A | High |
 | `rs.memory.get_unchecked` | High | A | High |
+| `rs.memory.int_to_ptr` | High | A | Medium |
 | `rs.memory.mem_zeroed` | High | A | High |
 | `rs.memory.ptr_read` | High | A | High |
+| `rs.memory.raw_extent` | High | A | High |
 | `rs.memory.transmute` | High | A | High |
+| `rs.memory.uninit` | High | A | High |
 | `rs.quality.unsafe_block` | Medium | A | High |
 | `rs.quality.unsafe_fn` | Medium | A | High |
 | `rs.memory.mem_forget` | Low | A | High |
