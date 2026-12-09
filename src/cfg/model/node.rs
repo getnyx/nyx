@@ -275,11 +275,13 @@ pub struct NodeInfo {
     /// returns; see [`PointerReads`].  `None` when it has none.
     #[serde(default)]
     pub pointer_reads: Option<Box<PointerReads>>,
-    /// Go: the variable this node defines has its address taken (`&p`) or is
-    /// assigned inside a nested function literal, so it can change without
-    /// an assignment the SSA form sees.  Abstract string facts that rest on
-    /// the exclusion of characters (`Trim`, `ReplaceAll`) are not trusted for
-    /// such a variable.
+    /// Go: the variable this node defines (or declares with `var` and no
+    /// value) has its address taken (`&p`) or is assigned inside a nested
+    /// function literal, so it can change without an assignment the SSA form
+    /// sees.  Abstract string facts that rest on the exclusion of characters
+    /// (`Trim`, `ReplaceAll`) are not trusted for such a variable, and the
+    /// unguarded-sink check does not read it as a constant through a
+    /// formatting call.
     #[serde(default)]
     pub aliased_def: bool,
     /// Rust: this node is the tail expression of an `if` or `match` arm and
