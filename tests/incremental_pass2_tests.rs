@@ -1599,3 +1599,128 @@ fn flask_imported_schema_edit_refreshes_an_indexed_view() {
         assert_eq!(hits.min(1), expected, "{forms}");
     }
 }
+
+const PAGE_VIEWS: &str = r#"from flask import Blueprint, Response
+from flask_apispec import marshal_with
+from flask_cors import cross_origin
+from flask_jwt_extended import jwt_required
+from marshmallow import Schema, fields
+
+from .models import Page
+
+bp = Blueprint('pages', __name__)
+
+
+class PageSchema(Schema):
+    name = fields.Str()
+
+
+page_schema = PageSchema()
+
+
+class HtmlPage(Response):
+    default_mimetype = 'text/html'
+
+
+def html_page(text):
+    return Response(text, mimetype='text/html')
+
+
+def as_page(view):
+    return view
+
+
+@bp.route('/pages/<name>')
+DECORATORS
+def show(name):
+    BODY
+"#;
+
+#[test]
+fn flask_apispec_wrapper_encodes_returned_objects_as_json() {
+    let _guard = lock();
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("pages")).unwrap();
+    project.write("pages/__init__.py", "");
+    project.write(
+        "pages/models.py",
+        "class Page:\n    query = None\n\n    def __init__(self, name):\n        self.name = name\n",
+    );
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let reported = |decorators: &str, body: &str| {
+        project.write(
+            "pages/views.py",
+            &PAGE_VIEWS
+                .replace("DECORATORS", decorators)
+                .replace("BODY", body),
+        );
+        flow_files(&project, &config).contains(&"views.py".to_owned())
+    };
+    let model = "page = Page(name)\n    return page";
+    for (decorators, body, expected) in [
+        // The wrapper dumps anything but a werkzeug Response through the schema as JSON.
+        ("@marshal_with(page_schema)", model, false),
+        (
+            "@jwt_required\n@marshal_with(page_schema)",
+            "page = Page.query.filter_by(name=name).first()\n    return page",
+            false,
+        ),
+        (
+            "@cross_origin()\n@marshal_with(page_schema)",
+            "return '<b>' + name + '</b>', 200",
+            false,
+        ),
+        // Explicit headers can make the JSON text an HTML document.
+        (
+            "@marshal_with(page_schema)",
+            "page = Page(name)\n    return page, 200, {'Content-Type': 'text/html'}",
+            true,
+        ),
+        // A Response, built here or by a helper or a subclass, is sent unchanged.
+        (
+            "@marshal_with(page_schema)",
+            "page = Response('<b>' + name + '</b>')\n    return page",
+            true,
+        ),
+        (
+            "@marshal_with(page_schema)",
+            "page = html_page('<b>' + name + '</b>')\n    return page",
+            true,
+        ),
+        (
+            "@marshal_with(page_schema)",
+            "page = HtmlPage('<b>' + name + '</b>')\n    return page",
+            true,
+        ),
+        // flask-cors below the wrapper turns the text into a Response first.
+        (
+            "@marshal_with(page_schema)\n@cross_origin()",
+            "return '<b>' + name + '</b>'",
+            true,
+        ),
+        // A project decorator can render the value itself.
+        ("@as_page\n@marshal_with(page_schema)", model, true),
+        ("", "return '<b>' + name + '</b>'", true),
+    ] {
+        assert_eq!(
+            reported(decorators, body),
+            expected || cfg!(feature = "dynamic"),
+            "{decorators} {body}"
+        );
+    }
+    // A project module of the same name replaces the library decorator.
+    project.write(
+        "pages/flask_apispec.py",
+        "def marshal_with(schema):\n    return lambda view: view\n",
+    );
+    assert!(reported("@marshal_with(page_schema)", model));
+    project.remove("pages/flask_apispec.py");
+    assert_eq!(
+        reported("@marshal_with(page_schema)", model),
+        cfg!(feature = "dynamic")
+    );
+    // A formatter set through configuration the scan does not trace.
+    project.write("pages/settings.py", "APISPEC_FORMAT_RESPONSE = None\n");
+    assert!(reported("@marshal_with(page_schema)", model));
+}

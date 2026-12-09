@@ -19,6 +19,8 @@ struct RouteFile {
     shadowed_packages: BTreeSet<String>,
     /// Fields of schemas this file imports from project modules, by imported path.
     schemas: BTreeMap<String, Fields>,
+    /// Some project module mentions `APISPEC_FORMAT_RESPONSE`.
+    formatter_named: bool,
 }
 
 impl FlaskRegistrations {
@@ -32,11 +34,18 @@ impl FlaskRegistrations {
             return None;
         }
         let mut registrations: BTreeMap<PathBuf, Blueprints> = BTreeMap::new();
+        // A formatter set through a config object, file or mapping the app reads is not
+        // traced; any mention of the setting counts as a replacement.
+        let mut formatter_named = false;
         for &file in &python {
             let Ok(code) = std::fs::read(file) else {
                 continue;
             };
-            if !std::str::from_utf8(&code).is_ok_and(|s| s.contains("register_blueprint")) {
+            let Ok(text) = std::str::from_utf8(&code) else {
+                continue;
+            };
+            formatter_named |= text.contains("APISPEC_FORMAT_RESPONSE");
+            if !text.contains("register_blueprint") {
                 continue;
             }
             let Some(tree) = crate::ast::python_registration_tree(&code, file, root) else {
@@ -102,6 +111,7 @@ impl FlaskRegistrations {
                         // every app must use JSON for the implicit HTML sink to be excluded.
                         prior.parser &= config.parser;
                         prior.formatter |= config.formatter;
+                        prior.any_formatter |= config.any_formatter;
                     })
                     .or_insert(config);
             }
@@ -115,13 +125,18 @@ impl FlaskRegistrations {
             registered.retain(|_, setting| *setting != AppSettings::default());
             let shadowed_packages = shadowed(root, file, &python, &locals);
             let schemas = schemas.remove(file).unwrap_or_default();
-            if !registered.is_empty() || !shadowed_packages.is_empty() || !schemas.is_empty() {
+            if !registered.is_empty()
+                || !shadowed_packages.is_empty()
+                || !schemas.is_empty()
+                || formatter_named
+            {
                 changed.insert(
                     file.to_path_buf(),
                     Arc::new(RouteFile {
                         registrations: registered,
                         shadowed_packages,
                         schemas,
+                        formatter_named,
                     }),
                 );
             }
@@ -373,6 +388,11 @@ pub(super) fn settings(name: &str) -> AppSettings {
             .copied()
             .unwrap_or_default()
     })
+}
+
+/// Whether some module of the project mentions flask-apispec's formatter setting.
+pub(super) fn formatter_named() -> bool {
+    REGISTRATIONS.with_borrow(|file| file.as_ref().is_some_and(|file| file.formatter_named))
 }
 
 /// Fields of a schema the current file imports from a project module.

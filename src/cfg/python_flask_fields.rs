@@ -1,6 +1,6 @@
 //! Request fields passed to a Flask view by a webargs or flask-apispec parser decorator.
 
-use super::python_bindings::{BINDINGS, PythonBindings, unparen};
+use super::python_bindings::{BINDINGS, LocalValue, PythonBindings, unparen};
 use super::python_flask_html::{named, route_receiver};
 use super::python_literal_collections::string_key;
 use std::collections::BTreeSet;
@@ -57,39 +57,47 @@ fn route<'t>(call: Node<'t>, code: &[u8], bindings: &PythonBindings) -> Option<N
     .then_some(receiver)
 }
 
-/// Library decorators that call the view with the arguments they receive.
-fn passes_arguments(decorator: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+/// The library path of a decorator, or of the factory a decorator call invokes, when no
+/// project module shadows the package and no visible write replaces the attribute.
+fn library_decorator(decorator: Node, code: &[u8], bindings: &PythonBindings) -> Option<String> {
     let target = if decorator.kind() == "call" {
-        decorator.child_by_field_name("function")
+        decorator.child_by_field_name("function")?
     } else {
-        Some(decorator)
+        decorator
     };
-    let Some(path) = target.and_then(|target| bindings.imported_callable(target, code)) else {
-        return false;
-    };
-    project::external(&path)
+    let path = bindings.imported_callable(target, code)?;
+    (project::external(&path)
         && !path
             .split('.')
             .skip(1)
-            .any(|part| bindings.attributes_may_be_written(&[part]))
-        && matches!(
-            path.as_str(),
-            "flask_jwt_extended.jwt_required"
-                | "flask_jwt_extended.jwt_optional"
-                | "flask_jwt_extended.fresh_jwt_required"
-                | "flask_jwt_extended.jwt_refresh_token_required"
-                | "flask_jwt_extended.view_decorators.jwt_required"
-                | "flask_login.login_required"
-                | "flask_login.fresh_login_required"
-                | "flask_login.utils.login_required"
-                | "flask_login.utils.fresh_login_required"
-                | "flask_apispec.marshal_with"
-                | "flask_apispec.doc"
-                | "flask_apispec.annotations.marshal_with"
-                | "flask_apispec.annotations.doc"
-                | "flask_cors.cross_origin"
-                | "flask_cors.decorator.cross_origin"
-        )
+            .any(|part| bindings.attributes_may_be_written(&[part])))
+    .then_some(path)
+}
+
+/// Library decorators that call the view with the arguments they receive.
+fn passes_arguments(decorator: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+    library_decorator(decorator, code, bindings).is_some_and(|path| passes_through(&path))
+}
+
+fn passes_through(path: &str) -> bool {
+    matches!(
+        path,
+        "flask_jwt_extended.jwt_required"
+            | "flask_jwt_extended.jwt_optional"
+            | "flask_jwt_extended.fresh_jwt_required"
+            | "flask_jwt_extended.jwt_refresh_token_required"
+            | "flask_jwt_extended.view_decorators.jwt_required"
+            | "flask_login.login_required"
+            | "flask_login.fresh_login_required"
+            | "flask_login.utils.login_required"
+            | "flask_login.utils.fresh_login_required"
+            | "flask_apispec.marshal_with"
+            | "flask_apispec.doc"
+            | "flask_apispec.annotations.marshal_with"
+            | "flask_apispec.annotations.doc"
+            | "flask_cors.cross_origin"
+            | "flask_cors.decorator.cross_origin"
+    )
 }
 
 /// A parser decorator: the fields it loads and whether it passes them as keywords.
@@ -491,6 +499,257 @@ pub(super) fn returns_json_field(
         value = super::unwrap_parens(body);
     }
     encoded_request_text(value, code, bindings, &view.formals, 8) == Some(true)
+}
+
+/// flask-apispec annotations whose decorator wraps the view in its `Wrapper`.
+fn activates_apispec_wrapper(path: &str) -> bool {
+    matches!(
+        path,
+        "flask_apispec.marshal_with"
+            | "flask_apispec.annotations.marshal_with"
+            | "flask_apispec.use_kwargs"
+            | "flask_apispec.annotations.use_kwargs"
+            | "flask_apispec.doc"
+            | "flask_apispec.annotations.doc"
+    )
+}
+
+/// Parser decorators whose wrapper returns the view's result unchanged.
+fn parser_returns_result(path: &str) -> bool {
+    matches!(
+        path,
+        "webargs.flaskparser.use_kwargs"
+            | "webargs.flaskparser.parser.use_kwargs"
+            | "webargs.flaskparser.use_args"
+            | "webargs.flaskparser.parser.use_args"
+    )
+}
+
+/// Whether flask-apispec's wrapper passes every return of this module-level view through its
+/// default formatter. The wrapper sends a werkzeug `Response` unchanged; any other value is
+/// dumped through the marshal_with schema, if one applies, and encoded with `flask.jsonify`.
+///
+/// The route registration must be the outermost decorator and every other decorator a
+/// library decorator: an unknown one can build its own response from the view's value. The
+/// innermost apispec annotation installs the wrapper, so the decorators below it must return
+/// the view's result unchanged (flask-cors turns it into a response first). No registering
+/// app and no project module may set `APISPEC_FORMAT_RESPONSE` or replace the JSON encoder.
+fn apispec_json_view(func: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+    let Some(decorated) = func
+        .parent()
+        .filter(|node| node.kind() == "decorated_definition")
+    else {
+        return false;
+    };
+    if decorated
+        .parent()
+        .is_none_or(|node| node.kind() != "module")
+    {
+        return false;
+    }
+    let mut decorators = named(decorated).filter(|n| n.kind() == "decorator");
+    let Some(receiver) = decorators
+        .next()
+        .and_then(|decorator| decorator.named_child(0))
+        .and_then(|register| route(register, code, bindings))
+    else {
+        return false;
+    };
+    // Outermost first. Each apispec annotation resets `inside_keeps_value`, so after the loop
+    // it covers only the decorators below the innermost annotation.
+    let mut wrapper = false;
+    let mut inside_keeps_value = true;
+    for decorator in decorators {
+        let Some(expression) = decorator.named_child(0).filter(|e| !e.has_error()) else {
+            return false;
+        };
+        let Some(path) = library_decorator(expression, code, bindings) else {
+            return false;
+        };
+        if activates_apispec_wrapper(&path) {
+            if expression.kind() != "call" {
+                return false;
+            }
+            wrapper = true;
+            inside_keeps_value = true;
+        } else if passes_through(&path) || parser_returns_result(&path) {
+            inside_keeps_value &= !path.starts_with("flask_cors.");
+        } else {
+            return false;
+        }
+    }
+    if !wrapper || !inside_keeps_value || project::formatter_named() {
+        return false;
+    }
+    let mut app = ParserHooks::get(func, code, bindings).app(receiver, code, bindings);
+    if let Ok(name) = receiver.utf8_text(code) {
+        app.any_formatter |= project::settings(name).any_formatter;
+    }
+    !app.any_formatter
+}
+
+/// Callee names of library calls that build a werkzeug `Response`, and of the template
+/// renderers, kept so a project helper of the same name stays reported.
+fn builds_response(name: &str) -> bool {
+    matches!(
+        name,
+        "make_response"
+            | "redirect"
+            | "send_file"
+            | "send_from_directory"
+            | "render_template"
+            | "render_template_string"
+            | "stream_template"
+            | "stream_template_string"
+    ) || name.to_ascii_lowercase().contains("response")
+}
+
+/// Whether a returned value may be a werkzeug `Response`. Values of unknown origin may be;
+/// a call may be one when its callee is named like a response builder, is a class of this
+/// module with such a base, or is a function of this module that may return one.
+fn may_be_response(value: Node, code: &[u8], bindings: &PythonBindings, depth: u8) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let value = super::unwrap_parens(value);
+    let next = |node| may_be_response(node, code, bindings, depth - 1);
+    match value.kind() {
+        "string"
+        | "concatenated_string"
+        | "binary_operator"
+        | "integer"
+        | "float"
+        | "true"
+        | "false"
+        | "none"
+        | "dictionary"
+        | "dictionary_comprehension"
+        | "list"
+        | "list_comprehension"
+        | "set"
+        | "set_comprehension"
+        | "comparison_operator"
+        | "not_operator"
+        | "unary_operator" => false,
+        "conditional_expression" => [value.named_child(0), value.named_child(2)]
+            .into_iter()
+            .flatten()
+            .any(next),
+        "boolean_operator" => named(value).any(next),
+        "call" => value
+            .child_by_field_name("function")
+            .is_none_or(|callee| callee_may_build_response(callee, code, bindings, depth - 1)),
+        "identifier" => {
+            if let Some(path) = bindings.qualify_imported_alias(value, code) {
+                return builds_response(path.rsplit('.').next().unwrap_or(&path));
+            }
+            !bindings.all_local_values(value, code, |local| match local {
+                LocalValue::Assignment(assigned) => !next(assigned),
+                LocalValue::Iteration(_) => false,
+            })
+        }
+        "attribute" => value
+            .child_by_field_name("attribute")
+            .and_then(|name| name.utf8_text(code).ok())
+            .is_none_or(builds_response),
+        _ => true,
+    }
+}
+
+fn callee_may_build_response(
+    callee: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let callee = super::unwrap_parens(callee);
+    let written = match callee.kind() {
+        "identifier" => callee,
+        "attribute" => match callee.child_by_field_name("attribute") {
+            Some(name) => name,
+            None => return true,
+        },
+        _ => return true,
+    };
+    let Ok(written) = written.utf8_text(code) else {
+        return true;
+    };
+    if builds_response(written)
+        || bindings
+            .qualify_imported_alias(callee, code)
+            .is_some_and(|path| builds_response(path.rsplit('.').next().unwrap_or(&path)))
+    {
+        return true;
+    }
+    if let Some(class) = bindings.module_class(callee, code) {
+        // A subclass of a response class is a response.
+        return class
+            .child_by_field_name("superclasses")
+            .is_some_and(|bases| {
+                named(bases).any(|base| {
+                    base.kind() == "keyword_argument"
+                        || callee_may_build_response(base, code, bindings, depth - 1)
+                })
+            });
+    }
+    if let Some(function) = bindings.module_function(callee, code) {
+        let Some(body) = function.child_by_field_name("body") else {
+            return true;
+        };
+        let mut work = vec![body];
+        while let Some(node) = work.pop() {
+            match node.kind() {
+                "function_definition" | "class_definition" | "lambda" => continue,
+                "return_statement" => {
+                    if node
+                        .named_child(0)
+                        .is_some_and(|value| may_be_response(value, code, bindings, depth - 1))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            work.extend(named(node));
+        }
+        return false;
+    }
+    false
+}
+
+/// A return of a view whose flask-apispec wrapper JSON-encodes it: a value that cannot be a
+/// `Response`, alone or with a literal status. Explicit headers can change the media type.
+#[inline(never)]
+pub(super) fn returns_json_body(
+    ret: Node,
+    value: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> bool {
+    let Some(func) = std::iter::successors(ret.parent(), |node| node.parent())
+        .find(|node| node.kind() == "function_definition")
+    else {
+        return false;
+    };
+    let mut value = super::unwrap_parens(value);
+    if matches!(value.kind(), "tuple" | "expression_list") {
+        let mut parts = named(value);
+        let Some(body) = parts.next() else {
+            return false;
+        };
+        if !parts
+            .next()
+            .is_some_and(|status| status.kind() == "integer")
+            || parts.next().is_some()
+        {
+            return false;
+        }
+        value = body;
+    }
+    apispec_json_view(func, code, bindings) && !may_be_response(value, code, bindings, 6)
 }
 
 // Only refine returns made from these request fields. Unrelated values can be
