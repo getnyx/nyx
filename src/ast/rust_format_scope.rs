@@ -7,6 +7,36 @@ use tree_sitter::Node;
 /// Check possible declaring files once per file with a confirmed candidate.
 /// A macro defined before a module declaration is visible within that module.
 pub(super) fn inherits_format(file: &Path, root: Option<&Path>) -> bool {
+    inherits(file, root, |path, descendants| {
+        check_source(path, declares_macros, |scope, bytes| {
+            declares_after_format(scope, descendants, bytes)
+        })
+    })
+}
+
+/// [`inherits_format`] over the declaring files parsed once per scan.
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn inherits_format_in(
+    file: &Path,
+    root: Option<&Path>,
+    scopes: &super::RustCrateScopes,
+) -> bool {
+    inherits(file, root, |path, descendants| {
+        check_crate_source(scopes, path, declares_macros, |scope, bytes| {
+            declares_after_format(scope, descendants, bytes)
+        })
+    })
+}
+
+fn declares_macros(bytes: &[u8]) -> bool {
+    bytes.contains(&b'!') || bytes.contains(&b'#')
+}
+
+fn inherits(
+    file: &Path,
+    root: Option<&Path>,
+    ambiguous: impl Fn(&Path, &[&std::ffi::OsStr]) -> bool,
+) -> bool {
     let Some(root) = root else { return true };
     let Some(mut dir) = file.parent() else {
         return true;
@@ -56,14 +86,6 @@ pub(super) fn inherits_format(file: &Path, root: Option<&Path>) -> bool {
     true
 }
 
-fn ambiguous(path: &Path, descendants: &[&std::ffi::OsStr]) -> bool {
-    check_source(
-        path,
-        |bytes| bytes.contains(&b'!') || bytes.contains(&b'#'),
-        |root, bytes| declares_after_format(root, descendants, bytes),
-    )
-}
-
 /// An inline module or a path override can select a different type from the
 /// same-named sibling on disk. A partial source tree may omit its declaring file.
 #[cfg(not(feature = "dynamic"))]
@@ -72,7 +94,7 @@ pub(crate) fn file_module_overridden(dir: &Path, name: &str, root: Option<&Path>
 }
 
 #[cfg(not(feature = "dynamic"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Declaration {
     Missing,
     External,
@@ -223,10 +245,104 @@ pub(super) fn may_export_macros(path: &Path) -> bool {
     )
 }
 
+/// What a module scope declares, independent of the route searched below it.
 #[cfg(not(feature = "dynamic"))]
+#[derive(Debug)]
+pub(super) struct ScopeFacts {
+    uncertain: bool,
+    aliases: std::collections::BTreeSet<String>,
+    /// Position and declaration of the first module item of each name.
+    modules: std::collections::BTreeMap<String, (usize, Declaration)>,
+    /// Position of the first item that could change the macros or modules
+    /// that a later module declaration sees.
+    first_block: usize,
+    crate_macros: bool,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl ScopeFacts {
+    fn new(scope: Node, bytes: &[u8], dir: &Path, scopes: &super::RustCrateScopes) -> Self {
+        use crate::rust_resolve::{uncertain_attribute, uncertain_module_body};
+        let mut modules = std::collections::BTreeMap::new();
+        let mut first_block = usize::MAX;
+        for (i, item) in scope.named_children(&mut scope.walk()).enumerate() {
+            let blocks = match item.kind() {
+                "attribute_item" => {
+                    uncertain_attribute(item, bytes)
+                        && !item
+                            .named_child(0)
+                            .and_then(|attr| attr.named_child(0))
+                            .is_some_and(|name| name.utf8_text(bytes) == Ok("cfg"))
+                }
+                "mod_item" => match crate::patterns::rust::name_field(item, "name", bytes) {
+                    None => true,
+                    Some(name) => {
+                        let body = item.child_by_field_name("body");
+                        let declared = if body.is_some()
+                            || crate::rust_resolve::has_uncertain_attribute(item, bytes)
+                        {
+                            Declaration::Replaced
+                        } else {
+                            Declaration::External
+                        };
+                        modules
+                            .entry(name.to_owned())
+                            .and_modify(|(_, d)| *d = Declaration::Replaced)
+                            .or_insert((i, declared));
+                        body.is_none() && !scopes.plain_format_module(dir, name)
+                            || body.is_some_and(|body| uncertain_module_body(body, bytes))
+                    }
+                },
+                _ => false,
+            };
+            if blocks {
+                first_block = first_block.min(i);
+            }
+        }
+        ScopeFacts {
+            uncertain: uncertain_module_body(scope, bytes),
+            aliases: crate::rust_resolve::parse_scope_uses(bytes, scope)
+                .aliases
+                .keys()
+                .map(|key| key.trim_start_matches("r#").to_owned())
+                .collect(),
+            modules,
+            first_block,
+            crate_macros: imports_crate_macros(scope, bytes),
+        }
+    }
+
+    /// [`declaration`] of one name in this scope.
+    fn declaration(&self, name: &str) -> Declaration {
+        if self.uncertain || self.aliases.contains(name) {
+            return Declaration::Replaced;
+        }
+        self.modules
+            .get(name)
+            .map_or(Declaration::Missing, |&(_, declared)| declared)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn scope_facts(
+    scope: Node,
+    bytes: &[u8],
+    file: &Path,
+    dir: &Path,
+    scopes: &super::RustCrateScopes,
+) -> std::sync::Arc<ScopeFacts> {
+    scopes.scope_facts((file.to_owned(), dir.to_owned(), scope.id()), || {
+        ScopeFacts::new(scope, bytes, dir, scopes)
+    })
+}
+
+/// `scope` is a node of the tree that [`check_crate_source`] keeps for `file`.
+#[cfg(not(feature = "dynamic"))]
+#[allow(clippy::too_many_arguments)]
 fn declared_siblings(
     scope: Node,
     bytes: &[u8],
+    file: &Path,
     dir: &Path,
     names: &[&str],
     owner: &str,
@@ -235,66 +351,52 @@ fn declared_siblings(
     let Some((&child, parents)) = names.split_last() else {
         return false;
     };
-    if crate::rust_resolve::uncertain_module_body(scope, bytes) {
+    let facts = scope_facts(scope, bytes, file, dir, scopes);
+    if facts.uncertain || parents.is_empty() && facts.declaration(owner) != Declaration::External {
         return false;
     }
-    if parents.is_empty() && declaration(scope, &[owner], bytes) != Declaration::External {
+    // Every item before the route's declaration must leave its macros and
+    // module paths alone.
+    let Some(&(index, _)) = facts.modules.get(child) else {
+        return false;
+    };
+    if facts.first_block < index {
         return false;
     }
-    let mut cursor = scope.walk();
-    for item in scope.named_children(&mut cursor) {
-        if item.kind() == "attribute_item"
-            && crate::rust_resolve::uncertain_attribute(item, bytes)
-            && !item
-                .named_child(0)
-                .and_then(|attr| attr.named_child(0))
-                .is_some_and(|name| name.utf8_text(bytes) == Ok("cfg"))
-        {
-            return false;
-        }
-        if item.kind() != "mod_item" {
-            continue;
-        }
-        let Some(name) = crate::patterns::rust::name_field(item, "name", bytes) else {
-            return false;
-        };
-        let body = item.child_by_field_name("body");
-        if name != child {
-            if body.is_none() && !scopes.plain_format_module(dir, name)
-                || body.is_some_and(|body| crate::rust_resolve::uncertain_module_body(body, bytes))
-            {
-                return false;
-            }
-            continue;
-        }
-        if crate::rust_resolve::has_uncertain_attribute(item, bytes) {
-            return false;
-        }
-        if parents.is_empty() {
-            return declaration(scope, &[child], bytes) == Declaration::External;
-        }
-        let subdir = dir.join(name);
-        if let Some(body) = body {
-            return declared_siblings(body, bytes, &subdir, parents, owner, scopes);
-        }
-        if declaration(scope, &[child], bytes) != Declaration::External {
-            return false;
-        }
-        let flat = subdir.with_extension("rs");
-        let nested = subdir.join("mod.rs");
-        let path = match (flat.is_file(), nested.is_file()) {
-            (true, false) => flat,
-            (false, true) => nested,
-            _ => return false,
-        };
-        let mut proven = false;
-        check_crate_source(scopes, &path, |body, bytes| {
-            proven = declared_siblings(body, bytes, &subdir, parents, owner, scopes);
+    let Some(item) = scope.named_children(&mut scope.walk()).nth(index) else {
+        return false;
+    };
+    if crate::rust_resolve::has_uncertain_attribute(item, bytes) {
+        return false;
+    }
+    if parents.is_empty() {
+        return facts.declaration(child) == Declaration::External;
+    }
+    let subdir = dir.join(child);
+    if let Some(body) = item.child_by_field_name("body") {
+        return declared_siblings(body, bytes, file, &subdir, parents, owner, scopes);
+    }
+    if facts.declaration(child) != Declaration::External {
+        return false;
+    }
+    let flat = subdir.with_extension("rs");
+    let nested = subdir.join("mod.rs");
+    let path = match (flat.is_file(), nested.is_file()) {
+        (true, false) => flat,
+        (false, true) => nested,
+        _ => return false,
+    };
+    let mut proven = false;
+    check_crate_source(
+        scopes,
+        &path,
+        |_| true,
+        |body, bytes| {
+            proven = declared_siblings(body, bytes, &path, &subdir, parents, owner, scopes);
             false
-        });
-        return proven;
-    }
-    false
+        },
+    );
+    proven
 }
 
 /// Both siblings must be declared by the same compiled library. A source
@@ -352,13 +454,19 @@ pub(super) fn direct_library_siblings(
         };
         names.push(name);
     }
+    let lib = src.join("lib.rs");
     let mut both = false;
-    check_crate_source(scopes, &src.join("lib.rs"), |scope, bytes| {
-        both = names.len() <= 32
-            && !imports_crate_macros(scope, bytes)
-            && declared_siblings(scope, bytes, &src, &names, owner, scopes);
-        false
-    });
+    check_crate_source(
+        scopes,
+        &lib,
+        |_| true,
+        |scope, bytes| {
+            both = names.len() <= 32
+                && !scope_facts(scope, bytes, &lib, &src, scopes).crate_macros
+                && declared_siblings(scope, bytes, &lib, &src, &names, owner, scopes);
+            false
+        },
+    );
     // The stored method summary describes source syntax. An attribute can
     // replace or remove that implementation before the compiler selects it.
     both && !check_source(getter, |bytes| bytes.contains(&b'#'), unknown_attribute)
@@ -399,24 +507,39 @@ fn check_source(
     relevant: impl Fn(&[u8]) -> bool,
     check: impl FnOnce(Node, &[u8]) -> bool,
 ) -> bool {
-    match load_source(path, relevant) {
-        Source::Absent | Source::Irrelevant => false,
-        Source::Opaque => true,
-        Source::Parsed(bytes, tree) => {
-            let _valid = crate::cfg::ValidSourceGuard::new(&bytes);
-            check(tree.root_node(), &bytes)
-        }
-    }
+    load_source(path, &relevant).check(relevant, check)
 }
 
 /// A declaring file as the lexical checks see it.
 #[derive(Debug)]
 pub(super) enum Source {
     Absent,
-    /// Unreadable, too large, not plain Rust or not parsed without errors.
+    /// Unreadable, too large or not a regular file.
     Opaque,
     Irrelevant,
-    Parsed(Vec<u8>, tree_sitter::Tree),
+    /// The tree is missing when the file is not plain Rust or has parse errors.
+    Read(Vec<u8>, Option<tree_sitter::Tree>),
+}
+
+impl Source {
+    /// Whether the file may change the result: absent and irrelevant files
+    /// cannot, unparsed ones may, and a parsed one answers `check`.
+    fn check(
+        &self,
+        relevant: impl Fn(&[u8]) -> bool,
+        check: impl FnOnce(Node, &[u8]) -> bool,
+    ) -> bool {
+        match self {
+            Source::Absent | Source::Irrelevant => false,
+            Source::Opaque => true,
+            Source::Read(bytes, _) if !relevant(bytes) => false,
+            Source::Read(_, None) => true,
+            Source::Read(bytes, Some(tree)) => {
+                let _valid = crate::cfg::ValidSourceGuard::new(bytes);
+                check(tree.root_node(), bytes)
+            }
+        }
+    }
 }
 
 fn load_source(path: &Path, relevant: impl Fn(&[u8]) -> bool) -> Source {
@@ -449,29 +572,28 @@ fn load_source(path: &Path, relevant: impl Fn(&[u8]) -> bool) -> Source {
         return Source::Irrelevant;
     }
     let tree = match ParsedSource::try_new(&bytes, path, None) {
-        Ok(Some(source)) if !source.tree.root_node().has_error() => source.tree.clone(),
-        _ => return Source::Opaque,
+        Ok(Some(source)) if !source.tree.root_node().has_error() => Some(source.tree.clone()),
+        _ => None,
     };
-    Source::Parsed(bytes, tree)
+    Source::Read(bytes, tree)
 }
 
 /// Every candidate in a crate reads the same root and declaring files, so
-/// one scan parses each of them once.
+/// one scan reads and parses each of them once. Each read is recorded as
+/// [`load_source`] records it.
 #[cfg(not(feature = "dynamic"))]
 fn check_crate_source(
     scopes: &super::RustCrateScopes,
     path: &Path,
+    relevant: impl Fn(&[u8]) -> bool,
     check: impl FnOnce(Node, &[u8]) -> bool,
 ) -> bool {
-    crate::summary::deps::note_opaque();
-    match &*scopes.crate_source(path, || load_source(path, |_| true)) {
-        Source::Absent | Source::Irrelevant => false,
-        Source::Opaque => true,
-        Source::Parsed(bytes, tree) => {
-            let _valid = crate::cfg::ValidSourceGuard::new(bytes);
-            check(tree.root_node(), bytes)
-        }
+    let source = scopes.crate_source(path, || load_source(path, |_| true));
+    match &*source {
+        Source::Absent => crate::summary::deps::note_is_file(path, false),
+        _ => crate::summary::deps::note_opaque(),
     }
+    source.check(relevant, check)
 }
 
 fn declares_after_format(scope: Node, descendants: &[&std::ffi::OsStr], bytes: &[u8]) -> bool {

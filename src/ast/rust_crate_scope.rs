@@ -36,8 +36,10 @@ pub struct RustCrateScopes {
     plain_format_modules: BTreeSet<PathBuf>,
     #[cfg(not(feature = "dynamic"))]
     #[serde(skip)]
-    format_sources:
-        std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<super::rust_format_scope::Source>>>,
+    format_sources: ScanMemo<PathBuf, super::rust_format_scope::Source>,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
+    format_scopes: ScanMemo<(PathBuf, PathBuf, usize), super::rust_format_scope::ScopeFacts>,
     #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
     #[cfg(not(feature = "dynamic"))]
@@ -47,6 +49,39 @@ pub struct RustCrateScopes {
     explicit_targets: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
     map_root_scopes: BTreeMap<PathBuf, bool>,
+}
+
+/// Values computed once per scan and shared by the files that need them.
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug)]
+struct ScanMemo<K, V>(std::sync::Mutex<BTreeMap<K, std::sync::Arc<V>>>);
+
+#[cfg(not(feature = "dynamic"))]
+impl<K, V> Default for ScanMemo<K, V> {
+    fn default() -> Self {
+        ScanMemo(std::sync::Mutex::new(BTreeMap::new()))
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl<K: Ord + Clone, V> ScanMemo<K, V> {
+    fn get<Q>(&self, key: &Q, compute: impl FnOnce() -> V) -> std::sync::Arc<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        let lock = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(value) = lock().get(key) {
+            return std::sync::Arc::clone(value);
+        }
+        // Computed outside the lock; a concurrent duplicate is discarded.
+        let value = std::sync::Arc::new(compute());
+        std::sync::Arc::clone(lock().entry(key.to_owned()).or_insert(value))
+    }
 }
 
 pub(super) fn partial_rust_tree(root: &Path) -> bool {
@@ -321,17 +356,18 @@ impl RustCrateScopes {
         path: &Path,
         load: impl FnOnce() -> super::rust_format_scope::Source,
     ) -> std::sync::Arc<super::rust_format_scope::Source> {
-        let cached = |sources: &BTreeMap<_, std::sync::Arc<_>>| sources.get(path).cloned();
-        let lock = || {
-            self.format_sources
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        if let Some(source) = cached(&lock()) {
-            return source;
-        }
-        let source = std::sync::Arc::new(load());
-        lock().entry(path.to_owned()).or_insert(source).clone()
+        self.format_sources.get(path, load)
+    }
+
+    /// Facts of a scope node in a tree that [`Self::crate_source`] keeps
+    /// alive for the scan, keyed by its file, directory and node.
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn scope_facts(
+        &self,
+        key: (PathBuf, PathBuf, usize),
+        compute: impl FnOnce() -> super::rust_format_scope::ScopeFacts,
+    ) -> std::sync::Arc<super::rust_format_scope::ScopeFacts> {
+        self.format_scopes.get(&key, compute)
     }
 
     #[cfg(not(feature = "dynamic"))]

@@ -31,7 +31,7 @@ pub(super) fn refined_bodies(
     let complete = std::cell::LazyCell::new(|| {
         !includes.contains(file)
             && scopes.standard_map_scope(file)
-            && !super::rust_format_scope::inherits_format(file, Some(root))
+            && !super::rust_format_scope::inherits_format_in(file, Some(root), scopes)
     });
     let mut confirmed_modules = std::collections::HashMap::new();
     for body in &parsed.file_cfg.bodies {
