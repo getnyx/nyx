@@ -61,6 +61,7 @@ mod go_peer_values;
 
 mod helpers;
 mod hierarchy;
+mod html_template;
 mod imports;
 pub(crate) mod java_cookie;
 #[cfg(not(feature = "dynamic"))]
