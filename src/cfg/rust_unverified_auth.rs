@@ -789,7 +789,7 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
             while let Some(n) = stack.pop() {
                 if n.end_byte() <= pattern.end_byte()
                     || n.kind() == "function_item"
-                    || n.kind() == "else_clause"
+                    || n.kind() == "else_clause" && n.parent() == Some(scope)
                 {
                     continue;
                 }

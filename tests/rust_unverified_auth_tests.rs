@@ -155,6 +155,28 @@ pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
 "#,
         ),
         (
+            "claims_used_in_nested_else",
+            r#"
+fn decode_segment(segment: &str) -> Result<String, String> { Ok(segment.to_string()) }
+pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    match decode_segment(parts[1]) { // rs.authn.jwt_unverified
+        Ok(claims) => {
+            if parts.len() != 3 {
+                super::desk::DeskResponse::refuse("malformed")
+            } else if claims == "editor" {
+                super::desk::DeskResponse::done("editor view")
+            } else {
+                super::desk::DeskResponse::done("reader view")
+            }
+        }
+        Err(_) => super::desk::DeskResponse::refuse("malformed"),
+    }
+}
+"#,
+        ),
+        (
             "disabled_validation",
             r#"
 use jsonwebtoken::{decode, DecodingKey, Validation};
