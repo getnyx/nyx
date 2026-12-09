@@ -969,24 +969,10 @@ pub(crate) fn yaml_loader_is_safe(call: Node, code: &[u8]) -> bool {
 /// render as HTML.
 pub(crate) fn response_content_type_is_non_html(raw: &str) -> bool {
     let body = raw.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-    let Some(value) = ["\"\"\"", "'''", "\"", "'"]
+    ["\"\"\"", "'''", "\"", "'"]
         .iter()
         .find_map(|q| body.strip_prefix(q)?.strip_suffix(q))
-    else {
-        return false;
-    };
-    let media = value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        media.as_str(),
-        "application/json" | "text/plain" | "text/csv" | "application/octet-stream"
-    ) || (media.starts_with("application/")
-        && media.ends_with("+json")
-        && !media.contains(['{', '}']))
+        .is_some_and(super::helpers::non_html_media_type)
 }
 
 /// True when the body argument of a `make_response` / `HttpResponse` call
