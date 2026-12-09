@@ -133,6 +133,7 @@ mod rust_meta_refresh;
 mod rust_receivers;
 mod rust_redirect_origin;
 mod rust_request;
+mod rust_response_sinks;
 pub(crate) mod rust_returned_text;
 mod rust_shell_words;
 pub(crate) mod rust_spawn;
