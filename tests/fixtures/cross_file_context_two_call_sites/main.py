@@ -13,8 +13,8 @@ from helper import run_cmd
 
 
 def handle(event):
-    # TAINTED: os.environ is a taint source; flows through run_cmd to subprocess.call.
-    user_cmd = os.environ.get("USER_CMD", "")
+    # TAINTED: input() is a taint source; flows through run_cmd to subprocess.call.
+    user_cmd = input()
     run_cmd(user_cmd)
 
     # SAFE: constant literal — no real vulnerability.

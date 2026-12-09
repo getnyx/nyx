@@ -14,7 +14,7 @@
 const cp = require('child_process');
 
 function handler(req) {
-    const input = process.env.USER_INPUT;
+    const input = req.query.USER_INPUT;
     if (isWhitelisted(req)) {
         cp.exec(input);              // validated-branch flow
     } else {

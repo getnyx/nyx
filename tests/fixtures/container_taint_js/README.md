@@ -1,7 +1,7 @@
 # container_taint_js — container-element taint regression
 
 ## Flow
-`items.push(process.env.INPUT)` stores a tainted string into an array,
+`items.push(req.query.INPUT)` stores a tainted string into an array,
 then `require('child_process').exec(items[0])` reads it back via
 subscript and sinks it through exec.
 

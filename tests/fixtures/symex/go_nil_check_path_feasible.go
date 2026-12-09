@@ -8,8 +8,8 @@ import (
 
 // `err` and `command` are only known by their static types, so either can
 // be nil.  Both sinks sit behind a nil check and must stay reachable.
-func run() error {
-	cmd := os.Getenv("SSH_ORIGINAL_COMMAND")
+func run(r *http.Request) error {
+	cmd := r.FormValue("SSH_ORIGINAL_COMMAND")
 	fields := strings.Split(cmd, " ")
 	verb := fields[0]
 
@@ -23,6 +23,6 @@ func run() error {
 	return command.Run()
 }
 
-func main() {
-	_ = run()
+func handler(w http.ResponseWriter, r *http.Request) {
+	_ = run(r)
 }

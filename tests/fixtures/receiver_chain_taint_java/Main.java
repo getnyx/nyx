@@ -10,7 +10,7 @@
  */
 public class Main {
     public static void main(String[] args) throws Exception {
-        String tainted = System.getenv("INPUT");     // SOURCE
+        String tainted = request.getParameter("INPUT");     // SOURCE
         String result = tainted.trim().toLowerCase();
         Runtime.getRuntime().exec(result);           // SINK
     }

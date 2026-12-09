@@ -6,7 +6,7 @@ const child_process = require('child_process');
 
 function run() {
     const bag = factory.makeBag();
-    factory.fillBag(bag, process.env.INPUT);
+    factory.fillBag(bag, req.query.INPUT);
     child_process.exec(bag[0]); // VULN: tainted env value flows through cross-file factory
 }
 
