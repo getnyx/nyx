@@ -1119,9 +1119,10 @@ fn ordinary_credential_equality_requires_a_keyed_request_read_and_an_authenticat
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("review.rs"), r#"
 use std::collections::HashMap;
-pub struct DeskRequest { pub headers: HashMap<String, String>, pub title: String }
+pub struct DeskRequest { pub headers: HashMap<String, String>, pub cookies: HashMap<String, String>, pub title: String }
 impl DeskRequest {
     pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
     pub fn display(&self, _: &str) -> String { self.title.clone() }
     pub fn pinned(&self, _: &str) -> String { self.headers.get("Display").cloned().unwrap_or_default() }
 }
@@ -1195,6 +1196,79 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
 "#
         );
         if name == "membership" {
+            let cookie = source.replace(
+                r#"header("Authorization")"#,
+                r#"cookie("__Host-authToken")"#,
+            );
+            let lookup = cookie
+                .replace("configured()", "configured(reference: &str)")
+                .replace(
+                    "let stored = configured(reference: &str);",
+                    "let stored = configured(&value);",
+                )
+                .replace(
+                    r#"{ "sample-key-for-unit-test""#,
+                    r#"{ let _ = reference; "sample-key-for-unit-test""#,
+                );
+            for (case, variant) in [
+                ("session_cookie", cookie.clone()),
+                ("fixed_lookup", lookup.clone()),
+                (
+                    "preference",
+                    cookie.replace("__Host-authToken", "displayMode"),
+                ),
+                (
+                    "token_flag",
+                    cookie.replace("__Host-authToken", "sessionTokenEnabled"),
+                ),
+                (
+                    "cookie_in_header",
+                    cookie.replace("request.cookie", "request.header"),
+                ),
+                (
+                    "header_in_cookie",
+                    cookie.replace("__Host-authToken", "X-Api-Key"),
+                ),
+                (
+                    "echoed_lookup",
+                    lookup.replace(
+                        r#"let _ = reference; "sample-key-for-unit-test".to_string()"#,
+                        "reference.to_string()",
+                    ),
+                ),
+                ("noncredential_body", cookie.replace("::close(", "::done(")),
+                (
+                    "wildcard_lookup",
+                    lookup
+                        .replace("configured(reference: &str)", "configured(_: &str)")
+                        .replace("let _ = reference; ", ""),
+                ),
+                (
+                    "computed_argument",
+                    lookup.replace("configured(&value)", "configured(value.trim())"),
+                ),
+                (
+                    "inline_lookup",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace("value == stored", "value == configured(&value)"),
+                ),
+                (
+                    "returning_argument",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace(
+                            "value == stored",
+                            r#"value == configured({ return super::review::DeskResponse::done("early"); })"#,
+                        ),
+                ),
+                (
+                    "one_word_cookie",
+                    cookie.replace("__Host-authToken", "ACCESSTOKEN"),
+                ),
+            ] {
+                std::fs::write(dir.path().join(format!("{case}.rs")), variant).unwrap();
+            }
             let success = r#"super::review::DeskResponse::done("ready")"#;
             let wrapped = format!(
                 "fn finish() -> super::review::DeskResponse {{ {success} }}\n{}",
@@ -1222,7 +1296,7 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                 ),
                 (
                     "raw_receiver_shadow",
-                    source.replace("let value =", "let r#request = &super::review::DeskRequest { headers: Default::default(), title: String::new() }; let value ="),
+                    source.replace("let value =", "let r#request = &super::review::DeskRequest { headers: Default::default(), cookies: Default::default(), title: String::new() }; let value ="),
                 ),
                 (
                     "both_reject",
@@ -1277,6 +1351,12 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                 "membership".into(),
                 "other_order".into(),
                 "no_content_success".into(),
+                "session_cookie".into(),
+                "fixed_lookup".into(),
+                "wildcard_lookup".into(),
+                "computed_argument".into(),
+                "inline_lookup".into(),
+                "one_word_cookie".into(),
                 "wrapped_success".into(),
                 "wrapped_refusal".into()
             ])
