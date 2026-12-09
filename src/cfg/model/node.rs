@@ -275,11 +275,13 @@ pub struct NodeInfo {
     /// returns; see [`PointerReads`].  `None` when it has none.
     #[serde(default)]
     pub pointer_reads: Option<Box<PointerReads>>,
-    /// Go: the variable this node defines has its address taken (`&p`) or is
-    /// assigned inside a nested function literal, so it can change without
-    /// an assignment the SSA form sees.  Abstract string facts that rest on
-    /// the exclusion of characters (`Trim`, `ReplaceAll`) are not trusted for
-    /// such a variable.
+    /// Go: the variable this node defines (or declares with `var` and no
+    /// value) has its address taken (`&p`) or is assigned inside a nested
+    /// function literal, so it can change without an assignment the SSA form
+    /// sees.  Abstract string facts that rest on the exclusion of characters
+    /// (`Trim`, `ReplaceAll`) are not trusted for such a variable, and the
+    /// unguarded-sink check does not read it as a constant through a
+    /// formatting call.
     #[serde(default)]
     pub aliased_def: bool,
     /// Rust: this node is the tail expression of an `if` or `match` arm and
@@ -289,7 +291,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
-    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    /// A literal-only Rust match arm yields the matched scalar or its string
+    /// view. A Go read of a fresh local map whose stores are all literals
+    /// yields one of them or the zero value, whatever the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure
@@ -406,6 +410,12 @@ pub struct NodeInfo {
     /// `:name`) AND the call has >= 2 arguments (the params array/tuple).
     /// Both CFG analysis and SSA taint suppress findings on such nodes.
     pub parameterized_query: bool,
+    /// Go only: a write to the handler's own `http.ResponseWriter` that
+    /// follows, on every path, a literal non-HTML `Content-Type` set before
+    /// the response was committed (see `cfg::go_response_media`).  The root
+    /// taint analysis and `cfg-unguarded-sink` drop the HTML sink here.
+    #[serde(default)]
+    pub non_html_response_write: bool,
     /// Same call shape as [`Self::parameterized_query`] (SQL_QUERY sink, query
     /// text plus a params argument, a placeholder in the text), but the query
     /// text is itself interpolated (`f"... {sort} LIMIT ?"`, Ruby
@@ -456,6 +466,10 @@ pub struct NodeInfo {
     #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,
+    /// Keyed header, cookie or query getter, or HTTP success or rejection constructor.
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_client_role: Option<crate::cfg::rust_client_auth::MethodRole>,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by

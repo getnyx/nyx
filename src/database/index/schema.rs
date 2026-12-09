@@ -370,8 +370,11 @@ pub(super) const SCHEMA: &str = r#"
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
 /// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
+/// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
+/// * `25` (`12` in dynamic builds), mark Go response writes that follow a
+///   literal non-HTML `Content-Type`.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "11"
+    "12"
 } else {
-    "23"
+    "25"
 };
