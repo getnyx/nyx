@@ -560,6 +560,42 @@ fn value_validated_must(
         .is_some_and(|sym| state.validated_must.contains(sym))
 }
 
+/// Whether `v` is the value its name holds at `inst`.  The validation bit of
+/// a name speaks for its newest value, but copy propagation can leave an
+/// older value of the name in an operand: after `saved = mode` and
+/// `mode = ..`, a read of `saved` is the first `mode`.
+fn is_current_value_of_name(v: SsaValue, inst: &SsaInst, ssa: &SsaBody) -> bool {
+    let Some(name) = ssa
+        .value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+    else {
+        return false;
+    };
+    let Some(block) = ssa
+        .value_defs
+        .get(inst.value.0 as usize)
+        .and_then(|d| ssa.blocks.get(d.block.0 as usize))
+    else {
+        return false;
+    };
+    let Some(at) = block.body.iter().position(|i| i.value == inst.value) else {
+        return false;
+    };
+    let defines = |i: &&SsaInst| i.var_name.as_deref() == Some(name);
+    if let Some(def) = block.body[..at].iter().rev().find(defines) {
+        return def.value == v;
+    }
+    if let Some(def) = block.phis.iter().rev().find(defines) {
+        return def.value == v;
+    }
+    !block.preds.is_empty()
+        && block
+            .preds
+            .iter()
+            .all(|&pred| reaching_def_at_block_end(name, ssa, pred) == Some(v))
+}
+
 /// Handle container operations: propagate taint between receiver and arguments.
 ///
 /// **Store** operations (push, append, set, add, insert, etc.):
@@ -727,8 +763,12 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                         // Python: a value validated on every path reaching
                         // the write (an allowlist, a validation call) puts no
                         // taint into the list or buffer, as a direct use at
-                        // the sink would be suppressed.
-                        if lang == Lang::Python && value_validated_must(v, ssa, transfer, state) {
+                        // the sink would be suppressed.  Only the value the
+                        // name holds here carries the name's validation.
+                        if lang == Lang::Python
+                            && value_validated_must(v, ssa, transfer, state)
+                            && is_current_value_of_name(v, inst, ssa)
+                        {
                             continue;
                         }
                         if let Some(taint) = state.get(v) {

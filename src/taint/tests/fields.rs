@@ -948,3 +948,43 @@ def io_class():
 "#;
     assert_eq!(lang_taint_sink_lines(imported, "python"), [14]);
 }
+
+#[test]
+fn python_container_store_ignores_validation_of_a_newer_value_of_the_name() {
+    let src = r#"
+import os
+import subprocess
+from flask import request
+
+MODES = {"fast", "slow"}
+
+def list_copied_before_rebind():
+    mode = request.args.get("a")
+    saved = mode
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    words = ["run"]
+    words.append(saved)
+    os.system(" ".join(words))
+
+def argv_copied_before_rebind():
+    mode = request.args.get("a")
+    saved = mode
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    argv = ["sh", "-c"]
+    argv.append(saved)
+    subprocess.run(argv)
+
+def current_value():
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    words = ["run"]
+    words.append(mode)
+    os.system(" ".join(words))
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [16, 26]);
+}
