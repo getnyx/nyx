@@ -406,6 +406,12 @@ pub struct NodeInfo {
     /// `:name`) AND the call has >= 2 arguments (the params array/tuple).
     /// Both CFG analysis and SSA taint suppress findings on such nodes.
     pub parameterized_query: bool,
+    /// Go only: a write to the handler's own `http.ResponseWriter` that
+    /// follows, on every path, a literal non-HTML `Content-Type` set before
+    /// the response was committed (see `cfg::go_response_media`).  The root
+    /// taint analysis and `cfg-unguarded-sink` drop the HTML sink here.
+    #[serde(default)]
+    pub non_html_response_write: bool,
     /// Same call shape as [`Self::parameterized_query`] (SQL_QUERY sink, query
     /// text plus a params argument, a placeholder in the text), but the query
     /// text is itself interpolated (`f"... {sort} LIMIT ?"`, Ruby

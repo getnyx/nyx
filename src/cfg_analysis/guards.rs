@@ -5212,6 +5212,14 @@ impl CfgAnalysis for UnguardedSink {
                 continue;
             }
 
+            // Go response write after a literal non-HTML `Content-Type`
+            // (`cfg::go_response_media`): the taint engine drops
+            // `HTML_ESCAPE` on the same node.
+            if !has_taint && sink_caps == Cap::HTML_ESCAPE && ctx.cfg[*sink].non_html_response_write
+            {
+                continue;
+            }
+
             // A response-write sink (`println` / `write`) on a receiver whose
             // declared type is not an HTTP response (a `PrintStream` field):
             // the taint engine strips the cap for the same receiver.

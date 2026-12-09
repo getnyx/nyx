@@ -53,6 +53,7 @@ pub(crate) mod go_decode_target;
 pub(crate) mod go_http;
 mod go_mongo;
 mod go_redirect_origin;
+mod go_response_media;
 mod go_text_template;
 pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]

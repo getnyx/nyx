@@ -835,6 +835,23 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             continue;
         }
 
+        // Go response write after a literal non-HTML `Content-Type`
+        // (`cfg::go_response_media`).  The proof assumes the writer arrives
+        // uncommitted, as it does where net/http calls the handler, so only
+        // the root analysis of the body uses it.  Summaries and inline
+        // analysis keep the label: a caller may commit the response first.
+        if transfer.lang == Lang::Go
+            && info.non_html_response_write
+            && transfer.context_depth == 0
+            && !transfer.recording_summary
+            && sink_info.param_to_sink.is_empty()
+        {
+            sink_caps &= !Cap::HTML_ESCAPE;
+            if sink_caps.is_empty() {
+                continue;
+            }
+        }
+
         // Go same-request self-redirect suppression.
         //
         // `http.Redirect(w, r, url, code)` whose URL string arg is derived

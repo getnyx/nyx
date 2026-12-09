@@ -20259,6 +20259,66 @@
       "notes": "real-repo-precision 2026-07-14: fmt.Fprintf into a bytes.NewBuffer writer is not reflected XSS (regression coverage for the Go printf writer-type gate). gitea temp_repo.go."
     },
     {
+      "case_id": "go-xss-safe-005",
+      "file": "go/safe/safe_response_text_plain_echo.go",
+      "language": "go",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "N/A",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow",
+        "cfg-unguarded-sink"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "xss",
+        "response-writer",
+        "content-type",
+        "safe",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "A literal text/plain Content-Type set before the first write makes the echoed request body a plain-text response, not an HTML sink."
+    },
+    {
+      "case_id": "go-xss-safe-006",
+      "file": "go/safe/safe_response_json_fprintf.go",
+      "language": "go",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "N/A",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow",
+        "cfg-unguarded-sink"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "xss",
+        "fmt-fprintf",
+        "content-type",
+        "safe",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "fmt.Fprintf into a response declared application/json before the write is not reflected XSS."
+    },
+    {
       "case_id": "go-auth-realrepo-003",
       "file": "go/safe/safe_gitea_group_ownership_guard.go",
       "language": "go",
@@ -26898,6 +26958,80 @@
       ],
       "disabled": false,
       "notes": "Reflected XSS through `io.WriteString(w, ...)` into the response writer."
+    },
+    {
+      "case_id": "go-xss-007",
+      "file": "go/xss/xss_response_plain_after_writeheader.go",
+      "language": "go",
+      "is_vulnerable": true,
+      "vuln_class": "xss",
+      "cwe": "CWE-79",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          13,
+          13
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          10,
+          10
+        ]
+      ],
+      "tags": [
+        "response-writer",
+        "content-type",
+        "write-header"
+      ],
+      "disabled": false,
+      "notes": "The text/plain type is set after WriteHeader has committed the response, so it is ignored and the body is sniffed as HTML."
+    },
+    {
+      "case_id": "go-xss-008",
+      "file": "go/xss/xss_response_plain_one_branch.go",
+      "language": "go",
+      "is_vulnerable": true,
+      "vuln_class": "xss",
+      "cwe": "CWE-79",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          15,
+          15
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          11,
+          11
+        ]
+      ],
+      "tags": [
+        "fmt-fprintf",
+        "content-type",
+        "branch"
+      ],
+      "disabled": false,
+      "notes": "text/plain is set on one branch only; the other path writes the request value into a sniffed response."
     },
     {
       "case_id": "go-ssrf-005",

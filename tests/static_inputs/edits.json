@@ -3253,8 +3253,8 @@
     ]
   },
   "benchmark/ground_truth.json": {
-    "before": "70da029c4151ba16",
-    "after": "786423e2636165d4",
+    "before": "bacd6b66c2d40d5a",
+    "after": "942c92f21a2028be",
     "hunks": [
       {
         "start": 5,
@@ -4429,7 +4429,7 @@
         ]
       },
       {
-        "start": 20711,
+        "start": 20771,
         "removed": 1,
         "insert": [
           "        \"cache-key\",\n",
@@ -4437,7 +4437,7 @@
         ]
       },
       {
-        "start": 20739,
+        "start": 20799,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4445,7 +4445,7 @@
         ]
       },
       {
-        "start": 20767,
+        "start": 20827,
         "removed": 1,
         "insert": [
           "        \"path-validator\",\n",
@@ -4453,7 +4453,7 @@
         ]
       },
       {
-        "start": 20805,
+        "start": 20865,
         "removed": 1,
         "insert": [
           "        \"recall-guard\",\n",
@@ -4461,7 +4461,7 @@
         ]
       },
       {
-        "start": 21693,
+        "start": 21753,
         "removed": 1,
         "insert": [
           "        \"rhs-taint\",\n",
@@ -4469,14 +4469,14 @@
         ]
       },
       {
-        "start": 21696,
+        "start": 21756,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`cmd += &user` appends the header value to the shell command; compound_assignment_expr used to define nothing.\"\n"
         ]
       },
       {
-        "start": 21942,
+        "start": 22002,
         "removed": 1,
         "insert": [
           "        \"lhs-taint\",\n",
@@ -4484,14 +4484,14 @@
         ]
       },
       {
-        "start": 21945,
+        "start": 22005,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`p += 1` still points into the stdin line.\"\n"
         ]
       },
       {
-        "start": 21979,
+        "start": 22039,
         "removed": 1,
         "insert": [
           "        \"lhs-taint\",\n",
@@ -4499,14 +4499,14 @@
         ]
       },
       {
-        "start": 21982,
+        "start": 22042,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`cmd += \\\" --verbose\\\"` on a std::string keeps the stdin line.\"\n"
         ]
       },
       {
-        "start": 22189,
+        "start": 22249,
         "removed": 1,
         "insert": [
           "        \"pointer\",\n",
@@ -4514,14 +4514,14 @@
         ]
       },
       {
-        "start": 22192,
+        "start": 22252,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`p++` keeps p pointing into the stdin line.\"\n"
         ]
       },
       {
-        "start": 22225,
+        "start": 22285,
         "removed": 1,
         "insert": [
           "        \"multi-way-branch\",\n",
@@ -4529,7 +4529,7 @@
         ]
       },
       {
-        "start": 22262,
+        "start": 22322,
         "removed": 1,
         "insert": [
           "        \"multi-way-branch\",\n",
@@ -4537,14 +4537,14 @@
         ]
       },
       {
-        "start": 22265,
+        "start": 22325,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`Ok(cmd)` binds the value of the `headers.get` scrutinee; the scrutinee call gets its own node and the arm binding reads it.\"\n"
         ]
       },
       {
-        "start": 22299,
+        "start": 22359,
         "removed": 1,
         "insert": [
           "        \"multi-way-branch\",\n",
@@ -4552,7 +4552,7 @@
         ]
       },
       {
-        "start": 22335,
+        "start": 22395,
         "removed": 1,
         "insert": [
           "        \"block-statement\",\n",
@@ -4560,7 +4560,7 @@
         ]
       },
       {
-        "start": 22823,
+        "start": 22883,
         "removed": 1,
         "insert": [
           "        \"constant-args\",\n",
@@ -4568,7 +4568,7 @@
         ]
       },
       {
-        "start": 24950,
+        "start": 25010,
         "removed": 1,
         "insert": [
           "        \"inline\",\n",
@@ -4576,7 +4576,7 @@
         ]
       },
       {
-        "start": 25422,
+        "start": 25482,
         "removed": 1,
         "insert": [
           "        \"absolute-path\",\n",
@@ -4584,7 +4584,7 @@
         ]
       },
       {
-        "start": 25459,
+        "start": 25519,
         "removed": 1,
         "insert": [
           "        \"absolute-path\",\n",
@@ -4592,7 +4592,7 @@
         ]
       },
       {
-        "start": 26047,
+        "start": 26107,
         "removed": 1,
         "insert": [
           "        \"borrow\",\n",
@@ -4600,21 +4600,21 @@
         ]
       },
       {
-        "start": 27405,
+        "start": 27539,
         "removed": 1,
         "insert": [
           "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
-        "start": 27576,
+        "start": 27710,
         "removed": 1,
         "insert": [
           "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
-        "start": 28682,
+        "start": 28816,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4622,7 +4622,7 @@
         ]
       },
       {
-        "start": 28719,
+        "start": 28853,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4630,7 +4630,7 @@
         ]
       },
       {
-        "start": 28756,
+        "start": 28890,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4638,7 +4638,7 @@
         ]
       },
       {
-        "start": 28793,
+        "start": 28927,
         "removed": 1,
         "insert": [
           "        \"unwrap-chain\",\n",
@@ -4646,7 +4646,7 @@
         ]
       },
       {
-        "start": 28829,
+        "start": 28963,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4654,7 +4654,7 @@
         ]
       },
       {
-        "start": 28854,
+        "start": 28988,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4662,7 +4662,7 @@
         ]
       },
       {
-        "start": 28879,
+        "start": 29013,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4670,7 +4670,7 @@
         ]
       },
       {
-        "start": 28903,
+        "start": 29037,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4678,7 +4678,7 @@
         ]
       },
       {
-        "start": 28928,
+        "start": 29062,
         "removed": 1,
         "insert": [
           "        \"unwrap-chain\",\n",
@@ -4686,7 +4686,7 @@
         ]
       },
       {
-        "start": 28952,
+        "start": 29086,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4694,7 +4694,7 @@
         ]
       },
       {
-        "start": 29039,
+        "start": 29173,
         "removed": 1,
         "insert": [
           "        \"param-receiver\",\n",
@@ -4702,7 +4702,7 @@
         ]
       },
       {
-        "start": 29064,
+        "start": 29198,
         "removed": 1,
         "insert": [
           "        \"param-receiver\",\n",
@@ -4710,7 +4710,7 @@
         ]
       },
       {
-        "start": 29101,
+        "start": 29235,
         "removed": 1,
         "insert": [
           "        \"turbofish\",\n",
@@ -4718,7 +4718,7 @@
         ]
       },
       {
-        "start": 30455,
+        "start": 30589,
         "removed": 1,
         "insert": [
           "        \"canonicalize\",\n",
@@ -4726,7 +4726,7 @@
         ]
       },
       {
-        "start": 30845,
+        "start": 30979,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4734,7 +4734,7 @@
         ]
       },
       {
-        "start": 30871,
+        "start": 31005,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4742,14 +4742,14 @@
         ]
       },
       {
-        "start": 31344,
+        "start": 31478,
         "removed": 1,
         "insert": [
           "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
-        "start": 32292,
+        "start": 32426,
         "removed": 2,
         "insert": [
           "      \"is_vulnerable\": false,\n",
@@ -4757,7 +4757,7 @@
         ]
       },
       {
-        "start": 32298,
+        "start": 32432,
         "removed": 1,
         "insert": [
           "      \"expected_rule_ids\": [],\n",
@@ -4766,19 +4766,19 @@
         ]
       },
       {
-        "start": 32301,
+        "start": 32435,
         "removed": 4,
         "insert": []
       },
       {
-        "start": 32307,
+        "start": 32441,
         "removed": 6,
         "insert": [
           "      \"expected_sink_lines\": [],\n"
         ]
       },
       {
-        "start": 32318,
+        "start": 32452,
         "removed": 1,
         "insert": [
           "        \"cfg-unguarded\",\n",
@@ -4786,14 +4786,14 @@
         ]
       },
       {
-        "start": 32321,
+        "start": 32455,
         "removed": 1,
         "insert": [
           "      \"notes\": \"df.eval(data) reads a bare parameter of a function with no caller and no input in the file. The finding rests on the parameter alone and is reported as Quality, not Security (approved policy for parameter-only structural sinks). The masking check moved to the spliced copy py-code-injection-df-eval-collision-splice-001.\"\n"
         ]
       },
       {
-        "start": 32356,
+        "start": 32490,
         "removed": 2,
         "insert": [
           "      \"is_vulnerable\": false,\n",
@@ -4801,7 +4801,7 @@
         ]
       },
       {
-        "start": 32362,
+        "start": 32496,
         "removed": 1,
         "insert": [
           "      \"expected_rule_ids\": [],\n",
@@ -4810,19 +4810,19 @@
         ]
       },
       {
-        "start": 32365,
+        "start": 32499,
         "removed": 4,
         "insert": []
       },
       {
-        "start": 32371,
+        "start": 32505,
         "removed": 6,
         "insert": [
           "      \"expected_sink_lines\": [],\n"
         ]
       },
       {
-        "start": 32383,
+        "start": 32517,
         "removed": 1,
         "insert": [
           "        \"cfg-unguarded\",\n",
@@ -4830,14 +4830,14 @@
         ]
       },
       {
-        "start": 32386,
+        "start": 32520,
         "removed": 1,
         "insert": [
           "      \"notes\": \"lit(q) reads a bare parameter; the file reads no request value and nothing calls f. The finding rests on the parameter alone and is reported as Quality, not Security (approved policy for parameter-only structural sinks). The masking check moved to the spliced copy ty-sqli-aliased-sink-beside-literal-splice-001.\"\n"
         ]
       },
       {
-        "start": 34516,
+        "start": 34650,
         "removed": 1,
         "insert": [
           "        \"regression\",\n",
@@ -4845,7 +4845,7 @@
         ]
       },
       {
-        "start": 34544,
+        "start": 34678,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4853,7 +4853,7 @@
         ]
       },
       {
-        "start": 34910,
+        "start": 35044,
         "removed": 1,
         "insert": [
           "        \"let-annotation\",\n",
@@ -4861,7 +4861,7 @@
         ]
       },
       {
-        "start": 34947,
+        "start": 35081,
         "removed": 1,
         "insert": [
           "        \"let-annotation\",\n",
@@ -4869,7 +4869,7 @@
         ]
       },
       {
-        "start": 34997,
+        "start": 35131,
         "removed": 1,
         "insert": [
           "        \"box\",\n",
@@ -4877,7 +4877,7 @@
         ]
       },
       {
-        "start": 35232,
+        "start": 35366,
         "removed": 1,
         "insert": [
           "        \"format\",\n",
@@ -4885,7 +4885,7 @@
         ]
       },
       {
-        "start": 35269,
+        "start": 35403,
         "removed": 1,
         "insert": [
           "        \"format\",\n",
@@ -4893,7 +4893,7 @@
         ]
       },
       {
-        "start": 35306,
+        "start": 35440,
         "removed": 1,
         "insert": [
           "        \"query_row\",\n",
@@ -4901,7 +4901,7 @@
         ]
       },
       {
-        "start": 35343,
+        "start": 35477,
         "removed": 1,
         "insert": [
           "        \"format\",\n",
@@ -4909,7 +4909,7 @@
         ]
       },
       {
-        "start": 35380,
+        "start": 35514,
         "removed": 1,
         "insert": [
           "        \"formal\",\n",
@@ -4917,7 +4917,7 @@
         ]
       },
       {
-        "start": 35405,
+        "start": 35539,
         "removed": 1,
         "insert": [
           "        \"params\",\n",
@@ -4925,7 +4925,7 @@
         ]
       },
       {
-        "start": 35430,
+        "start": 35564,
         "removed": 1,
         "insert": [
           "        \"params\",\n",
@@ -4933,7 +4933,7 @@
         ]
       },
       {
-        "start": 35455,
+        "start": 35589,
         "removed": 1,
         "insert": [
           "        \"query_row\",\n",
@@ -4941,7 +4941,7 @@
         ]
       },
       {
-        "start": 35480,
+        "start": 35614,
         "removed": 1,
         "insert": [
           "        \"params\",\n",
@@ -4949,7 +4949,7 @@
         ]
       },
       {
-        "start": 35504,
+        "start": 35638,
         "removed": 1,
         "insert": [
           "        \"user-type\",\n",
@@ -4957,7 +4957,7 @@
         ]
       },
       {
-        "start": 35529,
+        "start": 35663,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4965,7 +4965,7 @@
         ]
       },
       {
-        "start": 35694,
+        "start": 35828,
         "removed": 1,
         "insert": [
           "        \"let-annotation\",\n",
@@ -4973,7 +4973,7 @@
         ]
       },
       {
-        "start": 36464,
+        "start": 36598,
         "removed": 1,
         "insert": [
           "        \"ptr_return_wrapper\",\n",
@@ -4981,14 +4981,14 @@
         ]
       },
       {
-        "start": 36467,
+        "start": 36601,
         "removed": 1,
         "insert": [
           "      \"notes\": \"Pointer-returning wrappers (FILE *f(char *x), char *f(char *x)) keep their parameter list; fgets(stdin) flows through them to popen/system\"\n"
         ]
       },
       {
-        "start": 36491,
+        "start": 36625,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4996,7 +4996,7 @@
         ]
       },
       {
-        "start": 36618,
+        "start": 36752,
         "removed": 1,
         "insert": [
           "        \"preproc_group\",\n",
@@ -5004,7 +5004,7 @@
         ]
       },
       {
-        "start": 36645,
+        "start": 36779,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -5012,7 +5012,7 @@
         ]
       },
       {
-        "start": 36683,
+        "start": 36817,
         "removed": 1,
         "insert": [
           "        \"arity_macro_format\",\n",
@@ -5020,7 +5020,7 @@
         ]
       },
       {
-        "start": 37121,
+        "start": 37255,
         "removed": 1,
         "insert": [
           "        \"preproc_alt_functions\",\n",
@@ -5028,7 +5028,7 @@
         ]
       },
       {
-        "start": 37148,
+        "start": 37282,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -5036,7 +5036,7 @@
         ]
       },
       {
-        "start": 37186,
+        "start": 37320,
         "removed": 1,
         "insert": [
           "        \"cond_assign_forwards_taint\",\n",
@@ -5044,7 +5044,7 @@
         ]
       },
       {
-        "start": 37213,
+        "start": 37347,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -5052,7 +5052,7 @@
         ]
       },
       {
-        "start": 38551,
+        "start": 38685,
         "removed": 1,
         "insert": [
           "        \"reordered\",\n",
@@ -5060,7 +5060,7 @@
         ]
       },
       {
-        "start": 38576,
+        "start": 38710,
         "removed": 1,
         "insert": [
           "        \"safe\",\n",
@@ -5068,7 +5068,7 @@
         ]
       },
       {
-        "start": 38613,
+        "start": 38747,
         "removed": 1,
         "insert": [
           "        \"optional-param\",\n",
@@ -5076,7 +5076,7 @@
         ]
       },
       {
-        "start": 38650,
+        "start": 38784,
         "removed": 1,
         "insert": [
           "        \"block-argument\",\n",
@@ -5084,7 +5084,7 @@
         ]
       },
       {
-        "start": 38674,
+        "start": 38808,
         "removed": 1,
         "insert": [
           "        \"safe\",\n",
@@ -5092,7 +5092,7 @@
         ]
       },
       {
-        "start": 39206,
+        "start": 39340,
         "removed": 1,
         "insert": [
           "        \"kwargs\",\n",
@@ -5100,7 +5100,7 @@
         ]
       },
       {
-        "start": 39237,
+        "start": 39371,
         "removed": 1,
         "insert": [
           "        \"disabled\",\n",
@@ -5108,7 +5108,7 @@
         ]
       },
       {
-        "start": 41095,
+        "start": 41229,
         "removed": 0,
         "insert": [
           "    },\n",
@@ -14554,7 +14554,7 @@
         ]
       },
       {
-        "start": 41875,
+        "start": 42009,
         "removed": 185,
         "insert": [
           "  ]\n"
