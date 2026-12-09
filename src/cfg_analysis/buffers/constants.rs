@@ -36,17 +36,19 @@ use tree_sitter::Node;
 /// every integer type.
 const MAX_VALUE: i64 = 127;
 
+/// The facts of one parsed file.  Built once per file and shared by every
+/// copy the file asks about, since building them reads the whole file.
 #[derive(Default)]
-pub(super) struct FileConstants<'c> {
-    objects: HashMap<&'c str, i64>,
-    functions: HashMap<&'c str, i64>,
-    /// Per reading function, the names it declares, or `None` when lookup
-    /// from it may not reach file scope.
+pub(crate) struct FileConstants {
+    objects: HashMap<String, i64>,
+    functions: HashMap<String, i64>,
+    /// Per reading function body, the names the function declares, or
+    /// `None` when lookup from it may not reach file scope.
     declared: RefCell<HashMap<usize, Option<HashSet<String>>>>,
 }
 
-impl<'c> FileConstants<'c> {
-    pub(super) fn collect<'t>(
+impl FileConstants {
+    pub(super) fn collect<'t, 'c>(
         root: Node<'t>,
         code: &'c [u8],
         lang: Lang,
@@ -57,39 +59,57 @@ impl<'c> FileConstants<'c> {
         if root.has_error() {
             return FileConstants::default();
         }
-        let mut outer: HashMap<&'c str, Vec<Node<'t>>> = HashMap::new();
+        // Each declaration keeps its parent, grandparent and great-grandparent,
+        // since asking a node for its parent walks down from the root.
+        let mut outer: HashMap<&'c str, Vec<(Node<'t>, Ancestors<'t>)>> = HashMap::new();
         let mut written: HashSet<&'c str> = HashSet::new();
         let mut asm = false;
-        // (node, inside a function body or parameter list)
-        let mut stack = vec![(root, false)];
-        while let Some((n, inner)) = stack.pop() {
+        // Ancestors of the node being visited, and whether each lies inside a
+        // function body or parameter list.
+        let mut path: Vec<Node<'t>> = Vec::new();
+        let mut inside: Vec<bool> = Vec::new();
+        let mut stack = vec![(root, 0)];
+        while let Some((n, depth)) = stack.pop() {
+            path.truncate(depth);
+            inside.truncate(depth);
+            let inner = path.last().is_some_and(|p| {
+                inside.last() == Some(&true)
+                    || matches!(
+                        p.kind(),
+                        "compound_statement" | "parameter_list" | "template_parameter_list"
+                    )
+            });
             let kind = n.kind();
             if kind.contains("asm") {
                 asm = true;
             }
             if kind == "identifier" {
-                if n.parent()
-                    .is_some_and(|p| p.kind() == "qualified_identifier")
-                {
+                let up = |k: usize| path.len().checked_sub(k).map(|i| path[i]);
+                let parent = up(1);
+                if parent.is_some_and(|p| p.kind() == "qualified_identifier") {
                     // A qualified name can declare, hide or write any entity
                     // of that name.
-                    outer.entry(text(n)).or_default().extend([n, n]);
-                } else if declares(n) {
+                    let none = [None; 3];
+                    outer
+                        .entry(text(n))
+                        .or_default()
+                        .extend([(n, none), (n, none)]);
+                } else if declares(n, parent) {
                     if !inner {
-                        outer.entry(text(n)).or_default().push(n);
+                        outer
+                            .entry(text(n))
+                            .or_default()
+                            .push((n, [parent, up(2), up(3)]));
                     }
-                } else if may_write(n, lang, code) {
+                } else if may_write(n, &path, lang, code) {
                     written.insert(text(n));
                 }
                 continue;
             }
-            let inner = inner
-                || matches!(
-                    kind,
-                    "compound_statement" | "parameter_list" | "template_parameter_list"
-                );
+            path.push(n);
+            inside.push(inner);
             let mut cursor = n.walk();
-            stack.extend(n.named_children(&mut cursor).map(|c| (c, inner)));
+            stack.extend(n.named_children(&mut cursor).map(|c| (c, depth + 1)));
         }
 
         let mut out = FileConstants::default();
@@ -97,21 +117,20 @@ impl<'c> FileConstants<'c> {
             if macro_mentions(name) {
                 continue;
             }
-            let definitions: Vec<Node> = decls
+            let definitions: Vec<_> = decls
                 .iter()
-                .copied()
-                .filter(|d| !(lang == Lang::C && is_prototype(*d)))
+                .filter(|(_, up)| !(lang == Lang::C && is_prototype(up)))
                 .collect();
-            let [id] = definitions[..] else {
+            let [(id, up)] = definitions[..] else {
                 continue;
             };
-            if let Some(value) = object_value(id, lang, code) {
+            if let Some(value) = object_value(*id, up, lang, code) {
                 let constant = value.1;
                 if constant || (!asm && !written.contains(name)) {
-                    out.objects.insert(name, value.0);
+                    out.objects.insert(name.to_owned(), value.0);
                 }
-            } else if let Some(value) = returned_value(id, lang, code) {
-                out.functions.insert(name, value);
+            } else if let Some(value) = returned_value(up, lang, code) {
+                out.functions.insert(name.to_owned(), value);
             }
         }
         out
@@ -142,11 +161,10 @@ impl<'c> FileConstants<'c> {
             }
             _ => return None,
         };
-        let function = body.parent()?;
         let mut declared = self.declared.borrow_mut();
         let names = declared
-            .entry(function.id())
-            .or_insert_with(|| declared_names(function, code));
+            .entry(body.id())
+            .or_insert_with(|| body.parent().and_then(|f| declared_names(f, code)));
         names
             .as_ref()
             .is_some_and(|names| !names.contains(name))
@@ -184,23 +202,24 @@ fn declared_names(function: Node, code: &[u8]) -> Option<HashSet<String>> {
         scope = s.parent();
     }
     let mut names = HashSet::new();
-    let mut stack = vec![function];
-    while let Some(n) = stack.pop() {
+    let mut stack = vec![(function, None)];
+    while let Some((n, parent)) = stack.pop() {
         if n.kind() == "identifier" {
-            if n != own_name && declares(n) {
+            if n != own_name && declares(n, parent) {
                 names.insert(n.utf8_text(code).ok()?.to_owned());
             }
             continue;
         }
         let mut cursor = n.walk();
-        stack.extend(n.named_children(&mut cursor));
+        stack.extend(n.named_children(&mut cursor).map(|c| (c, Some(n))));
     }
     Some(names)
 }
 
-/// Whether the identifier `n` names the entity a declaration introduces.
-fn declares(n: Node) -> bool {
-    let Some(parent) = n.parent() else {
+/// Whether the identifier `n`, a child of `parent`, names the entity a
+/// declaration introduces.
+fn declares(n: Node, parent: Option<Node>) -> bool {
+    let Some(parent) = parent else {
         return false;
     };
     parent.child_by_field_name("declarator") == Some(n)
@@ -217,16 +236,16 @@ fn declares(n: Node) -> bool {
 }
 
 /// Whether an occurrence `n` of a name that is not a declaration can
-/// write the object it names.
-fn may_write(n: Node, lang: Lang, code: &[u8]) -> bool {
+/// write the object it names.  `ancestors` ends with the parent of `n`.
+fn may_write(n: Node, ancestors: &[Node], lang: Lang, code: &[u8]) -> bool {
     let mut child = n;
-    let mut parent = n.parent();
-    while let Some(p) = parent.filter(|p| p.kind() == "parenthesized_expression") {
-        child = p;
-        parent = p.parent();
-    }
-    let Some(parent) = parent else {
-        return true;
+    let mut above = ancestors.iter().rev().copied();
+    let parent = loop {
+        match above.next() {
+            Some(p) if p.kind() == "parenthesized_expression" => child = p,
+            Some(p) => break p,
+            None => return true,
+        }
     };
     let operator = || {
         parent
@@ -268,20 +287,21 @@ fn may_write(n: Node, lang: Lang, code: &[u8]) -> bool {
     !reads
 }
 
+/// The parent, grandparent and great-grandparent of a declared name.
+type Ancestors<'t> = [Option<Node<'t>>; 3];
+
 /// A C prototype of a function the file defines elsewhere.
-fn is_prototype(id: Node) -> bool {
-    id.parent()
-        .filter(|d| d.kind() == "function_declarator")
-        .and_then(|d| d.parent())
-        .is_some_and(|decl| decl.kind() == "declaration")
+fn is_prototype(up: &Ancestors) -> bool {
+    up[0].is_some_and(|d| d.kind() == "function_declarator")
+        && up[1].is_some_and(|decl| decl.kind() == "declaration")
 }
 
 /// The literal a top-level integer object `id` is initialized with, and
 /// whether the object is `const`.
-fn object_value(id: Node, lang: Lang, code: &[u8]) -> Option<(i64, bool)> {
-    let init = id.parent().filter(|p| p.kind() == "init_declarator")?;
-    let decl = init.parent().filter(|d| d.kind() == "declaration")?;
-    if decl.parent()?.kind() != "translation_unit" {
+fn object_value(id: Node, up: &Ancestors, lang: Lang, code: &[u8]) -> Option<(i64, bool)> {
+    let init = up[0].filter(|p| p.kind() == "init_declarator")?;
+    let decl = up[1].filter(|d| d.kind() == "declaration")?;
+    if up[2]?.kind() != "translation_unit" || init.child_by_field_name("declarator") != Some(id) {
         return None;
     }
     let text = |n: Node| n.utf8_text(code).unwrap_or("");
@@ -311,13 +331,12 @@ fn object_value(id: Node, lang: Lang, code: &[u8]) -> Option<(i64, bool)> {
     Some((value, constant))
 }
 
-/// The literal a top-level `static` function `id` always returns.
-fn returned_value(id: Node, lang: Lang, code: &[u8]) -> Option<i64> {
-    let declarator = id.parent().filter(|p| p.kind() == "function_declarator")?;
-    let function = declarator
-        .parent()
-        .filter(|f| f.kind() == "function_definition")?;
-    if function.parent()?.kind() != "translation_unit"
+/// The literal a top-level `static` function whose name has the ancestors
+/// `up` always returns.
+fn returned_value(up: &Ancestors, lang: Lang, code: &[u8]) -> Option<i64> {
+    let declarator = up[0].filter(|p| p.kind() == "function_declarator")?;
+    let function = up[1].filter(|f| f.kind() == "function_definition")?;
+    if up[2]?.kind() != "translation_unit"
         || function.child_by_field_name("declarator") != Some(declarator)
     {
         return None;

@@ -13,6 +13,8 @@ static volatile int stopping = 0;
 static int published = 0;
 static int counted = 0;
 static int primed = 0;
+static int wrapped = 0;
+static int measured = 0;
 
 #define ARM() (armed = 1)
 
@@ -37,6 +39,8 @@ void bump_counted(void) { counted++; }
 void publish_flag(void) { register_flag(&published); }
 void arm_flag(void) { ARM(); }
 void prime_flag(void) { HEADER_SET(primed); }
+void wrap_flag(void) { (wrapped) = 1; }
+int measured_width(void) { return (measured) + 1; }
 
 void const_false_arm(void) {
     char name[100];
@@ -422,4 +426,30 @@ void varying_result(void) {
         name[49] = 0;
     }
     strcpy(copy, name); /* KEEP */
+}
+
+void written_in_parentheses(void) {
+    char name[100];
+    char copy[50];
+    if (wrapped) {
+        memset(name, 'n', 99);
+        name[99] = 0;
+    } else {
+        memset(name, 'n', 49);
+        name[49] = 0;
+    }
+    strcpy(copy, name); /* KEEP */
+}
+
+void read_in_parentheses(void) {
+    char name[100];
+    char copy[50];
+    if (measured) {
+        memset(name, 'n', 99);
+        name[99] = 0;
+    } else {
+        memset(name, 'n', 49);
+        name[49] = 0;
+    }
+    strcpy(copy, name);
 }

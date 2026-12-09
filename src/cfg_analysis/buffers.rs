@@ -34,6 +34,8 @@ mod constants;
 mod lengths;
 mod offsets;
 
+pub(crate) use constants::FileConstants;
+
 use super::{CfgFinding, Confidence};
 use crate::abstract_interp::IntervalFact;
 use crate::abstract_interp::extent::{
@@ -2094,7 +2096,9 @@ pub(crate) struct BufferFile<'t, 'c> {
     code: &'c [u8],
     lang: Lang,
     names: std::cell::OnceCell<FileNames<'t, 'c>>,
-    constants: std::cell::OnceCell<constants::FileConstants<'c>>,
+    constants: std::cell::OnceCell<FileConstants>,
+    /// The file's facts when the caller keeps them across calls.
+    shared_constants: Option<&'c std::cell::OnceCell<FileConstants>>,
 }
 
 impl<'t, 'c> BufferFile<'t, 'c> {
@@ -2105,15 +2109,17 @@ impl<'t, 'c> BufferFile<'t, 'c> {
             lang,
             names: std::cell::OnceCell::new(),
             constants: std::cell::OnceCell::new(),
+            shared_constants: None,
         }
     }
 
-    fn constants(&self) -> &constants::FileConstants<'c> {
-        self.constants.get_or_init(|| {
+    fn constants(&self) -> &FileConstants {
+        let cell = self.shared_constants.unwrap_or(&self.constants);
+        cell.get_or_init(|| {
             let names = self
                 .names
                 .get_or_init(|| FileNames::collect(self.root, self.code));
-            constants::FileConstants::collect(self.root, self.code, self.lang, &|name| {
+            FileConstants::collect(self.root, self.code, self.lang, &|name| {
                 names.macro_mentions(name)
             })
         })
@@ -2909,7 +2915,7 @@ pub fn fixed_local_format(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, c
     if !imports_format_library(root, call, code) {
         return false;
     }
-    copy_fits(body, root, code, lang, copy, CopyUse::Format(*format))
+    copy_fits(body, root, code, lang, copy, CopyUse::Format(*format), None)
 }
 
 #[derive(Clone, Copy)]
@@ -2924,20 +2930,24 @@ enum CopyUse<'t> {
 /// proven terminator, and its length plus the terminator, plus for `strcat`
 /// the proven length already in `dst`, is at most the smallest object `dst`
 /// can point to.
-pub fn string_copy_fits(
+///
+/// `constants` holds the file-scope facts of the file `root` belongs to;
+/// pass the same cell for every call on one parsed file.
+pub(crate) fn string_copy_fits<'c>(
     body: &BodyCfg,
     root: Node,
-    code: &[u8],
+    code: &'c [u8],
     lang: Lang,
     call: Node,
     append: bool,
+    constants: &'c std::cell::OnceCell<FileConstants>,
 ) -> bool {
     let operation = if append {
         CopyUse::Append
     } else {
         CopyUse::Copy
     };
-    copy_fits(body, root, code, lang, call, operation)
+    copy_fits(body, root, code, lang, call, operation, Some(constants))
 }
 
 /// Where an edge out of a branch header lands, judged by the source range
@@ -3201,13 +3211,14 @@ fn literal_copy_branches<'t>(
     ))
 }
 
-fn copy_fits<'t>(
+fn copy_fits<'t, 'c>(
     body: &BodyCfg,
     root: Node<'t>,
-    code: &[u8],
+    code: &'c [u8],
     lang: Lang,
     call: Node<'t>,
     operation: CopyUse<'t>,
+    constants: Option<&'c std::cell::OnceCell<FileConstants>>,
 ) -> bool {
     if !lang_ok(lang) {
         return false;
@@ -3234,7 +3245,8 @@ fn copy_fits<'t>(
     if !local(dst) || !gotos_are_trivial(fn_body, code) {
         return false;
     }
-    let file = BufferFile::new(root, code, lang);
+    let mut file = BufferFile::new(root, code, lang);
+    file.shared_constants = constants;
     let unpropagated = super::go_values::lower_unpropagated(body);
     if let Some(ssa) = unpropagated.as_ref()
         && super::go_values::branches_folded_on_literals_only(&body.graph, ssa)
