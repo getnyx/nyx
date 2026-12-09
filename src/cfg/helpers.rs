@@ -1064,6 +1064,27 @@ fn read_accessor_object<'a>(member: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
     .then_some(obj)
 }
 
+/// A Python source matched as `request.path` on a member chain whose
+/// `request.path` read sits in a Flask view only fixed rules reach (see
+/// `python_flask_route`). The read is the rule text, not request input.
+#[inline(never)]
+fn fixed_route_path_source(lang: &str, matched: &str, member: Node, code: &[u8]) -> bool {
+    if lang != "python"
+        || !matched
+            .rsplit('.')
+            .next()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case("path"))
+    {
+        return false;
+    }
+    std::iter::successors(Some(member), |node| {
+        (node.kind() == "attribute")
+            .then(|| node.child_by_field_name("object"))
+            .flatten()
+    })
+    .any(|node| super::python_flask_route::is_fixed_route_path_read(node, code))
+}
+
 /// Recursively search `n` for a member expression whose text classifies as a label.
 pub(crate) fn first_member_label(
     n: Node,
@@ -1122,6 +1143,11 @@ fn first_member_label_at<'a>(
                 let mut candidate = full.as_str();
                 loop {
                     if let Some(lbl) = classify(lang, candidate, extra_labels) {
+                        if matches!(lbl, DataLabel::Source(_))
+                            && fixed_route_path_source(lang, candidate, n, code)
+                        {
+                            break;
+                        }
                         if candidate.len() == capped_len
                             || (matches!(lbl, DataLabel::Source(_))
                                 && long_source_path_ok(candidate))
@@ -1164,6 +1190,7 @@ fn first_member_label_at<'a>(
             {
                 if let Some(txt) = text_of(obj, code)
                     && let Some(lbl @ DataLabel::Source(_)) = classify(lang, &txt, extra_labels)
+                    && !fixed_route_path_source(lang, &txt, obj, code)
                 {
                     return Some((lbl, obj));
                 }

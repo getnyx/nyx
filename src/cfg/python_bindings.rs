@@ -56,6 +56,8 @@ pub(crate) struct PythonBindings {
     uses_attribute_setter: bool,
     has_non_ascii_identifiers: bool,
     pub(super) track_ldap_values: bool,
+    /// Lazily computed by `python_flask_route`.
+    pub(super) fixed_route_views: std::cell::OnceCell<std::collections::BTreeSet<usize>>,
     #[cfg(not(feature = "dynamic"))]
     pub(super) flask_parser_hooks: std::cell::OnceCell<super::python_flask_fields::ParserHooks>,
 }
