@@ -38,9 +38,13 @@ pub static RULES: &[LabelRule] = &[
             "r.Cookies",
             "Request.FormValue",
             "Request.URL",
+            "request.FormValue",
+            "request.URL",
         ],
         label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
+        // Go names are case-sensitive and every request member is exported,
+        // so a lowercase field such as a client's own `r.url` is not one.
+        case_sensitive: true,
     },
     // `*http.Request` accessors keyed on the canonical `Request` receiver.
     // A formal declared `*http.Request` is classified with its root

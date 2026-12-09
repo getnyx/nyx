@@ -90,6 +90,8 @@ use branch::path_safety::apply_path_fact_branch_narrowing;
 use branch::path_safety::apply_path_fact_branch_narrowing_with_aliases;
 #[cfg(test)]
 use branch::successors::apply_branch_predicates;
+#[cfg(test)]
+use branch::successors::apply_shell_rejection;
 use branch::successors::compute_succ_states;
 #[cfg(test)]
 use branch::validation::null_check_true_branch_is_success;

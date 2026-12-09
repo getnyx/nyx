@@ -15,6 +15,7 @@ use crate::patterns::Severity;
 use crate::ssa::const_prop::ConstLattice;
 use crate::ssa::type_facts::TypeFactResult;
 use crate::ssa::{SsaOp, SsaValue};
+use crate::summary::ssa_summary::TaintTransform;
 use crate::symbol::Lang;
 use crate::taint::path_state::{PredicateKind, classify_condition};
 use petgraph::graph::NodeIndex;
@@ -3797,6 +3798,69 @@ fn cond_url_host_guard(info: &crate::cfg::NodeInfo, ctx: &AnalysisContext) -> Op
     Some(hc.is_eq != info.condition_negated)
 }
 
+/// Shell metacharacter rejections (`if x.contains(";") { return }`): the
+/// condition node, the tested variable and the rejected characters as bits
+/// of the set in [`crate::taint::path_state::shell_metachars_rejected`].
+fn shell_denylist_guards(ctx: &AnalysisContext) -> Vec<(NodeIndex, String, u16)> {
+    use crate::taint::path_state::{classify_condition_with_target, shell_metachars_rejected};
+    let mut out = Vec::new();
+    for idx in ctx.cfg.node_indices() {
+        let info = &ctx.cfg[idx];
+        if info.kind != StmtKind::If {
+            continue;
+        }
+        let Some(text) = info.condition_text.as_deref() else {
+            continue;
+        };
+        let (kind, target) = classify_condition_with_target(text);
+        if kind != PredicateKind::ShellMetaValidated {
+            continue;
+        }
+        let rejected = shell_metachars_rejected(text);
+        let target = target
+            .filter(|t| info.condition_vars.iter().any(|v| v == t))
+            .or_else(|| match info.condition_vars.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            });
+        if let Some(target) = target
+            && rejected != 0
+        {
+            out.push((idx, target, rejected));
+        }
+    }
+    out
+}
+
+/// A shell sink is guarded when, for a variable it reads, the rejections
+/// of that variable that dominate it in the same function together cover
+/// [`crate::taint::path_state::SHELL_GUARD_CHARS`], and the sink does not
+/// run that variable as its whole command or script.
+fn shell_denylist_covers(
+    guards: &[(NodeIndex, String, u16)],
+    ctx: &AnalysisContext,
+    doms: &petgraph::algo::dominators::Dominators<NodeIndex>,
+    sink: NodeIndex,
+) -> bool {
+    use crate::taint::path_state::SHELL_GUARD_CHARS;
+    if guards.is_empty() {
+        return false;
+    }
+    let sink_info = &ctx.cfg[sink];
+    let sink_func = sink_info.ast.enclosing_func.as_deref();
+    sink_info.taint.uses.iter().any(|var| {
+        let covered = guards
+            .iter()
+            .filter(|(idx, target, _)| {
+                target == var
+                    && ctx.cfg[*idx].ast.enclosing_func.as_deref() == sink_func
+                    && dominates(doms, *idx, sink)
+            })
+            .fold(0u16, |acc, (_, _, bits)| acc | bits);
+        covered & SHELL_GUARD_CHARS == SHELL_GUARD_CHARS && !sink_info.runs_shell_text_whole(var)
+    })
+}
+
 /// Find all nodes in the CFG that are calls to guard functions.
 fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
     let guard_rules = rules::guard_rules(ctx.lang);
@@ -3934,15 +3998,18 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
                         result.push((succ, Cap::OPEN_REDIRECT | Cap::SSRF));
                     }
-                } else if matches!(
-                    kind,
-                    PredicateKind::ShellMetaValidated | PredicateKind::BoundedLength
-                ) {
-                    // Shell-metachar rejection and bounded-length checks only
-                    // guard shell-family sinks.  Keep scope tight so unrelated
-                    // sinks (SQL, XSS) aren't silenced when a shell gate
-                    // happens to sit upstream.
+                } else if kind == PredicateKind::BoundedLength
+                    || (kind == PredicateKind::ShellMetaValidated
+                        && crate::taint::path_state::is_dash_prefix_rejection(cond_text))
+                {
+                    // Bounded-length checks and the dash-prefix argv check
+                    // only guard shell-family sinks.  Keep scope tight so
+                    // unrelated sinks (SQL, XSS) aren't silenced when a shell
+                    // gate happens to sit upstream.  Character rejections are
+                    // credited per sink by `shell_denylist_guards`.
                     result.push((idx, Cap::SHELL_ESCAPE | Cap::CODE_EXEC));
+                } else if kind == PredicateKind::ShellMetaValidated {
+                    // Credited per sink by `shell_denylist_guards`.
                 } else {
                     // Path-traversal rejection guard.  When the condition
                     // matches a path-rejection idiom recognised by
@@ -4994,12 +5061,112 @@ fn elem_read_pinned(cfg: &crate::cfg::Cfg, sink_info: &crate::cfg::NodeInfo, v: 
     !sink_info.elem_base_unstable && defs <= 1
 }
 
+/// True when every value reaching the sink's payload positions comes, through
+/// copies, string building and joins, from calls to project functions whose
+/// summaries sanitize all of `sink_caps`, or is a constant.  At least one such
+/// call must be found.  The taint engine applies the helper's summary at the
+/// call and drops the flow; this keeps the structural rule from reporting the
+/// same sink as unguarded when the sanitizer runs inside the helper rather
+/// than inline (`cmd = build_cmd(name); subprocess.run(cmd, shell=True)`).
+///
+/// Without `sink_payload_args` every positional argument counts.  `false`
+/// whenever the SSA view of the sink or the SSA summaries are missing.
+fn sink_payload_from_sanitizing_callee(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    sink_caps: Cap,
+) -> bool {
+    let Some(facts) = ctx.body_const_facts else {
+        return false;
+    };
+    let ssa = &facts.ssa;
+    let Some(&sink_val) = ssa.cfg_node_map.get(&sink) else {
+        return false;
+    };
+    let Some(inst) = find_inst(ssa, sink_val) else {
+        return false;
+    };
+    let SsaOp::Call { args, .. } = &inst.op else {
+        return false;
+    };
+    let arity = ctx.cfg[sink].call.arg_uses.len().min(args.len());
+    let positions: Vec<usize> = match &ctx.cfg[sink].call.sink_payload_args {
+        Some(p) if !p.is_empty() => p.clone(),
+        _ => (0..arity).collect(),
+    };
+    if positions.is_empty() {
+        return false;
+    }
+
+    // The helper's SSA summary says what it returns: every parameter reaches
+    // the return with the sink's caps stripped, and the return adds no
+    // source.  The local summary's sanitizer caps only say that a sanitizer
+    // is called somewhere in the body, not that its result is returned.
+    let Some(ssa_summaries) = ctx.ssa_summaries else {
+        return false;
+    };
+    let sanitizes = |callee: &str| {
+        let leaf = callee_leaf_name(callee);
+        ssa_summaries.iter().any(|(k, s)| {
+            k.lang == ctx.lang
+                && k.name == leaf
+                && s.source_caps.is_empty()
+                && !s.param_to_return.is_empty()
+                && s.param_to_return.iter().all(|(_, t)| {
+                    matches!(t, TaintTransform::StripBits(c) if (sink_caps & !*c).is_empty())
+                })
+        })
+    };
+
+    const MAX_VALUES: usize = 64;
+    let mut seen: HashSet<SsaValue> = HashSet::new();
+    let mut found = false;
+    let mut stack: Vec<SsaValue> = Vec::new();
+    for pos in positions {
+        match args.get(pos) {
+            Some(group) => stack.extend(group.iter().copied()),
+            None => return false,
+        }
+    }
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > MAX_VALUES {
+            return false;
+        }
+        if matches!(
+            facts.const_values.get(&v),
+            Some(
+                ConstLattice::Str(_)
+                    | ConstLattice::Int(_)
+                    | ConstLattice::Bool(_)
+                    | ConstLattice::Null
+            )
+        ) {
+            continue;
+        }
+        let Some(def) = find_inst(ssa, v) else {
+            return false;
+        };
+        match &def.op {
+            SsaOp::Const(_) => {}
+            SsaOp::Call { callee, .. } if sanitizes(callee) => found = true,
+            SsaOp::Assign(uses) => stack.extend(uses.iter().copied()),
+            SsaOp::Phi(operands) => stack.extend(operands.iter().map(|(_, v)| *v)),
+            _ => return false,
+        }
+    }
+    found
+}
+
 impl CfgAnalysis for UnguardedSink {
     fn run(&self, ctx: &AnalysisContext) -> Vec<CfgFinding> {
         let doms = dominators::compute_dominators(ctx.cfg, ctx.entry);
         let sink_nodes = dominators::find_sink_nodes(ctx.cfg);
         let guard_nodes = find_guard_nodes(ctx);
         let pinning_guards = find_value_pinning_guards(ctx);
+        let shell_denylists = shell_denylist_guards(ctx);
 
         let mut findings = Vec::new();
 
@@ -5012,6 +5179,13 @@ impl CfgAnalysis for UnguardedSink {
                     acc
                 }
             });
+            // Go logging needs evidence that outside input reaches the
+            // record. A missing guard on its own is ordinary logging.
+            let sink_caps = if ctx.lang == Lang::Go {
+                sink_caps.difference(Cap::LOG_INJECTION)
+            } else {
+                sink_caps
+            };
             if sink_caps.is_empty() {
                 continue;
             }
@@ -5032,7 +5206,8 @@ impl CfgAnalysis for UnguardedSink {
                             || elem_read_pinned(ctx.cfg, sink_info, v)
                     })
                     && dominates(&doms, *guard_idx, *sink)
-            });
+            }) || (sink_caps.contains(Cap::SHELL_ESCAPE)
+                && shell_denylist_covers(&shell_denylists, ctx, &doms, *sink));
 
             // Also check if an inline sanitizer dominates this sink (same function).
             let has_sanitizer = ctx.cfg.node_indices().any(|idx| {
@@ -5061,6 +5236,13 @@ impl CfgAnalysis for UnguardedSink {
                     false
                 }
             });
+
+            // Sanitizer inside a project helper whose result is bound first
+            // (`cmd = build_cmd(name)`, where `build_cmd` returns
+            // `shlex.quote(name)`).  The helper's summary covers the sink's
+            // caps, and nothing else non-constant reaches the payload.
+            let has_interprocedural_sanitizer = has_interprocedural_sanitizer
+                || sink_payload_from_sanitizing_callee(ctx, *sink, sink_caps);
 
             // Library sanitizer wrapping an argument (`res.send(escapeHtml(x))`,
             // `shell_exec('wc -l ' . escapeshellarg($f))`): the taint engine
