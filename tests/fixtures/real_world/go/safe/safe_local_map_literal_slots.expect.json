@@ -1,0 +1,63 @@
+{
+  "description": "Reads of fresh local Go maps whose reachable stores are all literals: a literal key that holds a literal or was never stored, and a request key choosing among literal values",
+  "tags": [
+    "ast",
+    "sqli",
+    "cmdi",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        62
+      ],
+      "evidence_contains": [],
+      "notes": "the SQL text reads a literal or the empty string from the local map"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        62
+      ],
+      "evidence_contains": [],
+      "notes": "the command reads one of the literal values of the local map"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        62
+      ],
+      "evidence_contains": [],
+      "notes": "no request value can be read from the selected slot or choice"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        62
+      ],
+      "evidence_contains": [],
+      "notes": "a value chosen among the map's literal values needs no guard"
+    }
+  ]
+}

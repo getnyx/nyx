@@ -289,7 +289,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
-    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    /// A literal-only Rust match arm yields the matched scalar or its string
+    /// view. A Go read of a fresh local map whose stores are all literals
+    /// yields one of them or the zero value, whatever the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure

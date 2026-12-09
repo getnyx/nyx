@@ -927,9 +927,15 @@ fn ssa_operand_constant(
                     sink_caps |= *caps;
                 }
             }
-            if sink_caps == Cap::SQL_QUERY
-                && proof.supported_at(inst, &facts.ssa, cfg, ctx.type_facts)
-            {
+            // A Go map read picks one of the map's literal values for any
+            // sink class those literals cannot inject into.
+            let bounded = if ctx.lang == Lang::Go {
+                !sink_caps.is_empty()
+                    && crate::cfg::LiteralArmValue::SPELLING_CAPS.contains(sink_caps)
+            } else {
+                sink_caps == Cap::SQL_QUERY
+            };
+            if bounded && proof.supported_at(inst, &facts.ssa, cfg, ctx.type_facts) {
                 saw_bounded_arm = true;
                 continue;
             }
