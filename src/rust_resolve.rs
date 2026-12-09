@@ -121,6 +121,17 @@ pub(crate) fn rust_source_scopes(
         if bytes.contains(&b'!') || bytes.contains(&b'#') {
             macro_files.push(path);
         }
+        // Whitespace, comments and other forms can separate `#` from the
+        // `!` of an inner attribute, so only an outer `#[` is ruled out.
+        #[cfg(not(feature = "dynamic"))]
+        if bytes.contains(&b'!')
+            && bytes
+                .split(|b| *b == b'#')
+                .skip(1)
+                .any(|tail| tail.first().is_some_and(|b| *b != b'['))
+        {
+            possible_macro_exports.push(path);
+        }
         if let Ok(text) = std::str::from_utf8(&bytes) {
             #[cfg(not(feature = "dynamic"))]
             if text.contains('#') && text.contains("path") && text.contains("mod") {
@@ -128,16 +139,6 @@ pub(crate) fn rust_source_scopes(
             }
             uses_vector_arguments =
                 uses_vector_arguments || text.contains("args") && text.contains("vec");
-            #[cfg(not(feature = "dynamic"))]
-            if bytes.contains(&b'!')
-                && bytes.split(|b| *b == b'#').skip(1).any(|tail| {
-                    tail.first().is_some_and(|b| {
-                        !b.is_ascii() || b.is_ascii_whitespace() || matches!(b, b'!' | b'/')
-                    })
-                })
-            {
-                possible_macro_exports.push(path);
-            }
             uses_format_input = uses_format_input
                 || cfg!(not(feature = "dynamic"))
                     && text.contains("super::")

@@ -288,14 +288,10 @@ fn declared_siblings(
             _ => return false,
         };
         let mut proven = false;
-        check_source(
-            &path,
-            |_| true,
-            |body, bytes| {
-                proven = declared_siblings(body, bytes, &subdir, parents, owner, scopes);
-                false
-            },
-        );
+        check_crate_source(scopes, &path, |body, bytes| {
+            proven = declared_siblings(body, bytes, &subdir, parents, owner, scopes);
+            false
+        });
         return proven;
     }
     false
@@ -357,18 +353,31 @@ pub(super) fn direct_library_siblings(
         names.push(name);
     }
     let mut both = false;
-    check_source(
-        &src.join("lib.rs"),
-        |_| true,
-        |scope, bytes| {
-            both =
-                names.len() <= 32 && declared_siblings(scope, bytes, &src, &names, owner, scopes);
-            false
-        },
-    );
+    check_crate_source(scopes, &src.join("lib.rs"), |scope, bytes| {
+        both = names.len() <= 32
+            && !imports_crate_macros(scope, bytes)
+            && declared_siblings(scope, bytes, &src, &names, owner, scopes);
+        false
+    });
     // The stored method summary describes source syntax. An attribute can
     // replace or remove that implementation before the compiler selects it.
     both && !check_source(getter, |bytes| bytes.contains(&b'#'), unknown_attribute)
+}
+
+/// `#[macro_use] extern crate` fills the macro prelude of the whole crate,
+/// wherever the item appears in the crate root, and can shadow std's macros.
+#[cfg(not(feature = "dynamic"))]
+fn imports_crate_macros(root: Node, bytes: &[u8]) -> bool {
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "extern_crate_declaration"
+            && crate::rust_resolve::has_uncertain_attribute(node, bytes)
+        {
+            return true;
+        }
+        nodes.extend(node.named_children(&mut node.walk()));
+    }
+    false
 }
 
 #[cfg(not(feature = "dynamic"))]
@@ -390,22 +399,43 @@ fn check_source(
     relevant: impl Fn(&[u8]) -> bool,
     check: impl FnOnce(Node, &[u8]) -> bool,
 ) -> bool {
+    match load_source(path, relevant) {
+        Source::Absent | Source::Irrelevant => false,
+        Source::Opaque => true,
+        Source::Parsed(bytes, tree) => {
+            let _valid = crate::cfg::ValidSourceGuard::new(&bytes);
+            check(tree.root_node(), &bytes)
+        }
+    }
+}
+
+/// A declaring file as the lexical checks see it.
+#[derive(Debug)]
+pub(super) enum Source {
+    Absent,
+    /// Unreadable, too large, not plain Rust or not parsed without errors.
+    Opaque,
+    Irrelevant,
+    Parsed(Vec<u8>, tree_sitter::Tree),
+}
+
+fn load_source(path: &Path, relevant: impl Fn(&[u8]) -> bool) -> Source {
     const MAX_BYTES: u64 = 256 * 1024;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             crate::summary::deps::note_is_file(path, false);
-            return false;
+            return Source::Absent;
         }
         Err(_) => {
             crate::summary::deps::note_opaque();
-            return true;
+            return Source::Opaque;
         }
     };
     // The lexical proof depends on the declaring file's contents.
     crate::summary::deps::note_opaque();
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
-        return true;
+        return Source::Opaque;
     }
     let mut bytes = Vec::new();
     if std::fs::File::open(path)
@@ -413,16 +443,35 @@ fn check_source(
         .is_err()
         || bytes.len() as u64 > MAX_BYTES
     {
-        return true;
+        return Source::Opaque;
     }
     if !relevant(&bytes) {
-        return false;
+        return Source::Irrelevant;
     }
-    let Ok(Some(source)) = ParsedSource::try_new(&bytes, path, None) else {
-        return true;
+    let tree = match ParsedSource::try_new(&bytes, path, None) {
+        Ok(Some(source)) if !source.tree.root_node().has_error() => source.tree.clone(),
+        _ => return Source::Opaque,
     };
-    let root = source.tree.root_node();
-    root.has_error() || check(root, &bytes)
+    Source::Parsed(bytes, tree)
+}
+
+/// Every candidate in a crate reads the same root and declaring files, so
+/// one scan parses each of them once.
+#[cfg(not(feature = "dynamic"))]
+fn check_crate_source(
+    scopes: &super::RustCrateScopes,
+    path: &Path,
+    check: impl FnOnce(Node, &[u8]) -> bool,
+) -> bool {
+    crate::summary::deps::note_opaque();
+    match &*scopes.crate_source(path, || load_source(path, |_| true)) {
+        Source::Absent | Source::Irrelevant => false,
+        Source::Opaque => true,
+        Source::Parsed(bytes, tree) => {
+            let _valid = crate::cfg::ValidSourceGuard::new(bytes);
+            check(tree.root_node(), bytes)
+        }
+    }
 }
 
 fn declares_after_format(scope: Node, descendants: &[&std::ffi::OsStr], bytes: &[u8]) -> bool {

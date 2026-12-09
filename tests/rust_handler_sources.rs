@@ -1534,6 +1534,13 @@ impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() }
     )
     .unwrap();
     assert!(scan(dir.path()).is_empty());
+    // Vertical tab is Rust whitespace.
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#\u{b}![macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
     std::fs::write(src.join("lib.rs"), format!("{lib}\nmod macros;")).unwrap();
     assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
     std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
@@ -1582,6 +1589,39 @@ impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() }
     .unwrap();
     assert!(scan(dir.path()).is_empty());
     std::fs::write(src.join("route.rs"), route).unwrap();
+    // A macro import from another crate covers the whole crate, wherever the
+    // item stands in the crate root.
+    let shim = dir.path().join("page_macros");
+    std::fs::create_dir_all(shim.join("src")).unwrap();
+    std::fs::write(
+        shim.join("Cargo.toml"),
+        "[package]\nname='page_macros'\nversion='0.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shim.join("src/lib.rs"),
+        format!("#[macro_export]\n{replacement}"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[dependencies]\npage_macros = {{ path = 'page_macros' }}\n"),
+    )
+    .unwrap();
+    for import in [
+        "#[macro_use]\nextern crate page_macros;",
+        "#[cfg_attr(all(), macro_use)] // shim\nextern crate page_macros;",
+    ] {
+        std::fs::write(src.join("lib.rs"), format!("{lib}{import}\n")).unwrap();
+        assert!(scan(dir.path()).is_empty(), "{import}");
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("{lib}extern crate page_macros;\n"),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),
         format!("{manifest}[lib]\npath='src/other.rs'\n"),
@@ -1589,4 +1629,23 @@ impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() }
     .unwrap();
     std::fs::write(src.join("other.rs"), "").unwrap();
     assert!(scan(dir.path()).is_empty());
+    // The literal head of the template still fixes the request's origin.
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[dependencies]\nreqwest = '0.12'\n"),
+    )
+    .unwrap();
+    let fetch = |head: &str| {
+        route
+            .replace(r#""items/{}""#, &format!("\"{head}{{}}\""))
+            .replace("std::fs::read_to_string", "reqwest::get")
+    };
+    std::fs::write(
+        src.join("route.rs"),
+        fetch("https://catalog.example.test/items/"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("route.rs"), fetch("")).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
 }

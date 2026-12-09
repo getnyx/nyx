@@ -29,8 +29,15 @@ impl Prelude {
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
+    // Every reader marks its pass-2 result opaque, so this list stays out of
+    // the cache key and adding a file keeps the other files' cached results.
     #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
     plain_format_modules: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
+    format_sources:
+        std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<super::rust_format_scope::Source>>>,
     #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
     #[cfg(not(feature = "dynamic"))]
@@ -306,6 +313,25 @@ impl RustCrateScopes {
                 self.plain_format_modules.remove(file.as_path());
             }
         }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn crate_source(
+        &self,
+        path: &Path,
+        load: impl FnOnce() -> super::rust_format_scope::Source,
+    ) -> std::sync::Arc<super::rust_format_scope::Source> {
+        let cached = |sources: &BTreeMap<_, std::sync::Arc<_>>| sources.get(path).cloned();
+        let lock = || {
+            self.format_sources
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(source) = cached(&lock()) {
+            return source;
+        }
+        let source = std::sync::Arc::new(load());
+        lock().entry(path.to_owned()).or_insert(source).clone()
     }
 
     #[cfg(not(feature = "dynamic"))]
