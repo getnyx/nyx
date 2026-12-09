@@ -423,7 +423,20 @@ pub(super) fn build_taint_diag(
                 variable: if state_write.is_some() {
                     state_source_name.map(str::to_owned)
                 } else if info.cross_body_operand == crate::cfg::CrossBodyOperand::StateRead {
-                    info.taint.uses.first().cloned()
+                    // The read keeps the span of `const [state, setState] = useState('')`.
+                    tree.root_node()
+                        .descendant_for_byte_range(info.ast.span.0, info.ast.span.1)
+                        .and_then(|decl| match decl.kind() {
+                            "variable_declarator" => Some(decl),
+                            _ => decl.named_child(0),
+                        })
+                        .and_then(|declarator| declarator.child_by_field_name("name"))
+                        .and_then(|pattern| {
+                            let mut cursor = pattern.walk();
+                            pattern.named_children(&mut cursor).find(|n| !n.is_extra())
+                        })
+                        .and_then(|state| state.utf8_text(src).ok())
+                        .map(str::to_owned)
                 } else {
                     raw.var_name.clone()
                 },

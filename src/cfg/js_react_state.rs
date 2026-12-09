@@ -436,8 +436,10 @@ pub(super) fn mark<'a>(
                 name.to_owned()
             },
         );
-        read.taint.uses = vec![name.to_owned()];
-        read.taint.uses.extend(cell.inputs);
+        // The initial state is a string literal, so only the effect writes carry
+        // text into the read. Naming the state here would let a flow start at the
+        // `useState` callee instead of at the write that supplied the value.
+        read.taint.uses = cell.inputs;
         body.insert_after(cell.node, read);
     }
 }
