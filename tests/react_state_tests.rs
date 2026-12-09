@@ -368,6 +368,59 @@ fn registered_effects_publish_the_last_reachable_write() {
             effect("const text = window.location.hash; if (text) write(text);"),
             true,
         ),
+        (
+            "validator_guard",
+            effect("const text = window.location.hash; if (isValidAnchor(text)) write(text);"),
+            false,
+        ),
+        (
+            "rejected_by_allowlist",
+            effect("const text = window.location.hash; if (!ALLOWED.has(text)) write(text);"),
+            true,
+        ),
+        (
+            "allowlist_skips",
+            effect(
+                "const text = window.location.hash; if (ALLOWED.has(text)) return; write(text);",
+            ),
+            true,
+        ),
+        (
+            "prefix_guard",
+            effect("const text = window.location.hash; if (text.startsWith('#')) write(text);"),
+            true,
+        ),
+        (
+            "changed_guard",
+            effect("const text = window.location.hash; if (text !== flag.current) write(text);"),
+            true,
+        ),
+        (
+            "other_operand_guard",
+            effect(
+                "const label = flag.label; const text = window.location.hash; if (ALLOWED.has(label)) write(label + text);",
+            ),
+            true,
+        ),
+        (
+            "appending_update",
+            effect(&format!("{RAW} write(previous => previous + '!');")),
+            true,
+        ),
+        (
+            "declared_unchanged_update",
+            effect(&format!(
+                "function keep(previous) {{ return previous; }} {RAW} write(keep);"
+            )),
+            true,
+        ),
+        (
+            "declared_changed_update",
+            effect(&format!(
+                "function clean(previous) {{ return DOMPurify.sanitize(previous); }} {RAW} write(clean);"
+            )),
+            false,
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let mut expected = BTreeSet::new();

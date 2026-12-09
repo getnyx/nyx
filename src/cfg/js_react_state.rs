@@ -122,18 +122,12 @@ impl<'a> Hooks<'a, '_> {
         }
         let value = unwrap_ts_expression_wrappers(*arguments(call)?.first()?);
         let callback = if value.kind() == "identifier" {
+            if let Some(decl) = self.declared_function(value) {
+                return Some(decl);
+            }
             let binding = self.binding(value)?;
             let decl = binding.parent()?;
             match decl.kind() {
-                "function_declaration"
-                    if !descendants(decl.parent()?).any(|n| {
-                        n.kind() == "identifier"
-                            && self.binding(n) == Some(binding)
-                            && super::js_http_route_proof::h3::write_target(n)
-                    }) =>
-                {
-                    decl
-                }
                 "variable_declarator"
                     if decl.child_by_field_name("name") == Some(binding)
                         && decl.parent()?.child_by_field_name("kind")?.kind() == "const"
@@ -151,6 +145,19 @@ impl<'a> Hooks<'a, '_> {
             "function_declaration" | "arrow_function" | "function_expression"
         )
         .then_some(callback)
+    }
+
+    // A `function` declaration that `read` names and nothing reassigns.
+    fn declared_function(&self, read: Node<'a>) -> Option<Node<'a>> {
+        let binding = self.binding(read)?;
+        let decl = binding.parent()?;
+        (decl.kind() == "function_declaration"
+            && !descendants(decl.parent()?).any(|n| {
+                n.kind() == "identifier"
+                    && self.binding(n) == Some(binding)
+                    && super::js_http_route_proof::h3::write_target(n)
+            }))
+        .then_some(decl)
     }
 
     fn location(&self, read: Node<'a>) -> bool {
@@ -573,13 +580,18 @@ fn last_writes<'a>(
         };
         let arg = unwrap_ts_expression_wrappers(arg);
         let value = if arg.kind() == "identifier" {
-            hooks.initializer(arg).map(unwrap_ts_expression_wrappers)
+            hooks
+                .initializer(arg)
+                .or_else(|| hooks.declared_function(arg))
+                .map(unwrap_ts_expression_wrappers)
         } else {
             Some(arg)
         };
         let store = hooks
             .text_origin(arg, 16)
-            .filter(|_| !guarded(body, at, root, hooks, &operands(arg, hooks)))
+            .filter(|&(origin, _)| {
+                !guarded(body, at, root, hooks, &carriers(arg, origin, hooks), &dead)
+            })
             .map(|(origin, label)| {
                 let mut store = NodeInfo {
                     ast: info.ast.clone(),
@@ -594,9 +606,9 @@ fn last_writes<'a>(
             Write {
                 value: store,
                 // Any value other than an updater becomes the next state. An
-                // updater that returns its argument keeps the earlier value;
-                // any other updater is treated as a replacement.
-                replacement: !value.is_some_and(|v| returns_its_argument(v, hooks.code)),
+                // updater whose result carries the text of its argument keeps
+                // the earlier value; any other updater is a replacement.
+                replacement: !value.is_some_and(|v| keeps_previous_text(v, hooks)),
             },
         );
     }
@@ -637,101 +649,155 @@ fn last_writes<'a>(
     result
 }
 
-// Declarations and browser reads that supply the characters of a setter value.
+// Declarations and the browser read that carry the source text into a setter value.
 #[derive(Default)]
-struct Operands<'a> {
+struct Carriers<'a> {
     bindings: HashSet<usize>,
-    reads: HashSet<&'a str>,
+    read: Option<&'a str>,
 }
 
-fn operands<'a>(value: Node<'a>, hooks: &Hooks<'a, '_>) -> Operands<'a> {
-    let mut found = Operands::default();
-    let mut pending = vec![(value, 16u8)];
-    while let Some((node, depth)) = pending.pop() {
-        for n in descendants(node) {
-            if n.kind() == "identifier"
-                && let Some(binding) = hooks.binding(n)
-                && found.bindings.insert(binding.start_byte())
-                && let Some(init) = hooks.initializer(n)
-                && let Some(depth) = depth.checked_sub(1)
-            {
-                pending.push((init, depth));
-            } else if n.kind() == "member_expression"
-                && hooks.location(n)
-                && let Some(text) = node_str(n, hooks.code)
-            {
-                found.reads.insert(text);
-            }
+fn carriers<'a>(value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> Carriers<'a> {
+    // Whether `node` contains the origin directly or through const bindings,
+    // recording every binding on the way.
+    fn carries<'a>(
+        node: Node<'a>,
+        origin: Node<'a>,
+        hooks: &Hooks<'a, '_>,
+        depth: u8,
+        seen: &mut HashMap<usize, bool>,
+        found: &mut HashSet<usize>,
+    ) -> bool {
+        let mut hit =
+            node.start_byte() <= origin.start_byte() && origin.end_byte() <= node.end_byte();
+        for n in descendants(node).filter(|n| n.kind() == "identifier") {
+            let Some(binding) = hooks.binding(n) else {
+                continue;
+            };
+            let key = binding.start_byte();
+            let carried = match seen.get(&key) {
+                Some(&carried) => carried,
+                None => {
+                    seen.insert(key, false);
+                    let carried = depth.checked_sub(1).is_some_and(|depth| {
+                        hooks
+                            .initializer(n)
+                            .is_some_and(|init| carries(init, origin, hooks, depth, seen, found))
+                    });
+                    seen.insert(key, carried);
+                    if carried {
+                        found.insert(key);
+                    }
+                    carried
+                }
+            };
+            hit |= carried;
         }
+        hit
     }
+    let mut found = Carriers {
+        read: node_str(origin, hooks.code),
+        ..Default::default()
+    };
+    carries(
+        value,
+        origin,
+        hooks,
+        16,
+        &mut HashMap::new(),
+        &mut found.bindings,
+    );
     found
 }
 
-// The direct flow keeps the branch facts of a check on the value; the state
-// handoff cannot. A write that runs only after such a check is not published.
+// The direct flow drops a value that an allowlist or validation call accepted;
+// the state handoff cannot keep that branch fact. A write reached only through
+// the accepting edge of such a check is not published.
 fn guarded<'a>(
     body: &BodyCfg,
     at: NodeIndex,
     root: Node<'a>,
     hooks: &Hooks<'a, '_>,
-    value: &Operands,
+    value: &Carriers,
+    dead: &HashSet<petgraph::graph::EdgeIndex>,
 ) -> bool {
-    let checks: Vec<_> = body
-        .graph
+    body.graph
         .node_indices()
         .filter(|&n| n != at && body.graph[n].kind == StmtKind::If)
-        .filter(|&n| {
-            let (start, end) = body.graph[n].ast.span;
-            root.descendant_for_byte_range(start, end)
+        .any(|check| {
+            let (start, end) = body.graph[check].ast.span;
+            let Some(accepted) = root
+                .descendant_for_byte_range(start, end)
                 .map(|n| n.child_by_field_name("condition").unwrap_or(n))
-                .is_some_and(|test| checks_value(test, hooks, value))
+                .and_then(|test| accepting_edge(test, hooks, value))
+            else {
+                return false;
+            };
+            // Only the rejecting branch leaves the check without acceptance;
+            // the builder can add a fall-through edge beside the accepting one.
+            let rejected = if accepted == super::EdgeKind::True {
+                super::EdgeKind::False
+            } else {
+                super::EdgeKind::True
+            };
+            let has = |kind| body.graph.edges(check).any(|e| *e.weight() == kind);
+            let bypass = petgraph::visit::EdgeFiltered::from_fn(&body.graph, |e| {
+                !dead.contains(&e.id()) && (e.source() != check || *e.weight() == rejected)
+            });
+            has(accepted)
+                && has(rejected)
+                && !petgraph::algo::has_path_connecting(&bypass, body.entry, at, None)
         })
-        .collect();
-    if checks.is_empty() {
-        return false;
-    }
-    let doms = crate::cfg_analysis::dominators::compute_dominators(&body.graph, body.entry);
-    let postdoms = compute_post_dominators(&body.graph);
-    checks.into_iter().any(|check| {
-        dominates(&doms, check, at) && !postdoms.as_ref().is_some_and(|d| dominates(d, at, check))
-    })
 }
 
-// A condition on the value other than a plain truthiness, null or empty test.
-fn checks_value(test: Node, hooks: &Hooks, value: &Operands) -> bool {
-    let mentions = descendants(test).any(|n| match n.kind() {
-        "identifier" => hooks
-            .binding(n)
-            .is_some_and(|b| value.bindings.contains(&b.start_byte())),
-        "member_expression" => node_str(n, hooks.code).is_some_and(|t| value.reads.contains(t)),
-        _ => false,
-    });
-    if !mentions {
-        return false;
-    }
+// The edge on which an allowlist or validation call accepts one of the values
+// that carry the source text, for conditions `[!]*call(...)`.
+fn accepting_edge(test: Node, hooks: &Hooks, value: &Carriers) -> Option<super::EdgeKind> {
     let mut inner = unwrap_ts_expression_wrappers(test);
+    let mut negated = false;
     while inner.kind() == "unary_expression"
         && inner
             .child_by_field_name("operator")
             .is_some_and(|op| op.kind() == "!")
         && let Some(argument) = inner.child_by_field_name("argument")
     {
+        negated = !negated;
         inner = unwrap_ts_expression_wrappers(argument);
     }
-    if matches!(inner.kind(), "identifier" | "member_expression") {
-        return false;
+    if inner.kind() != "call_expression" {
+        return None;
     }
-    !matches!(
-        crate::taint::path_state::classify_condition(
-            node_str(test, hooks.code).unwrap_or_default()
-        ),
-        crate::taint::path_state::PredicateKind::NullCheck
-            | crate::taint::path_state::PredicateKind::EmptyCheck
-    )
+    let checked = arguments(inner)?.into_iter().any(|arg| {
+        descendants(arg).any(|n| match n.kind() {
+            "identifier" => hooks
+                .binding(n)
+                .is_some_and(|b| value.bindings.contains(&b.start_byte())),
+            "member_expression" => value.read.is_some() && node_str(n, hooks.code) == value.read,
+            _ => false,
+        })
+    });
+    let text = node_str(inner, hooks.code)?;
+    use crate::taint::path_state::{PredicateKind, classify_condition};
+    if !checked
+        || !matches!(
+            classify_condition(text),
+            PredicateKind::AllowlistCheck | PredicateKind::ValidationCall
+        )
+    {
+        return None;
+    }
+    if crate::taint::path_state::is_negative_polarity_validation_callee(text) {
+        negated = !negated;
+    }
+    Some(if negated {
+        super::EdgeKind::False
+    } else {
+        super::EdgeKind::True
+    })
 }
 
-// `previous => previous` and `function (previous) { return previous; }`.
-fn returns_its_argument(value: Node, code: &[u8]) -> bool {
+// `previous => previous`, `previous => previous + suffix` and the same as a
+// function: the result still holds the characters of the earlier state.
+fn keeps_previous_text(value: Node, hooks: &Hooks) -> bool {
     fn sole_named(node: Node) -> Option<Node> {
         let mut named = node
             .named_children(&mut node.walk())
@@ -740,6 +806,34 @@ fn returns_its_argument(value: Node, code: &[u8]) -> bool {
             .into_iter();
         let first = named.next()?;
         named.next().is_none().then_some(first)
+    }
+    fn carries(result: Node, name: &str, hooks: &Hooks, depth: u8) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let result = unwrap_ts_expression_wrappers(result);
+        let field = |f| result.child_by_field_name(f);
+        let carried = |n: Option<Node>| n.is_some_and(|n| carries(n, name, hooks, depth));
+        match result.kind() {
+            "identifier" => node_str(result, hooks.code) == Some(name),
+            "binary_expression" => {
+                field("operator").is_some_and(|op| op.kind() == "+")
+                    && (carried(field("left")) || carried(field("right")))
+            }
+            "template_string" => result
+                .named_children(&mut result.walk())
+                .filter(|n| n.kind() == "template_substitution")
+                .any(|n| carried(n.named_children(&mut n.walk()).find(|v| !v.is_extra()))),
+            "ternary_expression" => carried(field("consequence")) || carried(field("alternative")),
+            "call_expression" => {
+                field("function").is_some_and(|callee| {
+                    node_str(callee, hooks.code) == Some("String")
+                        && hooks.binding(callee).is_none()
+                        && super::literals::is_unshadowed_string(callee, hooks.code)
+                }) && carried(sole_argument(result))
+            }
+            _ => false,
+        }
     }
     let parameter = || {
         if let Some(parameter) = value.child_by_field_name("parameter") {
@@ -764,12 +858,13 @@ fn returns_its_argument(value: Node, code: &[u8]) -> bool {
     };
     if matches!(
         value.kind(),
-        "arrow_function" | "function_expression" | "function"
+        "arrow_function" | "function_expression" | "function" | "function_declaration"
     ) && let Some(parameter) = parameter()
         && parameter.kind() == "identifier"
-        && let Some(result) = result().map(unwrap_ts_expression_wrappers)
+        && let Some(name) = node_str(parameter, hooks.code)
+        && let Some(result) = result()
     {
-        result.kind() == "identifier" && node_str(result, code) == node_str(parameter, code)
+        carries(result, name, hooks, 16)
     } else {
         false
     }
