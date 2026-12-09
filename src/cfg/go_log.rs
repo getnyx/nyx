@@ -190,6 +190,19 @@ fn plain_string(mut value: Node<'_>, code: &[u8]) -> bool {
         }
         _ => {}
     }
+    if let Some((recv, field)) = member(value, code) {
+        // String fields of `net/http.Request` and of its `url.URL`.
+        return match field {
+            "Method" | "Host" | "RemoteAddr" | "RequestURI" | "Proto" | "Pattern" => {
+                request_value(recv, code)
+            }
+            "Path" | "RawPath" | "RawQuery" | "Fragment" | "RawFragment" | "Scheme" | "Opaque" => {
+                member(recv, code)
+                    .is_some_and(|(req, url)| url == "URL" && request_value(req, code))
+            }
+            _ => false,
+        };
+    }
     let Some((recv, name)) = called(value, code) else {
         return false;
     };
@@ -496,6 +509,130 @@ fn single_line_literal(node: Node<'_>, code: &[u8]) -> bool {
     }
 }
 
+/// Whether `ident` is a read-only use: not an assignment target, not an
+/// increment or decrement, and not the operand of `&`.
+fn read_only_use(ident: Node<'_>) -> bool {
+    let mut child = ident;
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "parenthesized_expression" => child = parent,
+            "expression_list" => {
+                return !parent.parent().is_some_and(|stmt| {
+                    stmt.kind() == "assignment_statement"
+                        && stmt.child_by_field_name("left") == Some(parent)
+                });
+            }
+            "inc_statement" | "dec_statement" => return false,
+            "unary_expression" => {
+                return !parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "&");
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// The line breaks a `strings.NewReplacer` call removes. Every old string
+/// must be a non-empty literal and every replacement a single-line literal,
+/// so no replacement can reintroduce a delimiter and an empty pattern cannot
+/// win over a delimiter at the same position.
+fn replacer_breaks(call: Node<'_>, code: &[u8]) -> u8 {
+    if !called(call, code)
+        .is_some_and(|(pkg, name)| name == "NewReplacer" && imported(pkg, code, "strings"))
+    {
+        return 0;
+    }
+    let args = args_of(call);
+    if args.is_empty() || !args.len().is_multiple_of(2) {
+        return 0;
+    }
+    let mut removed = 0;
+    for pair in args.chunks(2) {
+        let literal_old = matches!(
+            pair[0].kind(),
+            "interpreted_string_literal" | "raw_string_literal"
+        ) && node_str(pair[0], code).is_some_and(|t| t.len() > 2);
+        if !literal_old || !single_line_literal(pair[1], code) {
+            return 0;
+        }
+        removed |= node_str(pair[0], code).map_or(0, line_break);
+    }
+    removed
+}
+
+/// The `strings.NewReplacer` value of a replacer receiver: the call itself,
+/// a local declared with `:=`, or a package variable of this file, when no
+/// statement in the function or file assigns the name or takes its address.
+fn replacer_value<'a>(recv: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+    if recv.kind() == "call_expression" {
+        return Some(recv);
+    }
+    if recv.kind() != "identifier" {
+        return None;
+    }
+    let name = node_str(recv, code)?;
+    let binding = crate::labels::go_local_binding(recv, name, code);
+    let (value, mut scope) = match binding {
+        Some(_) => (inferred_initializer(recv, code)?, recv),
+        None => {
+            let mut root = recv;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            (package_value(root, name, code)?, root)
+        }
+    };
+    if binding.is_some() {
+        while let Some(parent) = scope.parent() {
+            scope = parent;
+            if matches!(scope.kind(), "function_declaration" | "method_declaration") {
+                break;
+            }
+        }
+    }
+    let mut work = vec![scope];
+    let mut budget = 1usize << 16;
+    while let Some(n) = work.pop() {
+        budget = budget.checked_sub(1)?;
+        if n.kind() == "identifier"
+            && node_str(n, code) == Some(name)
+            && crate::labels::go_local_binding(n, name, code) == binding
+            && !read_only_use(n)
+        {
+            return None;
+        }
+        work.extend(n.named_children(&mut n.walk()));
+    }
+    Some(value)
+}
+
+/// The initializer of the single-name package variable `name` of this file.
+fn package_value<'a>(root: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+    let mut found = None;
+    for decl in root
+        .named_children(&mut root.walk())
+        .filter(|d| d.kind() == "var_declaration")
+    {
+        let mut specs = vec![decl];
+        while let Some(n) = specs.pop() {
+            if n.kind() != "var_spec" {
+                specs.extend(n.named_children(&mut n.walk()));
+                continue;
+            }
+            let names: Vec<_> = n.children_by_field_name("name", &mut n.walk()).collect();
+            if names.len() == 1 && node_str(names[0], code) == Some(name) {
+                found = n
+                    .child_by_field_name("value")
+                    .filter(|v| v.named_child_count() == 1)
+                    .and_then(|v| v.named_child(0));
+            }
+        }
+    }
+    found
+}
+
 /// Return the unreplaced input and the set of delimiters removed from it.
 fn removed_breaks<'a>(mut expr: Node<'a>, code: &'a [u8]) -> (Node<'a>, u8) {
     let mut removed = 0;
@@ -503,6 +640,16 @@ fn removed_breaks<'a>(mut expr: Node<'a>, code: &'a [u8]) -> (Node<'a>, u8) {
         let Some((recv, name)) = called(expr, code) else {
             break;
         };
+        if name == "Replace" && !imported(recv, code, "strings") {
+            let args = args_of(expr);
+            let bits = replacer_value(recv, code).map_or(0, |v| replacer_breaks(v, code));
+            if args.len() != 1 || bits == 0 {
+                break;
+            }
+            removed |= bits;
+            expr = args[0];
+            continue;
+        }
         if !matches!(name, "Replace" | "ReplaceAll") || !imported(recv, code, "strings") {
             break;
         }
@@ -533,34 +680,78 @@ fn single_rhs(stmt: Node<'_>) -> Option<Node<'_>> {
         .flatten()
 }
 
-/// Consecutive replacements into a newly declared local have no intervening
-/// statement that can replace or expose that local.
+/// The single identifier a plain `=` assignment or a `:=` declaration
+/// defines.
+fn single_target<'a>(stmt: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+    match stmt.kind() {
+        "short_var_declaration" => {}
+        "assignment_statement"
+            if stmt
+                .child_by_field_name("operator")
+                .and_then(|op| node_str(op, code))
+                == Some("=") => {}
+        _ => return None,
+    }
+    stmt.child_by_field_name("left")
+        .filter(|l| l.named_child_count() == 1)
+        .and_then(|l| l.named_child(0))
+        .filter(|t| t.kind() == "identifier")
+}
+
+/// Replacements in the statements directly before `stmt` that write the
+/// local `ident` reads. Each earlier statement assigns that same local, so
+/// no statement in between can replace or expose it. The walk follows
+/// `name = replace(name, ...)` back to the declaration of the local.
 fn previous_removed(stmt: Node<'_>, ident: Node<'_>, code: &[u8]) -> u8 {
     if ident.kind() != "identifier" || stmt.kind() == "return_statement" {
         return 0;
     }
-    let Some(previous) = stmt
-        .prev_named_sibling()
-        .filter(|p| p.kind() == "short_var_declaration")
-    else {
+    let Some(name) = node_str(ident, code) else {
         return 0;
     };
-    let Some(left) = previous
-        .child_by_field_name("left")
-        .filter(|l| l.named_child_count() == 1)
-        .and_then(|n| n.named_child(0))
-    else {
+    let Some(binding) = crate::labels::go_local_binding(ident, name, code) else {
         return 0;
     };
-    let Some(name) = node_str(left, code) else {
-        return 0;
-    };
-    if node_str(ident, code) != Some(name)
-        || crate::labels::go_local_binding(ident, name, code) != Some(left)
-    {
-        return 0;
+    let mut removed = 0;
+    let mut current = stmt;
+    for _ in 0..8 {
+        let mut previous = current.prev_named_sibling();
+        while let Some(p) = previous
+            && p.is_extra()
+        {
+            previous = p.prev_named_sibling();
+        }
+        let Some(previous) = previous else {
+            break;
+        };
+        let Some(target) = single_target(previous, code) else {
+            break;
+        };
+        if node_str(target, code) != Some(name) {
+            break;
+        }
+        let Some((input, bits)) = single_rhs(previous).map(|rhs| removed_breaks(rhs, code)) else {
+            break;
+        };
+        if previous.kind() == "short_var_declaration" {
+            if target == binding {
+                removed |= bits;
+            }
+            break;
+        }
+        if crate::labels::go_local_binding(target, name, code) != Some(binding) || bits == 0 {
+            break;
+        }
+        removed |= bits;
+        let same_local = input.kind() == "identifier"
+            && node_str(input, code) == Some(name)
+            && crate::labels::go_local_binding(input, name, code) == Some(binding);
+        if !same_local {
+            break;
+        }
+        current = previous;
     }
-    single_rhs(previous).map_or(0, |rhs| removed_breaks(rhs, code).1)
+    removed
 }
 
 /// Attach a sanitizer to a definition or a return only when the whole value

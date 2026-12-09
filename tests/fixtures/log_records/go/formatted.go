@@ -20,3 +20,8 @@ func formatFromRequest(r *http.Request) {
 	log.Printf(r.FormValue("pattern"))          // record
 	log.Printf("pattern=" + r.FormValue("pattern")) // record
 }
+
+func requestFields(r *http.Request) {
+	log.Printf("%s %q %q", r.Method, r.URL.Path, r.Host)
+	log.Printf("path=%s", r.URL.Path) // record
+}
