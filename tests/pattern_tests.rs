@@ -908,6 +908,11 @@ fn rust_new_vector_growth_to_a_runtime_length() {
             Some(Severity::High),
         ),
         (
+            "associated_item",
+            "const WIDTH: usize = 0; struct Row; impl Row { const WIDTH: usize = 8; fn make() -> Vec<u8> { let mut out: Vec<u8> = Vec::with_capacity(8); unsafe { out.set_len(WIDTH); } out } }",
+            None,
+        ),
+        (
             "path_item",
             "fn none() -> Vec<u8> { let mut out: Vec<u8> = Vec::with_capacity(4); unsafe { out.set_len(usize::MIN); } out }",
             None,

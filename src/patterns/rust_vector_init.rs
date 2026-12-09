@@ -144,7 +144,7 @@ fn grown_length(call: Node, name: &str, length: Node, capacity: Node, bytes: &[u
 /// the call. `Some(None)` when such an item exists but its value is unknown.
 fn item_value<'tree>(call: Node<'tree>, name: &str, bytes: &[u8]) -> Option<Option<Node<'tree>>> {
     for scope in std::iter::successors(call.parent(), |n| n.parent())
-        .filter(|n| matches!(n.kind(), "block" | "declaration_list" | "source_file"))
+        .filter(|n| n.kind() == "block" || super::module_scope(*n))
     {
         let mut items = scope
             .named_children(&mut scope.walk())
