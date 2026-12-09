@@ -1876,6 +1876,18 @@ impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() }
     )
     .unwrap();
     assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    // A crate root that is not UTF-8 does not compile.
+    std::fs::write(
+        src.join("lib.rs"),
+        [
+            b"// \xff\n".as_slice(),
+            lib.as_bytes(),
+            b"extern crate page_macros;\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
     std::fs::write(src.join("lib.rs"), lib).unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),

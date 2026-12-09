@@ -588,7 +588,14 @@ fn check_crate_source(
     relevant: impl Fn(&[u8]) -> bool,
     check: impl FnOnce(Node, &[u8]) -> bool,
 ) -> bool {
-    let source = scopes.crate_source(path, || load_source(path, |_| true));
+    // The compiler rejects a source file that is not UTF-8, so its tree
+    // proves nothing about the crate.
+    let source = scopes.crate_source(path, || match load_source(path, |_| true) {
+        Source::Read(bytes, Some(_)) if std::str::from_utf8(&bytes).is_err() => {
+            Source::Read(bytes, None)
+        }
+        source => source,
+    });
     match &*source {
         Source::Absent => crate::summary::deps::note_is_file(path, false),
         _ => crate::summary::deps::note_opaque(),
