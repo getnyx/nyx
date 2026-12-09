@@ -641,6 +641,7 @@ fn c_string_operation_is_proven(parsed: &ParsedFile, diagnostic: &Diag) -> bool 
                 lang,
                 call,
                 operation == "memory.strcat",
+                &parsed.c_file_constants,
             )
         }
     })

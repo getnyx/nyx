@@ -179,6 +179,8 @@ pub struct FileCfg {
     pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
     #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_unverified_auth: Vec<crate::cfg::rust_unverified_auth::Finding>,
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) rust_client_decisions: Vec<crate::cfg::rust_client_auth::Decision>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,
     /// Import alias bindings: local alias → (original name, module path).
