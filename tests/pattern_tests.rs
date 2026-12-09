@@ -784,6 +784,46 @@ fn rust_new_vector_requires_initialized_elements_before_length_growth() {
         ("zero", "", "Vec<u32>", "", "0", false),
         ("length", "", "Vec<u32>", "", "items.len()", false),
         (
+            "runtime",
+            "",
+            "Vec<u32>",
+            "",
+            "std::env::args().count()",
+            true,
+        ),
+        (
+            "zero_local",
+            "",
+            "Vec<u32>",
+            "let count = 0;",
+            "count",
+            false,
+        ),
+        (
+            "positive_local",
+            "",
+            "Vec<u32>",
+            "let count = 2;",
+            "count",
+            true,
+        ),
+        (
+            "filled_by_length",
+            "",
+            "Vec<u32>",
+            "",
+            "fill(items.as_mut_ptr(), 4)",
+            false,
+        ),
+        (
+            "capacity_less",
+            "",
+            "Vec<u32>",
+            "",
+            "items.capacity() - 1",
+            false,
+        ),
+        (
             "prepared",
             "",
             "Vec<u32>",
@@ -825,6 +865,57 @@ fn rust_new_vector_requires_initialized_elements_before_length_growth() {
             expected,
             "{name}"
         );
+    }
+}
+
+#[test]
+fn rust_new_vector_growth_to_a_runtime_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "read_into",
+            "fn load(src: &mut impl std::io::Read, n: usize) -> std::io::Result<Vec<u8>> { let mut buf: Vec<u8> = Vec::with_capacity(n); unsafe { buf.set_len(n); } src.read_exact(&mut buf)?; Ok(buf) }",
+            Some(Severity::High),
+        ),
+        (
+            "pointer_fill",
+            "fn table(n: usize) -> Vec<u64> { let mut out: Vec<u64> = Vec::with_capacity(n); unsafe { out.set_len(n); let p = out.as_mut_ptr(); for i in 0..n { *p.add(i) = i as u64; } } out }",
+            Some(Severity::Medium),
+        ),
+        (
+            "fill_then_grow",
+            "fn table(n: usize) -> Vec<u64> { let mut out: Vec<u64> = Vec::with_capacity(n); unsafe { let p = out.as_mut_ptr(); for i in 0..n { *p.add(i) = i as u64; } out.set_len(n); } out }",
+            None,
+        ),
+        (
+            "counted_fill",
+            "extern \"C\" { fn fill(p: *mut u8, cap: usize) -> usize; } fn take(n: usize) -> Vec<u8> { let mut out: Vec<u8> = Vec::with_capacity(n); unsafe { out.set_len(fill(out.as_mut_ptr(), n)); } out }",
+            None,
+        ),
+        (
+            "maybe_uninit",
+            "fn spare(n: usize) -> Vec<std::mem::MaybeUninit<u8>> { let mut out: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(n); unsafe { out.set_len(n); } out }",
+            None,
+        ),
+    ];
+    for (name, source, _) in cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let diags =
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, expected) in cases {
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                d.id == "rs.memory.uninit"
+                    && std::path::Path::new(&d.path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        == Some(name)
+            })
+            .map(|d| d.severity)
+            .collect();
+        assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{name}");
     }
 }
 
@@ -1908,6 +1999,192 @@ fn rust_parsed_integer_address_requires_a_memory_use() {
             "{label}"
         );
     }
+}
+
+#[test]
+fn rust_parsed_extent_requires_an_unbounded_parsed_operand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let high = Some(Severity::High);
+    let medium = Some(Severity::Medium);
+    let samples = [
+        (
+            "slice_len",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            high,
+        ),
+        (
+            "matched",
+            "let n: usize = match text.parse() { Ok(v) => v, Err(_) => return }; let data = vec![0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            high,
+        ),
+        (
+            "copied_offset",
+            "let raw: usize = text.trim().parse().unwrap_or(0); let at = raw; let data = [0u8; 16]; let _b = unsafe { *data.as_ptr().add(at) };",
+            high,
+        ),
+        (
+            "written_offset",
+            "let at: usize = text.parse().unwrap(); let mut data = [0u8; 16]; unsafe { *data.as_mut_ptr().add(at) = 1 };",
+            high,
+        ),
+        (
+            "sum",
+            "let start: usize = text.parse().unwrap_or(0); let extra: usize = text.len(); let total = start + extra; let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), total) };",
+            high,
+        ),
+        (
+            "field",
+            "struct Span { len: usize } let span = Span { len: text.parse().unwrap_or(0) }; let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), span.len) };",
+            high,
+        ),
+        (
+            "logged",
+            "let n: usize = text.parse().unwrap(); let note = format!(\"reading {}\", n); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            high,
+        ),
+        (
+            "unknown_extent",
+            "let n: usize = text.parse().unwrap(); let bytes = text.as_bytes(); let _s = unsafe { let p = bytes.as_ptr(); std::slice::from_raw_parts(p, n) };",
+            medium,
+        ),
+        (
+            "live_branch",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; if 2 > 1 { let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) }; }",
+            high,
+        ),
+        (
+            "compared",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; if n > data.len() { return; } let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "compared_copy",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let at = n; let p = data.as_ptr(); if n >= data.len() { return; } let _b = unsafe { *p.add(at) };",
+            None,
+        ),
+        (
+            "asserted",
+            "let n: usize = text.parse().unwrap(); assert!(n <= 16); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "minimum",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let n = n.min(data.len()); let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "clamped",
+            "let n: usize = text.parse().unwrap(); let m = n.clamp(1, 16); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), m) };",
+            None,
+        ),
+        (
+            "checked",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let end = n.checked_add(1).filter(|e| *e <= data.len()).unwrap(); let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), end) };",
+            None,
+        ),
+        (
+            "sized_by_value",
+            "let n: usize = text.parse().unwrap(); let data = vec![0u8; n]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "capacity",
+            "let n: usize = text.parse().unwrap(); let data: Vec<u8> = Vec::with_capacity(n); let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "validated",
+            "fn check(n: usize) { assert!(n < 16); } let n: usize = text.parse().unwrap(); check(n); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "masked",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let _b = unsafe { *data.as_ptr().add(n % 16) };",
+            None,
+        ),
+        (
+            "guarded_arm",
+            "let n: usize = match text.parse() { Ok(v) if v < 16 => v, _ => return }; let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "chosen",
+            "let n: usize = text.parse().unwrap(); let len = if text.is_empty() { 4 } else { n }; let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), len) };",
+            None,
+        ),
+        (
+            "reassigned",
+            "let mut n: usize = text.parse().unwrap(); n = 8; let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "dead_branch",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; if 1 > 2 { let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) }; }",
+            None,
+        ),
+        (
+            "constant_text",
+            "let n: usize = \"4\".parse().unwrap(); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "unread_pointer",
+            "let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let _p = data.as_ptr().wrapping_add(n);",
+            None,
+        ),
+        (
+            "local_module",
+            "mod slice { pub unsafe fn from_raw_parts(_: *const u8, _: usize) {} } let n: usize = text.parse().unwrap(); let data = [0u8; 16]; unsafe { slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+        (
+            "custom_pointer",
+            "trait Base { fn as_ptr(self) -> *const u8; } impl Base for [u8; 16] { fn as_ptr(self) -> *const u8 { std::ptr::null() } } let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let _s = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };",
+            None,
+        ),
+    ];
+    for (label, body, _) in samples {
+        std::fs::write(
+            tmp.path().join(format!("{label}.rs")),
+            format!("fn inspect(text: &str) {{ {body} }}"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        tmp.path().join("foreign_pointer.rs"),
+        "fn inspect(p: *const u8, text: &str) { let n: usize = text.parse().unwrap(); let _s = unsafe { std::slice::from_raw_parts(p, n) }; }",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("two_reads.rs"),
+        "fn inspect(text: &str) { let n: usize = text.parse().unwrap(); let data = [0u8; 16]; let _a = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) }; let _b = unsafe { *data.as_ptr().add(n) }; }",
+    )
+    .unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let diags = nyx_scanner::scan_no_index(tmp.path(), &cfg).unwrap();
+    let found = |label: &str| -> Vec<Severity> {
+        diags
+            .iter()
+            .filter(|d| {
+                d.id == "rs.memory.parsed_extent"
+                    && std::path::Path::new(&d.path)
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        == Some(label)
+            })
+            .map(|d| d.severity)
+            .collect()
+    };
+    for (label, _, expected) in samples {
+        assert_eq!(
+            found(label),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{label}"
+        );
+    }
+    assert!(found("foreign_pointer").is_empty());
+    assert_eq!(found("two_reads"), [Severity::High, Severity::High]);
 }
 
 #[test]
