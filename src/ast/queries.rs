@@ -710,12 +710,14 @@ impl ParsedSource<'_> {
         {
             return None;
         }
-        if meta.id == "rs.memory.uninit"
-            && (!cfg
-                .rust_include_paths
-                .as_deref()
-                .is_some_and(|files| !files.contains(self.path))
-                || !vuln_node.is_some_and(|call| {
+        if meta.id == "rs.memory.uninit" {
+            severity = vuln_node
+                .filter(|_| {
+                    cfg.rust_include_paths
+                        .as_deref()
+                        .is_some_and(|files| !files.contains(self.path))
+                })
+                .and_then(|call| {
                     crate::patterns::rust::assumes_fresh_uninit(
                         call,
                         self.bytes,
@@ -723,8 +725,29 @@ impl ParsedSource<'_> {
                             .as_deref()
                             .map(|scopes| (scopes, self.path)),
                     )
-                }))
-        {
+                })?;
+        }
+        if meta.id == "rs.memory.parsed_extent" {
+            severity = vuln_node
+                .filter(|_| {
+                    cfg.rust_include_paths
+                        .as_deref()
+                        .is_some_and(|files| !files.contains(self.path))
+                })
+                .and_then(|call| {
+                    self.rust_parsed_addresses.unbounded_extent(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                        getter,
+                    )
+                })?;
+        }
+        // The two Rust memory proofs above can lower the severity below the
+        // threshold checked earlier.
+        if severity > cfg.scanner.min_severity {
             return None;
         }
         if meta.id == "rs.memory.transmute"
