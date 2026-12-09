@@ -3,7 +3,7 @@ mod denial;
 use super::helpers::node_str;
 use super::language::rust_returns::{resolved_functions, standard_name, standard_string_type};
 use super::rust_format_dirs::{StringAccessor, accessor, method};
-use super::rust_shell_words::{immutable_local, literal};
+use super::rust_shell_words::{immutable_declaration, immutable_local, literal};
 use crate::rust_resolve::has_uncertain_attribute;
 use crate::summary::GlobalSummaries;
 use std::cell::LazyCell;
@@ -17,7 +17,15 @@ pub enum CredentialMethodRole {
     Denial,
     Success,
     KeyedCookie,
+    /// A query or form field lookup.
+    KeyedInput,
 }
+
+const KEYED_READS: &[CredentialMethodRole] = &[
+    CredentialMethodRole::KeyedHeader,
+    CredentialMethodRole::KeyedCookie,
+    CredentialMethodRole::KeyedInput,
+];
 
 fn one(node: Node) -> Option<Node> {
     let mut cursor = node.walk();
@@ -77,6 +85,11 @@ pub(super) fn method_role(
                     Some(CredentialMethodRole::KeyedHeader)
                 } else if field == "cookies" {
                     Some(CredentialMethodRole::KeyedCookie)
+                } else if matches!(
+                    field,
+                    "query" | "query_params" | "params" | "form" | "form_data"
+                ) {
+                    Some(CredentialMethodRole::KeyedInput)
                 } else {
                     None
                 };
@@ -91,7 +104,7 @@ pub(super) fn method_role(
 enum Decision {
     Credential {
         accessor: StringAccessor,
-        expected: CredentialMethodRole,
+        expected: &'static [CredentialMethodRole],
     },
     UnreachableDenial,
 }
@@ -194,7 +207,9 @@ impl Comparison {
                 .rust_credential_role
         };
         let source_confirmed = match &self.decision {
-            Decision::Credential { accessor, expected } => role(accessor) == Some(*expected),
+            Decision::Credential { accessor, expected } => {
+                role(accessor).is_some_and(|r| expected.contains(&r))
+            }
             Decision::UnreachableDenial => {
                 crate::ast::unambiguous_response_module(file, scan_root, true)
             }
@@ -209,13 +224,15 @@ impl Comparison {
 enum FixedText {
     Scheme,
     Value,
+    /// Blank text, which no credential can equal.
+    Empty,
 }
 
 impl FixedText {
     fn from_literal(text: &str) -> Option<Self> {
         let text = text.trim();
         if text.is_empty() {
-            return None;
+            return Some(Self::Empty);
         }
         // Public scheme names from the IANA HTTP Authentication Scheme Registry.
         const SCHEMES: &[&str] = &[
@@ -341,8 +358,37 @@ fn helper(function: Node, code: &[u8]) -> Option<Helper> {
     if let Some((value, arity)) = fixed_string(function, code) {
         return Some(Helper::Fixed(value, arity));
     }
-    let ctor = constructor(one(function.child_by_field_name("body")?)?, function, code)?;
+    let ctor = constructor(
+        after_ignored_names(function.child_by_field_name("body")?, code)?,
+        function,
+        code,
+    )?;
     Some(Helper::Response(ctor, uses_format(function)))
+}
+
+/// The only statement of a block after leading `let _ = name;` or
+/// `let _ = (a, b);` statements, which neither branch nor call anything.
+fn after_ignored_names<'a>(block: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+    let mut statements = block
+        .named_children(&mut block.walk())
+        .filter(|n| !n.is_extra())
+        .skip_while(|n| {
+            n.kind() == "let_declaration"
+                && n.child_by_field_name("type").is_none()
+                && n.child_by_field_name("alternative").is_none()
+                && n.child_by_field_name("pattern")
+                    .and_then(|p| node_str(p, code))
+                    == Some("_")
+                && n.child_by_field_name("value").is_some_and(|v| {
+                    v.kind() == "identifier"
+                        || v.kind() == "tuple_expression"
+                            && v.named_children(&mut v.walk())
+                                .all(|item| item.kind() == "identifier")
+                })
+        })
+        .collect::<Vec<_>>();
+    let only = statements.pop()?;
+    statements.is_empty().then_some(only)
 }
 
 fn uses_format(node: Node) -> bool {
@@ -453,9 +499,15 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Comparison> {
     let helpers = LazyCell::new(|| resolved_helpers(root, code));
     root.named_children(&mut root.walk())
         .filter(|n| n.kind() == "function_item")
-        .filter_map(|function| {
-            candidate(function, code, &helpers)
-                .or_else(|| denial::candidate(function, code, &helpers))
+        .flat_map(|function| {
+            let found = candidates(function, code, &helpers);
+            if found.is_empty() {
+                denial::candidate(function, code, &helpers)
+                    .into_iter()
+                    .collect()
+            } else {
+                found
+            }
         })
         .collect()
 }
@@ -479,11 +531,233 @@ fn session_credential_cookie(key: &str) -> bool {
     }
 }
 
-fn candidate(
+/// A request field whose last word names a secret the client proves it holds:
+/// a password, token, API key, signature or one-time code. Identifiers such as
+/// `token_id`, anti-forgery tokens and the bare words `pwd` (a directory) and
+/// `mac` (a hardware address) are not.
+fn names_request_secret(key: &str) -> bool {
+    let parts = crate::patterns::crypto_purpose::segments(key);
+    if parts.iter().any(|p| matches!(p.as_str(), "csrf" | "xsrf"))
+        || matches!(parts.as_slice(), [one] if one == "pwd")
+    {
+        return false;
+    }
+    if crate::patterns::go_secrets::names_credential(&parts) {
+        return true;
+    }
+    let Some((last, rest)) = parts.split_last() else {
+        return false;
+    };
+    let prev = rest.last().map(String::as_str).unwrap_or("");
+    match last.as_str() {
+        "signature" | "sig" | "hmac" | "otp" | "totp" | "hotp" | "passcode" => true,
+        "code" => matches!(
+            prev,
+            "otp" | "totp" | "hotp" | "mfa" | "verification" | "verify" | "reset"
+        ),
+        _ => false,
+    }
+}
+
+/// Getter roles that can supply the credential a request key names. Header
+/// names and cookie name prefixes keep the credential to their own place.
+fn credential_key(key: &str) -> Option<&'static [CredentialMethodRole]> {
+    let cookie = key
+        .strip_prefix("__Host-")
+        .or_else(|| key.strip_prefix("__Secure-"));
+    if ["Authorization", "X-Api-Key"]
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
+    {
+        Some(&[CredentialMethodRole::KeyedHeader])
+    } else if let Some(name) = cookie {
+        (session_credential_cookie(key) || names_request_secret(name))
+            .then_some(&[CredentialMethodRole::KeyedCookie])
+    } else if names_request_secret(key) {
+        Some(KEYED_READS)
+    } else if session_credential_cookie(key) {
+        Some(&[CredentialMethodRole::KeyedCookie])
+    } else {
+        None
+    }
+}
+
+/// Equality tests joined by `&&` and `||`, with whether the test is `==`.
+/// Each one pushes the whole condition the same way it goes itself.
+fn equality_terms<'a>(cond: Node<'a>, code: &[u8]) -> Vec<(Node<'a>, bool)> {
+    let mut terms = Vec::new();
+    let mut pending = vec![cond];
+    while let Some(mut n) = pending.pop() {
+        while n.kind() == "parenthesized_expression" {
+            let Some(inner) = one(n) else { break };
+            n = inner;
+        }
+        if n.kind() != "binary_expression" {
+            continue;
+        }
+        let (Some(op), Some(left), Some(right)) = (
+            n.child_by_field_name("operator")
+                .and_then(|o| node_str(o, code)),
+            n.child_by_field_name("left"),
+            n.child_by_field_name("right"),
+        ) else {
+            continue;
+        };
+        match op {
+            "&&" | "||" if terms.len() + pending.len() < 16 => pending.extend([right, left]),
+            "==" | "!=" => terms.push((n, op == "==")),
+            _ => {}
+        }
+    }
+    terms
+}
+
+/// The names that make an expected value an echo of the request.
+struct Incoming<'a> {
+    credential: &'a str,
+    request: &'a str,
+}
+
+/// Methods that copy, view or unwrap their receiver without computing a new value.
+fn copies_receiver(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "cloned"
+            | "to_string"
+            | "to_owned"
+            | "as_str"
+            | "as_ref"
+            | "as_bytes"
+            | "into"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "to_lowercase"
+            | "to_uppercase"
+            | "to_ascii_lowercase"
+            | "to_ascii_uppercase"
+            | "unwrap"
+            | "unwrap_or_default"
+            | "expect"
+    )
+}
+
+fn bare(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+/// Classify the value an incoming credential is compared with. Stored,
+/// configured and computed values count as `Value`. A request read, a copy of
+/// one, the incoming credential itself, or a call given the whole request or
+/// the incoming credential do not, decided on the syntax alone, so that a MAC
+/// computed over a request body remains a server value.
+fn expected_text(
+    value: Node,
+    incoming: &Incoming,
+    code: &[u8],
+    helpers: &Helpers<impl FnOnce() -> HashMap<String, Helper>>,
+    depth: u8,
+) -> Option<FixedText> {
+    let depth = depth.checked_sub(1)?;
+    match value.kind() {
+        "string_literal" => FixedText::from_literal(literal(value, code)?),
+        "reference_expression" | "field_expression" => expected_text(
+            value.child_by_field_name("value")?,
+            incoming,
+            code,
+            helpers,
+            depth,
+        ),
+        "parenthesized_expression" => expected_text(one(value)?, incoming, code, helpers, depth),
+        "identifier" => {
+            let name = bare(node_str(value, code)?);
+            if name == incoming.credential || name == incoming.request {
+                return None;
+            }
+            // Resolve the name where it is used, so a later shadowing binding is not taken.
+            let declaration = immutable_declaration(value, name, code)?;
+            let pattern = declaration.child_by_field_name("pattern")?;
+            let mut init = declaration.child_by_field_name("value")?;
+            if pattern.kind() == "tuple_pattern" && init.kind() == "tuple_expression" {
+                // Only a flat tuple selects one element by position.
+                let names = pattern
+                    .named_children(&mut pattern.walk())
+                    .filter(|n| !n.is_extra())
+                    .collect::<Vec<_>>();
+                let items = init
+                    .named_children(&mut init.walk())
+                    .filter(|n| !n.is_extra())
+                    .collect::<Vec<_>>();
+                let at = names
+                    .iter()
+                    .position(|n| node_str(*n, code).map(bare) == Some(name))?;
+                if names.len() != items.len() || names.iter().any(|n| n.kind() != "identifier") {
+                    return None;
+                }
+                init = items[at];
+            } else if pattern.kind() == "tuple_pattern" {
+                return computed(init, incoming, code);
+            }
+            expected_text(init, incoming, code, helpers, depth)
+        }
+        "call_expression" => {
+            if !straight_line(value, code, helpers) {
+                return None;
+            }
+            let callee = value.child_by_field_name("function")?;
+            let args = value.child_by_field_name("arguments")?;
+            if callee.kind() == "identifier"
+                && let Some(helper) = helpers.get(node_str(callee, code)?)
+            {
+                let Helper::Fixed(text, arity) = helper else {
+                    return None;
+                };
+                // The helper returns its literal whatever the argument is.
+                return (args.named_child_count() == *arity).then_some(*text);
+            }
+            if let Some((receiver, name, _)) = method(value, code)
+                && copies_receiver(name)
+            {
+                return expected_text(receiver, incoming, code, helpers, depth);
+            }
+            computed(value, incoming, code)
+        }
+        _ => None,
+    }
+}
+
+/// A computed value that names neither the incoming credential nor the request.
+fn computed(value: Node, incoming: &Incoming, code: &[u8]) -> Option<FixedText> {
+    let mut pending = vec![value];
+    while let Some(n) = pending.pop() {
+        if n.kind() == "identifier"
+            && node_str(n, code)
+                .map(bare)
+                .is_some_and(|s| s == incoming.credential || s == incoming.request)
+        {
+            return None;
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    Some(FixedText::Value)
+}
+
+fn candidates(
     function: Node,
     code: &[u8],
     helpers: &Helpers<impl FnOnce() -> HashMap<String, Helper>>,
-) -> Option<Comparison> {
+) -> Vec<Comparison> {
+    decided_comparisons(function, code, helpers).unwrap_or_default()
+}
+
+/// Credential equality tests in the condition of the final `if`, or of an
+/// `if` that returns early before the final response.
+fn decided_comparisons(
+    function: Node,
+    code: &[u8],
+    helpers: &Helpers<impl FnOnce() -> HashMap<String, Helper>>,
+) -> Option<Vec<Comparison>> {
     if has_uncertain_attribute(function, code) {
         return None;
     }
@@ -492,112 +766,146 @@ fn candidate(
         .named_children(&mut block.walk())
         .filter(|n| !n.is_extra())
         .collect::<Vec<_>>();
-    let branch = statements.pop()?;
+    let last = statements.pop()?;
     // A tail if is wrapped as an expression statement by tree-sitter-rust.
     // A semicolon discards its result, so that branch cannot select the response.
-    let branch = if branch.kind() == "expression_statement" {
-        if branch.children(&mut branch.walk()).any(|n| n.kind() == ";") {
-            return None;
+    let tail = if last.kind() == "expression_statement" {
+        if last.children(&mut last.walk()).any(|n| n.kind() == ";") {
+            None
+        } else {
+            one(last)
         }
-        one(branch)?
     } else {
-        branch
+        Some(last)
     };
-    if branch.kind() != "if_expression"
-        || !statements
-            .iter()
-            .all(|n| n.kind() == "let_declaration" && straight_line(*n, code, helpers))
+    let (branch, yes, no) = match tail {
+        Some(branch) if branch.kind() == "if_expression" => (
+            branch,
+            one(branch.child_by_field_name("consequence")?)?,
+            one(one(branch.child_by_field_name("alternative")?)?)?,
+        ),
+        _ => {
+            // `if c { return accepted; } rejected`: the guard returns early.
+            let guard = statements.pop()?;
+            let guard = if guard.kind() == "expression_statement" {
+                one(guard)?
+            } else {
+                guard
+            };
+            if guard.kind() != "if_expression" || guard.child_by_field_name("alternative").is_some()
+            {
+                return None;
+            }
+            let then = one(guard.child_by_field_name("consequence")?)?;
+            let exit = if then.kind() == "expression_statement" {
+                one(then)?
+            } else {
+                then
+            };
+            if exit.kind() != "return_expression" {
+                return None;
+            }
+            (guard, then, last)
+        }
+    };
+    if !statements
+        .iter()
+        .all(|n| n.kind() == "let_declaration" && straight_line(*n, code, helpers))
     {
         return None;
     }
     let cond = branch.child_by_field_name("condition")?;
-    if cond.kind() != "binary_expression" {
+    let terms = equality_terms(cond, code);
+    if terms.is_empty() {
         return None;
     }
-    let yes = one(branch.child_by_field_name("consequence")?)?;
-    let no = one(one(branch.child_by_field_name("alternative")?)?)?;
-    let (accepted_expr, denied) = match node_str(cond.child_by_field_name("operator")?, code)? {
-        "==" => (yes, no),
-        "!=" => (no, yes),
-        _ => return None,
-    };
-    let (denied, deny_format) = returned_response(denied, function, code, helpers)?;
-    if !super::rust_request::is_handler_response_type(function, &denied.receiver_type)
+    let (yes, yes_format) = returned_response(yes, function, code, helpers)?;
+    let (no, no_format) = returned_response(no, function, code, helpers)?;
+    if yes.receiver_type != no.receiver_type
+        || !super::rust_request::is_handler_response_type(function, &yes.receiver_type)
         || !super::rust_request::has_handler_shape(function, code)
     {
         return None;
     }
-    let (accepted, accept_format) = returned_response(accepted_expr, function, code, helpers)?;
-    if accepted.receiver_type != denied.receiver_type {
-        return None;
-    }
+    let found = terms
+        .into_iter()
+        .filter_map(|(term, equal)| {
+            let (accepted, denied) = if equal {
+                (yes.clone(), no.clone())
+            } else {
+                (no.clone(), yes.clone())
+            };
+            let (source, decision) = credential_term(term, function, code, helpers)?;
+            Some(Comparison {
+                uses_format: yes_format || no_format,
+                source,
+                comparison: term.start_byte(),
+                decision,
+                denied,
+                accepted,
+            })
+        })
+        .collect();
+    Some(found)
+}
+
+/// One side is a keyed request read of a credential and the other a value the
+/// server holds or computes.
+fn credential_term(
+    term: Node,
+    function: Node,
+    code: &[u8],
+    helpers: &Helpers<impl FnOnce() -> HashMap<String, Helper>>,
+) -> Option<(usize, Decision)> {
     let operands = [
-        cond.child_by_field_name("left")?,
-        cond.child_by_field_name("right")?,
+        term.child_by_field_name("left")?,
+        term.child_by_field_name("right")?,
     ];
     for [incoming, expected] in [operands, [operands[1], operands[0]]] {
-        let binding = |n: Node<'_>| {
-            (n.kind() == "identifier")
-                .then(|| node_str(n, code))
-                .flatten()
-                .and_then(|name| immutable_local(cond, name, code))
-        };
-        let Some(read) = binding(incoming) else {
+        if incoming.kind() != "identifier" {
+            continue;
+        }
+        let Some(credential) = node_str(incoming, code) else {
             continue;
         };
-        let Some((_, _, args)) = method(read, code) else {
+        let Some(read) = immutable_local(term, credential, code) else {
+            continue;
+        };
+        let Some((receiver, _, args)) = method(read, code) else {
             continue;
         };
         let Some(key) = one(args).and_then(|v| literal(v, code)) else {
             continue;
         };
-        let kind = if ["Authorization", "X-Api-Key"]
-            .iter()
-            .any(|k| key.eq_ignore_ascii_case(k))
-        {
-            CredentialMethodRole::KeyedHeader
-        } else {
-            if !session_credential_cookie(key) {
-                continue;
-            }
-            CredentialMethodRole::KeyedCookie
+        let Some(roles) = credential_key(key) else {
+            continue;
+        };
+        let Some(request) = (receiver.kind() == "identifier")
+            .then(|| node_str(receiver, code))
+            .flatten()
+        else {
+            continue;
         };
         let access = accessor(read, code)?;
         if !super::rust_request::is_handler_request_type(function, &access.receiver_type) {
             continue;
         }
-        let expect = binding(expected).unwrap_or(expected);
-        let fixed = literal(expect, code)
-            .and_then(FixedText::from_literal)
-            .or_else(|| {
-                let callee = expect.child_by_field_name("function")?;
-                if expect.kind() != "call_expression" || callee.kind() != "identifier" {
-                    return None;
-                }
-                let args = expect.child_by_field_name("arguments")?;
-                let Helper::Fixed(value, arity) = helpers.get(node_str(callee, code)?)? else {
-                    return None;
-                };
-                // The helper returns its literal whatever the argument is, so only
-                // an argument that can leave the handler early needs to be refused.
-                (args.named_child_count() == *arity
-                    && (*arity == 0 || straight_line(one(args)?, code, helpers)))
-                .then_some(*value)
-            });
+        let names = Incoming {
+            credential: bare(credential),
+            request: bare(request),
+        };
+        let fixed = expected_text(expected, &names, code, helpers, 8);
         if matches!(fixed, Some(FixedText::Value))
-            || matches!(fixed, Some(FixedText::Scheme)) && key.eq_ignore_ascii_case("X-Api-Key")
+            || matches!(fixed, Some(FixedText::Scheme))
+                && !key.eq_ignore_ascii_case("Authorization")
         {
-            return Some(Comparison {
-                uses_format: deny_format || accept_format,
-                source: read.start_byte(),
-                comparison: cond.start_byte(),
-                decision: Decision::Credential {
+            return Some((
+                read.start_byte(),
+                Decision::Credential {
                     accessor: access,
-                    expected: kind,
+                    expected: roles,
                 },
-                denied,
-                accepted,
-            });
+            ));
         }
     }
     None
