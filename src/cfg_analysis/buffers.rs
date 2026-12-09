@@ -30,6 +30,7 @@
 //! is left to the domain's join, which never shrinks a capacity.
 
 mod constant_index;
+mod constants;
 mod lengths;
 mod offsets;
 
@@ -38,7 +39,7 @@ use crate::abstract_interp::IntervalFact;
 use crate::abstract_interp::extent::{
     DefIndex, ExtentFact, ExtentTransfer, LengthFact, Size, Unit, solve_extents,
 };
-use crate::cfg::{BodyCfg, BodyKind, Cfg};
+use crate::cfg::{BodyCfg, BodyKind, Cfg, EdgeKind, StmtKind};
 use crate::patterns::Severity;
 use crate::ssa::{SsaBlock, SsaBody, SsaInst, SsaOp, SsaValue, Terminator};
 use crate::symbol::Lang;
@@ -732,20 +733,12 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
     }
 
     /// C integer literals denote nonnegative mathematical values in comparisons
-    /// until an operator or conversion changes their type or value.
-    fn literal_condition(&self, condition: Node, lang: Lang) -> Option<bool> {
-        let condition = if condition.kind() == "condition_clause" {
-            if condition.child_by_field_name("initializer").is_some() {
-                return None;
-            }
-            condition.child_by_field_name("value")?
-        } else {
-            condition
-        };
-        let number = |n: Node| {
-            let n = strip_parens(n);
-            (n.kind() == "number_literal").then(|| parse_c_int(self.text(n)))?
-        };
+    /// until an operator or conversion changes their type or value.  A
+    /// file-scope name or call the whole file fixes stands for its literal
+    /// ([`constants`]).
+    fn literal_condition(&self, condition: Node, lang: Lang, file: &BufferFile) -> Option<bool> {
+        let condition = self.condition_value(condition)?;
+        let number = |n: Node| self.constant_operand(n, file);
         let mut expr = strip_parens(condition);
         let mut negate = false;
         while expr.kind() == "unary_expression"
@@ -764,6 +757,29 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
             _ => number(expr)? != 0,
         };
         Some(value != negate)
+    }
+
+    /// The expression a condition tests; a C++ condition with an
+    /// initializer statement has none.
+    fn condition_value<'n>(&self, condition: Node<'n>) -> Option<Node<'n>> {
+        if condition.kind() == "condition_clause" {
+            if condition.child_by_field_name("initializer").is_some() {
+                return None;
+            }
+            condition.child_by_field_name("value")
+        } else {
+            Some(condition)
+        }
+    }
+
+    /// An integer literal, or a file-scope name or call the file fixes.
+    fn constant_operand(&self, n: Node, file: &BufferFile) -> Option<i64> {
+        let n = strip_parens(n);
+        match n.kind() {
+            "number_literal" => parse_c_int(self.text(n)),
+            "identifier" | "call_expression" => file.constants().value(n, self.body, self.code),
+            _ => None,
+        }
     }
 
     /// Fold a size or count expression.
@@ -2078,6 +2094,7 @@ pub(crate) struct BufferFile<'t, 'c> {
     code: &'c [u8],
     lang: Lang,
     names: std::cell::OnceCell<FileNames<'t, 'c>>,
+    constants: std::cell::OnceCell<constants::FileConstants<'c>>,
 }
 
 impl<'t, 'c> BufferFile<'t, 'c> {
@@ -2087,7 +2104,19 @@ impl<'t, 'c> BufferFile<'t, 'c> {
             code,
             lang,
             names: std::cell::OnceCell::new(),
+            constants: std::cell::OnceCell::new(),
         }
+    }
+
+    fn constants(&self) -> &constants::FileConstants<'c> {
+        self.constants.get_or_init(|| {
+            let names = self
+                .names
+                .get_or_init(|| FileNames::collect(self.root, self.code));
+            constants::FileConstants::collect(self.root, self.code, self.lang, &|name| {
+                names.macro_mentions(name)
+            })
+        })
     }
 }
 
@@ -2443,6 +2472,12 @@ impl CountedLoop<'_> {
 }
 
 fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'t>> {
+    counted_loop_header(syn, l).filter(|cl| body_runs_to_the_end(syn, cl.body, &cl.var))
+}
+
+/// The counter, start, bound and step of `for (i = a; i < n; i++)`,
+/// whatever the body does.
+fn counted_loop_header<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'t>> {
     let init = l.child_by_field_name("initializer")?;
     let (var, initial) = match init.kind() {
         "assignment_expression" => {
@@ -2524,9 +2559,6 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
         return None;
     }
     let body = l.child_by_field_name("body")?;
-    if !body_runs_to_the_end(syn, body, &name) {
-        return None;
-    }
     Some(CountedLoop {
         body,
         var: name,
@@ -2908,55 +2940,204 @@ pub fn string_copy_fits(
     copy_fits(body, root, code, lang, call, operation)
 }
 
+/// Where an edge out of a branch header lands, judged by the source range
+/// of its target: inside the range one outcome enters, or wholly past the
+/// construct.  Anything else (a condition chain, an enclosing join) is
+/// neither, and the construct is left alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lands {
+    Inside,
+    Outside,
+    Unknown,
+}
+
+fn lands(
+    graph: &Cfg,
+    target: NodeIndex,
+    inside: std::ops::Range<usize>,
+    construct: std::ops::Range<usize>,
+) -> Lands {
+    let (start, end) = graph[target].ast.span;
+    if inside.start <= start && end <= inside.end {
+        Lands::Inside
+    } else if start >= construct.end || end <= construct.start {
+        Lands::Outside
+    } else {
+        Lands::Unknown
+    }
+}
+
 /// Project both the length pass and SSA extents onto the same feasible edges.
-fn literal_copy_branches(
+///
+/// An `if` drops the arm its condition never selects.  A `switch` on a
+/// constant enters only the matching label and no other dispatch, so labels
+/// reached only by falling through stay live.  A `while` or `for` whose
+/// condition always holds leaves only through its body.  A counted `for`
+/// whose first comparison holds (`first_trip`) runs its body before the
+/// first exit test.  Conditions fold literals and the file-scope facts of
+/// [`constants`].
+fn literal_copy_branches<'t>(
     body: &BodyCfg,
-    syn: &FnSyntax,
-    lang: Lang,
+    syn: &FnSyntax<'t, '_>,
+    file: &BufferFile,
+    first_trip: &mut dyn FnMut(Node<'t>) -> bool,
 ) -> Option<(BodyCfg, HashSet<usize>)> {
+    use petgraph::Direction;
     use petgraph::visit::EdgeRef;
 
+    let lang = file.lang;
     let mut skip = HashSet::new();
+    let mut entries = Vec::new();
     let mut inactive_arms = HashSet::new();
-    for node in body.graph.node_indices() {
+    let mut switches = HashMap::new();
+    'nodes: for node in body.graph.node_indices() {
         let info = &body.graph[node];
-        let Some(arms) = info.if_arms.as_ref() else {
-            continue;
-        };
         let (start, end) = info.ast.span;
         let Some(statement) = syn
             .body
             .named_descendant_for_byte_range(start, end)
-            .filter(|s| s.kind() == "if_statement" && s.byte_range() == (start..end))
+            .filter(|s| s.byte_range() == (start..end))
         else {
             continue;
         };
-        let Some(taken) = statement
-            .child_by_field_name("condition")
-            .and_then(|c| syn.literal_condition(c, lang))
-        else {
-            continue;
-        };
-        // An empty explicit arm can leave the guard itself on the frontier.
-        // Its outgoing edge to the continuation then belongs to that arm.
-        if arms.then_start >= arms.else_start || arms.else_start >= arms.end {
-            continue;
-        }
-        let inactive = if taken {
-            arms.else_start..arms.end
-        } else {
-            arms.then_start..arms.else_start
-        };
-        for edge in body.graph.edges(node) {
-            // Lowering emits a sequential edge alongside the named branch edge.
-            if inactive.contains(&(edge.target().index() as u32)) {
-                skip.insert(edge.id());
+        if let Some(arms) = info.if_arms.as_ref() {
+            if statement.kind() != "if_statement" {
+                continue;
             }
+            let Some(taken) = statement
+                .child_by_field_name("condition")
+                .and_then(|c| syn.literal_condition(c, lang, file))
+            else {
+                continue;
+            };
+            // An empty explicit arm can leave the guard itself on the frontier.
+            // Its outgoing edge to the continuation then belongs to that arm.
+            if arms.then_start >= arms.else_start || arms.else_start >= arms.end {
+                continue;
+            }
+            let inactive = if taken {
+                arms.else_start..arms.end
+            } else {
+                arms.then_start..arms.else_start
+            };
+            for edge in body.graph.edges(node) {
+                // Lowering emits a sequential edge alongside the named branch edge.
+                if inactive.contains(&(edge.target().index() as u32)) {
+                    skip.insert(edge.id());
+                }
+            }
+            if let Some(arm) =
+                statement.child_by_field_name(if taken { "alternative" } else { "consequence" })
+            {
+                inactive_arms.insert(arm.id());
+            }
+            continue;
         }
-        if let Some(arm) =
-            statement.child_by_field_name(if taken { "alternative" } else { "consequence" })
-        {
-            inactive_arms.insert(arm.id());
+        match (info.kind, statement.kind()) {
+            (StmtKind::Loop, "while_statement" | "for_statement") => {
+                let Some(loop_body) = statement.child_by_field_name("body") else {
+                    continue;
+                };
+                let mut into_body = Vec::new();
+                let mut exits = Vec::new();
+                for edge in body.graph.edges(node) {
+                    if edge.target() == node {
+                        continue;
+                    }
+                    match lands(
+                        &body.graph,
+                        edge.target(),
+                        loop_body.byte_range(),
+                        statement.byte_range(),
+                    ) {
+                        Lands::Inside => into_body.push((edge.target(), *edge.weight())),
+                        Lands::Outside => exits.push(edge.id()),
+                        Lands::Unknown => continue 'nodes,
+                    }
+                }
+                let holds = match statement.child_by_field_name("condition") {
+                    Some(c) => syn.literal_condition(c, lang, file),
+                    None => (statement.kind() == "for_statement").then_some(true),
+                };
+                if holds == Some(true) {
+                    skip.extend(exits);
+                } else if holds.is_none()
+                    && statement.kind() == "for_statement"
+                    && !into_body.is_empty()
+                    && first_trip(statement)
+                {
+                    // The initializer flows straight into the body; the test
+                    // runs only after an iteration.
+                    for edge in body.graph.edges_directed(node, Direction::Incoming) {
+                        if edge.source().index() < node.index() && *edge.weight() != EdgeKind::Back
+                        {
+                            skip.insert(edge.id());
+                            entries.extend(
+                                into_body
+                                    .iter()
+                                    .map(|&(target, kind)| (edge.source(), target, kind)),
+                            );
+                        }
+                    }
+                }
+            }
+            (StmtKind::If, "case_statement") => {
+                let Some(labels) = statement
+                    .parent()
+                    .filter(|b| b.kind() == "compound_statement")
+                else {
+                    continue;
+                };
+                let Some(scrutinee) = labels
+                    .parent()
+                    .filter(|s| s.kind() == "switch_statement")
+                    .and_then(|s| s.child_by_field_name("condition"))
+                    .and_then(|c| syn.condition_value(c))
+                    .and_then(|c| syn.constant_operand(c, file))
+                else {
+                    continue;
+                };
+                let small = |v: i64| (0..=i64::from(i16::MAX)).contains(&v);
+                // Every label must fold and own a statement, so a dispatch
+                // edge never lands on the next label's statements.
+                let foldable = *switches.entry(labels.id()).or_insert_with(|| {
+                    small(scrutinee)
+                        && labels
+                            .named_children(&mut labels.walk())
+                            .filter(|case| case.kind() == "case_statement")
+                            .all(|case| {
+                                let value = case.child_by_field_name("value");
+                                value.is_none_or(|v| {
+                                    syn.constant_operand(v, file).is_some_and(small)
+                                }) && case
+                                    .named_children(&mut case.walk())
+                                    .any(|s| Some(s) != value && s.kind() != "comment")
+                            })
+                });
+                let Some(label) = statement
+                    .child_by_field_name("value")
+                    .and_then(|v| syn.constant_operand(v, file))
+                    .filter(|_| foldable)
+                else {
+                    continue;
+                };
+                let mut enters = Vec::new();
+                let mut passes = Vec::new();
+                for edge in body.graph.edges(node) {
+                    match lands(
+                        &body.graph,
+                        edge.target(),
+                        statement.byte_range(),
+                        statement.byte_range(),
+                    ) {
+                        Lands::Inside if edge.target() != node => enters.push(edge.id()),
+                        Lands::Outside => passes.push(edge.id()),
+                        _ => continue 'nodes,
+                    }
+                }
+                skip.extend(if label == scrutinee { passes } else { enters });
+            }
+            _ => {}
         }
     }
     if skip.is_empty() {
@@ -2972,8 +3153,9 @@ fn literal_copy_branches(
     }) {
         return None;
     }
-    // A switch label can enter an if arm without evaluating its condition.
-    // A conditional directive can remove a statement present in the syntax.
+    // A label nested in an if arm or a loop can enter it without evaluating
+    // its condition. A conditional directive can remove a statement present
+    // in the syntax.
     let mut pending = vec![syn.body];
     while let Some(n) = pending.pop() {
         // Array aliases may pass through pointer casts. A conversion through
@@ -2986,10 +3168,18 @@ fn literal_copy_branches(
         {
             return None;
         }
-        if matches!(
-            n.kind(),
-            "case_statement" | "goto_statement" | "gnu_asm_expression" | "seh_try_statement"
-        ) || n.kind().starts_with("preproc_")
+        let nested_label = n.kind() == "case_statement"
+            && !n
+                .parent()
+                .filter(|b| b.kind() == "compound_statement")
+                .and_then(|b| b.parent())
+                .is_some_and(|s| s.kind() == "switch_statement");
+        if nested_label
+            || matches!(
+                n.kind(),
+                "goto_statement" | "gnu_asm_expression" | "seh_try_statement"
+            )
+            || n.kind().starts_with("preproc_")
             || n.is_error()
         {
             return None;
@@ -2998,6 +3188,9 @@ fn literal_copy_branches(
     }
     let mut graph = body.graph.clone();
     graph.retain_edges(|_, edge| !skip.contains(&edge));
+    for (source, target, kind) in entries {
+        graph.add_edge(source, target, kind);
+    }
     Some((
         BodyCfg {
             graph,
@@ -3042,10 +3235,11 @@ fn copy_fits<'t>(
         return false;
     }
     let file = BufferFile::new(root, code, lang);
-    if let Some(ssa) = super::go_values::lower_unpropagated(body)
-        && super::go_values::branches_folded_on_literals_only(&body.graph, &ssa)
+    let unpropagated = super::go_values::lower_unpropagated(body);
+    if let Some(ssa) = unpropagated.as_ref()
+        && super::go_values::branches_folded_on_literals_only(&body.graph, ssa)
     {
-        let mut facts = BodyFacts::new(body, &ssa, fn_body, &file, HashSet::new());
+        let mut facts = BodyFacts::new(body, ssa, fn_body, &file, HashSet::new());
         if copy_fits_on_paths(&mut facts, call, dst, src, operation) {
             return true;
         }
@@ -3053,7 +3247,16 @@ fn copy_fits<'t>(
     if matches!(operation, CopyUse::Format(_)) {
         return false;
     }
-    let Some((body, inactive)) = literal_copy_branches(body, &syn, lang) else {
+    let mut unpruned = None;
+    let mut first_trip = |l: Node<'t>| {
+        let (Some(ssa), Some(cl)) = (unpropagated.as_ref(), counted_loop_header(&syn, l)) else {
+            return false;
+        };
+        let facts = unpruned
+            .get_or_insert_with(|| BodyFacts::new(body, ssa, fn_body, &file, HashSet::new()));
+        offsets::first_index(facts, &cl).is_some()
+    };
+    let Some((body, inactive)) = literal_copy_branches(body, &syn, &file, &mut first_trip) else {
         return false;
     };
     // Only the edges proved infeasible in the C source may lose definitions.
@@ -3068,7 +3271,12 @@ fn copy_fits<'t>(
     };
     let mut facts = BodyFacts::new(&body, &ssa, fn_body, &file, inactive);
     facts.syn.literal_paths = true;
-    !facts.lengths.macro_can_precede(root, fn_body, call)
+    // A copy the pruned graph cannot reach is not proven by it.
+    let reachable = facts
+        .node_covering(call)
+        .is_some_and(|n| petgraph::algo::has_path_connecting(&body.graph, body.entry, n, None));
+    reachable
+        && !facts.lengths.macro_can_precede(root, fn_body, call)
         && copy_fits_on_paths(&mut facts, call, dst, src, operation)
 }
 
