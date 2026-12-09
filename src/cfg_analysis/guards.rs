@@ -965,7 +965,9 @@ fn ssa_operand_constant(
                 for group in args {
                     stack.extend(group.iter().map(|v| (*v, Some(cfg_node))));
                 }
-                if let Some(r) = receiver {
+                if let Some(r) = receiver
+                    && !go_pure_string_call_name(ctx, facts, *r, cfg_node)
+                {
                     stack.push((*r, None));
                 }
             }
@@ -978,6 +980,9 @@ fn ssa_operand_constant(
                 let name = inst.var_name.as_deref().unwrap_or("");
                 if matches!(inst.op, SsaOp::Source) {
                     return false;
+                }
+                if use_node.is_some_and(|n| go_pure_string_call_name(ctx, facts, v, n)) {
+                    continue;
                 }
                 if name == "format"
                     && matches!(inst.op, SsaOp::Param { .. })
@@ -1086,6 +1091,116 @@ fn is_callee_fragment(
 fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [u8] {
     let (start, end) = cfg[node].ast.span;
     src.get(start..end).unwrap_or(&[])
+}
+
+/// Go standard library calls, by package, whose result is spelled only by
+/// their arguments.
+const GO_PURE_STRING_CALLS: &[(&str, &[&str])] = &[
+    ("fmt", &["Sprintf", "Sprint", "Sprintln"]),
+    (
+        "strings",
+        &[
+            "ToUpper",
+            "ToLower",
+            "TrimSpace",
+            "Trim",
+            "TrimLeft",
+            "TrimRight",
+            "TrimPrefix",
+            "TrimSuffix",
+            "Replace",
+            "ReplaceAll",
+            "Repeat",
+        ],
+    ),
+];
+
+/// True when `v` is a free name that node `n` reads only as part of calls in
+/// [`GO_PURE_STRING_CALLS`]: the package (`fmt`), the function (`Sprintf`) or
+/// the whole callee of `fmt.Sprintf(..)`. None of them is a value, and those
+/// calls build their result from their own arguments, which are operands of
+/// their own. The name and the package must be bound nowhere in the file and
+/// be no parameter in scope, so a local that shadows the package keeps its
+/// data.
+fn go_pure_string_call_name(
+    ctx: &AnalysisContext,
+    facts: &BodyConstFacts,
+    v: SsaValue,
+    n: NodeIndex,
+) -> bool {
+    if ctx.lang != Lang::Go || !facts.ssa.synthetic_externals.contains(&v) {
+        return false;
+    }
+    let Some(name) = facts
+        .ssa
+        .value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+    else {
+        return false;
+    };
+    let bound = |x: &str| {
+        ctx.scope_param_names().any(|p| p == x)
+            || ctx.cfg.node_indices().any(|i| {
+                let t = &ctx.cfg[i].taint;
+                t.defines.as_deref() == Some(x) || t.extra_defines.iter().any(|d| d == x)
+            })
+    };
+    let pure = |pkg: &[u8], func: &[u8]| {
+        GO_PURE_STRING_CALLS
+            .iter()
+            .any(|(p, fs)| p.as_bytes() == pkg && fs.iter().any(|f| f.as_bytes() == func))
+            && !bound(std::str::from_utf8(pkg).unwrap_or(""))
+    };
+    // The whole callee (`fmt.Sprintf`) is recorded as a use as well.
+    if let Some((pkg, func)) = name.split_once('.') {
+        if !pure(pkg.as_bytes(), func.as_bytes()) {
+            return false;
+        }
+    } else if bound(name)
+        || !GO_PURE_STRING_CALLS
+            .iter()
+            .any(|(p, fs)| *p == name || fs.contains(&name))
+    {
+        return false;
+    }
+    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let text = node_text(ctx.cfg, ctx.source_bytes, n);
+    let mut seen = false;
+    let mut from = 0;
+    while let Some(off) = find_subslice(&text[from..], name.as_bytes()) {
+        let start = from + off;
+        let end = start + name.len();
+        from = end;
+        if text[..start].last().is_some_and(ident) || text.get(end).is_some_and(ident) {
+            continue;
+        }
+        let before = &text[..start];
+        let after = &text[end..];
+        let whole = name.contains('.')
+            && !before.ends_with(b".")
+            && after.trim_ascii_start().starts_with(b"(");
+        // The name is the package of `fmt.Sprintf(`.
+        let as_package = !before.ends_with(b".")
+            && after.strip_prefix(b".").is_some_and(|rest| {
+                let len = rest.iter().take_while(|b| ident(b)).count();
+                pure(name.as_bytes(), &rest[..len])
+                    && rest[len..].trim_ascii_start().starts_with(b"(")
+            });
+        // The name is the function of `fmt.Sprintf(`.
+        let as_function = before.strip_suffix(b".").is_some_and(|head| {
+            let len = head.iter().rev().take_while(|b| ident(b)).count();
+            let pkg = &head[head.len() - len..];
+            !head[..head.len() - len].ends_with(b".")
+                && pure(pkg, name.as_bytes())
+                && after.trim_ascii_start().starts_with(b"(")
+        });
+        if !(whole || as_package || as_function) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
 }
 
 /// True when `name` is a use the CFG recorded only because of Rust syntax

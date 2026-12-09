@@ -18,7 +18,7 @@
       "must_not_match": true,
       "line_range": [
         1,
-        62
+        74
       ],
       "evidence_contains": [],
       "notes": "the SQL text reads a literal or the empty string from the local map"
@@ -30,7 +30,7 @@
       "must_not_match": true,
       "line_range": [
         1,
-        62
+        74
       ],
       "evidence_contains": [],
       "notes": "the command reads one of the literal values of the local map"
@@ -42,7 +42,7 @@
       "must_not_match": true,
       "line_range": [
         1,
-        62
+        74
       ],
       "evidence_contains": [],
       "notes": "no request value can be read from the selected slot or choice"
@@ -54,10 +54,10 @@
       "must_not_match": true,
       "line_range": [
         1,
-        62
+        74
       ],
       "evidence_contains": [],
-      "notes": "a value chosen among the map's literal values needs no guard"
+      "notes": "a value chosen among the map's literal values needs no guard, also when fmt.Sprintf formats it"
     }
   ]
 }

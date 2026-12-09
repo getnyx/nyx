@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -53,11 +54,21 @@ func chosenColumn(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 }
 
+func chosenFormattedOrder(w http.ResponseWriter, r *http.Request) {
+	dir := r.URL.Query().Get("dir")
+	orders := map[string]string{"up": "ASC", "down": "DESC"}
+	order := orders[dir]
+	query := fmt.Sprintf("SELECT id FROM accounts ORDER BY id %s", order)
+	rows, _ := db.Query(query)
+	defer rows.Close()
+}
+
 func main() {
 	http.HandleFunc("/unset", unsetKey)
 	http.HandleFunc("/slot", literalSlot)
 	http.HandleFunc("/overwritten", overwrittenSlot)
 	http.HandleFunc("/program", chosenProgram)
 	http.HandleFunc("/column", chosenColumn)
+	http.HandleFunc("/order", chosenFormattedOrder)
 	http.ListenAndServe(":8080", nil)
 }

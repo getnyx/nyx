@@ -4661,6 +4661,49 @@ func h(w http.ResponseWriter, r *http.Request) {
     );
 }
 
+fn go_unguarded_sink_count(body: &str) -> usize {
+    let src = format!(
+        "package main\nimport (\"database/sql\"; \"fmt\"; \"net/http\"; \"strings\")\nfunc h(db *sql.DB, r *http.Request) {{\n    dir := r.URL.Query().Get(\"dir\")\n{body}}}\n"
+    );
+    parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src.as_bytes(),
+        "go",
+        Language::from(tree_sitter_go::LANGUAGE),
+    )
+    .iter()
+    .filter(|f| f.rule_id == "cfg-unguarded-sink")
+    .count()
+}
+
+#[test]
+fn go_choice_formatted_by_std_string_calls_needs_no_guard() {
+    let choice = "    orders := map[string]string{\"up\": \"asc\", \"down\": \"desc\"}\n    order := orders[dir]\n";
+    for format in [
+        "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order)\n    db.Query(q)\n",
+        "    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+        "    o := strings.ToUpper(order)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+    ] {
+        assert_eq!(
+            go_unguarded_sink_count(&format!("{choice}{format}")),
+            0,
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn go_formatted_request_value_stays_unguarded() {
+    for body in [
+        "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", dir)\n    db.Query(q)\n",
+        "    o := strings.ToUpper(dir)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+        // A local named like the package is a value, not the package.
+        "    fmt := newFormatter(dir)\n    q := fmt.Sprintf(\"SELECT %s FROM t\", \"id\")\n    db.Query(q)\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 1, "{body}");
+    }
+}
+
 #[test]
 fn go_new_bytes_buffer_binding_typed_filehandle() {
     // `extract_decl_type_go`: a local bound to `new(bytes.Buffer)` types as
