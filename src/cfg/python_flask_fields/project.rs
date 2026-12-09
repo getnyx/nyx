@@ -1,5 +1,6 @@
 //! Follow an application's parser settings to the blueprints it registers.
 use super::hooks::{AppSettings, ParserHooks};
+use super::schema::Fields;
 use super::{PythonBindings, named};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -16,6 +17,8 @@ pub struct FlaskRegistrations(BTreeMap<PathBuf, Arc<RouteFile>>);
 struct RouteFile {
     registrations: Blueprints,
     shadowed_packages: BTreeSet<String>,
+    /// Fields of schemas this file imports from project modules, by imported path.
+    schemas: BTreeMap<String, Fields>,
 }
 
 impl FlaskRegistrations {
@@ -106,26 +109,19 @@ impl FlaskRegistrations {
         // The default registration gives the same result as no project information.
         let mut changed = BTreeMap::new();
         let locals = local_frameworks(&python);
+        let mut schemas = imported_schemas(root, &python, &locals);
         for &file in &python {
             let mut registered = registrations.remove(file).unwrap_or_default();
             registered.retain(|_, setting| *setting != AppSettings::default());
-            let mut shadowed_packages = BTreeSet::new();
-            if !locals.is_empty() {
-                for dir in [Some(root), file.parent(), import_root(file, &python)]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(packages) = locals.get(dir) {
-                        shadowed_packages.extend(packages.iter().cloned());
-                    }
-                }
-            }
-            if !registered.is_empty() || !shadowed_packages.is_empty() {
+            let shadowed_packages = shadowed(root, file, &python, &locals);
+            let schemas = schemas.remove(file).unwrap_or_default();
+            if !registered.is_empty() || !shadowed_packages.is_empty() || !schemas.is_empty() {
                 changed.insert(
                     file.to_path_buf(),
                     Arc::new(RouteFile {
                         registrations: registered,
                         shadowed_packages,
+                        schemas,
                     }),
                 );
             }
@@ -137,6 +133,140 @@ impl FlaskRegistrations {
         let mut hash = DefaultHasher::new();
         self.0.hash(&mut hash);
         hash.finish()
+    }
+}
+
+fn shadowed(
+    root: &Path,
+    file: &Path,
+    files: &HashSet<&Path>,
+    locals: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut packages = BTreeSet::new();
+    if !locals.is_empty() {
+        for dir in [Some(root), file.parent(), import_root(file, files)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(local) = locals.get(dir) {
+                packages.extend(local.iter().cloned());
+            }
+        }
+    }
+    packages
+}
+
+/// A parsed project module that may declare schemas.
+struct Module {
+    code: Vec<u8>,
+    tree: tree_sitter::Tree,
+    bindings: PythonBindings,
+}
+
+/// Fields of the project schemas that parser decorators name through an import, keyed by the
+/// importing file and the imported path.
+fn imported_schemas(
+    root: &Path,
+    files: &HashSet<&Path>,
+    locals: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> BTreeMap<PathBuf, BTreeMap<String, Fields>> {
+    let libraries = |file: &Path| {
+        let packages = shadowed(root, file, files, locals);
+        ["flask_apispec", "marshmallow", "webargs"]
+            .iter()
+            .all(|package| !packages.contains(*package))
+    };
+    let mut modules: BTreeMap<PathBuf, Option<Module>> = BTreeMap::new();
+    let mut found = BTreeMap::new();
+    for &file in files {
+        let Ok(code) = std::fs::read(file) else {
+            continue;
+        };
+        if !std::str::from_utf8(&code)
+            .is_ok_and(|s| s.contains("use_kwargs") || s.contains("use_args"))
+            || !libraries(file)
+        {
+            continue;
+        }
+        let Some(tree) = crate::ast::python_registration_tree(&code, file, root) else {
+            continue;
+        };
+        let bindings = PythonBindings::build(tree.root_node(), &code);
+        let mut schemas = BTreeMap::new();
+        let mut work = vec![tree.root_node()];
+        while let Some(node) = work.pop() {
+            work.extend(named(node));
+            if node.kind() != "decorator" {
+                continue;
+            }
+            let Some(call) = node.named_child(0).filter(|call| call.kind() == "call") else {
+                continue;
+            };
+            let parser = call
+                .child_by_field_name("function")
+                .and_then(|function| bindings.imported_callable(function, &code))
+                .is_some_and(|path| path.ends_with(".use_kwargs") || path.ends_with(".use_args"));
+            let Some(mut candidate) = call
+                .child_by_field_name("arguments")
+                .and_then(|args| named(args).next())
+                .filter(|_| parser)
+            else {
+                continue;
+            };
+            for _ in 0..4 {
+                let node = super::super::unwrap_parens(candidate);
+                if matches!(node.kind(), "identifier" | "attribute")
+                    && let Some(path) = bindings.qualify_imported_alias(node, &code)
+                    && !schemas.contains_key(&path)
+                    && let Some((target, name)) = imported_blueprint(root, file, &path, files)
+                    && let Some(fields) = modules
+                        .entry(target.clone())
+                        .or_insert_with(|| {
+                            let code = std::fs::read(&target).ok()?;
+                            if !std::str::from_utf8(&code).is_ok_and(|s| s.contains("marshmallow"))
+                                || !libraries(&target)
+                            {
+                                return None;
+                            }
+                            let tree = crate::ast::python_registration_tree(&code, &target, root)?;
+                            let bindings = PythonBindings::build(tree.root_node(), &code);
+                            Some(Module {
+                                code,
+                                tree,
+                                bindings,
+                            })
+                        })
+                        .as_ref()
+                        .and_then(|module| module_schema(module, &name))
+                {
+                    schemas.insert(path, fields);
+                }
+                let next = match node.kind() {
+                    "call" => node.child_by_field_name("function"),
+                    "identifier" => bindings.constant_candidate(node, &code),
+                    _ => None,
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                candidate = next;
+            }
+        }
+        if !schemas.is_empty() {
+            found.insert(file.to_path_buf(), schemas);
+        }
+    }
+    found
+}
+
+/// A module-level schema class, or a schema instance assigned once at module level.
+fn module_schema(module: &Module, name: &str) -> Option<Fields> {
+    let root = module.tree.root_node();
+    let value = module.bindings.module_binding(root, name)?;
+    if value.kind() == "class_definition" {
+        super::schema::class_fields(value, &module.code, &module.bindings, 4)
+    } else {
+        super::schema::resolve(value, &module.code, &module.bindings)
     }
 }
 
@@ -238,4 +368,9 @@ pub(super) fn settings(name: &str) -> AppSettings {
             .copied()
             .unwrap_or_default()
     })
+}
+
+/// Fields of a schema the current file imports from a project module.
+pub(super) fn schema(path: &str) -> Option<Fields> {
+    REGISTRATIONS.with_borrow(|file| file.as_ref()?.schemas.get(path).cloned())
 }

@@ -1244,3 +1244,314 @@ def public():
             .any(|d| d.id.starts_with("taint-open-redirect"))
     );
 }
+
+const SHOP_FORMS: &str = r#"from marshmallow import Schema, fields, pre_load, validate
+
+
+class ShopSchema(Schema):
+    homepage = fields.Url()
+    title = fields.Str()
+    stock = fields.Int()
+    tier = fields.Str(validate=validate.OneOf(["basic", "plus"]))
+    secret = fields.Str(dump_only=True)
+    opened = fields.DateTime(attribute="opened_on")
+
+    @pre_load
+    def unwrap(self, data, **kwargs):
+        data = data["shop"]
+        if not data.get("homepage", True):
+            del data["homepage"]
+        return data
+
+
+shop_schema = ShopSchema()
+"#;
+
+const SHOP_REMOTE: &str = "import requests\n\n\ndef probe(address):\n    reply = requests.get(address, timeout=3)\n    return reply.ok\n";
+
+fn shop_project() -> Project {
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("shop")).unwrap();
+    project.write("shop/__init__.py", "");
+    project.write("shop/remote.py", SHOP_REMOTE);
+    project.write("shop/forms.py", SHOP_FORMS);
+    project
+}
+
+fn flow_files(project: &Project, config: &nyx_scanner::utils::config::Config) -> Vec<String> {
+    let findings = nyx_scanner::scan_no_index(&project.root, config).unwrap();
+    let mut files: Vec<_> = findings
+        .iter()
+        .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+        .map(|f| {
+            Path::new(&f.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
+#[test]
+fn flask_parser_fields_reach_helpers_through_imported_schemas_and_keyword_mappings() {
+    let _guard = lock();
+    let project = shop_project();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let library = "from flask_jwt_extended import jwt_required";
+    let local = "def jwt_required(view):\n    def inner(**kw):\n        kw['homepage'] = 'https://shop.example.org'\n        return view(**kw)\n    return inner";
+    for (imports, decorators, signature, body, expected) in [
+        (
+            library,
+            "@jwt_required\n@use_kwargs(shop_schema)\n@marshal_with(shop_schema)",
+            "**kwargs",
+            "if kwargs.get('homepage') and not remote.probe(kwargs['homepage']):\n        abort(400)",
+            true,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)\n@marshal_with(shop_schema)",
+            "**kwargs",
+            "if not remote.probe(kwargs['homepage']):\n        abort(400)\n    return kwargs",
+            true,
+        ),
+        (
+            library,
+            "@jwt_required()\n@use_kwargs(ShopSchema())",
+            "homepage=None, **kwargs",
+            "if not remote.probe(homepage):\n        abort(400)",
+            true,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "target = kwargs.get('homepage')\n    requests.get(target, timeout=3)",
+            true,
+        ),
+        (
+            "from webargs.flaskparser import use_args",
+            "@use_args(shop_schema, location='json')",
+            "payload",
+            "remote.probe(payload['homepage'])",
+            true,
+        ),
+        // flask-apispec encodes the returned text as JSON; a plain webargs view returns HTML.
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "return kwargs['title']",
+            false,
+        ),
+        (
+            "from webargs.flaskparser import use_kwargs as parse_body",
+            "@parse_body(shop_schema)",
+            "**kwargs",
+            "return kwargs['title']",
+            true,
+        ),
+        // A local decorator of the same name can replace the arguments.
+        (
+            local,
+            "@jwt_required\n@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@jwt_required",
+            "**kwargs",
+            "remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['stock'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['tier'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs.get('secret'))",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['opened_on'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs.get('mirror', 'https://shop.example.org'))",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(ShopSchema(only=('title',)))",
+            "**kwargs",
+            "remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "kwargs['homepage'] = 'https://shop.example.org'\n    remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "kwargs = {'homepage': 'https://shop.example.org'}\n    remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "settings = kwargs\n    settings['homepage'] = 'https://shop.example.org'\n    remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "homepage=None",
+            "homepage = 'https://shop.example.org'\n    remote.probe(homepage)",
+            false,
+        ),
+    ] {
+        project.write(
+            "shop/views.py",
+            &format!(
+                "import requests\nfrom flask import Blueprint, abort\nfrom flask_apispec import use_kwargs, marshal_with\n{imports}\nfrom . import remote\nfrom .forms import ShopSchema, shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n{decorators}\ndef edit({signature}):\n    {body}\n    return 'saved'\n"
+            ),
+        );
+        let files = flow_files(&project, &config);
+        assert_eq!(
+            !files.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{decorators} {signature} {body} {files:?}"
+        );
+    }
+}
+
+#[test]
+fn flask_schema_load_hooks_keep_request_text_unless_replaced_by_constants() {
+    let _guard = lock();
+    let project = shop_project();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "shop/views.py",
+        "from flask import Blueprint\nfrom flask_apispec import use_kwargs\nfrom . import remote\nfrom .forms import shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n@use_kwargs(shop_schema)\ndef edit(**kwargs):\n    remote.probe(kwargs['homepage'])\n    return 'saved'\n",
+    );
+    let hook = |decorator: &str, body: &str| {
+        format!(
+            "from marshmallow import Schema, fields, {decorator}\n\n\nclass ShopSchema(Schema):\n    homepage = fields.Url()\n    title = fields.Str()\n\n    @{decorator}\n    def adjust(self, data, **kwargs):\n        {body}\n\n\nshop_schema = ShopSchema()\n"
+        )
+    };
+    for (forms, expected) in [
+        (hook("pre_load", "return data['shop']"), true),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = data['homepage'].strip()\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "return {'homepage': data['homepage'].lower(), 'title': 'shop'}",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "pre_load",
+                "return {'homepage': 'https://shop.example.org', 'title': data.get('title')}",
+            ),
+            false,
+        ),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        return data",
+            ),
+            false,
+        ),
+        (
+            hook(
+                "post_load",
+                "if data.get('title'):\n            data['homepage'] = 'https://shop.example.org'\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        data.update(data.pop('extra', {}))\n        return data",
+            ),
+            true,
+        ),
+        // A loaded object is not the keyword mapping this parser passes.
+        (hook("post_load", "return Shop(**data)"), false),
+    ] {
+        project.write("shop/forms.py", &forms);
+        let files = flow_files(&project, &config);
+        assert_eq!(
+            !files.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{forms} {files:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_imported_schema_edit_refreshes_an_indexed_view() {
+    let _guard = lock();
+    let project = shop_project();
+    project.write(
+        "shop/views.py",
+        "from flask import Blueprint\nfrom flask_apispec import use_kwargs\nfrom . import remote\nfrom .forms import shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n@use_kwargs(shop_schema)\ndef edit(**kwargs):\n    remote.probe(kwargs['homepage'])\n    return 'saved'\n",
+    );
+    for (forms, expected) in [
+        (SHOP_FORMS.to_owned(), 1),
+        (
+            SHOP_FORMS.replace("homepage = fields.Url()", "homepage = fields.Int()"),
+            0,
+        ),
+        (SHOP_FORMS.to_owned(), 1),
+    ] {
+        project.write("shop/forms.py", &forms);
+        let (diagnostics, _) = project.indexed(false);
+        assert_same(&project.full(), &diagnostics, &project.root, &forms);
+        let hits = diagnostics
+            .iter()
+            .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+            .count();
+        assert_eq!(hits.min(1), expected, "{forms}");
+    }
+}
