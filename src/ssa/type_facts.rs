@@ -468,6 +468,18 @@ pub struct TypeFactResult {
 }
 
 impl crate::cfg::LiteralArmValue {
+    /// Sink classes a value spelled only by program literals cannot inject
+    /// into, whichever literal it is.
+    pub(crate) const SPELLING_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+        .union(crate::labels::Cap::SHELL_ESCAPE)
+        .union(crate::labels::Cap::CODE_EXEC)
+        .union(crate::labels::Cap::HTML_ESCAPE)
+        .union(crate::labels::Cap::FMT_STRING)
+        .union(crate::labels::Cap::LDAP_INJECTION)
+        .union(crate::labels::Cap::XPATH_INJECTION)
+        .union(crate::labels::Cap::HEADER_INJECTION)
+        .union(crate::labels::Cap::SSTI);
+
     /// A call-based arm projection is value preserving only on a known
     /// string. A source with no declared type can also be a custom receiver.
     pub(crate) fn supported_at(

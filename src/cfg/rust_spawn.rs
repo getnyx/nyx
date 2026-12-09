@@ -141,6 +141,18 @@ pub(in crate::cfg) fn spawn_argv_use(
         let Some(function) = call.child_by_field_name("function") else {
             return false;
         };
+        // A method on what a proven chain returns (`.status().unwrap()`,
+        // `.output().expect(..)`) works on the exit status or the output.
+        // Only the start call can be such a receiver: any other method on a
+        // chain call is part of the chain or fails it.
+        if function.fkind() == "field_expression"
+            && function
+                .child_by_field_name("value")
+                .map(strip_parens)
+                .is_some_and(|receiver| chain_ids.contains(&receiver.id()))
+        {
+            return true;
+        }
         // An aliased constructor may also start a process in the selector
         // or a sibling stream argument. Its receiver is outside this chain.
         if has_fixed_choice
@@ -158,6 +170,156 @@ pub(in crate::cfg) fn spawn_argv_use(
         })
     });
     all_proven.then_some(usage)
+}
+
+/// Record [`crate::cfg::CallMeta::whole_command_names`] on the shell sink
+/// nodes of a Rust file: the names a `Command` chain in the node's statement
+/// runs whole, as its program or as the word after a code flag of the
+/// program (`sh -c`, `bash -lc`, `python -c`).  A program literal with
+/// escapes is read as a shell.  Closures are bodies of their own.
+pub(in crate::cfg) fn mark_whole_command_names(
+    bodies: &mut [crate::cfg::BodyCfg],
+    root: Node,
+    code: &[u8],
+) {
+    for body in bodies.iter_mut() {
+        for info in body.graph.node_weights_mut() {
+            if !info
+                .taint
+                .labels
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+            {
+                continue;
+            }
+            let (start, end) = info.ast.span;
+            let Some(stmt) = root.descendant_for_byte_range(start, end) else {
+                continue;
+            };
+            info.call.whole_command_names = whole_command_names(stmt, code);
+        }
+    }
+}
+
+fn whole_command_names(stmt: Node, code: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![stmt];
+    while let Some(n) = stack.pop() {
+        if n.fkind() == "closure_expression" && n.id() != stmt.id() {
+            continue;
+        }
+        if n.fkind() == "call_expression" && is_command_new(n, code) {
+            chain_whole_words(n, code, &mut out);
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whole words of the chain that starts at `new_call`.
+fn chain_whole_words(new_call: Node, code: &[u8], out: &mut Vec<String>) {
+    let Some(program_arg) = new_call
+        .child_by_field_name("arguments")
+        .and_then(only_child)
+    else {
+        return;
+    };
+    if let Some(name) = whole_name(program_arg, code, 0) {
+        out.push(name);
+        return;
+    }
+    let program = match command_new_program(new_call, code) {
+        Some((_, program)) => program,
+        None if program_arg.fkind() == "string_literal" => "sh".to_string(),
+        None => return,
+    };
+    let mut after_code_flag = false;
+    let mut cur = new_call;
+    while let Some(parent) = cur.parent() {
+        if parent.fkind() == "parenthesized_expression" {
+            cur = parent;
+            continue;
+        }
+        if parent.fkind() != "field_expression"
+            || parent.child_by_field_name("value").map(|v| v.id()) != Some(cur.id())
+        {
+            return;
+        }
+        let Some(call) = parent.parent().filter(|c| {
+            c.fkind() == "call_expression"
+                && c.child_by_field_name("function").map(|f| f.id()) == Some(parent.id())
+        }) else {
+            return;
+        };
+        let method = parent
+            .child_by_field_name("field")
+            .and_then(|f| node_str(f, code));
+        let args = call.child_by_field_name("arguments").and_then(only_child);
+        let words: Vec<Node> = match (method, args) {
+            (Some("arg"), Some(word)) => vec![word],
+            (Some("args"), Some(list)) => {
+                let list = if list.fkind() == "reference_expression" {
+                    list.child_by_field_name("value").unwrap_or(list)
+                } else {
+                    list
+                };
+                if list.fkind() == "array_expression" {
+                    let mut cursor = list.walk();
+                    list.named_children(&mut cursor)
+                        .filter(|n| !n.is_extra())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        for word in words {
+            if after_code_flag && let Some(name) = whole_name(word, code, 0) {
+                out.push(name);
+            }
+            after_code_flag = plain_string_literal(word, code)
+                .is_some_and(|flag| crate::labels::is_code_flag(&program, &flag));
+        }
+        cur = call;
+    }
+}
+
+/// The name an argument passes whole: `x`, `&x`, `x.as_str()`, `&x[..]`
+/// is not one.
+fn whole_name(expr: Node, code: &[u8], depth: u32) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match expr.fkind() {
+        "identifier" => node_str(expr, code).map(str::to_string),
+        "reference_expression" | "parenthesized_expression" => {
+            let inner = expr
+                .child_by_field_name("value")
+                .or_else(|| only_child(expr))?;
+            whole_name(inner, code, depth + 1)
+        }
+        "call_expression" => {
+            let function = expr.child_by_field_name("function")?;
+            let method = function
+                .child_by_field_name("field")
+                .and_then(|f| node_str(f, code))?;
+            if !matches!(
+                method,
+                "as_str" | "as_ref" | "clone" | "to_owned" | "to_string" | "as_os_str"
+            ) || expr
+                .child_by_field_name("arguments")
+                .is_some_and(|a| a.named_child_count() != 0)
+            {
+                return None;
+            }
+            whole_name(function.child_by_field_name("value")?, code, depth + 1)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn is_output_only_program(program: &str) -> bool {
@@ -287,6 +449,16 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool, bool)
             _ => return None,
         }
     }
+}
+
+fn strip_parens(mut node: Node) -> Node {
+    while node.fkind() == "parenthesized_expression" {
+        match only_child(node) {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
 }
 
 fn only_child(node: Node) -> Option<Node> {

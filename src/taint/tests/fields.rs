@@ -988,3 +988,91 @@ def current_value():
 "#;
     assert_eq!(lang_taint_sink_lines(src, "python"), [16, 26]);
 }
+
+// Go local maps created in the statement list that reads them. The request
+// value is the source and `os.ReadFile` or `exec.Command` the sink.
+
+const GO_MAP_SLOTS: &str = r#"    files := make(map[string]string)
+    files["asked"] = name
+    files["fallback"] = "index.txt"
+"#;
+
+fn go_fixture(body: &str, sink: &str) -> String {
+    format!(
+        "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n)\n\nfunc serve(w http.ResponseWriter, r *http.Request) {{\n    name := r.URL.Query().Get(\"name\")\n{body}    {sink}\n}}\n"
+    )
+}
+
+const GO_READ_FILE: &str = "data, _ := os.ReadFile(\"/srv/\" + picked)\n    w.Write(data)";
+const GO_RUN: &str = "out, _ := exec.Command(picked).Output()\n    w.Write(out)";
+
+#[test]
+fn go_map_read_of_a_literal_slot_is_clean() {
+    for read in [
+        "    picked := files[\"fallback\"]\n",
+        // A key never stored reads the zero value.
+        "    picked := files[\"other\"]\n",
+        "    var picked = files[\"other\"]\n",
+    ] {
+        assert_taint_clean(
+            "go",
+            &go_fixture(&format!("{GO_MAP_SLOTS}{read}"), GO_READ_FILE),
+        );
+    }
+    let literal = "    files := map[string]string{\"asked\": name, \"fallback\": \"index.txt\"}\n    picked := files[\"fallback\"]\n";
+    assert_taint_clean("go", &go_fixture(literal, GO_READ_FILE));
+}
+
+#[test]
+fn go_map_read_keeps_unproven_slots() {
+    let read = "    picked := files[\"fallback\"]\n";
+    for between in [
+        "    files[\"fallback\"] = name\n",
+        "    other := files\n    other[\"fallback\"] = name\n",
+        "    if len(name) > 2 {\n        files[\"fallback\"] = name\n    }\n",
+        "    for k, v := range r.URL.Query() {\n        files[k] = v[0]\n    }\n",
+        "    keep(files, name)\n",
+        "    set := func() { files[\"fallback\"] = name }\n    set()\n",
+        "    p := &files\n    (*p)[\"fallback\"] = name\n",
+        "    slot := r.URL.Query().Get(\"slot\")\n    files[slot] = name\n",
+        "    files = map[string]string{\"fallback\": name}\n",
+    ] {
+        let src = format!(
+            "{}func keep(m map[string]string, v string) {{ m[\"fallback\"] = v }}\n",
+            go_fixture(&format!("{GO_MAP_SLOTS}{between}{read}"), GO_READ_FILE)
+        );
+        assert_taint_fires("go", &src);
+    }
+    for read in [
+        "    picked := files[\"asked\"]\n",
+        "    picked := files[\"fallback\"] + name\n",
+    ] {
+        assert_taint_fires(
+            "go",
+            &go_fixture(&format!("{GO_MAP_SLOTS}{read}"), GO_READ_FILE),
+        );
+    }
+}
+
+#[test]
+fn go_map_read_in_a_loop_sees_stores_after_it() {
+    let body = "    files := make(map[string]string)\n    for i := 0; i < 2; i++ {\n        picked := files[\"fallback\"]\n        data, _ := os.ReadFile(picked)\n        w.Write(data)\n        files[\"fallback\"] = name\n    }\n";
+    assert_taint_fires("go", &go_fixture(body, ""));
+}
+
+#[test]
+fn go_map_choice_of_literal_commands_is_clean() {
+    let tools = "    tools := map[string]string{\"disk\": \"df\", \"clock\": \"uptime\"}\n    tools[\"who\"] = \"whoami\"\n";
+    let src = go_fixture(&format!("{tools}    picked := tools[name]\n"), GO_RUN);
+    assert_taint_clean("go", &src);
+    for extra in [
+        "    tools[\"custom\"] = r.URL.Query().Get(\"cmd\")\n",
+        "    tools[name] = name\n",
+    ] {
+        let src = go_fixture(
+            &format!("{tools}{extra}    picked := tools[name]\n"),
+            GO_RUN,
+        );
+        assert!(lang_taint_sink_lines(&src, "go").contains(&15), "{src}");
+    }
+}

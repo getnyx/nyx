@@ -3253,8 +3253,8 @@
     ]
   },
   "benchmark/ground_truth.json": {
-    "before": "70da029c4151ba16",
-    "after": "786423e2636165d4",
+    "before": "3d3914a5794df662",
+    "after": "7e7b0688cf2b312e",
     "hunks": [
       {
         "start": 5,
@@ -14554,7 +14554,7 @@
         ]
       },
       {
-        "start": 41875,
+        "start": 41911,
         "removed": 185,
         "insert": [
           "  ]\n"

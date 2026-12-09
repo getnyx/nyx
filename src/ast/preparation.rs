@@ -176,6 +176,7 @@ impl Preparation<'_> {
             lang_rules: snapshot.rules.clone(),
             has_lang_rules: snapshot.has_rules,
             body_const_facts_cache: std::cell::OnceCell::new(),
+            c_file_constants: std::cell::OnceCell::new(),
         })
     }
 
