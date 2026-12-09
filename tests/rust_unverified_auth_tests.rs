@@ -141,6 +141,20 @@ pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
 "#,
         ),
         (
+            "claim_presence_decides",
+            r#"
+fn decode_segment(segment: &str) -> Option<String> { Some(segment.to_string()) }
+pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    if let Some(_) = decode_segment(parts[1]) { // rs.authn.jwt_unverified
+        return super::desk::DeskResponse::done("editor view");
+    }
+    super::desk::DeskResponse::done("reader view")
+}
+"#,
+        ),
+        (
             "disabled_validation",
             r#"
 use jsonwebtoken::{decode, DecodingKey, Validation};

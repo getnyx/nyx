@@ -737,9 +737,10 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
             .collect()
     }
 
-    /// Whether every pattern on `s` only takes a `Result` or `Option`
-    /// apart (`Ok(c)`, `Err(_)`, `Some(c)`, `None`, names, wildcards and
-    /// destructuring).  A literal or another variant tests the value itself.
+    /// Whether every pattern on `s` only takes a `Result` apart (`Ok(c)`,
+    /// `Err(_)`, names, wildcards and destructuring): it tests whether a
+    /// decode worked.  A literal, another variant, or `Some`/`None` (the
+    /// presence of a claim) tests the value itself.
     fn shape_only(&self, s: Node<'t>) -> bool {
         self.scrutinee_patterns(s).into_iter().all(|(pattern, _)| {
             let mut stack = vec![pattern];
@@ -748,11 +749,12 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
                 if kind.ends_with("_literal") || kind == "scoped_identifier" {
                     return false;
                 }
-                if kind == "identifier"
-                    && n.parent().and_then(|p| p.child_by_field_name("type")) == Some(n)
-                    && !matches!(self.text(n), "Ok" | "Err" | "Some")
-                {
-                    return false;
+                if kind == "identifier" {
+                    let text = self.text(n);
+                    let variant = n.parent().and_then(|p| p.child_by_field_name("type")) == Some(n);
+                    if matches!(text, "Some" | "None") || variant && !matches!(text, "Ok" | "Err") {
+                        return false;
+                    }
                 }
                 stack.extend(n.named_children(&mut n.walk()));
             }
