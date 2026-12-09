@@ -143,4 +143,6 @@ Nyx 可以在同一种受支持的语言内跟踪函数调用。涉及跨语言�
 
 </details>
 
+由 Eli Peter 创建并维护。版权所有 © 2025–2026 Eli Peter。
+
 Nyx 采用 GNU 通用公共许可证第 3 版或更高版本。启用可选的 `smt` 功能后，分发时应附上随软件提供的 Z3 库的 MIT 许可证。[许可证](LICENSE) · [第三方许可声明](THIRDPARTY-LICENSES.html)

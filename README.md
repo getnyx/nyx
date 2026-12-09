@@ -146,4 +146,6 @@ The core analysis engine is predominantly human-written. The project uses AI ass
 
 </details>
 
+Created and maintained by Eli Peter. Copyright © 2025–2026 Eli Peter.
+
 Nyx is licensed under the GNU General Public License v3.0 or later. Distributors who enable the optional `smt` feature should include the MIT license for the bundled Z3 library. [License](LICENSE) · [Third-party notices](THIRDPARTY-LICENSES.html)
