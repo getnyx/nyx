@@ -575,32 +575,26 @@ fn last_writes<'a>(
         } else {
             Some(arg)
         };
-        let store = hooks.text_origin(arg, 16).map(|(origin, label)| {
-            let mut store = NodeInfo {
-                ast: info.ast.clone(),
-                ..Default::default()
-            };
-            store.ast.span = (origin.start_byte(), origin.end_byte());
-            store.taint.labels.push(label);
-            store
-        });
+        let store = hooks
+            .text_origin(arg, 16)
+            .filter(|_| !guarded(body, at, root, hooks, &operands(arg, hooks)))
+            .map(|(origin, label)| {
+                let mut store = NodeInfo {
+                    ast: info.ast.clone(),
+                    ..Default::default()
+                };
+                store.ast.span = (origin.start_byte(), origin.end_byte());
+                store.taint.labels.push(label);
+                store
+            });
         writes.entry(setter.start_byte()).or_default().insert(
             at,
             Write {
                 value: store,
-                replacement: value.is_some_and(|v| {
-                    matches!(
-                        v.kind(),
-                        "string"
-                            | "number"
-                            | "true"
-                            | "false"
-                            | "null"
-                            | "object"
-                            | "array"
-                            | "template_string"
-                    ) || hooks.location(v)
-                }),
+                // Any value other than an updater becomes the next state. An
+                // updater that returns its argument keeps the earlier value;
+                // any other updater is treated as a replacement.
+                replacement: !value.is_some_and(|v| returns_its_argument(v, hooks.code)),
             },
         );
     }
@@ -625,10 +619,6 @@ fn last_writes<'a>(
                 if write.replacement {
                     continue;
                 }
-                // An updater may return its previous state unchanged.
-                if write.value.is_some() {
-                    continue;
-                }
             }
             if node == body.entry {
                 always_replaces = false;
@@ -643,4 +633,142 @@ fn last_writes<'a>(
         result.insert(setter, (values, always_replaces));
     }
     result
+}
+
+// Declarations and browser reads that supply the characters of a setter value.
+#[derive(Default)]
+struct Operands<'a> {
+    bindings: HashSet<usize>,
+    reads: HashSet<&'a str>,
+}
+
+fn operands<'a>(value: Node<'a>, hooks: &Hooks<'a, '_>) -> Operands<'a> {
+    let mut found = Operands::default();
+    let mut pending = vec![(value, 16u8)];
+    while let Some((node, depth)) = pending.pop() {
+        for n in descendants(node) {
+            if n.kind() == "identifier"
+                && let Some(binding) = hooks.binding(n)
+                && found.bindings.insert(binding.start_byte())
+                && let Some(init) = hooks.initializer(n)
+                && let Some(depth) = depth.checked_sub(1)
+            {
+                pending.push((init, depth));
+            } else if n.kind() == "member_expression"
+                && hooks.location(n)
+                && let Some(text) = node_str(n, hooks.code)
+            {
+                found.reads.insert(text);
+            }
+        }
+    }
+    found
+}
+
+// The direct flow keeps the branch facts of a check on the value; the state
+// handoff cannot. A write that runs only after such a check is not published.
+fn guarded<'a>(
+    body: &BodyCfg,
+    at: NodeIndex,
+    root: Node<'a>,
+    hooks: &Hooks<'a, '_>,
+    value: &Operands,
+) -> bool {
+    let checks: Vec<_> = body
+        .graph
+        .node_indices()
+        .filter(|&n| n != at && body.graph[n].kind == StmtKind::If)
+        .filter(|&n| {
+            let (start, end) = body.graph[n].ast.span;
+            root.descendant_for_byte_range(start, end)
+                .map(|n| n.child_by_field_name("condition").unwrap_or(n))
+                .is_some_and(|test| checks_value(test, hooks, value))
+        })
+        .collect();
+    if checks.is_empty() {
+        return false;
+    }
+    let doms = crate::cfg_analysis::dominators::compute_dominators(&body.graph, body.entry);
+    let postdoms = compute_post_dominators(&body.graph);
+    checks.into_iter().any(|check| {
+        dominates(&doms, check, at) && !postdoms.as_ref().is_some_and(|d| dominates(d, at, check))
+    })
+}
+
+// A condition on the value other than a plain truthiness, null or empty test.
+fn checks_value(test: Node, hooks: &Hooks, value: &Operands) -> bool {
+    let mentions = descendants(test).any(|n| match n.kind() {
+        "identifier" => hooks
+            .binding(n)
+            .is_some_and(|b| value.bindings.contains(&b.start_byte())),
+        "member_expression" => node_str(n, hooks.code).is_some_and(|t| value.reads.contains(t)),
+        _ => false,
+    });
+    if !mentions {
+        return false;
+    }
+    let mut inner = unwrap_ts_expression_wrappers(test);
+    while inner.kind() == "unary_expression"
+        && inner
+            .child_by_field_name("operator")
+            .is_some_and(|op| op.kind() == "!")
+        && let Some(argument) = inner.child_by_field_name("argument")
+    {
+        inner = unwrap_ts_expression_wrappers(argument);
+    }
+    if matches!(inner.kind(), "identifier" | "member_expression") {
+        return false;
+    }
+    !matches!(
+        crate::taint::path_state::classify_condition(
+            node_str(test, hooks.code).unwrap_or_default()
+        ),
+        crate::taint::path_state::PredicateKind::NullCheck
+            | crate::taint::path_state::PredicateKind::EmptyCheck
+    )
+}
+
+// `previous => previous` and `function (previous) { return previous; }`.
+fn returns_its_argument(value: Node, code: &[u8]) -> bool {
+    fn sole_named(node: Node) -> Option<Node> {
+        let mut named = node
+            .named_children(&mut node.walk())
+            .filter(|n| !n.is_extra())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let first = named.next()?;
+        named.next().is_none().then_some(first)
+    }
+    let parameter = || {
+        if let Some(parameter) = value.child_by_field_name("parameter") {
+            return Some(parameter);
+        }
+        let parameter = sole_named(value.child_by_field_name("parameters")?)?;
+        match parameter.kind() {
+            "identifier" => Some(parameter),
+            "required_parameter" if parameter.child_by_field_name("value").is_none() => {
+                parameter.child_by_field_name("pattern")
+            }
+            _ => None,
+        }
+    };
+    let result = || {
+        let body = value.child_by_field_name("body")?;
+        if body.kind() != "statement_block" {
+            return Some(body);
+        }
+        let statement = sole_named(body)?;
+        (statement.kind() == "return_statement").then(|| sole_named(statement))?
+    };
+    if matches!(
+        value.kind(),
+        "arrow_function" | "function_expression" | "function"
+    ) && let Some(parameter) = parameter()
+        && parameter.kind() == "identifier"
+        && let Some(result) = result().map(unwrap_ts_expression_wrappers)
+    {
+        result.kind() == "identifier" && node_str(result, code) == node_str(parameter, code)
+    } else {
+        false
+    }
 }

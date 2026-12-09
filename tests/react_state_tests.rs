@@ -316,6 +316,58 @@ fn registered_effects_publish_the_last_reachable_write() {
             effect(&format!("{RAW} write(null);")),
             false,
         ),
+        (
+            "call_replacement",
+            effect(&format!(
+                "{RAW} write(DOMPurify.sanitize(window.location.hash));"
+            )),
+            false,
+        ),
+        (
+            "member_replacement",
+            effect(&format!("{RAW} write(flag.title);")),
+            false,
+        ),
+        (
+            "later_effect_call",
+            format!(
+                "{}\n{}",
+                effect(RAW),
+                effect("write(DOMPurify.sanitize(window.location.hash));")
+            ),
+            false,
+        ),
+        (
+            "changed_update",
+            effect(&format!(
+                "{RAW} write(previous => DOMPurify.sanitize(previous));"
+            )),
+            false,
+        ),
+        (
+            "typed_unchanged_update",
+            effect(&format!(
+                "{RAW} write(function (previous: string) {{ return previous; }});"
+            )),
+            true,
+        ),
+        (
+            "allowlist_guard",
+            effect("const text = window.location.hash; if (ALLOWED.has(text)) write(text);"),
+            false,
+        ),
+        (
+            "pattern_guard",
+            effect(
+                "const text = window.location.hash; if (!/^#[a-z]+$/.test(text)) return; write(text);",
+            ),
+            false,
+        ),
+        (
+            "presence_guard",
+            effect("const text = window.location.hash; if (text) write(text);"),
+            true,
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let mut expected = BTreeSet::new();
