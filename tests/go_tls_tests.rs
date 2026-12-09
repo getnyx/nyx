@@ -1,0 +1,418 @@
+//! Go TLS configuration rules (`go.transport.insecure_skip_verify` and
+//! `go.transport.weak_tls_version`).
+//!
+//! A line that must be reported ends with `// want:` and the rules it
+//! reports (`skip`, `version`); every other line must stay silent.
+
+use std::path::Path;
+
+use nyx_scanner::{ast::bench_run_ast_queries, utils::config::Config};
+
+const SKIP_VERIFY: &str = "go.transport.insecure_skip_verify";
+const WEAK_VERSION: &str = "go.transport.weak_tls_version";
+
+fn reported(path: &str, rule: &str, code: &str) -> Vec<usize> {
+    let mut lines: Vec<_> =
+        bench_run_ast_queries(code.as_bytes(), Path::new(path), &Config::default())
+            .into_iter()
+            .filter(|finding| finding.id == rule)
+            .map(|finding| finding.line)
+            .collect();
+    lines.sort_unstable();
+    lines
+}
+
+fn expected(code: &str, marker: &str) -> Vec<usize> {
+    code.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let (_, want) = line.split_once("// want:")?;
+            want.split_whitespace()
+                .any(|w| w == marker)
+                .then_some(index + 1)
+        })
+        .collect()
+}
+
+fn assert_tls_lines(code: &str) {
+    let path = "internal/client/transport.go";
+    assert_eq!(
+        reported(path, SKIP_VERIFY, code),
+        expected(code, "skip"),
+        "{SKIP_VERIFY}"
+    );
+    assert_eq!(
+        reported(path, WEAK_VERSION, code),
+        expected(code, "version"),
+        "{WEAK_VERSION}"
+    );
+}
+
+#[test]
+fn config_literals_reaching_a_client_or_server() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net"
+	"net/http"
+
+	"google.golang.org/grpc/credentials"
+)
+
+const legacyFloor = tls.VersionTLS11
+
+func Legacy() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS10}, // want: version
+	}}
+}
+
+func Capped() *http.Server {
+	return &http.Server{TLSConfig: &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS11, // want: version
+	}}
+}
+
+func Numeric(addr string) (net.Listener, error) {
+	return tls.Listen("tcp", addr, &tls.Config{MinVersion: 0x0302}) // want: version
+}
+
+func Named() credentials.TransportCredentials {
+	cfg := &tls.Config{MinVersion: legacyFloor} // want: version
+	return credentials.NewTLS(cfg)
+}
+
+func Converted(addr string) (*tls.Conn, error) {
+	return tls.Dial("tcp", addr, &tls.Config{MinVersion: uint16(tls.VersionSSL30)}) // want: version
+}
+
+func Modern(addr string) (*tls.Conn, error) {
+	_, _ = tls.Dial("tcp", addr, &tls.Config{MinVersion: tls.VersionTLS12})
+	_, _ = tls.Dial("tcp", addr, &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13})
+	return tls.Dial("tcp", addr, &tls.Config{MinVersion: 0})
+}
+
+func Skip() *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // want: skip
+}
+
+func Verified() *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: false}}
+}
+"#,
+    );
+}
+
+#[test]
+fn constants_through_local_struct_literals() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+type options struct {
+	SkipVerify bool
+	MinTLS     uint16
+	BaseURL    string
+}
+
+const insecure = true
+
+func Pinned() *http.Client {
+	opts := options{SkipVerify: true, MinTLS: tls.VersionTLS10, BaseURL: "https://backend.internal"}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: opts.SkipVerify, // want: skip
+		MinVersion:         opts.MinTLS,     // want: version
+	}}}
+}
+
+func Named() *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure}} // want: skip
+}
+
+func Modern() *http.Transport {
+	opts := options{MinTLS: tls.VersionTLS12, BaseURL: "https://backend.internal"}
+	return &http.Transport{TLSClientConfig: &tls.Config{MinVersion: opts.MinTLS}}
+}
+
+func Rewritten(override bool) *http.Transport {
+	opts := options{SkipVerify: true}
+	opts.SkipVerify = override
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: opts.SkipVerify}}
+}
+"#,
+    );
+}
+
+#[test]
+fn operator_choices_stay_silent() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"flag"
+	"net/http"
+	"os"
+)
+
+var insecureFlag = flag.Bool("insecure", false, "skip certificate checks")
+
+type Settings struct {
+	SkipVerify bool
+	MinTLS     uint16
+	Mode       string
+}
+
+func FromFlag() *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecureFlag}}
+}
+
+func FromEnv() *http.Transport {
+	skip := os.Getenv("SKIP_TLS_VERIFY") == "1"
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: skip}}
+}
+
+func FromSettings(s Settings) *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: s.SkipVerify, MinVersion: s.MinTLS}}
+}
+
+func Toggled(s Settings) *tls.Config {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if s.SkipVerify {
+		cfg.InsecureSkipVerify = true
+	}
+	switch s.Mode {
+	case "legacy":
+		cfg.MinVersion = tls.VersionTLS10
+	}
+	return cfg
+}
+
+func Chosen(s Settings) *tls.Config {
+	version := uint16(tls.VersionTLS12)
+	if s.Mode == "legacy" {
+		version = tls.VersionTLS10
+	}
+	return &tls.Config{MinVersion: version}
+}
+
+func Literal(s Settings) *http.Transport {
+	if s.Mode == "legacy" {
+		return &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS10}}
+	}
+	return http.DefaultTransport.(*http.Transport)
+}
+"#,
+    );
+}
+
+#[test]
+fn field_writes_after_construction() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net"
+	"net/http"
+)
+
+func Local(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{ServerName: "db.internal"}
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg.MinVersion = tls.VersionTLS11 // want: version
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func Value(conn net.Conn) *tls.Conn {
+	var cfg tls.Config
+	cfg.MaxVersion = tls.VersionTLS10 // want: version
+	return tls.Client(conn, &cfg)
+}
+
+func Built() *tls.Config {
+	cfg := new(tls.Config)
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	return cfg
+}
+
+func Weaken(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+}
+
+func Transport() *http.Transport {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	tr.TLSClientConfig.InsecureSkipVerify = true // want: skip
+	return tr
+}
+
+func Server(srv *http.Server) {
+	srv.TLSConfig.MinVersion = tls.VersionTLS11 // want: version
+}
+
+func Escaped() error {
+	cfg := &tls.Config{}
+	srv := &http.Server{TLSConfig: cfg}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	return srv.ListenAndServeTLS("cert.pem", "key.pem")
+}
+
+type holder struct{ MinVersion uint16 }
+
+func NotTLS(h *holder) {
+	h.MinVersion = tls.VersionTLS10
+}
+"#,
+    );
+}
+
+#[test]
+fn replaced_or_unused_settings_stay_silent() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func Restored(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS10, InsecureSkipVerify: true}
+	cfg.MinVersion = tls.VersionTLS12
+	cfg.InsecureSkipVerify = false
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func RestoredWrite() *tls.Config {
+	cfg := &tls.Config{}
+	cfg.MinVersion = tls.VersionTLS10
+	cfg.MinVersion = tls.VersionTLS12
+	return cfg
+}
+
+func RestoredParam(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS11
+	cfg.MinVersion = tls.VersionTLS13
+}
+
+func Replaced(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS10}
+	cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func Discarded() {
+	_ = &tls.Config{MinVersion: tls.VersionTLS10}
+	cfg := &tls.Config{InsecureSkipVerify: true}
+	cfg.MinVersion = tls.VersionTLS10
+	_ = cfg
+}
+
+func RestoredTransport() *http.Transport {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	tr.TLSClientConfig.MinVersion = tls.VersionTLS10
+	tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+	return tr
+}
+"#,
+    );
+}
+
+#[test]
+fn restores_that_do_not_cover_every_use_keep_the_finding() {
+    assert_tls_lines(
+        r#"package client
+
+import "crypto/tls"
+
+func UsedFirst(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS10} // want: version
+	conn, err := tls.Dial("tcp", addr, cfg)
+	cfg.MinVersion = tls.VersionTLS12
+	return conn, err
+}
+
+func OneBranch(addr string, strict bool) (*tls.Conn, error) {
+	cfg := &tls.Config{InsecureSkipVerify: true} // want: skip
+	if strict {
+		cfg.InsecureSkipVerify = false
+	}
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func Captured(addr string) func() (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	dial := func() (*tls.Conn, error) { return tls.Dial("tcp", addr, cfg) }
+	cfg.MinVersion = tls.VersionTLS11 // want: version
+	return dial
+}
+
+func Loop(addrs []string) {
+	cfg := &tls.Config{}
+	for _, a := range addrs {
+		tls.Dial("tcp", a, cfg)
+		cfg.MinVersion = tls.VersionTLS10 // want: version
+	}
+}
+"#,
+    );
+}
+
+#[test]
+fn packages_and_aliases_resolve_through_imports() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	stdtls "crypto/tls"
+	"net/http"
+
+	tls "example.com/internal/tlsprofile"
+)
+
+func Aliased() *http.Transport {
+	return &http.Transport{TLSClientConfig: &stdtls.Config{MinVersion: stdtls.VersionTLS10}} // want: version
+}
+
+func Profile() tls.Config {
+	return tls.Config{MinVersion: tls.VersionTLS10}
+}
+"#,
+    );
+}
+
+#[test]
+fn test_files_stay_silent() {
+    let code = r#"package client
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func newTestClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10},
+	}}
+}
+"#;
+    for rule in [SKIP_VERIFY, WEAK_VERSION] {
+        assert_eq!(
+            reported("internal/client/transport_test.go", rule, code),
+            Vec::<usize>::new(),
+            "{rule}"
+        );
+        assert_eq!(
+            reported("internal/client/transport.go", rule, code),
+            vec![10],
+            "{rule}"
+        );
+    }
+}

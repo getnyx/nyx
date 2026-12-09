@@ -119,7 +119,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 17 patterns
+### Go: 18 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -135,6 +135,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |
 | `go.sqli.query_concat` | Medium | B | Medium |
+| `go.transport.weak_tls_version` | Medium | A | High |
 | `go.config.insecure_cookie_httponly` | Low | A | Medium |
 | `go.config.insecure_cookie_secure` | Low | A | High |
 | `go.crypto.insecure_random` | Low | A | Medium |
