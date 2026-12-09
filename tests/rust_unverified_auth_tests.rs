@@ -1,0 +1,456 @@
+//! Rust authentication results that decide nothing: hand-rolled JWT claims
+//! read without a signature check (`rs.authn.jwt_unverified`) and
+//! verification or permission checks whose result is discarded or whose
+//! failing branch has no effect (`rs.authn.unenforced_verification`,
+//! `rs.auth.unenforced_permission_check`).
+//!
+//! Each fixture marks the lines a rule must report with a trailing
+//! `// <rule id>` comment; every other line must stay silent.  The rules are
+//! compiled only into the static build.
+
+mod common;
+
+use common::scan_fixture_dir;
+use nyx_scanner::utils::config::AnalysisMode;
+use std::collections::BTreeSet;
+
+const RULES: &[&str] = &[
+    "rs.authn.jwt_unverified",
+    "rs.authn.unenforced_verification",
+    "rs.auth.unenforced_permission_check",
+];
+
+fn assert_marked(fixtures: &[(&str, &str)]) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for (name, code) in fixtures {
+        std::fs::write(dir.path().join(format!("{name}.rs")), code).unwrap();
+        for (index, line) in code.lines().enumerate() {
+            for rule in RULES {
+                if line.ends_with(&format!("// {rule}")) {
+                    expected.insert((name.to_string(), index + 1, rule.to_string()));
+                }
+            }
+        }
+    }
+    let actual: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| RULES.contains(&d.id.as_str()))
+        .map(|d| {
+            let stem = std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            (stem, d.line, d.id)
+        })
+        .collect();
+    if cfg!(feature = "dynamic") {
+        assert!(actual.is_empty(), "{actual:#?}");
+    } else {
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn payload_claims_of_an_unchecked_token_are_reported() {
+    assert_marked(&[
+        (
+            "split_in_handler",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+fn role_of(claims: &str) -> String { claims.to_string() }
+pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    if parts.len() != 3 {
+        return super::desk::DeskResponse::refuse("malformed");
+    }
+    let claims = decode_segment(parts[1]); // rs.authn.jwt_unverified
+    if role_of(&claims) == "editor" {
+        return super::desk::DeskResponse::done("editor view");
+    }
+    super::desk::DeskResponse::done("reader view")
+}
+"#,
+        ),
+        (
+            "claims_helper",
+            r#"
+fn payload_text(segment: &str) -> String { segment.to_string() }
+fn claims_from(token: &str) -> String {
+    let pieces: Vec<&str> = token.split('.').collect();
+    if pieces.len() < 3 {
+        return String::new();
+    }
+    payload_text(pieces[1])
+}
+pub fn inbox(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let bearer = req.header("Authorization");
+    let subject = claims_from(&bearer); // rs.authn.jwt_unverified
+    if subject.is_empty() {
+        return super::desk::DeskResponse::refuse("no subject");
+    }
+    super::desk::DeskResponse::done(&subject)
+}
+"#,
+        ),
+        (
+            "iterator_segments",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+
+pub async fn settings(headers: HeaderMap) -> impl IntoResponse {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let mut segments = token.split('.');
+    let _header = segments.next();
+    let payload = segments.next().unwrap_or_default();
+    let _signature = segments.next();
+    let bytes = URL_SAFE_NO_PAD.decode(payload).unwrap_or_default(); // rs.authn.jwt_unverified
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if claims["scope"] == "settings" {
+        return "settings".into_response();
+    }
+    "nothing".into_response()
+}
+"#,
+        ),
+        (
+            "disabled_validation",
+            r#"
+use jsonwebtoken::{decode, DecodingKey, Validation};
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+pub fn report(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let mut validation = Validation::default();
+    validation.insecure_disable_signature_validation();
+    let _parsed = decode::<serde_json::Value>(&token, &DecodingKey::from_secret(b""), &validation);
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    let owner = decode_segment(parts[1]); // rs.authn.jwt_unverified
+    super::desk::DeskResponse::done(&owner)
+}
+"#,
+        ),
+    ]);
+}
+
+#[test]
+fn checked_or_unrelated_dotted_values_stay_silent() {
+    assert_marked(&[
+        (
+            "signature_checked",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+fn mac_matches(key: &str, signed: &str, mac: &str) -> bool { key.len() + signed.len() == mac.len() }
+pub fn profile(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    if parts.len() != 3 {
+        return super::desk::DeskResponse::refuse("malformed");
+    }
+    let signed = format!("{}.{}", parts[0], parts[1]);
+    if !mac_matches("desk-key", &signed, parts[2]) {
+        return super::desk::DeskResponse::refuse("bad signature");
+    }
+    let claims = decode_segment(parts[1]);
+    super::desk::DeskResponse::done(&claims)
+}
+"#,
+        ),
+        (
+            "helper_checks_signature",
+            r#"
+fn payload_text(segment: &str) -> String { segment.to_string() }
+fn signature_ok(signed: &str, sig: &str) -> bool { signed.len() == sig.len() }
+fn checked_claims(token: &str) -> Option<String> {
+    let pieces: Vec<&str> = token.split('.').collect();
+    if pieces.len() != 3 || !signature_ok(&format!("{}.{}", pieces[0], pieces[1]), pieces[2]) {
+        return None;
+    }
+    Some(payload_text(pieces[1]))
+}
+pub fn inbox(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let bearer = req.header("Authorization");
+    match checked_claims(&bearer) {
+        Some(subject) => super::desk::DeskResponse::done(&subject),
+        None => super::desk::DeskResponse::refuse("rejected"),
+    }
+}
+"#,
+        ),
+        (
+            "token_checked_elsewhere",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+pub fn profile(req: &super::desk::DeskRequest) -> Result<super::desk::DeskResponse, String> {
+    let token = req.header("Authorization");
+    super::keys::check_token(&token)?;
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    let subject = decode_segment(parts[1]);
+    Ok(super::desk::DeskResponse::done(&subject))
+}
+"#,
+        ),
+        (
+            "two_part_api_key",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+pub fn key_owner(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let key = req.header("X-Api-Key");
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.len() != 2 {
+        return super::desk::DeskResponse::refuse("malformed key");
+    }
+    let secret = decode_segment(parts[1]);
+    super::desk::DeskResponse::done(&secret)
+}
+"#,
+        ),
+        (
+            "version_header",
+            r#"
+fn minor_number(segment: &str) -> u32 { segment.len() as u32 }
+pub fn features(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let version = req.header("X-Client-Version");
+    let parts: Vec<&str> = version.splitn(3, '.').collect();
+    if minor_number(parts[1]) > 4 {
+        return super::desk::DeskResponse::done("new layout");
+    }
+    super::desk::DeskResponse::done("old layout")
+}
+"#,
+        ),
+        (
+            "claims_only_logged",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+pub fn ping(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    let claims = decode_segment(parts[1]);
+    tracing::debug!("token claims {}", claims);
+    super::desk::DeskResponse::done("pong")
+}
+"#,
+        ),
+        (
+            "client_side_expiry",
+            r#"
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+fn expires_soon(token: &str) -> bool {
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    decode_segment(parts[1]).contains("\"exp\":0")
+}
+fn main() {
+    let token = std::env::var("DESK_TOKEN").unwrap_or_default();
+    if expires_soon(&token) {
+        println!("refresh the session");
+    }
+}
+"#,
+        ),
+        (
+            "library_decode_checks_first",
+            r#"
+use jsonwebtoken::{decode, DecodingKey, Validation};
+fn decode_segment(segment: &str) -> String { segment.to_string() }
+pub fn report(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.header("Authorization");
+    let checked = decode::<serde_json::Value>(&token, &DecodingKey::from_secret(b"desk"), &Validation::default());
+    if checked.is_err() {
+        return super::desk::DeskResponse::refuse("rejected");
+    }
+    let parts: Vec<&str> = token.splitn(3, '.').collect();
+    let owner = decode_segment(parts[1]);
+    super::desk::DeskResponse::done(&owner)
+}
+"#,
+        ),
+    ]);
+}
+
+#[test]
+fn discarded_or_ignored_checks_are_reported() {
+    assert_marked(&[
+        (
+            "discarded_password",
+            r#"
+fn verify_password(given: &str, stored: &str) -> bool { given == stored }
+fn stored_hash(user: &str) -> String { user.to_string() }
+pub fn login(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.param("user");
+    let given = req.param("password");
+    let _ = verify_password(&given, &stored_hash(&user)); // rs.authn.unenforced_verification
+    super::desk::DeskResponse::done("signed in")
+}
+"#,
+        ),
+        (
+            "bcrypt_question_mark",
+            r#"
+use bcrypt::verify;
+pub fn sign_in(name: &str, given: &str, stored: &str) -> Result<String, bcrypt::BcryptError> {
+    verify(given, stored)?; // rs.authn.unenforced_verification
+    Ok(format!("session for {name}"))
+}
+"#,
+        ),
+        (
+            "unread_permission",
+            r#"
+fn check_permission(user: &str, doc: &str) -> bool { user == doc }
+fn load(doc: &str) -> String { doc.to_string() }
+pub fn document(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let doc = req.param("doc");
+    let user = req.header("X-User");
+    let permitted = check_permission(&user, &doc); // rs.auth.unenforced_permission_check
+    super::desk::DeskResponse::done(&load(&doc))
+}
+"#,
+        ),
+        (
+            "logged_denial",
+            r#"
+fn is_admin(user: &str) -> bool { user == "root" }
+fn note_denial(user: &str) {
+    tracing::warn!("denied {}", user);
+}
+fn purge(scope: &str) -> String { scope.to_string() }
+pub fn purge_all(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !is_admin(&user) { // rs.auth.unenforced_permission_check
+        note_denial(&user);
+    }
+    super::desk::DeskResponse::done(&purge("all"))
+}
+"#,
+        ),
+    ]);
+}
+
+#[test]
+fn enforced_or_effectful_checks_stay_silent() {
+    assert_marked(&[
+        (
+            "denied_early",
+            r#"
+fn is_admin(user: &str) -> bool { user == "root" }
+pub fn purge_all(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !is_admin(&user) {
+        return super::desk::DeskResponse::refuse("admins only");
+    }
+    super::desk::DeskResponse::done("purged")
+}
+"#,
+        ),
+        (
+            "row_scope",
+            r#"
+fn is_admin(user: &str) -> bool { user == "root" }
+pub fn list_posts(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    let mut query = super::store::posts();
+    if !is_admin(&user) {
+        query = query.owned_by(&user);
+    }
+    super::desk::DeskResponse::done(&query.render())
+}
+"#,
+        ),
+        (
+            "result_tested",
+            r#"
+fn verify_password(given: &str, stored: &str) -> bool { given == stored }
+pub fn login(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let given = req.param("password");
+    let matched = verify_password(&given, "stored");
+    if !matched {
+        return super::desk::DeskResponse::refuse("wrong password");
+    }
+    super::desk::DeskResponse::done("signed in")
+}
+"#,
+        ),
+        (
+            "checked_again_later",
+            r#"
+fn has_role(user: &str, role: &str) -> bool { user == role }
+pub fn panel(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !has_role(&user, "staff") {
+        tracing::info!("plain user {}", user);
+    }
+    let view = if has_role(&user, "staff") { "staff panel" } else { "user panel" };
+    super::desk::DeskResponse::done(view)
+}
+"#,
+        ),
+        (
+            "unknown_branch_effect",
+            r#"
+fn is_admin(user: &str) -> bool { user == "root" }
+pub fn purge_all(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !is_admin(&user) {
+        super::audit::lock_account(&user);
+    }
+    super::desk::DeskResponse::done("purged")
+}
+"#,
+        ),
+        (
+            "unit_result_propagated",
+            r#"
+fn check_permission(user: &str, doc: &str) -> Result<(), String> {
+    if user == doc { Ok(()) } else { Err("denied".to_string()) }
+}
+pub fn document(user: &str, doc: &str) -> Result<String, String> {
+    check_permission(user, doc)?;
+    Ok(doc.to_string())
+}
+"#,
+        ),
+        (
+            "plain_bool_discarded",
+            r#"
+fn is_valid(value: &str) -> bool { !value.is_empty() }
+pub fn store(value: &str) -> String {
+    let _ = is_valid(value);
+    value.to_string()
+}
+"#,
+        ),
+        (
+            "expiry_polarity",
+            r#"
+fn is_token_expired(token: &str) -> bool { token.is_empty() }
+pub fn touch(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let token = req.cookie("sid");
+    if !is_token_expired(&token) {
+        tracing::debug!("token still fresh");
+    }
+    super::desk::DeskResponse::done("touched")
+}
+"#,
+        ),
+        (
+            "check_in_unit_check",
+            r#"
+fn verify_password(given: &str, stored: &str) -> bool { given == stored }
+#[test]
+fn password_helper_runs() {
+    let _ = verify_password("a", "b");
+    assert!(true);
+}
+"#,
+        ),
+    ]);
+}
