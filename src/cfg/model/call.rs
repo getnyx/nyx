@@ -306,6 +306,14 @@ pub struct CallMeta {
     /// only dangerous when it can begin with `-`; see `cfg::rust_spawn`.
     #[serde(default)]
     pub argv_only_spawn: bool,
+    /// Rust: names a `Command` chain on this node runs whole, as the program
+    /// (`Command::new(prog)`) or as the word after a shell or interpreter
+    /// code flag (`Command::new("sh").arg("-c").arg(&script)`).  Set after
+    /// lowering by `rust_spawn::mark_whole_command_names`; other languages
+    /// read the same fact from `arg_bare_names`
+    /// (see [`super::NodeInfo::runs_shell_text_whole`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whole_command_names: Vec<String>,
     /// A typed Dockerode Container.exec interprets the Cmd command operand.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dockerode_shell_command: bool,
