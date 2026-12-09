@@ -4536,15 +4536,58 @@ if _route is None:
 
 _path = _route.rule
 # Strip route parameters; replace `<param>` with payload when used as
-# the path slot, otherwise with "x".
+# the path slot, otherwise with "x".  The replacement is a function so
+# backslashes in the payload stay literal.
 import re
+_nyx_slot_used = {body_kind:?} != "path"
 if {body_kind:?} == "path":
-    _path = re.sub(r"<[^>]+>", payload, _path, count=1)
-else:
-    _path = re.sub(r"<[^>]+>", "x", _path)
+    _nyx_new_path = re.sub(r"<[^>]+>", lambda _m: payload, _path, count=1)
+    _nyx_slot_used = _nyx_new_path != _path
+    _path = _nyx_new_path
+_path = re.sub(r"<[^>]+>", "x", _path)
+
+if not _nyx_slot_used:
+    # The positional slot names no route parameter, so the view reads
+    # its input from the request itself (`request.args.get("q")`,
+    # `request.form["name"]`, `request.values`).  The key is not known
+    # here: answer every lookup the request does not otherwise hold
+    # with the payload.
+    from werkzeug.datastructures import ImmutableMultiDict as _NyxMultiDict
+
+    class _NyxPayloadDict(_NyxMultiDict):
+        def __contains__(self, key):
+            return True
+
+        def __getitem__(self, key):
+            if _NyxMultiDict.__contains__(self, key):
+                return _NyxMultiDict.__getitem__(self, key)
+            return payload
+
+        def getlist(self, key, type=None):
+            if _NyxMultiDict.__contains__(self, key):
+                return _NyxMultiDict.getlist(self, key, type)
+            return [payload]
+
+    _NyxRequestBase = _app.request_class
+
+    class _NyxRequest(_NyxRequestBase):
+        @property
+        def args(self):
+            return _NyxPayloadDict(_NyxRequestBase.args.__get__(self))
+
+        @property
+        def form(self):
+            return _NyxPayloadDict(_NyxRequestBase.form.__get__(self))
+
+    _app.request_class = _NyxRequest
 
 _client = _app.test_client()
 _method = {method:?}
+# A POST-only view answers a GET with 405 before the view runs: use a
+# method the route accepts.
+_nyx_methods = [_m for _m in ("GET", "POST", "PUT", "PATCH", "DELETE") if _m in (_route.methods or ())]
+if _nyx_methods and _method not in _nyx_methods:
+    _method = _nyx_methods[0]
 _query = {{}}
 _data = None
 if {body_kind:?} == "query":
@@ -5083,6 +5126,93 @@ mod tests {
         let src = generate_for_shape(&spec, PythonShape::FlaskRoute);
         assert!(src.contains("app.test_client()"));
         assert!(src.contains("from flask import Flask"));
+    }
+
+    /// Run a generated Flask harness against `app_src` with `payload`.
+    /// `None` when no `python3` with Flask is on the host.
+    fn run_flask_harness(entry_name: &str, app_src: &str, payload: &str) -> Option<String> {
+        let has_flask = std::process::Command::new("python3")
+            .args(["-c", "import flask"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_flask {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), app_src).unwrap();
+        let mut spec = make_spec_with(EntryKind::HttpRoute, entry_name);
+        spec.entry_file = "app.py".into();
+        spec.sink_file = "app.py".into();
+        let harness = generate_for_shape(&spec, PythonShape::FlaskRoute);
+        std::fs::write(dir.path().join("harness.py"), harness).unwrap();
+        let out = std::process::Command::new("python3")
+            .arg("harness.py")
+            .current_dir(dir.path())
+            .env("NYX_PAYLOAD", payload)
+            .output()
+            .unwrap();
+        Some(format!(
+            "{}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    /// A positional slot on a route with no `<param>` placeholder still
+    /// delivers the payload: the view reads it from `request.args` or
+    /// `request.form`, under a key the harness cannot know.
+    #[test]
+    fn flask_shape_answers_request_lookups_when_route_has_no_placeholder() {
+        let spec = make_spec_with(EntryKind::HttpRoute, "thumb");
+        let src = generate_for_shape(&spec, PythonShape::FlaskRoute);
+        assert!(src.contains("_app.request_class = _NyxRequest"));
+        assert!(src.contains("def args(self)"));
+        assert!(src.contains("def form(self)"));
+
+        let query_app = [
+            "from flask import Flask, request",
+            "app = Flask(__name__)",
+            "@app.route(\"/thumb\")",
+            "def thumb():",
+            "    return \"echo:\" + request.args.get(\"name\", \"\")",
+        ]
+        .join("\n");
+        let form_app = [
+            "from flask import Flask, request",
+            "app = Flask(__name__)",
+            "@app.route(\"/thumb\", methods=[\"POST\"])",
+            "def thumb():",
+            "    return \"echo:\" + request.form[\"name\"] + request.values.get(\"x\")",
+        ]
+        .join("\n");
+        let path_app = [
+            "from flask import Flask, request",
+            "app = Flask(__name__)",
+            "@app.route(\"/thumb/<name>\")",
+            "def thumb(name):",
+            "    return \"echo:\" + name + request.args.get(\"q\", \"-\")",
+        ]
+        .join("\n");
+
+        let Some(out) = run_flask_harness("thumb", &query_app, "MARK") else {
+            return;
+        };
+        assert!(out.contains("echo:MARK"), "query lookup: {out}");
+        let out = run_flask_harness("thumb", &form_app, "MARK").unwrap();
+        assert!(
+            out.contains("echo:MARKMARK"),
+            "form lookup on a POST route: {out}"
+        );
+        // The route parameter takes the payload; other lookups keep their
+        // defaults.
+        let out = run_flask_harness("thumb", &path_app, "MARK").unwrap();
+        assert!(out.contains("echo:MARK-"), "path parameter: {out}");
+        // A backslash in the payload stays literal in the path.
+        let out = run_flask_harness("thumb", &path_app, "a\\1").unwrap();
+        assert!(
+            out.contains("echo:a\\1-"),
+            "path parameter with backslash: {out}"
+        );
     }
 
     #[test]
