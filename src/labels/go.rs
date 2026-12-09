@@ -2621,9 +2621,11 @@ pub fn expr_is_literal_string(
 }
 
 /// True when the Go statement `stmt` binds `name` to a string
-/// [`expr_is_literal_string`] accepts, declares it `var name string` without
-/// a value (the empty string), or appends such a string to a value of `name`
-/// `resolve` accepts (`name += " -l"`).
+/// [`expr_is_literal_string`] accepts, reads it from a fresh local map that
+/// can only hold literal strings there
+/// (`crate::cfg::go_fixed_map_slots::read_is_literal_string`), declares it
+/// `var name string` without a value (the empty string), or appends such a
+/// string to a value of `name` `resolve` accepts (`name += " -l"`).
 pub fn binding_is_literal_string(
     stmt: tree_sitter::Node,
     name: &str,
@@ -2631,7 +2633,10 @@ pub fn binding_is_literal_string(
     resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
     match bound_value(stmt, name, code) {
-        Some(Bound::Value(value)) => expr_is_literal_string(value, resolve),
+        Some(Bound::Value(value)) => {
+            expr_is_literal_string(value, resolve)
+                || crate::cfg::go_fixed_map_slots::read_is_literal_string(value, code)
+        }
         Some(Bound::Zero(ty)) => ty.is_some_and(|t| {
             t.kind() == "type_identifier" && t.utf8_text(code).ok() == Some("string")
         }),
