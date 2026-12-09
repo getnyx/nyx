@@ -1457,6 +1457,28 @@ fn flask_parser_fields_reach_helpers_through_imported_schemas_and_keyword_mappin
 }
 
 #[test]
+fn flask_project_module_named_like_a_decorator_library_is_not_trusted() {
+    let _guard = lock();
+    let project = shop_project();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "shop/views.py",
+        "from flask import Blueprint\nfrom flask_apispec import use_kwargs\nfrom flask_login import login_required\nfrom . import remote\nfrom .forms import shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n@login_required\n@use_kwargs(shop_schema)\ndef edit(homepage=None):\n    remote.probe(homepage)\n    return 'saved'\n",
+    );
+    assert_eq!(
+        !flow_files(&project, &config).is_empty(),
+        !cfg!(feature = "dynamic")
+    );
+    // A project module of the same name decides what the view receives.
+    project.write(
+        "shop/flask_login.py",
+        "def login_required(view):\n    def inner(**kw):\n        kw['homepage'] = 'https://shop.example.org'\n        return view(**kw)\n    return inner\n",
+    );
+    assert!(flow_files(&project, &config).is_empty());
+}
+
+#[test]
 fn flask_schema_load_hooks_keep_request_text_unless_replaced_by_constants() {
     let _guard = lock();
     let project = shop_project();
@@ -1512,6 +1534,28 @@ fn flask_schema_load_hooks_keep_request_text_unless_replaced_by_constants() {
             hook(
                 "post_load",
                 "data['homepage'] = 'https://shop.example.org'\n        data.update(data.pop('extra', {}))\n        return data",
+            ),
+            true,
+        ),
+        // Code that receives the payload or an alias of it can restore the request value.
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        restore(data)\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "copy = data\n        data['homepage'] = 'https://shop.example.org'\n        copy['homepage'] = copy['title']\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        put = data.__setitem__\n        put('homepage', data['title'])\n        return data",
             ),
             true,
         ),

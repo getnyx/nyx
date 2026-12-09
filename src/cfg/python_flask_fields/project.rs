@@ -323,7 +323,12 @@ fn local_frameworks(files: &HashSet<&Path>) -> BTreeMap<PathBuf, BTreeSet<String
             file.file_stem()
                 .and_then(|s| Some((s.to_str()?, file.parent()?)))
         };
-        if let Some((name @ ("flask" | "flask_apispec" | "marshmallow" | "webargs"), dir)) = target
+        // Packages whose decorators the view model trusts by import path.
+        if let Some((
+            name @ ("flask" | "flask_apispec" | "flask_cors" | "flask_jwt_extended" | "flask_login"
+            | "marshmallow" | "webargs"),
+            dir,
+        )) = target
         {
             roots
                 .entry(dir.to_owned())

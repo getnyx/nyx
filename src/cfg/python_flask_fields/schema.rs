@@ -382,14 +382,22 @@ fn written_constants(body: Node, ret: Node, payload: Node, code: &[u8]) -> BTree
     let mut work = vec![body];
     let mut writes = Vec::new();
     while let Some(node) = work.pop() {
+        if node.start_byte() >= ret.start_byte() {
+            continue;
+        }
+        // Code that receives the payload, an alias of it or a closure over it can write any
+        // key later, so no key is proven constant.
         if matches!(
             node.kind(),
             "function_definition" | "lambda" | "class_definition"
         ) {
+            if mentions(node, name, code) {
+                return BTreeSet::new();
+            }
             continue;
         }
-        if node.start_byte() >= ret.start_byte() {
-            continue;
+        if node.kind() == "identifier" && node.utf8_text(code) == Ok(name) && escapes(node) {
+            return BTreeSet::new();
         }
         if let Some(write) = payload_write(node, name, code) {
             writes.push((node, write));
@@ -412,6 +420,39 @@ fn written_constants(body: Node, ret: Node, payload: Node, code: &[u8]) -> BTree
         }
     }
     fixed.into_keys().collect()
+}
+
+fn mentions(node: Node, name: &str, code: &[u8]) -> bool {
+    let mut work = vec![node];
+    while let Some(node) = work.pop() {
+        if node.kind() == "identifier" && node.utf8_text(code) == Ok(name) {
+            return true;
+        }
+        work.extend(named(node));
+    }
+    false
+}
+
+/// A use of the payload other than a key access, a method call, a test or a return. It can
+/// hand the mapping to code that writes it later.
+fn escapes(use_site: Node) -> bool {
+    let Some(parent) = use_site.parent() else {
+        return true;
+    };
+    let at = |field: &str| parent.child_by_field_name(field) == Some(use_site);
+    match parent.kind() {
+        "subscript" => !at("value"),
+        "attribute" => {
+            !at("object")
+                || parent.parent().is_none_or(|call| {
+                    call.kind() != "call" || call.child_by_field_name("function") != Some(parent)
+                })
+        }
+        "assignment" | "augmented_assignment" => !at("left"),
+        "if_statement" | "elif_clause" | "while_statement" => !at("condition"),
+        "return_statement" | "not_operator" | "comparison_operator" | "dictionary_splat" => false,
+        _ => true,
+    }
 }
 
 /// A write to `name` or one of its keys: `Some(Some((key, constant)))` for `name[key] = value`,
