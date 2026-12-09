@@ -2,7 +2,7 @@
 //
 // Two handler-style functions share one global:
 //
-//   seed_handler     : writes `globalG1 = process.env.USER_INPUT`
+//   seed_handler     : writes `globalG1 = req.query.USER_INPUT`
 //   finalize_handler : reads `globalG1`, calls `child_process.exec(globalG1)`
 //
 // Why this requires multiple pass-2 iterations
@@ -29,7 +29,7 @@
 var globalG1;
 
 function seed_handler(req, res) {
-    globalG1 = process.env.USER_INPUT;
+    globalG1 = req.query.USER_INPUT;
 }
 
 function finalize_handler(req, res) {

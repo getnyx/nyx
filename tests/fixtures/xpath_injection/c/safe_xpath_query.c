@@ -7,7 +7,7 @@
 extern char *sanitize_xpath(const char *raw);
 
 xmlXPathObjectPtr do_lookup(xmlXPathContextPtr ctx) {
-    char *user_expr = getenv("USER_EXPR");
+    char user_expr_line[256]; char *user_expr = fgets(user_expr_line, sizeof user_expr_line, stdin);
     char *safe = sanitize_xpath(user_expr);
     return xmlXPathEvalExpression((xmlChar *)safe, ctx);
 }

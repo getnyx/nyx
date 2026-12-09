@@ -9,7 +9,7 @@ from .models import User
 
 
 def lookup():
-    name = os.environ["NAME"]
+    name = input()
     qs = User.objects.all()
     rows = qs.raw("SELECT * FROM users WHERE name = '" + name + "'")
     return list(rows)

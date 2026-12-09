@@ -6,8 +6,10 @@
 [![crates.io](https://img.shields.io/crates/v/nyx-scanner.svg)](https://crates.io/crates/nyx-scanner)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
-[![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
+[![CI](https://img.shields.io/github/actions/workflow/status/getnyx/nyx/ci.yml?branch=master)](https://github.com/getnyx/nyx/actions)
+[![Docs](https://img.shields.io/badge/docs-getnyx.io%2Fdocs%2Fnyx-blue)](https://getnyx.io/docs/nyx)
+
+[网站](https://getnyx.io) · [文档](https://getnyx.io/docs/nyx) · [基准测试](https://benchmark.getnyx.io) · [在线演示](https://demo.getnyx.io)
 
 [English](./README.md) · 简体中文
 </div>
@@ -24,7 +26,7 @@
 
 ## 快速开始
 
-可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/nyx-sec/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)
+可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/getnyx/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner
@@ -140,5 +142,7 @@ Nyx 可以在同一种受支持的语言内跟踪函数调用。涉及跨语言�
 核心分析引擎主要由开发者手工编写。项目在部分重构、样板代码、前端、文档和测试用例的编写中使用了 AI 辅助。维护者会在合并前审查改动并核查测试用例。
 
 </details>
+
+由 Eli Peter 创建并维护。版权所有 © 2025–2026 Eli Peter。
 
 Nyx 采用 GNU 通用公共许可证第 3 版或更高版本。启用可选的 `smt` 功能后，分发时应附上随软件提供的 Z3 库的 MIT 许可证。[许可证](LICENSE) · [第三方许可声明](THIRDPARTY-LICENSES.html)

@@ -558,6 +558,104 @@ fn rust_map_read_of_other_literal_key_is_clean() {
     assert_taint_clean("rust", &src);
 }
 
+const RUST_MAP_CONDITION: &str = r#"    let mut catalog = HashMap::new();
+    catalog.insert("form", user.clone());
+    catalog.insert("guide", "guide.txt".to_string());
+    if let Some(entry) = catalog.get("guide") {
+        let _ = std::fs::read_to_string(entry);
+    }
+"#;
+
+#[test]
+fn rust_map_if_let_reads_only_the_selected_literal() {
+    let body = format!(
+        "{RUST_MAP_CONDITION}    let other = catalog.get(\"form\").unwrap();\n    let _ = std::fs::read_to_string(other);\n"
+    );
+    for (body, lines) in [
+        (body.clone(), vec![11]),
+        (
+            body.replace(r#"get("guide")"#, r#"get("form")"#),
+            vec![8, 11],
+        ),
+    ] {
+        assert_eq!(
+            lang_taint_sink_lines(&rust_fixture("", &body), "rust"),
+            lines
+        );
+    }
+}
+
+#[test]
+fn rust_map_if_let_preserves_unproven_bindings() {
+    for (from, to) in [
+        ("if let", "while let"),
+        (
+            "if let",
+            "let alias = &mut catalog; alias.insert(\"guide\", user.clone());\n    if let",
+        ),
+        ("if let", "records::refresh!();\n    if let"),
+        ("Some(entry)", "Some(mut entry)"),
+        ("let _ =", "let entry = &user;\n        let _ ="),
+        (r#"get("guide")"#, "get(user.as_str())"),
+    ] {
+        let src = rust_fixture("", &RUST_MAP_CONDITION.replace(from, to));
+        assert_taint_fires("rust", &src);
+    }
+    let body = RUST_MAP_CONDITION.replace("if let", "let entry = &user;\n    if let");
+    for tail in [
+        "    let _ = std::fs::read_to_string(entry);\n",
+        "    else { let _ = std::fs::read_to_string(entry); }\n",
+    ] {
+        let src = rust_fixture("", &format!("{body}{tail}"));
+        assert!(lang_taint_sink_lines(&src, "rust").contains(&11), "{src}");
+    }
+}
+
+#[test]
+fn rust_map_if_let_preserves_writes_through_a_copied_reference() {
+    let body = RUST_MAP_CONDITION.replace(
+        "let _ = std::fs::read_to_string(entry);",
+        r#"let mut held = entry;
+        let alias = &mut held;
+        *alias = &user;
+        let _ = std::fs::read_to_string(held);"#,
+    );
+    assert_eq!(
+        lang_taint_sink_lines(&rust_fixture("", &body), "rust"),
+        [11]
+    );
+}
+
+#[test]
+fn rust_map_shorthand_bindings_follow_their_scope() {
+    let fixture = |between: &str| {
+        let body = format!(
+            r#"    let mut catalog = HashMap::new();
+    catalog.insert("form", user.clone());
+    catalog.insert("guide", "guide.txt".to_string());
+    {between}
+    let entry = catalog.get("guide").unwrap();
+    let _ = std::fs::read_to_string(entry);
+"#
+        );
+        format!(
+            "{}struct Tag {{ catalog: u32 }}\nstruct Record {{ catalog: HashMap<&'static str, String> }}\n",
+            rust_fixture("", &body)
+        )
+    };
+    for unrelated in [
+        "{ let Tag { catalog } = Tag { catalog: 1 }; }",
+        "let _ = match (Tag { catalog: 1 }) { Tag { catalog } => 1 };",
+    ] {
+        assert_taint_clean("rust", &fixture(unrelated));
+    }
+    let rebound = r#"let mut incoming = HashMap::new();
+    incoming.insert("guide", user);
+    let record = Record { catalog: incoming };
+    let Record { catalog } = record;"#;
+    assert_taint_fires("rust", &fixture(rebound));
+}
+
 #[test]
 fn rust_map_inline_source_under_other_key_is_clean() {
     let src = "use std::collections::BTreeMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: BTreeMap<&str, String> = BTreeMap::new();\n    m.insert(\"name\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
@@ -733,5 +831,93 @@ fn rust_collection_written_outside_the_heap_stays_tainted() {
     ];
     for body in bodies {
         assert_taint_fires("rust", &rust_fixture("", body));
+    }
+}
+
+// Go local maps created in the statement list that reads them. The request
+// value is the source and `os.ReadFile` or `exec.Command` the sink.
+
+const GO_MAP_SLOTS: &str = r#"    files := make(map[string]string)
+    files["asked"] = name
+    files["fallback"] = "index.txt"
+"#;
+
+fn go_fixture(body: &str, sink: &str) -> String {
+    format!(
+        "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n)\n\nfunc serve(w http.ResponseWriter, r *http.Request) {{\n    name := r.URL.Query().Get(\"name\")\n{body}    {sink}\n}}\n"
+    )
+}
+
+const GO_READ_FILE: &str = "data, _ := os.ReadFile(\"/srv/\" + picked)\n    w.Write(data)";
+const GO_RUN: &str = "out, _ := exec.Command(picked).Output()\n    w.Write(out)";
+
+#[test]
+fn go_map_read_of_a_literal_slot_is_clean() {
+    for read in [
+        "    picked := files[\"fallback\"]\n",
+        // A key never stored reads the zero value.
+        "    picked := files[\"other\"]\n",
+        "    var picked = files[\"other\"]\n",
+    ] {
+        assert_taint_clean(
+            "go",
+            &go_fixture(&format!("{GO_MAP_SLOTS}{read}"), GO_READ_FILE),
+        );
+    }
+    let literal = "    files := map[string]string{\"asked\": name, \"fallback\": \"index.txt\"}\n    picked := files[\"fallback\"]\n";
+    assert_taint_clean("go", &go_fixture(literal, GO_READ_FILE));
+}
+
+#[test]
+fn go_map_read_keeps_unproven_slots() {
+    let read = "    picked := files[\"fallback\"]\n";
+    for between in [
+        "    files[\"fallback\"] = name\n",
+        "    other := files\n    other[\"fallback\"] = name\n",
+        "    if len(name) > 2 {\n        files[\"fallback\"] = name\n    }\n",
+        "    for k, v := range r.URL.Query() {\n        files[k] = v[0]\n    }\n",
+        "    keep(files, name)\n",
+        "    set := func() { files[\"fallback\"] = name }\n    set()\n",
+        "    p := &files\n    (*p)[\"fallback\"] = name\n",
+        "    slot := r.URL.Query().Get(\"slot\")\n    files[slot] = name\n",
+        "    files = map[string]string{\"fallback\": name}\n",
+    ] {
+        let src = format!(
+            "{}func keep(m map[string]string, v string) {{ m[\"fallback\"] = v }}\n",
+            go_fixture(&format!("{GO_MAP_SLOTS}{between}{read}"), GO_READ_FILE)
+        );
+        assert_taint_fires("go", &src);
+    }
+    for read in [
+        "    picked := files[\"asked\"]\n",
+        "    picked := files[\"fallback\"] + name\n",
+    ] {
+        assert_taint_fires(
+            "go",
+            &go_fixture(&format!("{GO_MAP_SLOTS}{read}"), GO_READ_FILE),
+        );
+    }
+}
+
+#[test]
+fn go_map_read_in_a_loop_sees_stores_after_it() {
+    let body = "    files := make(map[string]string)\n    for i := 0; i < 2; i++ {\n        picked := files[\"fallback\"]\n        data, _ := os.ReadFile(picked)\n        w.Write(data)\n        files[\"fallback\"] = name\n    }\n";
+    assert_taint_fires("go", &go_fixture(body, ""));
+}
+
+#[test]
+fn go_map_choice_of_literal_commands_is_clean() {
+    let tools = "    tools := map[string]string{\"disk\": \"df\", \"clock\": \"uptime\"}\n    tools[\"who\"] = \"whoami\"\n";
+    let src = go_fixture(&format!("{tools}    picked := tools[name]\n"), GO_RUN);
+    assert_taint_clean("go", &src);
+    for extra in [
+        "    tools[\"custom\"] = r.URL.Query().Get(\"cmd\")\n",
+        "    tools[name] = name\n",
+    ] {
+        let src = go_fixture(
+            &format!("{tools}{extra}    picked := tools[name]\n"),
+            GO_RUN,
+        );
+        assert!(lang_taint_sink_lines(&src, "go").contains(&15), "{src}");
     }
 }

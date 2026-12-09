@@ -578,6 +578,26 @@ pub(super) fn build_taint_diag(
         }
     }
 
+    // A Go log record is forged by request input. Stored, file and
+    // configuration values are not, and a flow that also reaches another sink
+    // class reports that class through its own rule.
+    if lang == Lang::Go
+        && effective_caps.contains(crate::labels::Cap::LOG_INJECTION)
+        && (effective_caps != crate::labels::Cap::LOG_INJECTION
+            || matches!(
+                finding.source_kind,
+                crate::labels::SourceKind::EnvironmentConfig
+                    | crate::labels::SourceKind::FileSystem
+                    | crate::labels::SourceKind::Database
+                    | crate::labels::SourceKind::CaughtException
+            ))
+    {
+        effective_caps.remove(crate::labels::Cap::LOG_INJECTION);
+        if effective_caps.is_empty() {
+            return None;
+        }
+    }
+
     // DATA_EXFIL routing.
     //
     // Multi-gate dispatch (JS / Go) emits one event per cap, so by this

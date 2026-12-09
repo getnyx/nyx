@@ -491,6 +491,26 @@ fn rust_fixed_map_lookup_requires_a_literal_at_the_selected_key() {
 }
 
 #[test]
+fn rust_fixed_map_shorthand_checks_the_normalized_binding() {
+    let source = r#"use std::collections::HashMap;
+struct Fields { café: HashMap<&'static str, String> }
+fn select(input: String) {
+    let mut Key = HashMap::new();
+    Key.insert("other", input.clone());
+    Key.insert("fixed", "manual".to_string());
+    let mut next = HashMap::new();
+    next.insert("fixed", input);
+    let fields = Fields { café: next };
+    let Fields { café } = fields;
+    let selected = Key.get("fixed").unwrap();
+    let _ = std::process::Command::new(selected);
+}"#;
+    assert!(rust_unguarded_sinks(source.as_bytes()).is_empty());
+    let rebound = source.replace("café", "\u{212a}ey");
+    assert!(!rust_unguarded_sinks(rebound.as_bytes()).is_empty());
+}
+
+#[test]
 fn rust_fixed_map_requires_unambiguous_names_and_keys() {
     let source = r#"use std::collections::HashMap;
         use std::process::Command;
@@ -4638,6 +4658,97 @@ func h(w http.ResponseWriter, r *http.Request) {
         !unguarded.is_empty(),
         "http.ResponseWriter fmt.Fprintf must still flag cfg-unguarded-sink, got: {:?}",
         findings
+    );
+}
+
+fn go_unguarded_sink_count(body: &str) -> usize {
+    let src = format!(
+        "package main\nimport (\"database/sql\"; \"fmt\"; \"net/http\"; \"strings\")\nfunc h(db *sql.DB, r *http.Request) {{\n    dir := r.URL.Query().Get(\"dir\")\n{body}}}\n"
+    );
+    parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src.as_bytes(),
+        "go",
+        Language::from(tree_sitter_go::LANGUAGE),
+    )
+    .iter()
+    .filter(|f| f.rule_id == "cfg-unguarded-sink")
+    .count()
+}
+
+#[test]
+fn go_choice_formatted_by_std_string_calls_needs_no_guard() {
+    let choice = "    orders := map[string]string{\"up\": \"asc\", \"down\": \"desc\"}\n    order := orders[dir]\n";
+    for format in [
+        "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order)\n    db.Query(q)\n",
+        "    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+        "    o := strings.ToUpper(order)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+    ] {
+        assert_eq!(
+            go_unguarded_sink_count(&format!("{choice}{format}")),
+            0,
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn go_formatted_request_value_stays_unguarded() {
+    for body in [
+        "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", dir)\n    db.Query(q)\n",
+        "    o := strings.ToUpper(dir)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+        // `Scan(&name)` writes the row into `name`, which SSA does not see.
+        "    var name string\n    db.QueryRow(\"SELECT name FROM u LIMIT 1\").Scan(&name)\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", name)\n    db.Query(q)\n",
+        // A local named like the package is a value, not the package.
+        "    fmt := newFormatter(dir)\n    q := fmt.Sprintf(\"SELECT %s FROM t\", \"id\")\n    db.Query(q)\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 1, "{body}");
+    }
+}
+
+#[test]
+fn go_formatted_copy_of_hidden_write_stays_unguarded() {
+    // SSA keeps each name at its declared value and hands that value on to
+    // the copy, so the copy must not pass for a constant either.
+    for body in [
+        "    var name string\n    db.QueryRow(\"SELECT name FROM u LIMIT 1\").Scan(&name)\n    label := name\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", label)\n    db.Query(q)\n",
+        "    var tag string\n    db.QueryRow(\"SELECT tag FROM u LIMIT 1\").Scan(&tag)\n    t := tag\n    db.Query(\"SELECT id FROM t WHERE g = '\" + strings.ToUpper(t) + \"'\")\n",
+        "    var raw []byte\n    db.QueryRow(\"SELECT doc FROM d LIMIT 1\").Scan(&raw)\n    var owner string\n    json.Unmarshal(raw, &owner)\n    o := owner\n    db.Exec(fmt.Sprintf(\"DELETE FROM d WHERE owner = '%s'\", o))\n",
+        "    var login string\n    fill(r, &login)\n    l := login\n    db.Query(fmt.Sprintf(\"SELECT id FROM t WHERE login = '%s'\", l))\n",
+        "    var m struct{ Nick string }\n    db.QueryRow(\"SELECT nick FROM u LIMIT 1\").Scan(&m.Nick)\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", m.Nick)\n    db.Query(q)\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 1, "{body}");
+    }
+}
+
+#[test]
+fn go_choice_formatted_beside_hidden_write_needs_no_guard() {
+    // A variable written through its address elsewhere in the body, or used
+    // as the map key, does not reach the chosen literal.
+    for body in [
+        "    var total int\n    db.QueryRow(\"SELECT count(*) FROM t\").Scan(&total)\n    orders := map[string]string{\"up\": \"ASC\", \"down\": \"DESC\"}\n    order := orders[dir]\n    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+        "    var req struct{ Dir string }\n    json.NewDecoder(r.Body).Decode(&req)\n    orders := map[string]string{\"up\": \"ASC\", \"down\": \"DESC\"}\n    order := orders[req.Dir]\n    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 0, "{body}");
+    }
+}
+
+#[test]
+fn go_package_alias_named_fmt_is_not_the_standard_package() {
+    let src = "package main\nimport (\n    \"database/sql\"\n    fmt \"example.org/colfmt\"\n)\nfunc h(db *sql.DB) {\n    q := fmt.Sprintf(\"SELECT %s FROM t\", \"id\")\n    db.Query(q)\n}\n";
+    let findings = parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src.as_bytes(),
+        "go",
+        Language::from(tree_sitter_go::LANGUAGE),
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "cfg-unguarded-sink")
+            .count(),
+        1,
+        "{findings:?}"
     );
 }
 

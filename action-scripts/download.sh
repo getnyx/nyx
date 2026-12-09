@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="nyx-sec/nyx"
+REPO="getnyx/nyx"
 VERSION="${NYX_VERSION:-latest}"
 INSTALL_DIR="${RUNNER_TOOL_CACHE:-/tmp}/nyx"
 

@@ -3253,8 +3253,8 @@
     ]
   },
   "benchmark/ground_truth.json": {
-    "before": "70da029c4151ba16",
-    "after": "786423e2636165d4",
+    "before": "db4bf8d63744b784",
+    "after": "9af8516f455a295a",
     "hunks": [
       {
         "start": 5,
@@ -4429,7 +4429,7 @@
         ]
       },
       {
-        "start": 20711,
+        "start": 20771,
         "removed": 1,
         "insert": [
           "        \"cache-key\",\n",
@@ -4437,7 +4437,7 @@
         ]
       },
       {
-        "start": 20739,
+        "start": 20799,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4445,7 +4445,7 @@
         ]
       },
       {
-        "start": 20767,
+        "start": 20827,
         "removed": 1,
         "insert": [
           "        \"path-validator\",\n",
@@ -4453,7 +4453,7 @@
         ]
       },
       {
-        "start": 20805,
+        "start": 20865,
         "removed": 1,
         "insert": [
           "        \"recall-guard\",\n",
@@ -4461,7 +4461,7 @@
         ]
       },
       {
-        "start": 21693,
+        "start": 21753,
         "removed": 1,
         "insert": [
           "        \"rhs-taint\",\n",
@@ -4469,14 +4469,14 @@
         ]
       },
       {
-        "start": 21696,
+        "start": 21756,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`cmd += &user` appends the header value to the shell command; compound_assignment_expr used to define nothing.\"\n"
         ]
       },
       {
-        "start": 21942,
+        "start": 22002,
         "removed": 1,
         "insert": [
           "        \"lhs-taint\",\n",
@@ -4484,14 +4484,14 @@
         ]
       },
       {
-        "start": 21945,
+        "start": 22005,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`p += 1` still points into the stdin line.\"\n"
         ]
       },
       {
-        "start": 21979,
+        "start": 22039,
         "removed": 1,
         "insert": [
           "        \"lhs-taint\",\n",
@@ -4499,14 +4499,14 @@
         ]
       },
       {
-        "start": 21982,
+        "start": 22042,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`cmd += \\\" --verbose\\\"` on a std::string keeps the stdin line.\"\n"
         ]
       },
       {
-        "start": 22189,
+        "start": 22249,
         "removed": 1,
         "insert": [
           "        \"pointer\",\n",
@@ -4514,14 +4514,14 @@
         ]
       },
       {
-        "start": 22192,
+        "start": 22252,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`p++` keeps p pointing into the stdin line.\"\n"
         ]
       },
       {
-        "start": 22225,
+        "start": 22285,
         "removed": 1,
         "insert": [
           "        \"multi-way-branch\",\n",
@@ -4529,7 +4529,7 @@
         ]
       },
       {
-        "start": 22262,
+        "start": 22322,
         "removed": 1,
         "insert": [
           "        \"multi-way-branch\",\n",
@@ -4537,14 +4537,14 @@
         ]
       },
       {
-        "start": 22265,
+        "start": 22325,
         "removed": 1,
         "insert": [
           "      \"notes\": \"`Ok(cmd)` binds the value of the `headers.get` scrutinee; the scrutinee call gets its own node and the arm binding reads it.\"\n"
         ]
       },
       {
-        "start": 22299,
+        "start": 22359,
         "removed": 1,
         "insert": [
           "        \"multi-way-branch\",\n",
@@ -4552,7 +4552,7 @@
         ]
       },
       {
-        "start": 22335,
+        "start": 22395,
         "removed": 1,
         "insert": [
           "        \"block-statement\",\n",
@@ -4560,7 +4560,7 @@
         ]
       },
       {
-        "start": 22823,
+        "start": 22883,
         "removed": 1,
         "insert": [
           "        \"constant-args\",\n",
@@ -4568,7 +4568,7 @@
         ]
       },
       {
-        "start": 24950,
+        "start": 25010,
         "removed": 1,
         "insert": [
           "        \"inline\",\n",
@@ -4576,7 +4576,7 @@
         ]
       },
       {
-        "start": 25422,
+        "start": 25482,
         "removed": 1,
         "insert": [
           "        \"absolute-path\",\n",
@@ -4584,7 +4584,7 @@
         ]
       },
       {
-        "start": 25459,
+        "start": 25519,
         "removed": 1,
         "insert": [
           "        \"absolute-path\",\n",
@@ -4592,7 +4592,7 @@
         ]
       },
       {
-        "start": 26047,
+        "start": 26107,
         "removed": 1,
         "insert": [
           "        \"borrow\",\n",
@@ -4600,21 +4600,21 @@
         ]
       },
       {
-        "start": 27405,
+        "start": 27539,
         "removed": 1,
         "insert": [
           "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
-        "start": 27576,
+        "start": 27710,
         "removed": 1,
         "insert": [
           "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
-        "start": 28682,
+        "start": 28816,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4622,7 +4622,7 @@
         ]
       },
       {
-        "start": 28719,
+        "start": 28853,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4630,7 +4630,7 @@
         ]
       },
       {
-        "start": 28756,
+        "start": 28890,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4638,7 +4638,7 @@
         ]
       },
       {
-        "start": 28793,
+        "start": 28927,
         "removed": 1,
         "insert": [
           "        \"unwrap-chain\",\n",
@@ -4646,7 +4646,7 @@
         ]
       },
       {
-        "start": 28829,
+        "start": 28963,
         "removed": 1,
         "insert": [
           "        \"format-macro\",\n",
@@ -4654,7 +4654,7 @@
         ]
       },
       {
-        "start": 28854,
+        "start": 28988,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4662,7 +4662,7 @@
         ]
       },
       {
-        "start": 28879,
+        "start": 29013,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4670,7 +4670,7 @@
         ]
       },
       {
-        "start": 28903,
+        "start": 29037,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4678,7 +4678,7 @@
         ]
       },
       {
-        "start": 28928,
+        "start": 29062,
         "removed": 1,
         "insert": [
           "        \"unwrap-chain\",\n",
@@ -4686,7 +4686,7 @@
         ]
       },
       {
-        "start": 28952,
+        "start": 29086,
         "removed": 1,
         "insert": [
           "        \"bind\",\n",
@@ -4694,7 +4694,7 @@
         ]
       },
       {
-        "start": 29039,
+        "start": 29173,
         "removed": 1,
         "insert": [
           "        \"param-receiver\",\n",
@@ -4702,7 +4702,7 @@
         ]
       },
       {
-        "start": 29064,
+        "start": 29198,
         "removed": 1,
         "insert": [
           "        \"param-receiver\",\n",
@@ -4710,7 +4710,7 @@
         ]
       },
       {
-        "start": 29101,
+        "start": 29235,
         "removed": 1,
         "insert": [
           "        \"turbofish\",\n",
@@ -4718,7 +4718,7 @@
         ]
       },
       {
-        "start": 30455,
+        "start": 30589,
         "removed": 1,
         "insert": [
           "        \"canonicalize\",\n",
@@ -4726,7 +4726,7 @@
         ]
       },
       {
-        "start": 30845,
+        "start": 30979,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4734,7 +4734,7 @@
         ]
       },
       {
-        "start": 30871,
+        "start": 31005,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4742,14 +4742,14 @@
         ]
       },
       {
-        "start": 31344,
+        "start": 31478,
         "removed": 1,
         "insert": [
           "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
-        "start": 32292,
+        "start": 32426,
         "removed": 2,
         "insert": [
           "      \"is_vulnerable\": false,\n",
@@ -4757,7 +4757,7 @@
         ]
       },
       {
-        "start": 32298,
+        "start": 32432,
         "removed": 1,
         "insert": [
           "      \"expected_rule_ids\": [],\n",
@@ -4766,19 +4766,19 @@
         ]
       },
       {
-        "start": 32301,
+        "start": 32435,
         "removed": 4,
         "insert": []
       },
       {
-        "start": 32307,
+        "start": 32441,
         "removed": 6,
         "insert": [
           "      \"expected_sink_lines\": [],\n"
         ]
       },
       {
-        "start": 32318,
+        "start": 32452,
         "removed": 1,
         "insert": [
           "        \"cfg-unguarded\",\n",
@@ -4786,14 +4786,14 @@
         ]
       },
       {
-        "start": 32321,
+        "start": 32455,
         "removed": 1,
         "insert": [
           "      \"notes\": \"df.eval(data) reads a bare parameter of a function with no caller and no input in the file. The finding rests on the parameter alone and is reported as Quality, not Security (approved policy for parameter-only structural sinks). The masking check moved to the spliced copy py-code-injection-df-eval-collision-splice-001.\"\n"
         ]
       },
       {
-        "start": 32356,
+        "start": 32490,
         "removed": 2,
         "insert": [
           "      \"is_vulnerable\": false,\n",
@@ -4801,7 +4801,7 @@
         ]
       },
       {
-        "start": 32362,
+        "start": 32496,
         "removed": 1,
         "insert": [
           "      \"expected_rule_ids\": [],\n",
@@ -4810,19 +4810,19 @@
         ]
       },
       {
-        "start": 32365,
+        "start": 32499,
         "removed": 4,
         "insert": []
       },
       {
-        "start": 32371,
+        "start": 32505,
         "removed": 6,
         "insert": [
           "      \"expected_sink_lines\": [],\n"
         ]
       },
       {
-        "start": 32383,
+        "start": 32517,
         "removed": 1,
         "insert": [
           "        \"cfg-unguarded\",\n",
@@ -4830,14 +4830,14 @@
         ]
       },
       {
-        "start": 32386,
+        "start": 32520,
         "removed": 1,
         "insert": [
           "      \"notes\": \"lit(q) reads a bare parameter; the file reads no request value and nothing calls f. The finding rests on the parameter alone and is reported as Quality, not Security (approved policy for parameter-only structural sinks). The masking check moved to the spliced copy ty-sqli-aliased-sink-beside-literal-splice-001.\"\n"
         ]
       },
       {
-        "start": 34516,
+        "start": 34650,
         "removed": 1,
         "insert": [
           "        \"regression\",\n",
@@ -4845,7 +4845,7 @@
         ]
       },
       {
-        "start": 34544,
+        "start": 34678,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4853,7 +4853,7 @@
         ]
       },
       {
-        "start": 34910,
+        "start": 35044,
         "removed": 1,
         "insert": [
           "        \"let-annotation\",\n",
@@ -4861,7 +4861,7 @@
         ]
       },
       {
-        "start": 34947,
+        "start": 35081,
         "removed": 1,
         "insert": [
           "        \"let-annotation\",\n",
@@ -4869,7 +4869,7 @@
         ]
       },
       {
-        "start": 34997,
+        "start": 35131,
         "removed": 1,
         "insert": [
           "        \"box\",\n",
@@ -4877,7 +4877,7 @@
         ]
       },
       {
-        "start": 35232,
+        "start": 35366,
         "removed": 1,
         "insert": [
           "        \"format\",\n",
@@ -4885,7 +4885,7 @@
         ]
       },
       {
-        "start": 35269,
+        "start": 35403,
         "removed": 1,
         "insert": [
           "        \"format\",\n",
@@ -4893,7 +4893,7 @@
         ]
       },
       {
-        "start": 35306,
+        "start": 35440,
         "removed": 1,
         "insert": [
           "        \"query_row\",\n",
@@ -4901,7 +4901,7 @@
         ]
       },
       {
-        "start": 35343,
+        "start": 35477,
         "removed": 1,
         "insert": [
           "        \"format\",\n",
@@ -4909,7 +4909,7 @@
         ]
       },
       {
-        "start": 35380,
+        "start": 35514,
         "removed": 1,
         "insert": [
           "        \"formal\",\n",
@@ -4917,7 +4917,7 @@
         ]
       },
       {
-        "start": 35405,
+        "start": 35539,
         "removed": 1,
         "insert": [
           "        \"params\",\n",
@@ -4925,7 +4925,7 @@
         ]
       },
       {
-        "start": 35430,
+        "start": 35564,
         "removed": 1,
         "insert": [
           "        \"params\",\n",
@@ -4933,7 +4933,7 @@
         ]
       },
       {
-        "start": 35455,
+        "start": 35589,
         "removed": 1,
         "insert": [
           "        \"query_row\",\n",
@@ -4941,7 +4941,7 @@
         ]
       },
       {
-        "start": 35480,
+        "start": 35614,
         "removed": 1,
         "insert": [
           "        \"params\",\n",
@@ -4949,7 +4949,7 @@
         ]
       },
       {
-        "start": 35504,
+        "start": 35638,
         "removed": 1,
         "insert": [
           "        \"user-type\",\n",
@@ -4957,7 +4957,7 @@
         ]
       },
       {
-        "start": 35529,
+        "start": 35663,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4965,7 +4965,7 @@
         ]
       },
       {
-        "start": 35694,
+        "start": 35828,
         "removed": 1,
         "insert": [
           "        \"let-annotation\",\n",
@@ -4973,7 +4973,7 @@
         ]
       },
       {
-        "start": 36464,
+        "start": 36598,
         "removed": 1,
         "insert": [
           "        \"ptr_return_wrapper\",\n",
@@ -4981,14 +4981,14 @@
         ]
       },
       {
-        "start": 36467,
+        "start": 36601,
         "removed": 1,
         "insert": [
           "      \"notes\": \"Pointer-returning wrappers (FILE *f(char *x), char *f(char *x)) keep their parameter list; fgets(stdin) flows through them to popen/system\"\n"
         ]
       },
       {
-        "start": 36491,
+        "start": 36625,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -4996,7 +4996,7 @@
         ]
       },
       {
-        "start": 36618,
+        "start": 36752,
         "removed": 1,
         "insert": [
           "        \"preproc_group\",\n",
@@ -5004,7 +5004,7 @@
         ]
       },
       {
-        "start": 36645,
+        "start": 36779,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -5012,7 +5012,7 @@
         ]
       },
       {
-        "start": 36683,
+        "start": 36817,
         "removed": 1,
         "insert": [
           "        \"arity_macro_format\",\n",
@@ -5020,7 +5020,7 @@
         ]
       },
       {
-        "start": 37121,
+        "start": 37255,
         "removed": 1,
         "insert": [
           "        \"preproc_alt_functions\",\n",
@@ -5028,7 +5028,7 @@
         ]
       },
       {
-        "start": 37148,
+        "start": 37282,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -5036,7 +5036,7 @@
         ]
       },
       {
-        "start": 37186,
+        "start": 37320,
         "removed": 1,
         "insert": [
           "        \"cond_assign_forwards_taint\",\n",
@@ -5044,7 +5044,7 @@
         ]
       },
       {
-        "start": 37213,
+        "start": 37347,
         "removed": 1,
         "insert": [
           "        \"negative\",\n",
@@ -5052,7 +5052,7 @@
         ]
       },
       {
-        "start": 38551,
+        "start": 38685,
         "removed": 1,
         "insert": [
           "        \"reordered\",\n",
@@ -5060,7 +5060,7 @@
         ]
       },
       {
-        "start": 38576,
+        "start": 38710,
         "removed": 1,
         "insert": [
           "        \"safe\",\n",
@@ -5068,7 +5068,7 @@
         ]
       },
       {
-        "start": 38613,
+        "start": 38747,
         "removed": 1,
         "insert": [
           "        \"optional-param\",\n",
@@ -5076,7 +5076,7 @@
         ]
       },
       {
-        "start": 38650,
+        "start": 38784,
         "removed": 1,
         "insert": [
           "        \"block-argument\",\n",
@@ -5084,7 +5084,7 @@
         ]
       },
       {
-        "start": 38674,
+        "start": 38808,
         "removed": 1,
         "insert": [
           "        \"safe\",\n",
@@ -5092,7 +5092,7 @@
         ]
       },
       {
-        "start": 39206,
+        "start": 39340,
         "removed": 1,
         "insert": [
           "        \"kwargs\",\n",
@@ -5100,7 +5100,7 @@
         ]
       },
       {
-        "start": 39237,
+        "start": 39371,
         "removed": 1,
         "insert": [
           "        \"disabled\",\n",
@@ -5108,7 +5108,7 @@
         ]
       },
       {
-        "start": 41095,
+        "start": 41229,
         "removed": 0,
         "insert": [
           "    },\n",
@@ -14554,172 +14554,10 @@
         ]
       },
       {
-        "start": 41875,
+        "start": 42045,
         "removed": 185,
         "insert": [
           "  ]\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/async_promise_chain_js/README.md": {
-    "before": "1ba9f120f18ae20f",
-    "after": "03517065f8ced8b3",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "A promise chain reads `req.query.PREFIX` inside the second `.then`\n"
-        ]
-      },
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "`taint-unsanitised-flow` from the request source to the exec sink.\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/async_promise_chain_js/chain.js": {
-    "before": "3177bb1b05b7ead3",
-    "after": "d54eb74fb935fea3",
-    "hunks": [
-      {
-        "start": 5,
-        "removed": 1,
-        "insert": [
-          "// Intended finding: taint-unsanitised-flow from req.query.PREFIX to\n"
-        ]
-      },
-      {
-        "start": 12,
-        "removed": 1,
-        "insert": [
-          "    .then(text => req.query.PREFIX + text)\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/async_python/README.md": {
-    "before": "38992beaa9442b0e",
-    "after": "67f09908c9871652",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "Python async flow \u2014 input() → subprocess.run through asyncio.gather.\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/async_python/chain.py": {
-    "before": "de2f7c13aac5a4ea",
-    "after": "1a58d9429502b45e",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "# Intended finding: taint-unsanitised-flow from input() to\n"
-        ]
-      },
-      {
-        "start": 13,
-        "removed": 1,
-        "insert": [
-          "    cmd = input()\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/async_rust/README.md": {
-    "before": "52d04e4318c0f4f8",
-    "after": "ae37f59e5c88e6eb",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "`fetch_and_exec` reads `CMD` from a request header and passes it to\n"
-        ]
-      },
-      {
-        "start": 5,
-        "removed": 1,
-        "insert": [
-          "finding is `taint-unsanitised-flow` from the request source to the Tokio\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/async_rust/main.rs": {
-    "before": "d77d16d6c819f9d0",
-    "after": "9eddcfac4fe74d4c",
-    "hunks": [
-      {
-        "start": 9,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 11,
-        "removed": 2,
-        "insert": [
-          "async fn fetch_and_exec(headers: &HeaderMap) {\n",
-          "    let cmd = headers.get(\"cmd\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      },
-      {
-        "start": 21,
-        "removed": 3,
-        "insert": [
-          "pub async fn handle(headers: &HeaderMap) {\n",
-          "    fetch_and_exec(headers).await;\n"
-        ]
-      },
-      {
-        "start": 25,
-        "removed": 0,
-        "insert": [
-          "\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/baseline_sqli_new/handler.py": {
-    "before": "a917146ac4f09ba4",
-    "after": "03597d4846f82e9b",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "    user_id = input()\n"
-        ]
-      },
-      {
-        "start": 9,
-        "removed": 1,
-        "insert": [
-          "    post_id = input()\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/baseline_sqli_vuln/handler.py": {
-    "before": "04f4e92b5d2cca87",
-    "after": "dce781ec264ef813",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "    user_id = input()\n"
         ]
       }
     ]
@@ -14755,190 +14593,6 @@
         "removed": 1,
         "insert": [
           "    char shell_line[256]; char *shell = fgets(shell_line, sizeof shell_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/closure_capture_js/README.md": {
-    "before": "666c43be9f2aa94c",
-    "after": "74537fcb06b0a6d0",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "`makeHandler` captures `req.query.USER_INPUT` in a closure and returns an\n"
-        ]
-      },
-      {
-        "start": 5,
-        "removed": 1,
-        "insert": [
-          "finding is `taint-unsanitised-flow` from the request source to the exec sink.\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/closure_capture_js/handler.js": {
-    "before": "7cde3deec995f86c",
-    "after": "7871dcbf40d771f2",
-    "hunks": [
-      {
-        "start": 7,
-        "removed": 1,
-        "insert": [
-          "    const tainted = req.query.USER_INPUT;\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/closure_capture_py/handler.py": {
-    "before": "5d5647d9ddade212",
-    "after": "850a4dd95c14ad34",
-    "hunks": [
-      {
-        "start": 11,
-        "removed": 1,
-        "insert": [
-          "    tainted = input()\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/closure_capture_ts/README.md": {
-    "before": "272c6b98bd6e894d",
-    "after": "86c43b830f0d6375",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "`makeHandler` captures `req.query.USER_INPUT` in a closure and returns\n"
-        ]
-      },
-      {
-        "start": 5,
-        "removed": 1,
-        "insert": [
-          "expected finding is `taint-unsanitised-flow` from the request source to the\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/closure_capture_ts/handler.ts": {
-    "before": "3759fe83bb8926a5",
-    "after": "b9e22447ba3f86bb",
-    "hunks": [
-      {
-        "start": 7,
-        "removed": 1,
-        "insert": [
-          "    const tainted: string = req.query.USER_INPUT as string;\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/container_taint_js/README.md": {
-    "before": "f62b1ce4aba8d2d3",
-    "after": "c737007bc5482af1",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "`items.push(req.query.INPUT)` stores a tainted string into an array,\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/container_taint_js/main.js": {
-    "before": "37dc0949f8bd9fad",
-    "after": "aeeb555956eecff7",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "items.push(req.query.INPUT);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/container_taint_py/README.md": {
-    "before": "cc35490b8f4c3f18",
-    "after": "dd34cb48457cbcf2",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "`items.append(input())` stores a tainted string into a\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/container_taint_py/main.py": {
-    "before": "055783a864cbb281",
-    "after": "38f2a03e39cd5273",
-    "hunks": [
-      {
-        "start": 10,
-        "removed": 1,
-        "insert": [
-          "items.append(input())\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/cross_file_container_factory/app.js": {
-    "before": "5265455b61444c77",
-    "after": "8c559b8167414e29",
-    "hunks": [
-      {
-        "start": 8,
-        "removed": 1,
-        "insert": [
-          "    factory.fillBag(bag, req.query.INPUT);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/cross_file_context_callback/apply.js": {
-    "before": "d9f2e73bf117a516",
-    "after": "132f8e1ed3e60cb0",
-    "hunks": [
-      {
-        "start": 5,
-        "removed": 1,
-        "insert": [
-          "// `req.query.USER_CMD` surfaces a finding.\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/cross_file_context_callback/main.js": {
-    "before": "28362b7a5a5a5272",
-    "after": "03f66f099df4fd40",
-    "hunks": [
-      {
-        "start": 11,
-        "removed": 1,
-        "insert": [
-          "    const envValue = req.query.USER_CMD;\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/cross_file_context_two_call_sites/main.py": {
-    "before": "de99671d646c5035",
-    "after": "4c4a6a3f6890c476",
-    "hunks": [
-      {
-        "start": 15,
-        "removed": 2,
-        "insert": [
-          "    # TAINTED: input() is a taint source; flows through run_cmd to subprocess.call.\n",
-          "    user_cmd = input()\n"
         ]
       }
     ]
@@ -15021,19 +14675,6 @@
     "hunks": [
       {
         "start": 3,
-        "removed": 1,
-        "insert": [
-          "    const input = req.query.USER_INPUT;\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/dedup_alternative_paths/app.js": {
-    "before": "d971af4ac4e349e1",
-    "after": "885d2c7d7d73617f",
-    "hunks": [
-      {
-        "start": 16,
         "removed": 1,
         "insert": [
           "    const input = req.query.USER_INPUT;\n"
@@ -15195,48 +14836,6 @@
       }
     ]
   },
-  "fixtures/header_injection/rust/safe_set_header.rs": {
-    "before": "36c68e57416f203a",
-    "after": "a8689443740b7833",
-    "hunks": [
-      {
-        "start": 2,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 8,
-        "removed": 2,
-        "insert": [
-          "fn handler(response: &mut http::Response<(, headers: &HeaderMap)>) {\n",
-          "    let lang = headers.get(\"lang\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/header_injection/rust/unsafe_set_header.rs": {
-    "before": "8680f47c64547f78",
-    "after": "2bde6ee2974a9dc1",
-    "hunks": [
-      {
-        "start": 2,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 4,
-        "removed": 2,
-        "insert": [
-          "fn handler(response: &mut http::Response<(, headers: &HeaderMap)>) {\n",
-          "    let lang = headers.get(\"lang\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
   "fixtures/java_service/Service.java": {
     "before": "bda7cc5d4bd72557",
     "after": "e5b53f5a9680945d",
@@ -15304,78 +14903,6 @@
       }
     ]
   },
-  "fixtures/js_ts_pass2_deep_chain/main.js": {
-    "before": "facca4cec2a36152",
-    "after": "83f0e8e502c3eeaa",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "//   seed_handler     : writes `globalG1 = req.query.USER_INPUT`\n"
-        ]
-      },
-      {
-        "start": 31,
-        "removed": 1,
-        "insert": [
-          "    globalG1 = req.query.USER_INPUT;\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/ldap_injection/c/safe_ldap_search.c": {
-    "before": "8eed248777b3df84",
-    "after": "9f7302858a7be8e5",
-    "hunks": [
-      {
-        "start": 9,
-        "removed": 1,
-        "insert": [
-          "    char user_filter_line[256]; char *user_filter = fgets(user_filter_line, sizeof user_filter_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/ldap_injection/c/unsafe_ldap_search.c": {
-    "before": "f2cbea9ab825b0fe",
-    "after": "4a35bd83bf1c8551",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "    char user_filter_line[256]; char *user_filter = fgets(user_filter_line, sizeof user_filter_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/ldap_injection/cpp/safe_ldap_search.cpp": {
-    "before": "a85a21f03cebe76a",
-    "after": "bc68f90a86157729",
-    "hunks": [
-      {
-        "start": 8,
-        "removed": 1,
-        "insert": [
-          "    char user_filter_line[256]; char* user_filter = fgets(user_filter_line, sizeof user_filter_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/ldap_injection/cpp/unsafe_ldap_search.cpp": {
-    "before": "4c66ec5fbfc4719e",
-    "after": "022a5f97abde3ef3",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "    char user_filter_line[256]; char* user_filter = fgets(user_filter_line, sizeof user_filter_line, stdin);\n"
-        ]
-      }
-    ]
-  },
   "fixtures/mixed_project/README.md": {
     "before": "a53f09fe88b6ff93",
     "after": "1d0f6be33cca75e7",
@@ -15406,153 +14933,6 @@
         "removed": 1,
         "insert": [
           "    { \"id_prefix\": \"taint-unsanitised-flow\", \"min_count\": 1 },\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/safe_actix_content_type.rs": {
-    "before": "1ccc58d3acebe7ef",
-    "after": "089daec7e7274fa6",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 6,
-        "removed": 2,
-        "insert": [
-          "fn render(headers: &HeaderMap) -> HttpResponse {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/safe_host_allowlist_redirect.rs": {
-    "before": "38cd14fdacf68d37",
-    "after": "0fa461e820d61388",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 11,
-        "removed": 2,
-        "insert": [
-          "fn bounce(headers: &HeaderMap) -> Redirect {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/safe_redirect.rs": {
-    "before": "0eef9ac8ec8943b2",
-    "after": "427be9d29035de4b",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 13,
-        "removed": 2,
-        "insert": [
-          "fn bounce(headers: &HeaderMap) -> Redirect {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/safe_relative_redirect.rs": {
-    "before": "4f2cbf4795bc5173",
-    "after": "68679a8b21c6278e",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 13,
-        "removed": 2,
-        "insert": [
-          "fn bounce(headers: &HeaderMap) -> Redirect {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/unsafe_actix_location.rs": {
-    "before": "8f7a2fe7dc4aa10e",
-    "after": "9d963c128604bbc5",
-    "hunks": [
-      {
-        "start": 4,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 6,
-        "removed": 2,
-        "insert": [
-          "fn bounce(headers: &HeaderMap) -> HttpResponse {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/unsafe_actix_location_chained.rs": {
-    "before": "94c27ed2fd545d81",
-    "after": "a6669a5025615264",
-    "hunks": [
-      {
-        "start": 7,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 9,
-        "removed": 2,
-        "insert": [
-          "fn bounce(headers: &HeaderMap) -> HttpResponse {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/open_redirect/rust/unsafe_redirect.rs": {
-    "before": "409faef10bd02120",
-    "after": "02afd54d10cb3181",
-    "hunks": [
-      {
-        "start": 3,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 5,
-        "removed": 2,
-        "insert": [
-          "fn bounce(headers: &HeaderMap) -> Redirect {\n",
-          "    let next = headers.get(\"next\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
         ]
       }
     ]
@@ -16978,109 +16358,6 @@
       }
     ]
   },
-  "fixtures/realistic/async_await/await_count.rs": {
-    "before": "87ca9b0309191222",
-    "after": "32d7f9b515030c89",
-    "hunks": [
-      {
-        "start": 9,
-        "removed": 2,
-        "insert": [
-          "pub async fn run(headers: &http::HeaderMap) -> String {\n",
-          "    let env = headers.get(\"x\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/realistic/async_await/tokio_join.rs": {
-    "before": "b7993faccc878fdf",
-    "after": "32458aafb2a3a0c0",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 3,
-        "insert": [
-          "pub async fn run(headers: &http::HeaderMap) {\n",
-          "    let url_a = headers.get(\"url-a\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n",
-          "    let url_b = headers.get(\"url-b\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/realistic/async_await/tokio_join_bare.rs": {
-    "before": "253911a7c111e22b",
-    "after": "180108759a61e41e",
-    "hunks": [
-      {
-        "start": 8,
-        "removed": 3,
-        "insert": [
-          "pub async fn run(headers: &http::HeaderMap) {\n",
-          "    let url_a = headers.get(\"url-a\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n",
-          "    let url_b = headers.get(\"url-b\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/realistic/sqli_xlang/sqli_py_django_qs_bare.py": {
-    "before": "fd81220441cb439f",
-    "after": "226c9e1a5857b6aa",
-    "hunks": [
-      {
-        "start": 13,
-        "removed": 1,
-        "insert": [
-          "    name = input()\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/realistic/sqli_xlang/sqli_py_django_qs_bound.py": {
-    "before": "958a8f2192d44b92",
-    "after": "bc7cd97c2f4468a1",
-    "hunks": [
-      {
-        "start": 11,
-        "removed": 1,
-        "insert": [
-          "    name = input()\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/receiver_chain_taint_java/Main.java": {
-    "before": "0406023cf7b35c86",
-    "after": "6d9ebba0df979fa6",
-    "hunks": [
-      {
-        "start": 12,
-        "removed": 1,
-        "insert": [
-          "        String tainted = request.getParameter(\"INPUT\");     // SOURCE\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/receiver_chain_taint_java/README.md": {
-    "before": "88e0ddeaf10bc111",
-    "after": "42419c0e8818579f",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "- Source: `request.getParameter(\"INPUT\")`\n"
-        ]
-      },
-      {
-        "start": 12,
-        "removed": 1,
-        "insert": [
-          "Expected finding: `taint-unsanitised-flow` from `request.getParameter` to `Runtime.exec`.\n"
-        ]
-      }
-    ]
-  },
   "fixtures/rust_web_app/README.md": {
     "before": "1e3141250d575b15",
     "after": "2400a5e1e9d40a0f",
@@ -17143,140 +16420,6 @@
         "insert": [
           "fn handle_cleanup(headers: &http::HeaderMap) -> Response {\n",
           "    let dir = headers.get(\"x-cleanup-dir\").unwrap().to_str().map(str::to_string).unwrap();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/switch_fall_through_c/handler.c": {
-    "before": "06aaa7262b6f6074",
-    "after": "23d46966217864be",
-    "hunks": [
-      {
-        "start": 17,
-        "removed": 1,
-        "insert": [
-          "    char user_line[256]; char *user = fgets(user_line, sizeof user_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/symex/go_nil_check_path_feasible.go": {
-    "before": "74622a9c660e7b2f",
-    "after": "57a11c96e1f58aa5",
-    "hunks": [
-      {
-        "start": 10,
-        "removed": 2,
-        "insert": [
-          "func run(r *http.Request) error {\n",
-          "\tcmd := r.FormValue(\"SSH_ORIGINAL_COMMAND\")\n"
-        ]
-      },
-      {
-        "start": 25,
-        "removed": 2,
-        "insert": [
-          "func handler(w http.ResponseWriter, r *http.Request) {\n",
-          "\t_ = run(r)\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/symex/js_bool_flag_branch_feasible.js": {
-    "before": "b9291a46b0e8710b",
-    "after": "83844cf160baccf1",
-    "hunks": [
-      {
-        "start": 5,
-        "removed": 1,
-        "insert": [
-          "  const cmd = req.query.USER_COMMAND;\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/symex/match_suppresses_safe_arm.rs": {
-    "before": "2003a2822e9422d0",
-    "after": "20f3f248a51a88b5",
-    "hunks": [
-      {
-        "start": 9,
-        "removed": 1,
-        "insert": [
-          "use http::HeaderMap;\n"
-        ]
-      },
-      {
-        "start": 18,
-        "removed": 2,
-        "insert": [
-          "pub fn dispatch(cap: Cap, headers: &HeaderMap) {\n",
-          "    let user_cmd = headers.get(\"user-cmd\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/symex/py_bool_flag_branch_feasible.py": {
-    "before": "14db4ab46124f0f6",
-    "after": "014b41ade9b396d0",
-    "hunks": [
-      {
-        "start": 7,
-        "removed": 1,
-        "insert": [
-          "    cmd = input()\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/xpath_injection/c/safe_xpath_query.c": {
-    "before": "f0f98b86723d6dc4",
-    "after": "27f719bfaa24c0a1",
-    "hunks": [
-      {
-        "start": 9,
-        "removed": 1,
-        "insert": [
-          "    char user_expr_line[256]; char *user_expr = fgets(user_expr_line, sizeof user_expr_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/xpath_injection/c/unsafe_xpath_query.c": {
-    "before": "298780a524f0f850",
-    "after": "78a04ba08b2419af",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "    char user_expr_line[256]; char *user_expr = fgets(user_expr_line, sizeof user_expr_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/xpath_injection/cpp/safe_xpath_query.cpp": {
-    "before": "0eb44d45de515781",
-    "after": "a68e4e3991863347",
-    "hunks": [
-      {
-        "start": 9,
-        "removed": 1,
-        "insert": [
-          "    char user_expr_line[256]; char *user_expr = fgets(user_expr_line, sizeof user_expr_line, stdin);\n"
-        ]
-      }
-    ]
-  },
-  "fixtures/xpath_injection/cpp/unsafe_xpath_query.cpp": {
-    "before": "c601182c2aae5478",
-    "after": "a3b8d97dad857980",
-    "hunks": [
-      {
-        "start": 6,
-        "removed": 1,
-        "insert": [
-          "    char user_expr_line[256]; char *user_expr = fgets(user_expr_line, sizeof user_expr_line, stdin);\n"
         ]
       }
     ]

@@ -15,6 +15,7 @@ use crate::patterns::Severity;
 use crate::ssa::const_prop::ConstLattice;
 use crate::ssa::type_facts::TypeFactResult;
 use crate::ssa::{SsaOp, SsaValue};
+use crate::summary::ssa_summary::TaintTransform;
 use crate::symbol::Lang;
 use crate::taint::path_state::{PredicateKind, classify_condition};
 use petgraph::graph::NodeIndex;
@@ -156,14 +157,37 @@ fn ssa_all_sink_operands_constant(
         return false;
     };
 
-    let operand_const = |v: SsaValue| -> bool {
-        ssa_operand_constant(ctx, v, sink, facts, callee_desc, callee_parts, outer_parts)
+    // One trace for all operands: the pure call can sit in one operand
+    // (`strings`) and the value it formats in another (`t`).
+    let mut pure_calls = GoPureCallTrace::default();
+    let mut operand_const = |v: SsaValue| -> bool {
+        ssa_operand_constant(
+            ctx,
+            v,
+            sink,
+            callee_desc,
+            callee_parts,
+            outer_parts,
+            &mut pure_calls,
+        )
     };
     let args_ok = args
         .iter()
         .all(|group| group.iter().all(|v| operand_const(*v)));
-    let receiver_ok = receiver.is_none_or(operand_const);
-    args_ok && receiver_ok
+    let receiver_ok = receiver.is_none_or(&mut operand_const);
+    args_ok
+        && receiver_ok
+        && !(pure_calls.followed
+            && go_values_rest_on_aliased_def(ctx.cfg, &facts.ssa, pure_calls.values.into_iter()))
+}
+
+/// What the constant proof of one sink's operands saw of Go pure string
+/// calls ([`go_pure_string_call_name`]): whether it followed one, and every
+/// value it visited.
+#[derive(Default)]
+struct GoPureCallTrace {
+    followed: bool,
+    values: Vec<SsaValue>,
 }
 
 /// SSA-backed reassign-aware safety probe: every operand of the sink
@@ -875,11 +899,14 @@ fn ssa_operand_constant(
     ctx: &AnalysisContext,
     root: SsaValue,
     sink: NodeIndex,
-    facts: &BodyConstFacts,
     callee_desc: &str,
     callee_parts: &[&str],
     outer_parts: &[&str],
+    pure_calls: &mut GoPureCallTrace,
 ) -> bool {
+    let Some(facts) = ctx.body_const_facts else {
+        return false;
+    };
     let cfg = ctx.cfg;
     let mut saw_bounded_arm = false;
     let mut deferred_format_name = false;
@@ -888,6 +915,9 @@ fn ssa_operand_constant(
     while let Some((v, use_node)) = stack.pop() {
         if !visited.insert((v, use_node)) {
             continue;
+        }
+        if ctx.lang == Lang::Go {
+            pure_calls.values.push(v);
         }
         // A name the node only passes to calls that return a literal on
         // every path (`CallMeta::constant_call_uses`) does not reach the
@@ -927,9 +957,15 @@ fn ssa_operand_constant(
                     sink_caps |= *caps;
                 }
             }
-            if sink_caps == Cap::SQL_QUERY
-                && proof.supported_at(inst, &facts.ssa, cfg, ctx.type_facts)
-            {
+            // A Go map read picks one of the map's literal values for any
+            // sink class those literals cannot inject into.
+            let bounded = if ctx.lang == Lang::Go {
+                !sink_caps.is_empty()
+                    && crate::cfg::LiteralArmValue::SPELLING_CAPS.contains(sink_caps)
+            } else {
+                sink_caps == Cap::SQL_QUERY
+            };
+            if bounded && proof.supported_at(inst, &facts.ssa, cfg, ctx.type_facts) {
                 saw_bounded_arm = true;
                 continue;
             }
@@ -960,7 +996,11 @@ fn ssa_operand_constant(
                     stack.extend(group.iter().map(|v| (*v, Some(cfg_node))));
                 }
                 if let Some(r) = receiver {
-                    stack.push((*r, None));
+                    if go_pure_string_call_name(ctx, facts, *r, cfg_node) {
+                        pure_calls.followed = true;
+                    } else {
+                        stack.push((*r, None));
+                    }
                 }
             }
             SsaOp::Param { .. } | SsaOp::SelfParam | SsaOp::CatchParam | SsaOp::Source => {
@@ -972,6 +1012,10 @@ fn ssa_operand_constant(
                 let name = inst.var_name.as_deref().unwrap_or("");
                 if matches!(inst.op, SsaOp::Source) {
                     return false;
+                }
+                if use_node.is_some_and(|n| go_pure_string_call_name(ctx, facts, v, n)) {
+                    pure_calls.followed = true;
+                    continue;
                 }
                 if name == "format"
                     && matches!(inst.op, SsaOp::Param { .. })
@@ -998,6 +1042,55 @@ fn ssa_operand_constant(
         }
     }
     !deferred_format_name || saw_bounded_arm
+}
+
+/// Whether any of the Go values `roots` is, or is copied, projected, joined
+/// or computed from, the definition of a variable whose address is taken or
+/// that a function literal assigns ([`crate::cfg::NodeInfo::aliased_def`]).
+/// SSA keeps such a variable at its declared value after `rows.Scan(&name)`
+/// or a closure write, and constant propagation hands that value on to every
+/// copy, so `label := name` looks as constant as a literal.  A read of a
+/// fresh literal map ([`crate::cfg::NodeInfo::literal_arm_value`]) yields one
+/// of the map's literals whatever its key, so the key is not followed.
+fn go_values_rest_on_aliased_def(
+    cfg: &crate::cfg::Cfg,
+    ssa: &crate::ssa::SsaBody,
+    roots: impl Iterator<Item = SsaValue>,
+) -> bool {
+    let mut seen: HashSet<SsaValue> = HashSet::new();
+    let mut stack: Vec<SsaValue> = roots.collect();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let Some(node) = ssa
+            .value_defs
+            .get(v.0 as usize)
+            .and_then(|d| cfg.node_weight(d.cfg_node))
+        else {
+            continue;
+        };
+        if node.aliased_def {
+            return true;
+        }
+        if node.literal_arm_value.is_some() {
+            continue;
+        }
+        let Some(inst) = find_inst(ssa, v) else {
+            continue;
+        };
+        match &inst.op {
+            SsaOp::Assign(vals) => stack.extend(vals.iter().copied()),
+            SsaOp::Phi(ops) => stack.extend(ops.iter().map(|(_, v)| *v)),
+            SsaOp::FieldProj { receiver, .. } => stack.push(*receiver),
+            SsaOp::Call { args, receiver, .. } => {
+                stack.extend(args.iter().flatten().copied());
+                stack.extend(receiver.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True when node `n` passes `name` only to calls that return a literal on
@@ -1080,6 +1173,147 @@ fn is_callee_fragment(
 fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [u8] {
     let (start, end) = cfg[node].ast.span;
     src.get(start..end).unwrap_or(&[])
+}
+
+/// Go standard library calls, by package, whose result is spelled only by
+/// their arguments.
+const GO_PURE_STRING_CALLS: &[(&str, &[&str])] = &[
+    ("fmt", &["Sprintf", "Sprint", "Sprintln"]),
+    (
+        "strings",
+        &[
+            "ToUpper",
+            "ToLower",
+            "TrimSpace",
+            "Trim",
+            "TrimLeft",
+            "TrimRight",
+            "TrimPrefix",
+            "TrimSuffix",
+            "Replace",
+            "ReplaceAll",
+            "Repeat",
+        ],
+    ),
+];
+
+/// True when `v` is a free name that node `n` reads only as part of calls in
+/// [`GO_PURE_STRING_CALLS`]: the package (`fmt`), the function (`Sprintf`) or
+/// the whole callee of `fmt.Sprintf(..)`. None of them is a value, and those
+/// calls build their result from their own arguments, which are operands of
+/// their own. The name and the package must be bound nowhere in the file and
+/// be no parameter in scope, so a local that shadows the package keeps its
+/// data.
+fn go_pure_string_call_name(
+    ctx: &AnalysisContext,
+    facts: &BodyConstFacts,
+    v: SsaValue,
+    n: NodeIndex,
+) -> bool {
+    if ctx.lang != Lang::Go || !facts.ssa.synthetic_externals.contains(&v) {
+        return false;
+    }
+    let Some(name) = facts
+        .ssa
+        .value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+    else {
+        return false;
+    };
+    let bound = |x: &str| {
+        ctx.scope_param_names().any(|p| p == x)
+            || ctx.cfg.node_indices().any(|i| {
+                let t = &ctx.cfg[i].taint;
+                t.defines.as_deref() == Some(x) || t.extra_defines.iter().any(|d| d == x)
+            })
+    };
+    let pure = |pkg: &[u8], func: &[u8]| {
+        GO_PURE_STRING_CALLS
+            .iter()
+            .any(|(p, fs)| p.as_bytes() == pkg && fs.iter().any(|f| f.as_bytes() == func))
+            && !bound(std::str::from_utf8(pkg).unwrap_or(""))
+            && go_file_imports_std_package(ctx.source_bytes, pkg)
+    };
+    // The whole callee (`fmt.Sprintf`) is recorded as a use as well.
+    if let Some((pkg, func)) = name.split_once('.') {
+        if !pure(pkg.as_bytes(), func.as_bytes()) {
+            return false;
+        }
+    } else if bound(name)
+        || !GO_PURE_STRING_CALLS
+            .iter()
+            .any(|(p, fs)| *p == name || fs.contains(&name))
+    {
+        return false;
+    }
+    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let text = node_text(ctx.cfg, ctx.source_bytes, n);
+    let mut seen = false;
+    let mut from = 0;
+    while let Some(off) = find_subslice(&text[from..], name.as_bytes()) {
+        let start = from + off;
+        let end = start + name.len();
+        from = end;
+        if text[..start].last().is_some_and(ident) || text.get(end).is_some_and(ident) {
+            continue;
+        }
+        let before = &text[..start];
+        let after = &text[end..];
+        let whole = name.contains('.')
+            && !before.ends_with(b".")
+            && after.trim_ascii_start().starts_with(b"(");
+        // The name is the package of `fmt.Sprintf(`.
+        let as_package = !before.ends_with(b".")
+            && after.strip_prefix(b".").is_some_and(|rest| {
+                let len = rest.iter().take_while(|b| ident(b)).count();
+                pure(name.as_bytes(), &rest[..len])
+                    && rest[len..].trim_ascii_start().starts_with(b"(")
+            });
+        // The name is the function of `fmt.Sprintf(`.
+        let as_function = before.strip_suffix(b".").is_some_and(|head| {
+            let len = head.iter().rev().take_while(|b| ident(b)).count();
+            let pkg = &head[head.len() - len..];
+            !head[..head.len() - len].ends_with(b".")
+                && pure(pkg, name.as_bytes())
+                && after.trim_ascii_start().starts_with(b"(")
+        });
+        if !(whole || as_package || as_function) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+/// Whether the Go file `src` imports the standard package `pkg` under its own
+/// name (`"fmt"`, not `f "fmt"` or `. "fmt"`).  Without that import the name
+/// is an alias of another package (`fmt "example.org/colfmt"`) or a package
+/// variable declared in another file.  Imports precede every other
+/// declaration, so the search stops at the first function.
+fn go_file_imports_std_package(src: &[u8], pkg: &[u8]) -> bool {
+    let head = find_subslice(src, b"\nfunc ").map_or(src, |end| &src[..end]);
+    let quoted = [b"\"".as_slice(), pkg, b"\""].concat();
+    let mut from = 0;
+    while let Some(off) = find_subslice(&head[from..], &quoted) {
+        let start = from + off;
+        from = start + quoted.len();
+        // What precedes the path on its line: nothing in an import block,
+        // `import`, `import (` or a `;` between specs on one line.
+        let line_start = head[..start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+        let prefix = head[line_start..start].trim_ascii();
+        if prefix.is_empty()
+            || prefix == b"import"
+            || prefix.ends_with(b"(")
+            || prefix.ends_with(b";")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `name` is a use the CFG recorded only because of Rust syntax
@@ -3797,6 +4031,69 @@ fn cond_url_host_guard(info: &crate::cfg::NodeInfo, ctx: &AnalysisContext) -> Op
     Some(hc.is_eq != info.condition_negated)
 }
 
+/// Shell metacharacter rejections (`if x.contains(";") { return }`): the
+/// condition node, the tested variable and the rejected characters as bits
+/// of the set in [`crate::taint::path_state::shell_metachars_rejected`].
+fn shell_denylist_guards(ctx: &AnalysisContext) -> Vec<(NodeIndex, String, u16)> {
+    use crate::taint::path_state::{classify_condition_with_target, shell_metachars_rejected};
+    let mut out = Vec::new();
+    for idx in ctx.cfg.node_indices() {
+        let info = &ctx.cfg[idx];
+        if info.kind != StmtKind::If {
+            continue;
+        }
+        let Some(text) = info.condition_text.as_deref() else {
+            continue;
+        };
+        let (kind, target) = classify_condition_with_target(text);
+        if kind != PredicateKind::ShellMetaValidated {
+            continue;
+        }
+        let rejected = shell_metachars_rejected(text);
+        let target = target
+            .filter(|t| info.condition_vars.iter().any(|v| v == t))
+            .or_else(|| match info.condition_vars.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            });
+        if let Some(target) = target
+            && rejected != 0
+        {
+            out.push((idx, target, rejected));
+        }
+    }
+    out
+}
+
+/// A shell sink is guarded when, for a variable it reads, the rejections
+/// of that variable that dominate it in the same function together cover
+/// [`crate::taint::path_state::SHELL_GUARD_CHARS`], and the sink does not
+/// run that variable as its whole command or script.
+fn shell_denylist_covers(
+    guards: &[(NodeIndex, String, u16)],
+    ctx: &AnalysisContext,
+    doms: &petgraph::algo::dominators::Dominators<NodeIndex>,
+    sink: NodeIndex,
+) -> bool {
+    use crate::taint::path_state::SHELL_GUARD_CHARS;
+    if guards.is_empty() {
+        return false;
+    }
+    let sink_info = &ctx.cfg[sink];
+    let sink_func = sink_info.ast.enclosing_func.as_deref();
+    sink_info.taint.uses.iter().any(|var| {
+        let covered = guards
+            .iter()
+            .filter(|(idx, target, _)| {
+                target == var
+                    && ctx.cfg[*idx].ast.enclosing_func.as_deref() == sink_func
+                    && dominates(doms, *idx, sink)
+            })
+            .fold(0u16, |acc, (_, _, bits)| acc | bits);
+        covered & SHELL_GUARD_CHARS == SHELL_GUARD_CHARS && !sink_info.runs_shell_text_whole(var)
+    })
+}
+
 /// Find all nodes in the CFG that are calls to guard functions.
 fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
     let guard_rules = rules::guard_rules(ctx.lang);
@@ -3934,15 +4231,18 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
                         result.push((succ, Cap::OPEN_REDIRECT | Cap::SSRF));
                     }
-                } else if matches!(
-                    kind,
-                    PredicateKind::ShellMetaValidated | PredicateKind::BoundedLength
-                ) {
-                    // Shell-metachar rejection and bounded-length checks only
-                    // guard shell-family sinks.  Keep scope tight so unrelated
-                    // sinks (SQL, XSS) aren't silenced when a shell gate
-                    // happens to sit upstream.
+                } else if kind == PredicateKind::BoundedLength
+                    || (kind == PredicateKind::ShellMetaValidated
+                        && crate::taint::path_state::is_dash_prefix_rejection(cond_text))
+                {
+                    // Bounded-length checks and the dash-prefix argv check
+                    // only guard shell-family sinks.  Keep scope tight so
+                    // unrelated sinks (SQL, XSS) aren't silenced when a shell
+                    // gate happens to sit upstream.  Character rejections are
+                    // credited per sink by `shell_denylist_guards`.
                     result.push((idx, Cap::SHELL_ESCAPE | Cap::CODE_EXEC));
+                } else if kind == PredicateKind::ShellMetaValidated {
+                    // Credited per sink by `shell_denylist_guards`.
                 } else {
                     // Path-traversal rejection guard.  When the condition
                     // matches a path-rejection idiom recognised by
@@ -4994,12 +5294,112 @@ fn elem_read_pinned(cfg: &crate::cfg::Cfg, sink_info: &crate::cfg::NodeInfo, v: 
     !sink_info.elem_base_unstable && defs <= 1
 }
 
+/// True when every value reaching the sink's payload positions comes, through
+/// copies, string building and joins, from calls to project functions whose
+/// summaries sanitize all of `sink_caps`, or is a constant.  At least one such
+/// call must be found.  The taint engine applies the helper's summary at the
+/// call and drops the flow; this keeps the structural rule from reporting the
+/// same sink as unguarded when the sanitizer runs inside the helper rather
+/// than inline (`cmd = build_cmd(name); subprocess.run(cmd, shell=True)`).
+///
+/// Without `sink_payload_args` every positional argument counts.  `false`
+/// whenever the SSA view of the sink or the SSA summaries are missing.
+fn sink_payload_from_sanitizing_callee(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    sink_caps: Cap,
+) -> bool {
+    let Some(facts) = ctx.body_const_facts else {
+        return false;
+    };
+    let ssa = &facts.ssa;
+    let Some(&sink_val) = ssa.cfg_node_map.get(&sink) else {
+        return false;
+    };
+    let Some(inst) = find_inst(ssa, sink_val) else {
+        return false;
+    };
+    let SsaOp::Call { args, .. } = &inst.op else {
+        return false;
+    };
+    let arity = ctx.cfg[sink].call.arg_uses.len().min(args.len());
+    let positions: Vec<usize> = match &ctx.cfg[sink].call.sink_payload_args {
+        Some(p) if !p.is_empty() => p.clone(),
+        _ => (0..arity).collect(),
+    };
+    if positions.is_empty() {
+        return false;
+    }
+
+    // The helper's SSA summary says what it returns: every parameter reaches
+    // the return with the sink's caps stripped, and the return adds no
+    // source.  The local summary's sanitizer caps only say that a sanitizer
+    // is called somewhere in the body, not that its result is returned.
+    let Some(ssa_summaries) = ctx.ssa_summaries else {
+        return false;
+    };
+    let sanitizes = |callee: &str| {
+        let leaf = callee_leaf_name(callee);
+        ssa_summaries.iter().any(|(k, s)| {
+            k.lang == ctx.lang
+                && k.name == leaf
+                && s.source_caps.is_empty()
+                && !s.param_to_return.is_empty()
+                && s.param_to_return.iter().all(|(_, t)| {
+                    matches!(t, TaintTransform::StripBits(c) if (sink_caps & !*c).is_empty())
+                })
+        })
+    };
+
+    const MAX_VALUES: usize = 64;
+    let mut seen: HashSet<SsaValue> = HashSet::new();
+    let mut found = false;
+    let mut stack: Vec<SsaValue> = Vec::new();
+    for pos in positions {
+        match args.get(pos) {
+            Some(group) => stack.extend(group.iter().copied()),
+            None => return false,
+        }
+    }
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > MAX_VALUES {
+            return false;
+        }
+        if matches!(
+            facts.const_values.get(&v),
+            Some(
+                ConstLattice::Str(_)
+                    | ConstLattice::Int(_)
+                    | ConstLattice::Bool(_)
+                    | ConstLattice::Null
+            )
+        ) {
+            continue;
+        }
+        let Some(def) = find_inst(ssa, v) else {
+            return false;
+        };
+        match &def.op {
+            SsaOp::Const(_) => {}
+            SsaOp::Call { callee, .. } if sanitizes(callee) => found = true,
+            SsaOp::Assign(uses) => stack.extend(uses.iter().copied()),
+            SsaOp::Phi(operands) => stack.extend(operands.iter().map(|(_, v)| *v)),
+            _ => return false,
+        }
+    }
+    found
+}
+
 impl CfgAnalysis for UnguardedSink {
     fn run(&self, ctx: &AnalysisContext) -> Vec<CfgFinding> {
         let doms = dominators::compute_dominators(ctx.cfg, ctx.entry);
         let sink_nodes = dominators::find_sink_nodes(ctx.cfg);
         let guard_nodes = find_guard_nodes(ctx);
         let pinning_guards = find_value_pinning_guards(ctx);
+        let shell_denylists = shell_denylist_guards(ctx);
 
         let mut findings = Vec::new();
 
@@ -5012,6 +5412,13 @@ impl CfgAnalysis for UnguardedSink {
                     acc
                 }
             });
+            // Go logging needs evidence that outside input reaches the
+            // record. A missing guard on its own is ordinary logging.
+            let sink_caps = if ctx.lang == Lang::Go {
+                sink_caps.difference(Cap::LOG_INJECTION)
+            } else {
+                sink_caps
+            };
             if sink_caps.is_empty() {
                 continue;
             }
@@ -5032,7 +5439,8 @@ impl CfgAnalysis for UnguardedSink {
                             || elem_read_pinned(ctx.cfg, sink_info, v)
                     })
                     && dominates(&doms, *guard_idx, *sink)
-            });
+            }) || (sink_caps.contains(Cap::SHELL_ESCAPE)
+                && shell_denylist_covers(&shell_denylists, ctx, &doms, *sink));
 
             // Also check if an inline sanitizer dominates this sink (same function).
             let has_sanitizer = ctx.cfg.node_indices().any(|idx| {
@@ -5061,6 +5469,13 @@ impl CfgAnalysis for UnguardedSink {
                     false
                 }
             });
+
+            // Sanitizer inside a project helper whose result is bound first
+            // (`cmd = build_cmd(name)`, where `build_cmd` returns
+            // `shlex.quote(name)`).  The helper's summary covers the sink's
+            // caps, and nothing else non-constant reaches the payload.
+            let has_interprocedural_sanitizer = has_interprocedural_sanitizer
+                || sink_payload_from_sanitizing_callee(ctx, *sink, sink_caps);
 
             // Library sanitizer wrapping an argument (`res.send(escapeHtml(x))`,
             // `shell_exec('wc -l ' . escapeshellarg($f))`): the taint engine
@@ -5209,6 +5624,14 @@ impl CfgAnalysis for UnguardedSink {
             // writer type, so the flow is not confirmed here (`!has_taint`)
             // and the structural finding would be a twin false positive.
             if !has_taint && go_fprintf_writer_non_response(ctx, *sink, sink_caps) {
+                continue;
+            }
+
+            // Go response write after a literal non-HTML `Content-Type`
+            // (`cfg::go_response_media`): the taint engine drops
+            // `HTML_ESCAPE` on the same node.
+            if !has_taint && sink_caps == Cap::HTML_ESCAPE && ctx.cfg[*sink].non_html_response_write
+            {
                 continue;
             }
 

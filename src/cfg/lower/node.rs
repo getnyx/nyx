@@ -707,6 +707,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // found inside the node rather than the node's own callee.
     let mut text_from_member_label = false;
     let mut member_sink_in_callback = false;
+    let mut callback_member = None;
 
     // For declarations/assignments whose RHS is a member expression (not a call),
     // try to classify the member expression text as a source.
@@ -750,7 +751,6 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         let hoisted_is_sink = matches!(found, DataLabel::Sink(_));
         let hoisted_is_source = matches!(found, DataLabel::Source(_));
-        labels.push(found);
         // When the hoisted label is a Sink contributed from inside a
         // callback-argument function literal (the `sequelize.transaction(async
         // (t) => { sequelize.query(`…`, opts) })` idiom), record the INNER sink
@@ -769,13 +769,25 @@ pub(in crate::cfg) fn push_node<'a>(
         // and that unrelated `'ok'` literal then masqueraded as a constant
         // payload and suppressed a real SSRF finding.
         if hoisted_is_sink {
-            member_sink_in_callback = matches!(lang, "javascript" | "typescript" | "tsx")
-                && std::iter::successors(member.parent(), |node| node.parent())
+            let callback = if crate::cfg::lower::stores::is_js_ts_lang(lang) {
+                std::iter::successors(member.parent(), |node| node.parent())
                     .take_while(|node| node.id() != ast.id())
-                    .any(|node| lookup_node(lang, node) == Kind::Function);
+                    .find(|node| lookup_node(lang, *node) == Kind::Function)
+            } else {
+                None
+            };
+            member_sink_in_callback = callback.is_some();
+            if let Some(callback) = callback {
+                callback_member = Some((callback, member, found));
+            }
             if let Some(inner) = first_callback_sink_call(ast, lang, code, extra) {
                 hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
             }
+        }
+        // The callback has its own CFG. Its sink consumes the callback's
+        // operands and must not consume the registration call's operands.
+        if !member_sink_in_callback {
+            labels.push(found);
         }
         // Update text so the callee name reflects the source.
         // Preserve the original callee in outer_callee so inter-procedural
@@ -789,7 +801,7 @@ pub(in crate::cfg) fn push_node<'a>(
         // and the synthetic `source_to_callback` emission recognise it.
         // The Source label still attaches, so the resolved-value taint
         // flows from the inner `Promise.resolve(req.body)`.
-        if !outer_is_promise_callback {
+        if !outer_is_promise_callback && !member_sink_in_callback {
             let callback_source = hoisted_is_source
                 && crate::cfg::lower::stores::is_js_ts_lang(lang)
                 && scope
@@ -1131,8 +1143,18 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
+    // Go plain-text log records: appends to a named log file, the standard
+    // logger and its writer. A definition or return whose whole value cannot
+    // carry a line break clears the capability.
     let go_log_positions = if lang == "go" {
-        call_ast.and_then(super::super::imports::go_log_payload)
+        if crate::cfg::go_log::clean_definition(ast, code) {
+            labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
+        }
+        call_ast.and_then(|call| {
+            super::super::imports::go_log_payload(call).or_else(|| {
+                crate::cfg::go_log::payload(call, code).filter(|positions| !positions.is_empty())
+            })
+        })
     } else {
         None
     };
@@ -1438,6 +1460,11 @@ pub(in crate::cfg) fn push_node<'a>(
                     {
                         continue;
                     }
+                    if member_sink_in_callback {
+                        // The gate uses this call's payload, independently
+                        // of any literal in the callback.
+                        hoisted_sink = None;
+                    }
                     if has_sink_label {
                         if !labels.contains(&gm.label) {
                             labels.push(gm.label);
@@ -1592,6 +1619,20 @@ pub(in crate::cfg) fn push_node<'a>(
                 }
             }
         }
+    }
+
+    // An opaque registration can supply its inputs to a callback parameter.
+    // Keep that possible flow when the registration has no sink of its own.
+    if let Some((callback, member, first)) = callback_member
+        && gate_filters.is_empty()
+        && !labels
+            .iter()
+            .any(|label| matches!(label, DataLabel::Sink(_)))
+        && let Some((sink, call)) =
+            helpers::js_callback_input_sink(callback, member, first, lang, code, extra)
+    {
+        labels.push(sink);
+        hoisted_sink = call.map(|node| Box::new(compute_hoisted_sink(node, lang, code)));
     }
 
     // A Go sink nested in an argument reads only its own payload arguments:
@@ -1913,6 +1954,7 @@ pub(in crate::cfg) fn push_node<'a>(
             crate::ssa::type_facts::is_go_writer_sink_callee(&text)
                 && go_writer_arg_is_non_response(cn, code)
                 || go_writes_to_fresh_digest(cn, code)
+                || crate::cfg::go_log::writes_log_stream(cn, code)
         })
     {
         for label in labels.iter_mut() {
@@ -2431,18 +2473,34 @@ pub(in crate::cfg) fn push_node<'a>(
 
     let collection_literal = if matches!(lang, "java" | "rust")
         && labels.is_empty()
-        && defines.is_some()
+        && let Some(name) = defines.as_deref()
         && extra_defines.is_empty()
         && rmw.is_none()
     {
         if lang == "rust" {
-            crate::cfg::rust_fixed_map_slots::assignment_reads_literal(ast, code)
+            crate::cfg::rust_fixed_map_slots::binding_reads_literal(ast, name, code)
         } else {
             java_literal_lists::assignment_reads_literal(ast, code)
         }
     } else {
         None
     };
+    // Go `x := m[k]` from a fresh local map whose reachable stores are all
+    // literals. A literal key reads no input. Go keeps `x := "lit"`
+    // non-constant, so no literal text is recorded either.
+    let go_map_read = if lang == "go"
+        && labels.is_empty()
+        && let Some(name) = defines.as_deref()
+        && extra_defines.is_empty()
+        && rmw.is_none()
+    {
+        crate::cfg::go_fixed_map_slots::binding_read(ast, name, code)
+    } else {
+        None
+    };
+    if go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Slot) {
+        uses.clear();
+    }
     // Preserve literal text for constant assignments and returns. The SSA
     // constant operation also exposes the literal to collection analysis.
     let const_text = if let Some(literal) = collection_literal {
@@ -3403,6 +3461,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3454,7 +3513,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3475,6 +3536,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3489,6 +3551,8 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_stores_response_body: false,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3567,6 +3631,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3621,7 +3686,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3643,6 +3710,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3657,6 +3725,8 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_stores_response_body: false,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,

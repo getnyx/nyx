@@ -2,9 +2,9 @@
 // builder gate only activates on `"Location"` so `"Content-Type"` headers
 // stay clean.
 use actix_web::HttpResponse;
-use std::env;
+use http::HeaderMap;
 
-fn render() -> HttpResponse {
-    let next = env::var("NEXT").unwrap_or_default();
+fn render(headers: &HeaderMap) -> HttpResponse {
+    let next = headers.get("next").unwrap().to_str().map(str::to_string).unwrap_or_default();
     HttpResponse::Ok().header("Content-Type", next).finish()
 }

@@ -50,9 +50,12 @@ mod fast_kind;
 mod go_append_log;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+pub(crate) mod go_fixed_map_slots;
 pub(crate) mod go_http;
+mod go_log;
 mod go_mongo;
 mod go_redirect_origin;
+mod go_response_media;
 mod go_text_template;
 pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
@@ -60,6 +63,7 @@ mod go_peer_values;
 
 mod helpers;
 mod hierarchy;
+mod html_template;
 mod imports;
 pub(crate) mod java_cookie;
 #[cfg(not(feature = "dynamic"))]
@@ -117,6 +121,8 @@ mod python_match;
 mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_client_auth;
 mod rust_collections;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_credential;

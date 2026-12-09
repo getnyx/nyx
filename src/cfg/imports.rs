@@ -1049,6 +1049,11 @@ pub(super) fn go_method_container(name: &str) -> String {
     GO_IMPORT_VIEW.with(|v| format!("{}::{name}", v.borrow().package))
 }
 
+/// Whether the Go file whose CFG is being built imports `path`.
+pub(super) fn go_file_imports(path: &str) -> bool {
+    GO_IMPORT_VIEW.with_borrow(|view| view.imports.iter().any(|i| i.path == path))
+}
+
 pub(super) fn go_imports_database_driver() -> bool {
     GO_IMPORT_VIEW.with_borrow(|view| view.has_database_driver)
 }
