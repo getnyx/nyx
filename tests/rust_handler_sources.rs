@@ -1471,3 +1471,271 @@ impl RouteReply {
     };
     assert_eq!(paths, expected);
 }
+
+/// Request and response types of a project's own handler layer. `attribute`
+/// reads a map the server fills, the other getters read client data.
+const FRONT_DESK: &str = r#"
+use std::collections::HashMap;
+pub struct DeskRequest {
+    pub headers: HashMap<String, String>,
+    pub cookies: HashMap<String, String>,
+    pub query: HashMap<String, String>,
+    pub attributes: HashMap<String, String>,
+}
+impl DeskRequest {
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn arg(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
+    pub fn attribute(&self, name: &str) -> String { self.attributes.get(name).cloned().unwrap_or_default() }
+}
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn done(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn close(msg: &str) -> Self { Self { status: 403, body: msg.to_owned() } }
+    pub fn fail(msg: &str) -> Self { Self { status: 500, body: msg.to_owned() } }
+}
+"#;
+
+fn desk_findings(cases: &[(&str, String)], rule: &str) -> BTreeSet<String> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("desk.rs"), FRONT_DESK).unwrap();
+    for (name, source) in cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == rule)
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn client_asserted_role_must_select_between_success_and_denial() {
+    let handler = |body: &str| {
+        format!(
+            r#"
+fn report() -> String {{ "quarterly".to_string() }}
+fn lookup_role(id: &str) -> String {{ if id == "7" {{ "admin".to_string() }} else {{ "user".to_string() }} }}
+fn session_admin(token: &str) -> bool {{ token.len() == 40 }}
+fn granted(name: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(name) }}
+pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
+{body}
+}}
+"#
+        )
+    };
+    let early = |test: &str| {
+        handler(&format!(
+            "    if {test} {{\n        let data = report();\n        return super::desk::DeskResponse::done(&data);\n    }}\n    super::desk::DeskResponse::close(\"denied\")"
+        ))
+    };
+    let cases = [
+        ("header_role", early(r#"request.header("X-Role") == "admin""#)),
+        (
+            "query_guard",
+            handler(
+                r#"    let role = request.arg("role");
+    if role != "superuser" {
+        return super::desk::DeskResponse::close("denied");
+    }
+    let data = report();
+    super::desk::DeskResponse::done(&data)"#,
+            ),
+        ),
+        (
+            "cookie_flag",
+            handler(
+                r#"    let is_admin = request.cookie("admin") == "true";
+    if is_admin {
+        let data = report();
+        return super::desk::DeskResponse::done(&data);
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        (
+            "permission_level",
+            handler(
+                r#"    let level = request.header("X-Access-Level").parse::<u32>().unwrap_or(0);
+    if level >= 5 { super::desk::DeskResponse::done("panel") } else { super::desk::DeskResponse::close("denied") }"#,
+            ),
+        ),
+        (
+            "signed_in_cookie",
+            handler(
+                r#"    let name = request.arg("name");
+    if request.cookie("authenticated") == "yes" {
+        return granted(&name);
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        // Both sides answer 200: a role filter, not an access decision.
+        (
+            "both_succeed",
+            handler(
+                r#"    if request.arg("role") == "admin" {
+        return super::desk::DeskResponse::done("all rows");
+    }
+    super::desk::DeskResponse::done("own rows")"#,
+            ),
+        ),
+        (
+            "server_error",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("DeskResponse::close", "DeskResponse::fail"),
+        ),
+        // The server fills this map; the client cannot set it.
+        ("server_attribute", early(r#"request.attribute("role") == "admin""#)),
+        ("server_role", early(r#"lookup_role(&request.arg("id")) == "admin""#)),
+        (
+            "server_role_local",
+            handler(
+                r#"    let role = lookup_role(&request.arg("id"));
+    if role == "admin" { super::desk::DeskResponse::done("panel") } else { super::desk::DeskResponse::close("denied") }"#,
+            ),
+        ),
+        (
+            "server_term",
+            early(r#"request.header("X-Role") == "admin" && session_admin(&request.cookie("session"))"#),
+        ),
+        (
+            "earlier_server_guard",
+            handler(
+                r#"    if !session_admin(&request.cookie("session")) {
+        return super::desk::DeskResponse::close("denied");
+    }
+    if request.header("X-Role") == "admin" {
+        return super::desk::DeskResponse::done("panel");
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        ("feature_flag", early(r#"request.arg("preview") == "true""#)),
+        ("narrowed_role", early(r#"request.arg("role") == "admin-readonly""#)),
+        ("proxy_identity", early(r#"request.header("X-Forwarded-Groups") == "admin""#)),
+        (
+            "log_level",
+            early(r#"request.arg("log-level").parse::<u8>().unwrap_or(0) >= 3"#),
+        ),
+        (
+            "rebound_request",
+            early(r#"request.header("X-Role") == "admin""#).replace(
+                "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {",
+                "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {\n    let _ = request;\n    let request = &super::desk::DeskRequest { headers: Default::default(), cookies: Default::default(), query: Default::default(), attributes: Default::default() };",
+            ),
+        ),
+    ];
+    let actual = desk_findings(&cases, "rs.auth.client_controlled_authorization");
+    let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        [
+            "header_role",
+            "query_guard",
+            "cookie_flag",
+            "permission_level",
+            "signed_in_cookie",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    };
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn request_switch_before_credential_check_must_reach_the_verified_response() {
+    let handler = |early: &str| {
+        format!(
+            r#"
+fn granted(user: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(user) }}
+fn service(user: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(user) }}
+fn login_form(_: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done("login") }}
+fn check_password(user: &str, password: &str) -> bool {{ !user.is_empty() && password.len() > 12 }}
+fn debug_enabled() -> bool {{ false }}
+fn canonical(user: &str) -> String {{ user.to_lowercase() }}
+pub fn sign_in(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
+    let user = request.arg("user");
+    let password = request.header("X-Password");
+{early}
+    if check_password(&user, &password) {{
+        granted(&user)
+    }} else {{
+        super::desk::DeskResponse::close("denied")
+    }}
+}}
+"#
+        )
+    };
+    let cases = [
+        (
+            "debug_header",
+            handler(
+                r#"    if request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "empty_password",
+            handler("    if password.is_empty() {\n        return granted(&user);\n    }"),
+        ),
+        (
+            "fixed_password",
+            handler(
+                "    if password == \"service-override-7\" {\n        return service(&user);\n    }",
+            ),
+        ),
+        // A different page for an empty form, and early returns that refuse.
+        (
+            "login_page",
+            handler("    if password.is_empty() {\n        return login_form(&user);\n    }"),
+        ),
+        (
+            "early_refusal",
+            handler(
+                "    if password.is_empty() {\n        return super::desk::DeskResponse::close(\"missing\");\n    }",
+            ),
+        ),
+        (
+            "constant_switch",
+            handler(
+                r#"    if false && request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "server_switch",
+            handler("    if debug_enabled() {\n        return granted(&user);\n    }"),
+        ),
+        (
+            "identity_literal",
+            handler("    if user == \"guest\" {\n        return service(&user);\n    }"),
+        ),
+        (
+            "rebound_value",
+            handler(
+                "    if request.arg(\"mode\") == \"plain\" {\n        return granted(&user);\n    }\n    let user = canonical(&user);",
+            ),
+        ),
+    ];
+    let actual = desk_findings(&cases, "rs.authn.verify_bypass");
+    let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        ["debug_header", "empty_password", "fixed_password"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(actual, expected);
+}

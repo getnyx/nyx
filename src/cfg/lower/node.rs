@@ -3511,6 +3511,8 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_stores_response_body: false,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3679,6 +3681,8 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_stores_response_body: false,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,

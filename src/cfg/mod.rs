@@ -117,6 +117,8 @@ mod python_match;
 mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_client_auth;
 mod rust_collections;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_credential;

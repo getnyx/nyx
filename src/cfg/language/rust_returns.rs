@@ -127,11 +127,18 @@ pub(in crate::cfg) fn mark_tail_returns(
             .is_some_and(|r| !matches!(r.status, Some(204 | 205 | 304)));
         #[cfg(not(feature = "dynamic"))]
         if entry.rust_forwards_text {
+            let status = response.and_then(|r| r.status);
             entry.rust_credential_role = super::super::rust_credential::method_role(
                 func,
                 code,
                 entry.declares_string_return,
-                response.and_then(|r| r.status),
+                status,
+            );
+            entry.rust_client_role = super::super::rust_client_auth::method_role(
+                func,
+                code,
+                entry.declares_string_return,
+                status,
             );
         }
     }

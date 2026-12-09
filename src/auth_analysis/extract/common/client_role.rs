@@ -901,7 +901,7 @@ fn trusted_by_deployment(value: &ClientValue) -> bool {
     deployment_key(value.origin, key)
 }
 
-pub(super) fn deployment_key(origin: ClientOrigin, key: &str) -> bool {
+pub(crate) fn deployment_key(origin: ClientOrigin, key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let credential = [
         "authorization",
