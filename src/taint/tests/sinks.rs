@@ -511,3 +511,66 @@ def flag_after_payload():
 "#;
     assert_taint_clean("python", src);
 }
+
+#[test]
+fn python_argv_built_in_place_keeps_words_of_other_programs_out_of_the_shell() {
+    let src = r#"
+import subprocess
+from flask import request
+
+SCRIPTS = {"load": "uptime"}
+
+def script_branch_or_program_branch(kind):
+    rev = request.args.get("rev")
+    argv = []
+    if kind == "load":
+        script = SCRIPTS["load"]
+        argv.extend(["sh", "-c", script])
+    else:
+        argv.extend(["git", "show", rev])
+    subprocess.run(argv)
+
+def shell_branch_leaves_through_nested_if(use_shell):
+    word = request.args.get("w")
+    argv = []
+    if use_shell:
+        argv.extend(["sh", "-c"])
+        if word:
+            return "refused"
+        else:
+            return "empty"
+    argv.append("ls")
+    argv.append(word)
+    subprocess.run(argv)
+"#;
+    assert_taint_clean("python", src);
+}
+
+#[test]
+fn python_argv_built_in_place_honours_an_allowlist_on_the_payload() {
+    let src = r#"
+import subprocess
+from flask import request
+
+TASKS = {"uptime", "date"}
+
+def allowlisted():
+    task = request.args.get("t")
+    if task not in TASKS:
+        return None
+    argv = ["sh", "-c"]
+    argv.append(task)
+    subprocess.run(argv)
+
+def other_word_unchecked():
+    task = request.args.get("t")
+    word = request.args.get("w")
+    if task not in TASKS:
+        return None
+    argv = ["sh", "-c"]
+    argv.append(task)
+    argv.append(word)
+    subprocess.run(argv)
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
+}

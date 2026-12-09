@@ -18,6 +18,8 @@ use tree_sitter::Node;
 const MAX_STATES: usize = 8;
 const MAX_ELEMENTS: usize = 32;
 const MAX_REFERENCES: usize = 64;
+/// Nested conditionals deeper than this give no proof.
+const MAX_DEPTH: usize = 16;
 
 /// One element of a reconstructed list. `opaque` marks an unpacked iterable
 /// of unknown length (`argv.extend(extra)`, `[*opts]`), which can stand for
@@ -199,23 +201,26 @@ fn classify_reference<'t>(ident: Node<'t>, code: &[u8]) -> Option<Reference<'t>>
 /// [`MAX_REFERENCES`]. Attribute names (`self.argv`) and keyword names
 /// (`f(argv=..)`) are not variables.
 fn collect_references<'t>(node: Node<'t>, name: &[u8], code: &[u8], out: &mut Vec<Node<'t>>) {
-    if out.len() > MAX_REFERENCES {
-        return;
-    }
-    if node.kind() == "identifier" {
-        let field_name = node.parent().is_some_and(|parent| {
-            (parent.kind() == "attribute" && parent.child_by_field_name("attribute") == Some(node))
-                || (parent.kind() == "keyword_argument"
-                    && parent.child_by_field_name("name") == Some(node))
-        });
-        if !field_name && code.get(node.byte_range()) == Some(name) {
-            out.push(node);
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if out.len() > MAX_REFERENCES {
+            return;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_references(child, name, code, out);
+        if node.kind() == "identifier" {
+            let field_name = node.parent().is_some_and(|parent| {
+                (parent.kind() == "attribute"
+                    && parent.child_by_field_name("attribute") == Some(node))
+                    || (parent.kind() == "keyword_argument"
+                        && parent.child_by_field_name("name") == Some(node))
+            });
+            if !field_name && code.get(node.byte_range()) == Some(name) {
+                out.push(node);
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
     }
 }
 
@@ -352,7 +357,11 @@ impl<'t> Replay<'_, 't> {
         &self,
         first: Option<Node<'t>>,
         values: &mut Vec<Vec<ArgvElement<'t>>>,
+        depth: usize,
     ) -> Option<bool> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let mut next = first;
         while let Some(statement) = next {
             next = statement.next_named_sibling();
@@ -375,7 +384,7 @@ impl<'t> Replay<'_, 't> {
                 let branch = branches(statement)
                     .into_iter()
                     .find(|branch| contains(*branch, self.call))?;
-                return self.suite(branch.named_child(0), values);
+                return self.suite(branch.named_child(0), values, depth + 1);
             }
             if !self.mutates(statement) {
                 continue;
@@ -391,11 +400,11 @@ impl<'t> Replay<'_, 't> {
                     let mut merged = if has_else { Vec::new() } else { values.clone() };
                     for branch in branches(statement) {
                         let mut branch_values = values.clone();
-                        if self.suite(branch.named_child(0), &mut branch_values)? {
+                        if self.suite(branch.named_child(0), &mut branch_values, depth + 1)? {
                             return None;
                         }
                         // A branch that leaves the suite never reaches the call.
-                        if leaves_suite(branch) {
+                        if leaves_suite(branch, depth + 1) {
                             continue;
                         }
                         merged.extend(branch_values);
@@ -431,18 +440,26 @@ fn branches(statement: Node) -> Vec<Node> {
 }
 
 /// Whether a suite ends by leaving it: its last statement returns, raises,
-/// breaks or continues.
-fn leaves_suite(suite: Node) -> bool {
+/// breaks or continues, or is an `if` with an `else` whose every branch
+/// leaves.
+fn leaves_suite(suite: Node, depth: usize) -> bool {
     let mut cursor = suite.walk();
     suite
         .named_children(&mut cursor)
         .filter(|n| !n.is_extra())
         .last()
-        .is_some_and(|last| {
-            matches!(
-                last.kind(),
-                "return_statement" | "raise_statement" | "break_statement" | "continue_statement"
-            )
+        .is_some_and(|last| match last.kind() {
+            "return_statement" | "raise_statement" | "break_statement" | "continue_statement" => {
+                true
+            }
+            "if_statement" if depth < MAX_DEPTH => {
+                last.children_by_field_name("alternative", &mut last.walk())
+                    .any(|alt| alt.kind() == "else_clause")
+                    && branches(last)
+                        .into_iter()
+                        .all(|branch| leaves_suite(branch, depth + 1))
+            }
+            _ => false,
         })
 }
 
@@ -516,7 +533,7 @@ pub(in crate::cfg) fn built_argv<'t>(call: Node<'t>, code: &[u8]) -> Option<Buil
         call,
         code,
     };
-    if !replay.suite(init.next_named_sibling(), &mut values)? {
+    if !replay.suite(init.next_named_sibling(), &mut values, 0)? {
         return None;
     }
     Some(BuiltArgv {

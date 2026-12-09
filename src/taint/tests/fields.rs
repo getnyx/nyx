@@ -883,3 +883,68 @@ def read_before_write():
 "#;
     assert_taint_clean("python", src);
 }
+
+#[test]
+fn python_in_memory_buffer_honours_an_allowlist_on_the_written_text() {
+    let src = r#"
+import io
+from flask import request
+
+PAGES = {"about", "help"}
+
+def allowlisted():
+    page = request.args.get("p")
+    if page not in PAGES:
+        return None
+    buf = io.StringIO()
+    buf.write("/srv/pages/")
+    buf.write(page)
+    return open(buf.getvalue())
+
+def second_write_unchecked():
+    page = request.args.get("p")
+    if page not in PAGES:
+        return None
+    buf = io.StringIO()
+    buf.write(page)
+    buf.write(request.args.get("suffix"))
+    return open(buf.getvalue())
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
+}
+
+#[test]
+fn python_in_memory_buffer_requires_the_io_class() {
+    let local_class = r#"
+from flask import request
+
+class StringIO:
+    def write(self, text):
+        self.size = len(text)
+
+    def getvalue(self):
+        return "/srv/static/summary.txt"
+
+def local_class():
+    buf = StringIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+"#;
+    assert_taint_clean("python", local_class);
+    let imported = r#"
+import io
+from reporting.buffers import BytesIO
+from flask import request
+
+def project_class():
+    buf = BytesIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+
+def io_class():
+    buf = io.StringIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+"#;
+    assert_eq!(lang_taint_sink_lines(imported, "python"), [14]);
+}

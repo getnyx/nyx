@@ -537,18 +537,27 @@ fn builder_operand_caps(
     transfer: &SsaTaintTransfer,
     state: &SsaTaintState,
 ) -> Cap {
-    let validated = ssa
-        .value_defs
-        .get(v.0 as usize)
-        .and_then(|d| d.var_name.as_deref())
-        .and_then(|n| transfer.interner.get(n))
-        .is_some_and(|sym| state.validated_must.contains(sym));
-    if validated {
+    if value_validated_must(v, ssa, transfer, state) {
         return Cap::empty();
     }
     nested
         .and_then(|ops| ops.builder_value_caps(v, caps, ssa, state))
         .unwrap_or(caps)
+}
+
+/// Whether the variable `v` was read from passed a validation (an allowlist
+/// guard, a validation call) on every path to this point.
+fn value_validated_must(
+    v: SsaValue,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> bool {
+    ssa.value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+        .and_then(|n| transfer.interner.get(n))
+        .is_some_and(|sym| state.validated_must.contains(sym))
 }
 
 /// Handle container operations: propagate taint between receiver and arguments.
@@ -715,6 +724,13 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 let effective_idx = arg_idx + arg_offset;
                 if let Some(arg_vals) = args.get(effective_idx) {
                     for &v in arg_vals {
+                        // Python: a value validated on every path reaching
+                        // the write (an allowlist, a validation call) puts no
+                        // taint into the list or buffer, as a direct use at
+                        // the sink would be suppressed.
+                        if lang == Lang::Python && value_validated_must(v, ssa, transfer, state) {
+                            continue;
+                        }
                         if let Some(taint) = state.get(v) {
                             let caps = if is_builder_store {
                                 builder_operand_caps(
