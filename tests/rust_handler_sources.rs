@@ -1630,22 +1630,66 @@ pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
                 &decide("secret == stored"),
             ),
         ),
+        (
+            "inline_body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let expected = sign("hook-key", &request.body_text());"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "reworked_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.replace(' ', "");"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "converted_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = String::from(again);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "copied_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(&request.clone());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "constant_operand",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored || true"),
+            ),
+        ),
     ];
     for (name, source) in &cases {
         std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
     }
-    let actual: BTreeSet<String> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
-        .into_iter()
-        .filter(|d| d.id == "rs.authn.timing_unsafe_compare")
-        .map(|d| {
-            std::path::Path::new(&d.path)
-                .file_stem()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let files = |id: &str| -> BTreeSet<String> {
+        findings
+            .iter()
+            .filter(|d| d.id == id)
+            .map(|d| {
+                std::path::Path::new(&d.path)
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let actual = files("rs.authn.timing_unsafe_compare");
     if cfg!(feature = "dynamic") {
         assert!(actual.is_empty());
     } else {
@@ -1656,6 +1700,7 @@ pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
                     "reset_token",
                     "one_time_code",
                     "body_signature",
+                    "inline_body_signature",
                     "stored_password",
                     "either_credential",
                     "mismatch_first",
@@ -1665,6 +1710,8 @@ pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
                 .map(String::from)
             )
         );
+        // A constant operand decides the branch, which the denial check reports.
+        assert!(files("rs.auth.unreachable_denial").contains("constant_operand"));
     }
 }
 

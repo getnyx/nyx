@@ -583,7 +583,9 @@ fn credential_key(key: &str) -> Option<&'static [CredentialMethodRole]> {
 }
 
 /// Equality tests joined by `&&` and `||`, with whether the test is `==`.
-/// Each one pushes the whole condition the same way it goes itself.
+/// Each one pushes the whole condition the same way it goes itself. A `true`
+/// or `false` operand can fix the outcome whatever the tests give, so such a
+/// condition yields none and is left to the unreachable denial check.
 fn equality_terms<'a>(cond: Node<'a>, code: &[u8]) -> Vec<(Node<'a>, bool)> {
     let mut terms = Vec::new();
     let mut pending = vec![cond];
@@ -591,6 +593,9 @@ fn equality_terms<'a>(cond: Node<'a>, code: &[u8]) -> Vec<(Node<'a>, bool)> {
         while n.kind() == "parenthesized_expression" {
             let Some(inner) = one(n) else { break };
             n = inner;
+        }
+        if n.kind() == "boolean_literal" {
+            return Vec::new();
         }
         if n.kind() != "binary_expression" {
             continue;
@@ -613,9 +618,10 @@ fn equality_terms<'a>(cond: Node<'a>, code: &[u8]) -> Vec<(Node<'a>, bool)> {
 }
 
 /// The names that make an expected value an echo of the request.
-struct Incoming<'a> {
+struct Incoming<'a, 'f> {
     credential: &'a str,
     request: &'a str,
+    function: Node<'f>,
 }
 
 /// Methods that copy, view or unwrap their receiver without computing a new value.
@@ -647,10 +653,119 @@ fn bare(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
+/// The value a name read at `at` was bound to, resolved where it is used so
+/// that a later shadowing binding is not taken. A name from a flat tuple
+/// pattern over a tuple of the same length gets its own element; one from a
+/// tuple pattern over any other value gets that whole value.
+fn bound_value<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+    let declaration = immutable_declaration(at, name, code)?;
+    let pattern = declaration.child_by_field_name("pattern")?;
+    let init = declaration.child_by_field_name("value")?;
+    if pattern.kind() != "tuple_pattern" || init.kind() != "tuple_expression" {
+        return Some(init);
+    }
+    let names = pattern
+        .named_children(&mut pattern.walk())
+        .filter(|n| !n.is_extra())
+        .collect::<Vec<_>>();
+    let items = init
+        .named_children(&mut init.walk())
+        .filter(|n| !n.is_extra())
+        .collect::<Vec<_>>();
+    let at = names
+        .iter()
+        .position(|n| node_str(*n, code).map(bare) == Some(name))?;
+    if names.len() != items.len() || names.iter().any(|n| n.kind() != "identifier") {
+        return None;
+    }
+    Some(items[at])
+}
+
+/// A call of a conversion such as `String::from(x)` or `Some(x)` that only
+/// wraps or copies its single argument.
+fn converted_argument<'a>(call: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+    let callee = call.child_by_field_name("function")?;
+    let name = match callee.kind() {
+        "scoped_identifier" => node_str(callee.child_by_field_name("name")?, code)?,
+        "identifier" => node_str(callee, code)?,
+        _ => return None,
+    };
+    let converts = match callee.kind() {
+        "identifier" => matches!(name, "Some" | "Ok"),
+        _ => {
+            copies_receiver(name)
+                || matches!(
+                    name,
+                    "from" | "new" | "from_utf8" | "from_utf8_lossy" | "Owned" | "Borrowed"
+                )
+        }
+    };
+    converts.then(|| one(call.child_by_field_name("arguments")?))?
+}
+
+/// Whether a value repeats text the client sent: the request or the incoming
+/// credential, a field, method result or conversion of one, or a local bound
+/// to one. A chain too long to follow counts as an echo, which keeps the
+/// comparison silent.
+fn echoes_request(value: Node, incoming: &Incoming, code: &[u8], depth: u8) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return true;
+    };
+    match value.kind() {
+        "reference_expression" | "field_expression" => value
+            .child_by_field_name("value")
+            .is_some_and(|v| echoes_request(v, incoming, code, depth)),
+        "parenthesized_expression" | "try_expression" | "unary_expression" => {
+            one(value).is_some_and(|v| echoes_request(v, incoming, code, depth))
+        }
+        "identifier" => {
+            let Some(name) = node_str(value, code).map(bare) else {
+                return true;
+            };
+            if name == incoming.credential || name == incoming.request {
+                return true;
+            }
+            match bound_value(value, name, code) {
+                Some(init) => echoes_request(init, incoming, code, depth),
+                // Another formal of a request type is request text as well.
+                None => request_formal(incoming.function, name, code),
+            }
+        }
+        "call_expression" => {
+            if let Some((receiver, _, _)) = method(value, code) {
+                return echoes_request(receiver, incoming, code, depth);
+            }
+            converted_argument(value, code)
+                .is_some_and(|arg| echoes_request(arg, incoming, code, depth))
+        }
+        _ => false,
+    }
+}
+
+fn request_formal(function: Node, name: &str, code: &[u8]) -> bool {
+    let Some(params) = function.child_by_field_name("parameters") else {
+        return false;
+    };
+    params
+        .named_children(&mut params.walk())
+        .filter(|p| {
+            p.child_by_field_name("pattern")
+                .and_then(|n| node_str(n, code))
+                .map(bare)
+                == Some(name)
+        })
+        .any(|p| {
+            p.child_by_field_name("type")
+                .and_then(|t| node_str(t, code))
+                .is_some_and(|t| super::rust_request::is_handler_request_type(function, t))
+        })
+}
+
 /// Classify the value an incoming credential is compared with. Stored,
-/// configured and computed values count as `Value`. A request read, a copy of
-/// one, the incoming credential itself, or a call given the whole request or
-/// the incoming credential do not, decided on the syntax alone, so that a MAC
+/// configured and computed values count as `Value`. Text the client sent does
+/// not: a request read, a copy, conversion or method result of one, the
+/// incoming credential itself, or a call given the whole request or the
+/// incoming credential. This is decided on the syntax alone, so that a MAC
 /// computed over a request body remains a server value.
 fn expected_text(
     value: Node,
@@ -675,31 +790,13 @@ fn expected_text(
             if name == incoming.credential || name == incoming.request {
                 return None;
             }
-            // Resolve the name where it is used, so a later shadowing binding is not taken.
-            let declaration = immutable_declaration(value, name, code)?;
-            let pattern = declaration.child_by_field_name("pattern")?;
-            let mut init = declaration.child_by_field_name("value")?;
-            if pattern.kind() == "tuple_pattern" && init.kind() == "tuple_expression" {
-                // Only a flat tuple selects one element by position.
-                let names = pattern
-                    .named_children(&mut pattern.walk())
-                    .filter(|n| !n.is_extra())
-                    .collect::<Vec<_>>();
-                let items = init
-                    .named_children(&mut init.walk())
-                    .filter(|n| !n.is_extra())
-                    .collect::<Vec<_>>();
-                let at = names
-                    .iter()
-                    .position(|n| node_str(*n, code).map(bare) == Some(name))?;
-                if names.len() != items.len() || names.iter().any(|n| n.kind() != "identifier") {
-                    return None;
-                }
-                init = items[at];
-            } else if pattern.kind() == "tuple_pattern" {
-                return computed(init, incoming, code);
-            }
-            expected_text(init, incoming, code, helpers, depth)
+            expected_text(
+                bound_value(value, name, code)?,
+                incoming,
+                code,
+                helpers,
+                depth,
+            )
         }
         "call_expression" => {
             if !straight_line(value, code, helpers) {
@@ -716,10 +813,16 @@ fn expected_text(
                 // The helper returns its literal whatever the argument is.
                 return (args.named_child_count() == *arity).then_some(*text);
             }
-            if let Some((receiver, name, _)) = method(value, code)
-                && copies_receiver(name)
-            {
-                return expected_text(receiver, incoming, code, helpers, depth);
+            if let Some((receiver, name, _)) = method(value, code) {
+                if copies_receiver(name) {
+                    return expected_text(receiver, incoming, code, helpers, depth);
+                }
+                // `other.replace(..)` or `request.query(..)` reworks request text.
+                if echoes_request(receiver, incoming, code, 8) {
+                    return None;
+                }
+            } else if let Some(arg) = converted_argument(value, code) {
+                return expected_text(arg, incoming, code, helpers, depth);
             }
             computed(value, incoming, code)
         }
@@ -727,16 +830,37 @@ fn expected_text(
     }
 }
 
-/// A computed value that names neither the incoming credential nor the request.
+/// A computed value that names neither the incoming credential nor the whole
+/// request. Request text passed to a function, as in `sign(&request.body)`,
+/// is part of a computation.
 fn computed(value: Node, incoming: &Incoming, code: &[u8]) -> Option<FixedText> {
     let mut pending = vec![value];
     while let Some(n) = pending.pop() {
-        if n.kind() == "identifier"
-            && node_str(n, code)
-                .map(bare)
-                .is_some_and(|s| s == incoming.credential || s == incoming.request)
-        {
+        let name = (n.kind() == "identifier")
+            .then(|| node_str(n, code).map(bare))
+            .flatten();
+        if name == Some(incoming.credential) {
             return None;
+        }
+        if name == Some(incoming.request) {
+            // Only a field or a method result other than a copy is a part of it.
+            let part = n.parent().filter(|p| {
+                p.kind() == "field_expression" && p.child_by_field_name("value") == Some(n)
+            });
+            let whole = match part {
+                None => true,
+                Some(field) => field.parent().is_some_and(|call| {
+                    call.kind() == "call_expression"
+                        && call.child_by_field_name("function") == Some(field)
+                        && field
+                            .child_by_field_name("field")
+                            .and_then(|f| node_str(f, code))
+                            .is_none_or(copies_receiver)
+                }),
+            };
+            if whole {
+                return None;
+            }
         }
         pending.extend(n.named_children(&mut n.walk()));
     }
@@ -893,6 +1017,7 @@ fn credential_term(
         let names = Incoming {
             credential: bare(credential),
             request: bare(request),
+            function,
         };
         let fixed = expected_text(expected, &names, code, helpers, 8);
         if matches!(fixed, Some(FixedText::Value))
