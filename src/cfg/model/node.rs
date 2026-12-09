@@ -452,7 +452,7 @@ pub struct NodeInfo {
     /// A string-preserving constructor stores its argument as the response body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_stores_response_body: bool,
-    /// Exact behavior of a keyed header getter or HTTP rejection constructor.
+    /// Exact behavior of a keyed header or cookie getter or HTTP rejection constructor.
     #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,

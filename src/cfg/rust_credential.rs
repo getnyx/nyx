@@ -92,7 +92,6 @@ enum Decision {
     Credential {
         accessor: StringAccessor,
         expected: CredentialMethodRole,
-        lookup_argument: Option<StringAccessor>,
     },
     UnreachableDenial,
 }
@@ -140,7 +139,7 @@ impl Comparison {
             let relative = file.strip_prefix(&src).ok()?;
             (!relative.starts_with("bin")).then_some(src)
         });
-        let entry = |method: &StringAccessor| {
+        let role = |method: &StringAccessor| {
             let mut parts = method.receiver_type.rsplit("::");
             let owner = parts.next()?;
             let module = match (parts.next(), parts.next(), parts.next()) {
@@ -187,21 +186,15 @@ impl Comparison {
                     return None;
                 }
             }
-            Some(&globals.get_body_shape(key)?.node_meta.get(&0)?.info)
+            globals
+                .get_body_shape(key)?
+                .node_meta
+                .get(&0)?
+                .info
+                .rust_credential_role
         };
-        let role =
-            |method: &StringAccessor| entry(method).and_then(|node| node.rust_credential_role);
         let source_confirmed = match &self.decision {
-            Decision::Credential {
-                accessor,
-                expected,
-                lookup_argument,
-            } => {
-                role(accessor) == Some(*expected)
-                    && lookup_argument.as_ref().is_none_or(|a| {
-                        entry(a).is_some_and(|n| n.rust_forwards_text && n.declares_string_return)
-                    })
-            }
+            Decision::Credential { accessor, expected } => role(accessor) == Some(*expected),
             Decision::UnreachableDenial => {
                 crate::ast::unambiguous_response_module(file, scan_root, true)
             }
@@ -257,8 +250,8 @@ fn fixed_string(function: Node, code: &[u8]) -> Option<(FixedText, usize)> {
     if !standard_string_type(ty) || super::rust_std_names::collection_method_ambiguous() {
         return None;
     }
-    let param = match params.named_child_count() {
-        0 => None,
+    let (arity, param) = match params.named_child_count() {
+        0 => (0, None),
         1 => {
             let param = params.named_child(0)?;
             let ty = param.child_by_field_name("type")?;
@@ -269,10 +262,12 @@ fn fixed_string(function: Node, code: &[u8]) -> Option<(FixedText, usize)> {
                 return None;
             }
             let name = param.child_by_field_name("pattern")?;
-            if name.kind() != "identifier" {
-                return None;
+            match name.kind() {
+                "identifier" => (1, Some(node_str(name, code)?)),
+                // A wildcard parameter cannot be read by the body.
+                "_" => (1, None),
+                _ => return None,
             }
-            Some(node_str(name, code)?)
         }
         _ => return None,
     };
@@ -304,10 +299,7 @@ fn fixed_string(function: Node, code: &[u8]) -> Option<(FixedText, usize)> {
     {
         return None;
     }
-    Some((
-        FixedText::from_literal(literal(text, code)?)?,
-        usize::from(param.is_some()),
-    ))
+    Some((FixedText::from_literal(literal(text, code)?)?, arity))
 }
 
 /// Only values whose evaluation preserves control flow can reach a response constructor.
@@ -475,7 +467,10 @@ fn session_credential_cookie(key: &str) -> bool {
         .unwrap_or(key);
     let parts = crate::patterns::crypto_purpose::segments(key);
     match parts.as_slice() {
-        [one] => matches!(one.as_str(), "sessionid" | "sessionkey" | "authtoken"),
+        [one] => matches!(
+            one.as_str(),
+            "sessionid" | "sessionkey" | "sessiontoken" | "authtoken" | "accesstoken"
+        ),
         [purpose, value] => matches!(
             (purpose.as_str(), value.as_str()),
             ("session", "id" | "key" | "token") | ("auth" | "access", "token")
@@ -572,7 +567,6 @@ fn candidate(
             continue;
         }
         let expect = binding(expected).unwrap_or(expected);
-        let mut lookup_argument = None;
         let fixed = literal(expect, code)
             .and_then(FixedText::from_literal)
             .or_else(|| {
@@ -584,25 +578,11 @@ fn candidate(
                 let Helper::Fixed(value, arity) = helpers.get(node_str(callee, code)?)? else {
                     return None;
                 };
-                if args.named_child_count() != *arity {
-                    return None;
-                }
-                if *arity == 1 {
-                    let arg = one(args)?;
-                    if !matches!(arg.kind(), "string_literal" | "raw_string_literal") {
-                        if arg.kind() != "reference_expression" {
-                            return None;
-                        }
-                        let ident = arg.child_by_field_name("value")?;
-                        let local = binding(ident)?;
-                        let read = accessor(local, code)?;
-                        if read.receiver_type != access.receiver_type {
-                            return None;
-                        }
-                        lookup_argument = Some(read);
-                    }
-                }
-                Some(*value)
+                // The helper returns its literal whatever the argument is, so only
+                // an argument that can leave the handler early needs to be refused.
+                (args.named_child_count() == *arity
+                    && (*arity == 0 || straight_line(one(args)?, code, helpers)))
+                .then_some(*value)
             });
         if matches!(fixed, Some(FixedText::Value))
             || matches!(fixed, Some(FixedText::Scheme)) && key.eq_ignore_ascii_case("X-Api-Key")
@@ -614,7 +594,6 @@ fn candidate(
                 decision: Decision::Credential {
                     accessor: access,
                     expected: kind,
-                    lookup_argument,
                 },
                 denied,
                 accepted,

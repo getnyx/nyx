@@ -1237,6 +1237,35 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                     ),
                 ),
                 ("noncredential_body", cookie.replace("::close(", "::done(")),
+                (
+                    "wildcard_lookup",
+                    lookup
+                        .replace("configured(reference: &str)", "configured(_: &str)")
+                        .replace("let _ = reference; ", ""),
+                ),
+                (
+                    "computed_argument",
+                    lookup.replace("configured(&value)", "configured(value.trim())"),
+                ),
+                (
+                    "inline_lookup",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace("value == stored", "value == configured(&value)"),
+                ),
+                (
+                    "returning_argument",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace(
+                            "value == stored",
+                            r#"value == configured({ return super::review::DeskResponse::done("early"); })"#,
+                        ),
+                ),
+                (
+                    "one_word_cookie",
+                    cookie.replace("__Host-authToken", "ACCESSTOKEN"),
+                ),
             ] {
                 std::fs::write(dir.path().join(format!("{case}.rs")), variant).unwrap();
             }
@@ -1324,6 +1353,10 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                 "no_content_success".into(),
                 "session_cookie".into(),
                 "fixed_lookup".into(),
+                "wildcard_lookup".into(),
+                "computed_argument".into(),
+                "inline_lookup".into(),
+                "one_word_cookie".into(),
                 "wrapped_success".into(),
                 "wrapped_refusal".into()
             ])
