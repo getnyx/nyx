@@ -44,44 +44,9 @@ fn byte_offset_to_line(bytes: &[u8], offset: usize) -> usize {
 //  Cap → human-readable names
 
 fn cap_names(c: Cap) -> Vec<String> {
-    let mut names = Vec::new();
-    if c.contains(Cap::ENV_VAR) {
-        names.push("ENV_VAR".into());
-    }
-    if c.contains(Cap::HTML_ESCAPE) {
-        names.push("HTML_ESCAPE".into());
-    }
-    if c.contains(Cap::SHELL_ESCAPE) {
-        names.push("SHELL_ESCAPE".into());
-    }
-    if c.contains(Cap::URL_ENCODE) {
-        names.push("URL_ENCODE".into());
-    }
-    if c.contains(Cap::JSON_PARSE) {
-        names.push("JSON_PARSE".into());
-    }
-    if c.contains(Cap::FILE_IO) {
-        names.push("FILE_IO".into());
-    }
-    if c.contains(Cap::FMT_STRING) {
-        names.push("FMT_STRING".into());
-    }
-    if c.contains(Cap::SQL_QUERY) {
-        names.push("SQL_QUERY".into());
-    }
-    if c.contains(Cap::DESERIALIZE) {
-        names.push("DESERIALIZE".into());
-    }
-    if c.contains(Cap::SSRF) {
-        names.push("SSRF".into());
-    }
-    if c.contains(Cap::CODE_EXEC) {
-        names.push("CODE_EXEC".into());
-    }
-    if c.contains(Cap::CRYPTO) {
-        names.push("CRYPTO".into());
-    }
-    names
+    // Every named flag, in declaration order, so a cap added to `Cap` shows
+    // up here without a second list to keep in step.
+    c.iter_names().map(|(name, _)| name.to_owned()).collect()
 }
 
 fn label_str(l: &DataLabel) -> String {
@@ -1804,6 +1769,28 @@ fn format_operand(op: &Operand) -> String {
 mod tests {
     use super::*;
     use crate::utils::config::Config;
+
+    #[test]
+    fn cap_names_covers_every_cap() {
+        let names = cap_names(Cap::all());
+        assert_eq!(names.len(), Cap::all().bits().count_ones() as usize);
+        for name in [
+            "UNAUTHORIZED_ID",
+            "DATA_EXFIL",
+            "HEADER_INJECTION",
+            "OPEN_REDIRECT",
+            "PROTOTYPE_POLLUTION",
+            "NOSQL_QUERY",
+            "LOG_INJECTION",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
+        }
+        assert_eq!(
+            label_str(&DataLabel::Sink(Cap::SSRF | Cap::OPEN_REDIRECT)),
+            "Sink(SSRF|OPEN_REDIRECT)"
+        );
+        assert!(cap_names(Cap::empty()).is_empty());
+    }
 
     #[test]
     fn taint_debug_uses_exit_states_for_single_block_flows() {
