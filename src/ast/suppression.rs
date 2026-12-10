@@ -5,6 +5,7 @@ use super::parsed_file::ParsedFile;
 use crate::cfg::BodyId;
 use crate::commands::scan::Diag;
 use crate::labels::{Cap, DataLabel};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// Map the second segment of a pattern ID (e.g. "cmdi" from "py.cmdi.os_system")
@@ -90,6 +91,11 @@ pub(super) struct TaintSuppressionCtx {
     /// canonical enough to subsume language-specific AST rule IDs such as
     /// `py.cmdi.subprocess_shell` or `c.cmdi.system`.
     specific_taint_finding_caps_by_line: HashMap<usize, u32>,
+    /// Python bodies lowered for [`python_payload_is_constant`], by index in
+    /// `file_cfg.bodies`, once per body however many matches it holds.
+    /// `None` when lowering failed or a branch was folded on a condition the
+    /// proof does not trust.
+    python_payload_ssa: RefCell<HashMap<usize, Option<crate::ssa::SsaBody>>>,
 }
 
 /// Spans of sinks the SSA engine proved read only constants and proven
@@ -108,7 +114,7 @@ impl TaintSuppressionCtx {
         !self.should_suppress(&diagnostic.id, diagnostic.line)
             && !self.is_redundant_ast_pattern(&diagnostic.id, diagnostic.line)
             && !go_payload_is_literal(parsed, diagnostic)
-            && !python_payload_is_constant(parsed, diagnostic)
+            && !python_payload_is_constant(parsed, diagnostic, &self.python_payload_ssa)
             && !c_string_operation_is_proven(parsed, diagnostic)
     }
 
@@ -404,6 +410,7 @@ impl TaintSuppressionCtx {
             source_killed_bodies,
             interproc_sanitizer_caps_by_body,
             specific_taint_finding_caps_by_line,
+            python_payload_ssa: RefCell::default(),
         }
     }
 
@@ -595,7 +602,11 @@ fn go_payload_is_literal(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
 /// locals written once, by a statement the graph sees, since the folder
 /// looks a variable up by name; and never on `/`, `%` or `<<`, whose Python
 /// meaning differs from the folder's.
-fn python_payload_is_constant(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
+fn python_payload_is_constant(
+    parsed: &ParsedFile,
+    diagnostic: &Diag,
+    lowered: &RefCell<HashMap<usize, Option<crate::ssa::SsaBody>>>,
+) -> bool {
     use super::queries::python_code;
     if parsed.source.lang_slug != "python" || !python_code::is_payload_rule(&diagnostic.id) {
         return false;
@@ -643,13 +654,16 @@ fn python_payload_is_constant(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         return false;
     }
     let (start, end) = (call.start_byte(), call.end_byte());
-    let Some(body) = parsed
+    let Some((body_index, body)) = parsed
         .file_cfg
         .bodies
         .iter()
-        .filter(|b| b.meta.span.0 <= start && end <= b.meta.span.1)
-        .min_by_key(|b| b.meta.span.1 - b.meta.span.0)
-        .filter(|b| function.start_byte() <= b.meta.span.0 && b.meta.span.1 <= function.end_byte())
+        .enumerate()
+        .filter(|(_, b)| b.meta.span.0 <= start && end <= b.meta.span.1)
+        .min_by_key(|(_, b)| b.meta.span.1 - b.meta.span.0)
+        .filter(|(_, b)| {
+            function.start_byte() <= b.meta.span.0 && b.meta.span.1 <= function.end_byte()
+        })
     else {
         return false;
     };
@@ -667,22 +681,28 @@ fn python_payload_is_constant(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
     else {
         return false;
     };
-    let Some(ssa) = crate::cfg_analysis::go_values::lower_unpropagated(body) else {
-        return false;
-    };
     let bindings = parsed.source.python_bindings();
     let root = tree.root_node();
-    let trusted_fold = |n: petgraph::graph::NodeIndex, arith: &crate::cfg::CondArith| {
-        python_fold_is_trusted(arith, &mut |name| {
-            let (s, e) = body.graph[n].ast.span;
-            root.descendant_for_byte_range(s, e)
-                .and_then(|condition| first_identifier(condition, name, code))
-                .is_some_and(|ident| bindings.local_written_once(ident, code))
+    let mut lowered = lowered.borrow_mut();
+    let Some(ssa) = lowered
+        .entry(body_index)
+        .or_insert_with(|| {
+            let ssa = crate::cfg_analysis::go_values::lower_unpropagated(body)?;
+            let trusted_fold = |n: petgraph::graph::NodeIndex, arith: &crate::cfg::CondArith| {
+                python_fold_is_trusted(arith, &mut |name| {
+                    let (s, e) = body.graph[n].ast.span;
+                    root.descendant_for_byte_range(s, e)
+                        .and_then(|condition| first_identifier(condition, name, code))
+                        .is_some_and(|ident| bindings.local_written_once(ident, code))
+                })
+            };
+            crate::cfg_analysis::go_values::branches_folded_on(&body.graph, &ssa, trusted_fold)
+                .then_some(ssa)
         })
-    };
-    if !crate::cfg_analysis::go_values::branches_folded_on(&body.graph, &ssa, trusted_fold) {
+        .as_ref()
+    else {
         return false;
-    }
+    };
     let reads = ssa
         .blocks
         .iter()
@@ -692,7 +712,7 @@ fn python_payload_is_constant(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         .collect();
     let site = python_code::SsaSite {
         cfg: &body.graph,
-        ssa: &ssa,
+        ssa,
         root,
         reads,
     };

@@ -573,8 +573,10 @@ impl PythonBindings {
     /// or `name op= value` statement outside any `try` or `with` statement,
     /// so a control flow graph of the function sees each write and no
     /// handled exception or suppressing context manager can skip one.
-    /// Parameters, `global` and `nonlocal` names, captures, loop targets,
-    /// walrus and pattern bindings, imports, deletions and unpacking fail.
+    /// The graph has no nodes for the `else` clause of a `while` loop, so a
+    /// write there fails too.  Parameters, `global` and `nonlocal` names,
+    /// captures, loop targets, walrus and pattern bindings, imports,
+    /// deletions and unpacking fail.
     pub(crate) fn local_writes_visible(&self, identifier: Node, code: &[u8]) -> bool {
         self.local_bindings(identifier, code)
             .is_some_and(|bindings| {
@@ -589,6 +591,10 @@ impl PythonBindings {
                                 .take_while(|node| node.kind() != "function_definition")
                                 .all(|node| {
                                     !matches!(node.kind(), "try_statement" | "with_statement")
+                                        && !(node.kind() == "else_clause"
+                                            && node
+                                                .parent()
+                                                .is_some_and(|p| p.kind() == "while_statement"))
                                 })
                         })
                     })

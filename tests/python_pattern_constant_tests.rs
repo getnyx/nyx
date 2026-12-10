@@ -408,6 +408,43 @@ def exception_alias(value, check):
         check()
     except ValueError as document:
         return yaml.load(document, Loader=yaml.Loader)  # finding
+
+def written_in_while_else(value, count):
+    document = 'a: 1'
+    while count > 0:
+        count -= 1
+        if count == 3:
+            break
+    else:
+        document = value
+    return yaml.load(document, Loader=yaml.Loader)  # finding
+
+def while_else_writes_another_name(value, count, flag):
+    if flag:
+        document = 'a: 1'
+    else:
+        document = 'b: 2'
+    while count > 0:
+        count -= 1
+    else:
+        other = value
+    return yaml.load(document, Loader=yaml.Loader)
+
+def written_in_for_else(value, items):
+    document = 'a: 1'
+    for item in items:
+        if item == 3:
+            break
+    else:
+        document = value
+    return yaml.load(document, Loader=yaml.Loader)  # finding
+
+def read_in_while_else(value, count):
+    while count > 0:
+        count -= 1
+    else:
+        document = value
+        return yaml.load(document, Loader=yaml.Loader)  # finding
 "#,
     );
 }
@@ -458,4 +495,31 @@ def pickle_file(path):
 "#;
     assert_eq!(pattern_lines(source), marked_lines(source));
     assert_scan(source);
+}
+
+#[test]
+fn matches_in_one_function_are_each_judged() {
+    assert_scan(
+        r#"import os
+
+def several_calls(value, flag):
+    first = value
+    os.system(first)  # finding
+    second = 'uptime'
+    if flag:
+        second = 'date'
+    os.system(second)
+    third = second + value
+    os.popen(third)  # finding
+    os.popen(second)
+
+def two_functions(value):
+    command = 'uptime'
+    os.system(command)
+
+def two_functions_open(value):
+    command = value
+    os.system(command)  # finding
+"#,
+    );
 }
