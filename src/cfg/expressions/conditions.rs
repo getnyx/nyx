@@ -350,7 +350,7 @@ pub(in crate::cfg) fn parse_int_literal(node: Node, code: &[u8]) -> Option<i64> 
 /// Returns `None` for boolean operators (`&&` / `||`), assignment, or any
 /// token not in the arithmetic / bitwise / comparison set — those make the
 /// enclosing [`CondArith`] build bail.
-fn binary_op_token(node: Node) -> Option<BinOp> {
+pub(in crate::cfg) fn binary_op_token(node: Node) -> Option<BinOp> {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.is_named() {
@@ -395,6 +395,11 @@ pub(in crate::cfg) fn build_cond_arith(
 ) -> Option<CondArith> {
     if depth > 64 {
         return None;
+    }
+    // Go reads its predeclared constants and once-assigned locals; see
+    // `go_constants`.
+    if lang == "go" {
+        return crate::cfg::go_constants::cond_arith(node, code);
     }
     let kind = node.fkind();
 
