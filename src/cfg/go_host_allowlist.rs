@@ -392,7 +392,7 @@ fn set_use_reads(id: Node, code: &[u8]) -> bool {
 
 /// Whether every identifier spelled `name` under `scope`, other than
 /// `except`, satisfies `ok`.
-pub(super) fn mentions_all(
+fn mentions_all(
     scope: Node,
     name: &str,
     except: Option<Node>,

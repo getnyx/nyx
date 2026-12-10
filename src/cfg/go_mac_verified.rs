@@ -54,12 +54,12 @@
 use super::fast_kind::FastKind;
 use super::go_fixed_map_slots::{key_text, named, unwrap_parens};
 use super::go_host_allowlist::{
-    condition_spans, declared_value, field, is_package, mentions_all, outer_function,
-    package_declaration, same_variable, selector_call, written_place,
+    condition_spans, declared_value, field, is_package, outer_function, package_declaration,
+    same_variable, selector_call, written_place,
 };
 use super::helpers::node_str;
 use super::{BodyCfg, GoMacVerified, MongoPackages, StmtKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -285,7 +285,7 @@ fn feeds_hmac_new(id: Node, code: &[u8]) -> bool {
 /// An unexported package-level `var` of this file bound to a literal key
 /// and only passed to `hmac.New` anywhere in the file.  Whether other files
 /// of the package mention it is a project fact.
-fn package_key(name: &str, root: Node, code: &[u8]) -> bool {
+fn package_key(name: &str, root: Node, file: &Names, code: &[u8]) -> bool {
     if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
         return false;
     }
@@ -293,19 +293,19 @@ fn package_key(name: &str, root: Node, code: &[u8]) -> bool {
         return false;
     };
     declared_value(decl).is_some_and(|(_, value)| literal_key(value, code))
-        && mentions_all(root, name, Some(decl), code, |n| feeds_hmac_new(n, code))
+        && file.all(name, Some(decl), |n| feeds_hmac_new(n, code))
 }
 
 /// Whether the `hmac.New` key `key` is a non-empty literal the client cannot
 /// know or change (see the module docs).
-fn key_proven(
-    key: Node,
-    function: Node,
-    root: Node,
-    code: &[u8],
-    path: &Path,
-    packages: Option<&MongoPackages>,
-) -> bool {
+fn key_proven(key: Node, function: &Names, scope: &Scope) -> bool {
+    let Scope {
+        root,
+        code,
+        path,
+        packages,
+        file,
+    } = *scope;
     let key = unwrap_parens(key);
     if literal_key(key, code) {
         return true;
@@ -319,31 +319,59 @@ fn key_proven(
     match crate::labels::go_local_binding(key, name, code) {
         Some(decl) => {
             declared_value(decl).is_some_and(|(_, value)| literal_key(value, code))
-                && mentions_all(function, name, Some(decl), code, |n| {
+                && function.all(name, Some(decl), |n| {
                     same_variable(n, decl, name, code) && feeds_hmac_new(n, code)
                 })
         }
         None => {
-            package_key(name, root, code)
+            package_key(name, root, file, code)
                 && packages.is_some_and(|p| p.package_name_sealed(path, name))
         }
     }
 }
 
-/// Every identifier spelled `name` under `scope`.
-fn mentions<'t>(scope: Node<'t>, name: &str, code: &[u8]) -> Vec<Node<'t>> {
-    let mut out = Vec::new();
-    let mut stack = vec![scope];
-    while let Some(n) = stack.pop() {
-        if n.fkind() == "identifier" {
-            if node_str(n, code) == Some(name) {
-                out.push(n);
+/// The identifiers under one syntax node, by spelling, so that each check
+/// reads the mentions of a name without walking the function again.
+struct Names<'t, 'c> {
+    by_name: HashMap<&'c str, Vec<Node<'t>>>,
+}
+
+impl<'t, 'c> Names<'t, 'c> {
+    fn new(scope: Node<'t>, code: &'c [u8]) -> Self {
+        let mut by_name: HashMap<&'c str, Vec<Node<'t>>> = HashMap::new();
+        let mut stack = vec![scope];
+        while let Some(n) = stack.pop() {
+            if n.fkind() == "identifier" {
+                if let Some(name) = node_str(n, code) {
+                    by_name.entry(name).or_default().push(n);
+                }
+                continue;
             }
-            continue;
+            stack.extend(named(n));
         }
-        stack.extend(named(n));
+        Names { by_name }
     }
-    out
+
+    /// Every identifier spelled `name`.
+    fn of(&self, name: &str) -> &[Node<'t>] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether every identifier spelled `name`, other than `except`,
+    /// satisfies `ok`.
+    fn all(&self, name: &str, except: Option<Node>, ok: impl Fn(Node<'t>) -> bool) -> bool {
+        self.of(name).iter().all(|&n| Some(n) == except || ok(n))
+    }
+}
+
+/// What every check of one file shares.
+#[derive(Clone, Copy)]
+struct Scope<'a, 't, 'c> {
+    root: Node<'t>,
+    code: &'c [u8],
+    path: &'a Path,
+    packages: Option<&'a MongoPackages>,
+    file: &'a Names<'t, 'c>,
 }
 
 /// Whether `n` sits in a function literal inside `function`.
@@ -438,20 +466,19 @@ fn enclosing_if(expr: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The fact the comparison proves, with the MAC operand at `mac_at`.
-fn proven_with(
-    cmp: &Compare,
+fn proven_with<'t>(
+    cmp: &Compare<'t>,
     mac_at: usize,
-    root: Node,
-    code: &[u8],
-    path: &Path,
-    packages: Option<&MongoPackages>,
+    function: Node<'t>,
+    index: &Names<'t, '_>,
+    scope: &Scope<'_, 't, '_>,
 ) -> Option<GoMacVerified> {
+    let code = scope.code;
     let if_stmt = enclosing_if(cmp.expr)?;
     if if_stmt.child_by_field_name("initializer").is_some() {
         return None;
     }
     let list = if_stmt.parent().filter(|l| l.fkind() == "statement_list")?;
-    let function = outer_function(cmp.expr)?;
     let (mac, bound) = mac_operand(cmp.operands[mac_at], code)?;
     let client = strip_bytes(cmp.operands[1 - mac_at], code);
     if client.fkind() != "identifier" {
@@ -467,12 +494,12 @@ fn proven_with(
         return None;
     }
     let key = hmac_key(mac_value, code)?;
-    if !key_proven(key, function, root, code, path, packages) {
+    if !key_proven(key, index, scope) {
         return None;
     }
     let mut write = None;
     let mut sums = Vec::new();
-    for m in mentions(function, mac_name, code) {
+    for &m in index.of(mac_name) {
         if m == mac_decl {
             continue;
         }
@@ -506,7 +533,7 @@ fn proven_with(
         let name = node_str(decl, code)?;
         if stmt.start_byte() < write_stmt.end_byte()
             || stmt.end_byte() > if_stmt.start_byte()
-            || !mentions_all(function, name, Some(decl), code, |n| {
+            || !index.all(name, Some(decl), |n| {
                 same_variable(n, decl, name, code) && !written_place(n)
             })
         {
@@ -520,7 +547,7 @@ fn proven_with(
     let value_name = node_str(value, code)?;
     let value_decl = crate::labels::go_local_binding(value, value_name, code)?;
     if names.contains(&value_name)
-        || !mentions_all(function, value_name, None, code, |n| {
+        || !index.all(value_name, None, |n| {
             same_variable(n, value_decl, value_name, code)
                 && !address_taken(n)
                 && !(written_place(n) && in_closure(n, function))
@@ -534,7 +561,7 @@ fn proven_with(
     let client_name = node_str(client, code)?;
     let client_decl = crate::labels::go_local_binding(client, client_name, code)?;
     if names.contains(&client_name)
-        || !mentions_all(function, client_name, None, code, |n| {
+        || !index.all(client_name, None, |n| {
             same_variable(n, client_decl, client_name, code)
         })
     {
@@ -549,15 +576,17 @@ fn proven_with(
     })
 }
 
-fn proven(
-    cmp: &Compare,
-    root: Node,
-    code: &[u8],
-    path: &Path,
-    packages: Option<&MongoPackages>,
+fn proven<'t, 'c>(
+    cmp: &Compare<'t>,
+    scope: &Scope<'_, 't, 'c>,
+    functions: &mut HashMap<usize, Names<'t, 'c>>,
 ) -> Option<GoMacVerified> {
-    proven_with(cmp, 0, root, code, path, packages)
-        .or_else(|| proven_with(cmp, 1, root, code, path, packages))
+    let function = outer_function(cmp.expr)?;
+    let names = functions
+        .entry(function.id())
+        .or_insert_with(|| Names::new(function, scope.code));
+    proven_with(cmp, 0, function, names, scope)
+        .or_else(|| proven_with(cmp, 1, function, names, scope))
 }
 
 /// Attach a [`GoMacVerified`] to every `If` node whose condition is a proven
@@ -572,9 +601,18 @@ pub(super) fn mark(
     if !may_hold_checks(code) {
         return;
     }
+    let file = Names::new(root, code);
+    let scope = Scope {
+        root,
+        code,
+        path,
+        packages,
+        file: &file,
+    };
+    let mut functions = HashMap::new();
     let mut facts: BTreeMap<(usize, usize), GoMacVerified> = BTreeMap::new();
     for cmp in compares(root, code) {
-        let Some(fact) = proven(&cmp, root, code, path, packages) else {
+        let Some(fact) = proven(&cmp, &scope, &mut functions) else {
             continue;
         };
         for (span, holds) in condition_spans(cmp.expr, cmp.holds) {
@@ -605,6 +643,7 @@ pub(super) fn mark(
 /// Names of package-level keys this file passes to `hmac.New`, for the
 /// project pass that checks the other files of the package.
 pub(super) fn package_key_names(root: Node, code: &[u8]) -> Vec<String> {
+    let file = Names::new(root, code);
     let mut out: BTreeSet<String> = BTreeSet::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
@@ -613,7 +652,8 @@ pub(super) fn package_key_names(root: Node, code: &[u8]) -> Vec<String> {
             && key.fkind() == "identifier"
             && let Some(name) = node_str(key, code)
             && crate::labels::go_local_binding(key, name, code).is_none()
-            && package_key(name, root, code)
+            && !out.contains(name)
+            && package_key(name, root, &file, code)
         {
             out.insert(name.to_string());
         }

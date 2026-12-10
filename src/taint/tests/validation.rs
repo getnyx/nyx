@@ -1067,6 +1067,24 @@ fn go_mac_check_without_a_proof_keeps_taint() {
 }
 
 #[test]
+fn go_mac_verified_value_derived_into_a_helper_keeps_taint() {
+    // Text built from the authenticated value is not what the MAC covers,
+    // also when a project helper, not a labelled sink, sends it on.
+    let before = "func forward(w http.ResponseWriter, r *http.Request, to string) {\n\thttp.Redirect(w, r, to, http.StatusFound)\n}\n\nfunc fetch(to string) {\n\thttp.Get(to)\n}\n\n";
+    let rejected = "\tif !hmac.Equal([]byte(sig), []byte(want)) {\n\t\treturn\n\t}\n";
+    for tail in [
+        "\tforward(w, r, next+\"@elsewhere.example\")\n",
+        "\tdest, _ := url.QueryUnescape(next)\n\tfetch(dest)\n",
+    ] {
+        let body = format!("{GO_MAC_WANT}{rejected}{tail}");
+        assert_taint_fires("go", &go_mac_fixture(before, &body));
+    }
+    // The authenticated value itself may go through the helper.
+    let body = format!("{GO_MAC_WANT}{rejected}\tforward(w, r, next)\n");
+    assert_taint_clean("go", &go_mac_fixture(before, &body));
+}
+
+#[test]
 fn go_mac_verified_value_keeps_other_sink_classes() {
     let body = format!(
         "{GO_MAC_WANT}\tif !hmac.Equal([]byte(sig), []byte(want)) {{\n\t\treturn\n\t}}\n\tio.WriteString(w, next)\n"

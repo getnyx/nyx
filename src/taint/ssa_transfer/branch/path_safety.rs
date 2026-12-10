@@ -430,8 +430,9 @@ pub(in crate::taint::ssa_transfer) fn apply_go_mac_verified_narrowing(
 /// * a phi;
 /// * an argument of a request or redirect sink spelled as the variable's own
 ///   name, never the receiver; or
-/// * any other instruction whose result reaches no request or redirect sink,
-///   with `value` passed to a call only as a whole argument.
+/// * any other instruction, with `value` passed to a call only as a whole
+///   argument, whose result reaches no call other than a sink for another
+///   class (see [`derived_values_reach_calls`]).
 fn mac_value_reaches_sinks_unchanged(
     value: SsaValue,
     in_write: &dyn Fn(&SsaInst) -> bool,
@@ -488,7 +489,48 @@ fn mac_value_reaches_sinks_unchanged(
             }
         }
     }
-    !values_reach_sink(&derived, ssa, cfg, CAPS)
+    !derived_values_reach_calls(&derived, ssa, cfg, CAPS)
+}
+
+/// Whether any of `seeds`, or any value computed from them, is an argument
+/// or receiver of a call other than a sink for a class outside `caps`.
+///
+/// A value computed from the authenticated one is not what the MAC covers.
+/// A call that is not a labelled sink may be a project helper that sends it
+/// on to a request or redirect, and the cleared state would hide that flow,
+/// so any such call counts.
+fn derived_values_reach_calls(seeds: &[SsaValue], ssa: &SsaBody, cfg: &Cfg, caps: Cap) -> bool {
+    if seeds.is_empty() {
+        return false;
+    }
+    let mut derived: HashSet<SsaValue> = seeds.iter().copied().collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &ssa.blocks {
+            for inst in b.phis.iter().chain(b.body.iter()) {
+                if derived.contains(&inst.value)
+                    || !inst.uses_iter().iter().any(|v| derived.contains(v))
+                {
+                    continue;
+                }
+                if matches!(inst.op, SsaOp::Call { .. }) {
+                    let mut sink_caps = Cap::empty();
+                    for l in &cfg[inst.cfg_node].taint.labels {
+                        if let DataLabel::Sink(c) = l {
+                            sink_caps |= *c;
+                        }
+                    }
+                    if sink_caps.is_empty() || sink_caps.intersects(caps) {
+                        return true;
+                    }
+                }
+                derived.insert(inst.value);
+                changed = true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `seed`, or any value computed from it, is an argument or receiver
