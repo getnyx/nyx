@@ -139,9 +139,25 @@ impl<'t> Bindings<'_, 't> {
     }
 }
 
+/// Whether the SSA summary of the Go function `declaration` can describe its
+/// return values: the body has no function literal (a deferred closure can
+/// rewrite a named result after the `return`), takes no address (a write
+/// through the pointer is not an SSA definition) and has no `goto` (the CFG
+/// has no edge for the jump, so a `return` reached only through it is
+/// missing from the summary).
+fn returns_what_ssa_sees(declaration: Node) -> bool {
+    !crate::patterns::go_jwt::descendants(declaration).any(|n| match n.kind() {
+        "func_literal" | "goto_statement" => true,
+        "unary_expression" => n
+            .child_by_field_name("operator")
+            .is_some_and(|o| o.kind() == "&"),
+        _ => false,
+    })
+}
+
 /// Whether the Go call at `call_span` is an unqualified call of `callee`, a
-/// function this file declares and no local in scope rebinds, whose value a
-/// short variable declaration, a plain assignment or a `var` spec binds
+/// function this file declares whose body [`returns_what_ssa_sees`] and no
+/// local in scope rebinds, whose value a short variable declaration, a plain assignment or a `var` spec binds
 /// (directly or inside an expression of that value), and whether every
 /// name it binds is a local whose writes the SSA form sees
 /// (`crate::labels::go_local_writes_visible`: one declaration in the
@@ -169,12 +185,15 @@ pub(crate) fn helper_binding_visible(
         return false;
     }
     let mut cursor = root.walk();
-    if !root.named_children(&mut cursor).any(|d| {
+    let Some(declaration) = root.named_children(&mut cursor).find(|d| {
         d.kind() == "function_declaration"
             && d.child_by_field_name("name")
                 .and_then(|n| n.utf8_text(code).ok())
                 == Some(callee)
-    }) {
+    }) else {
+        return false;
+    };
+    if !returns_what_ssa_sees(declaration) {
         return false;
     }
     let mut value = call;

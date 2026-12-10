@@ -5354,8 +5354,9 @@ fn summary_strips(s: &crate::summary::ssa_summary::SsaFuncSummary, caps: Cap) ->
 /// The call must name a function of this file without a qualifier, no local
 /// may rebind that name, and every summary of a free function of that name
 /// must clear `caps`: a method's summary does not cover its receiver, and a
-/// same-named method or local function value is another callee.  The names
-/// the statement binds must be locals whose writes the SSA form sees, since
+/// same-named method or local function value is another callee.  The helper's
+/// body must have no function literal, address-of or `goto`, which can make
+/// it return a value its summary does not show.  The names the statement binds must be locals whose writes the SSA form sees, since
 /// an assignment from a function literal or through a pointer
 /// (`fill(&k, r.FormValue("raw"))`) can replace the helper's value unseen.
 fn go_value_is_sanitizing_call(
