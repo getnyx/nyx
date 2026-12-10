@@ -922,6 +922,10 @@ fn go_url_host_test_without_a_literal_proof_keeps_taint() {
         "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\tref, _ := url.Parse(r.URL.Query().Get(\"ref\"))\n\thttp.Get(u.ResolveReference(ref).String())\n",
         // A different parse is checked.
         "\tv, _ := url.Parse(r.URL.Query().Get(\"check\"))\n\tif !allowed[v.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        // The checked name is a fixed URL; an inner block or an `if` header
+        // declares another variable of the same name for the request text.
+        "\tv, _ := url.Parse(\"https://api.example.com/\")\n\t{\n\t\tv, _ := url.Parse(raw)\n\t\tprintln(v.Hostname())\n\t}\n\tif !allowed[v.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tv, _ := url.Parse(\"https://api.example.com/\")\n\tif v, err := url.Parse(raw); err == nil {\n\t\tprintln(v.Hostname())\n\t}\n\tif !allowed[v.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
     ] {
         let src = go_host_fixture(
             "func grow(m map[string]bool, k string) { m[k] = true }\n\nfunc retarget(u *url.URL, h string) { u.Host = h }\n\n",

@@ -332,6 +332,43 @@ fn subject_use_keeps_value(id: Node, code: &[u8]) -> bool {
     }
 }
 
+/// The `:=` or `var` statement in which `id` is one of the declared names.
+fn declaring_statement(id: Node<'_>) -> Option<Node<'_>> {
+    let p = id.parent()?;
+    match p.fkind() {
+        "expression_list" => p
+            .parent()
+            .filter(|s| s.fkind() == "short_var_declaration" && is_left(*s, p)),
+        "var_spec" => p
+            .children_by_field_name("name", &mut p.walk())
+            .any(|n| n == id)
+            .then_some(p),
+        _ => None,
+    }
+}
+
+/// Whether the mention `id` names the variable declared at `decl`.  The
+/// taint engine keys variables by name, so a `u` declared again in an inner
+/// block (`{ u, _ := url.Parse(raw) }`, an `if u, err := ...` header) would
+/// otherwise stand in for the checked one.  A `:=` in the same statement
+/// list as `decl` only assigns it again.
+fn same_variable(id: Node, decl: Node, name: &str, code: &[u8]) -> bool {
+    if id == decl {
+        return true;
+    }
+    if crate::labels::go_local_binding(id, name, code) != Some(decl) {
+        return false;
+    }
+    match declaring_statement(id) {
+        None => true,
+        Some(stmt) => {
+            stmt.fkind() == "short_var_declaration"
+                && declaring_statement(decl)
+                    .is_some_and(|d| d.parent().is_some() && d.parent() == stmt.parent())
+        }
+    }
+}
+
 /// A mention of a set that only reads it.
 fn set_use_reads(id: Node, code: &[u8]) -> bool {
     let Some(p) = id.parent() else {
@@ -529,11 +566,12 @@ fn proven(
     let Some(subject) = node_str(check.subject, code) else {
         return false;
     };
-    if crate::labels::go_local_binding(check.subject, subject, code).is_none()
-        || !mentions_all(function, subject, None, code, |n| {
-            subject_use_keeps_value(n, code)
-        })
-    {
+    let Some(decl) = crate::labels::go_local_binding(check.subject, subject, code) else {
+        return false;
+    };
+    if !mentions_all(function, subject, None, code, |n| {
+        subject_use_keeps_value(n, code) && same_variable(n, decl, subject, code)
+    }) {
         return false;
     }
     let Some(set) = check.set else {
