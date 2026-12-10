@@ -35,8 +35,16 @@ struct Reads<'t> {
 const MAX_STATEMENTS: usize = 64;
 const MAX_WINDOW: usize = 16 * 1024;
 
+/// The named children of `node`, comments excluded.  A cursor walks them:
+/// `next_named_sibling` finds each sibling again from the parent, which is
+/// quadratic over a long statement list.
 pub(super) fn named(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    std::iter::successors(node.named_child(0), |c| c.next_named_sibling()).filter(|n| !n.is_extra())
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .collect();
+    children.into_iter()
 }
 
 pub(super) fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
