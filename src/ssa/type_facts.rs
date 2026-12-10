@@ -742,6 +742,20 @@ pub(crate) fn constructor_is_value_wrapper(lang: Lang, class: &str) -> bool {
     }
 }
 
+/// `io.StringIO` / `io.BytesIO`, spelled through the module or imported by
+/// name (`from io import StringIO`).  A bare name bound to a project class,
+/// or a class defined in the file, is not an in-memory buffer.
+fn is_python_memory_buffer(callee: &str) -> bool {
+    let (head, rest) = callee.split_once('.').unwrap_or((callee, ""));
+    let qualified = match file_import_path(head) {
+        Some(module) if rest.is_empty() => module,
+        Some(module) => format!("{module}.{rest}"),
+        None if !rest.is_empty() => callee.to_owned(),
+        None => return false,
+    };
+    matches!(qualified.as_str(), "io.StringIO" | "io.BytesIO")
+}
+
 /// Infer a type from a constructor, factory, or allocator call.
 ///
 /// Maps known constructor/factory/allocator patterns to security-relevant
@@ -950,6 +964,10 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             } else if suffix == "open" && !callee.contains('.') {
                 // Bare `open()` is file I/O in Python
                 Some(TypeKind::FileHandle)
+            } else if is_python_memory_buffer(callee) {
+                // In-memory text and byte buffers: `write` appends to the
+                // value `getvalue()` returns, like a Java `StringBuilder`.
+                Some(TypeKind::StringBuilder)
             } else if callee == "Path"
                 || callee == "pathlib.Path"
                 || callee == "PurePath"

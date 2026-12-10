@@ -348,6 +348,10 @@ pub static RULES: &[LabelRule] = &[
             "HttpClient.request",
             "HttpClient.execute",
             "HttpClient.send",
+            // Outbound sockets (std, tokio, async-std).  The matching
+            // `GATED_SINKS` entries confine the sink to the address argument.
+            "TcpStream::connect",
+            "TcpStream::connect_timeout",
         ],
         label: DataLabel::Sink(Cap::SSRF),
         case_sensitive: false,
@@ -480,18 +484,38 @@ pub static RULES: &[LabelRule] = &[
     },
     // ─── Open redirect sinks ───
     //
-    // axum / rocket `Redirect::to(url)` / `Redirect::permanent(url)` /
-    // `Redirect::temporary(url)` build a 3xx response with the URL in the
-    // `Location` header.  Without an allowlist check, a tainted `url` is
-    // the canonical Rust open-redirect vector.  Listed unconditionally (not
+    // Redirect responses that put their argument in the `Location` header:
+    // axum, rocket, actix-web `Redirect::to` / `permanent` / `temporary`,
+    // rocket `found` / `moved`, salvo `found` / `other` /
+    // `with_status_code`, poem `see_other` / `moved_permanent`, tide `new` /
+    // `see_other`, and the warp `redirect` functions.  Without an allowlist
+    // check, a tainted URL is an open redirect.  Listed unconditionally (not
     // gated on framework detection) so non-framework helpers / re-exports
     // still surface; the framework-conditional rules below are
     // intentionally not duplicating this label.  Actix
-    // `HttpResponse::Found().header("Location", x)` is covered by the
-    // existing `header` HEADER_INJECTION sink and any Location-line
-    // co-tagging is deferred to the abstract-string-domain pattern hook.
+    // `HttpResponse::Found().header("Location", x)` is the `header` gate
+    // below; actix `insert_header((LOCATION, x))` and rocket
+    // `raw_header("Location", x)` on a redirect builder are selected by
+    // `cfg::rust_response_sinks`.
     LabelRule {
-        matchers: &["Redirect::to", "Redirect::permanent", "Redirect::temporary"],
+        matchers: &[
+            "Redirect::to",
+            "Redirect::permanent",
+            "Redirect::temporary",
+            "Redirect::found",
+            "Redirect::moved",
+            "Redirect::other",
+            "Redirect::see_other",
+            "Redirect::moved_permanent",
+            "Redirect::with_status_code",
+            "Redirect::new",
+            "warp::redirect",
+            "redirect::redirect",
+            "redirect::found",
+            "redirect::see_other",
+            "redirect::temporary",
+            "redirect::permanent",
+        ],
         label: DataLabel::Sink(Cap::OPEN_REDIRECT),
         case_sensitive: true,
     },
@@ -642,6 +666,22 @@ pub static GATED_SINKS: &[SinkGate] = &[
     file_io_path_gate("OpenOptions.open"),
     file_io_path_gate_two("fs::rename"),
     file_io_path_gate_two("fs::copy"),
+    // ── Outbound socket destinations ─────────────────────────────────────
+    //
+    // `TcpStream::connect(addr)` (std, tokio, async-std) and std
+    // `TcpStream::connect_timeout(&addr, dur)` open a connection to their
+    // first argument; the flat SSRF rule above carries the label and these
+    // gates confine it to that argument.  A UDP socket's `connect(addr)` / `send_to(buf, addr)`
+    // need the receiver's type and are selected by
+    // `cfg::rust_response_sinks`.  Resolving a name (`to_socket_addrs`,
+    // `lookup_host`) and binding a listener send nothing and are not sinks.
+    SinkGate::payload_positions("TcpStream::connect", DataLabel::Sink(Cap::SSRF), true, &[0]),
+    SinkGate::payload_positions(
+        "TcpStream::connect_timeout",
+        DataLabel::Sink(Cap::SSRF),
+        true,
+        &[0],
+    ),
     // ── SQL text argument confinement ────────────────────────────────────
     //
     // `sqlx::query(sql).bind(v).fetch_all(pool)` is a builder chain: the SQL

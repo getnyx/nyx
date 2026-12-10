@@ -454,8 +454,29 @@ pub(in crate::taint::ssa_transfer) fn java_builder_store_op(
         return None;
     }
     crate::ssa::pointsto::classify_java_builder_op(crate::labels::bare_method_name(callee))?;
+    if !matches!(
+        receiver_type_kind(info, receiver, transfer, state),
+        Some(TypeKind::StringBuilder)
+    ) {
+        return None;
+    }
+    Some(ContainerOp::Store {
+        value_args: (0..args.len()).collect(),
+        index_arg: None,
+    })
+}
+
+/// The receiver's type from the SSA type facts, the path environment, or the
+/// declared type of the receiver.
+fn receiver_type_kind(
+    info: &NodeInfo,
+    receiver: &Option<SsaValue>,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> Option<crate::ssa::type_facts::TypeKind> {
+    use crate::ssa::type_facts::TypeKind;
     let rv = (*receiver)?;
-    let kind = transfer
+    transfer
         .type_facts
         .and_then(|tf| tf.get_type(rv))
         .cloned()
@@ -466,12 +487,40 @@ pub(in crate::taint::ssa_transfer) fn java_builder_store_op(
                 .and_then(|env| env.get(rv).types.as_singleton())
         })
         .filter(|k| !matches!(k, TypeKind::Unknown))
-        .or_else(|| info.call.receiver_decl_type.clone());
-    if !matches!(kind, Some(TypeKind::StringBuilder)) {
+        .or_else(|| info.call.receiver_decl_type.clone())
+}
+
+/// Python `buf.write(x)` / `buf.writelines(xs)` on an in-memory buffer
+/// (`io.StringIO`, `io.BytesIO`): the text is written into the buffer, and
+/// `getvalue()` / `read()` return the receiver's taint through the plain
+/// call propagation.  Only a receiver typed by its constructor qualifies, so
+/// a file, socket or user class with a `write` method keeps the default
+/// call propagation.
+fn python_buffer_store_op(
+    receiver: &Option<SsaValue>,
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    info: &NodeInfo,
+    state: &SsaTaintState,
+) -> Option<crate::ssa::pointsto::ContainerOp> {
+    use crate::ssa::pointsto::ContainerOp;
+    use crate::ssa::type_facts::TypeKind;
+    if transfer.lang != Lang::Python
+        || !matches!(
+            crate::labels::bare_method_name(callee),
+            "write" | "writelines"
+        )
+    {
+        return None;
+    }
+    if !matches!(
+        receiver_type_kind(info, receiver, transfer, state),
+        Some(TypeKind::StringBuilder)
+    ) {
         return None;
     }
     Some(ContainerOp::Store {
-        value_args: (0..args.len()).collect(),
+        value_args: SmallVec::from_slice(&[0]),
         index_arg: None,
     })
 }
@@ -488,18 +537,63 @@ fn builder_operand_caps(
     transfer: &SsaTaintTransfer,
     state: &SsaTaintState,
 ) -> Cap {
-    let validated = ssa
-        .value_defs
-        .get(v.0 as usize)
-        .and_then(|d| d.var_name.as_deref())
-        .and_then(|n| transfer.interner.get(n))
-        .is_some_and(|sym| state.validated_must.contains(sym));
-    if validated {
+    if value_validated_must(v, ssa, transfer, state) {
         return Cap::empty();
     }
     nested
         .and_then(|ops| ops.builder_value_caps(v, caps, ssa, state))
         .unwrap_or(caps)
+}
+
+/// Whether the variable `v` was read from passed a validation (an allowlist
+/// guard, a validation call) on every path to this point.
+fn value_validated_must(
+    v: SsaValue,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> bool {
+    ssa.value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+        .and_then(|n| transfer.interner.get(n))
+        .is_some_and(|sym| state.validated_must.contains(sym))
+}
+
+/// Whether `v` is the value its name holds at `inst`.  The validation bit of
+/// a name speaks for its newest value, but copy propagation can leave an
+/// older value of the name in an operand: after `saved = mode` and
+/// `mode = ..`, a read of `saved` is the first `mode`.
+fn is_current_value_of_name(v: SsaValue, inst: &SsaInst, ssa: &SsaBody) -> bool {
+    let Some(name) = ssa
+        .value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+    else {
+        return false;
+    };
+    let Some(block) = ssa
+        .value_defs
+        .get(inst.value.0 as usize)
+        .and_then(|d| ssa.blocks.get(d.block.0 as usize))
+    else {
+        return false;
+    };
+    let Some(at) = block.body.iter().position(|i| i.value == inst.value) else {
+        return false;
+    };
+    let defines = |i: &&SsaInst| i.var_name.as_deref() == Some(name);
+    if let Some(def) = block.body[..at].iter().rev().find(defines) {
+        return def.value == v;
+    }
+    if let Some(def) = block.phis.iter().rev().find(defines) {
+        return def.value == v;
+    }
+    !block.preds.is_empty()
+        && block
+            .preds
+            .iter()
+            .all(|&pred| reaching_def_at_block_end(name, ssa, pred) == Some(v))
 }
 
 /// Handle container operations: propagate taint between receiver and arguments.
@@ -571,7 +665,10 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 is_builder_store = true;
                 op
             }
-            None => return false,
+            None => match python_buffer_store_op(receiver, transfer, callee, info, state) {
+                Some(op) => op,
+                None => return false,
+            },
         },
     };
 
@@ -663,6 +760,17 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 let effective_idx = arg_idx + arg_offset;
                 if let Some(arg_vals) = args.get(effective_idx) {
                     for &v in arg_vals {
+                        // Python: a value validated on every path reaching
+                        // the write (an allowlist, a validation call) puts no
+                        // taint into the list or buffer, as a direct use at
+                        // the sink would be suppressed.  Only the value the
+                        // name holds here carries the name's validation.
+                        if lang == Lang::Python
+                            && value_validated_must(v, ssa, transfer, state)
+                            && is_current_value_of_name(v, inst, ssa)
+                        {
+                            continue;
+                        }
                         if let Some(taint) = state.get(v) {
                             let caps = if is_builder_store {
                                 builder_operand_caps(
