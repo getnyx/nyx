@@ -369,6 +369,7 @@ pub(super) const SCHEMA: &str = r#"
 /// * `18` (static-only builds), retain physical package sink paths and refresh property-key summaries.
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
+/// * `21` and `22` (static-only builds), rebuild React effect state writes and their scalar origins.
 /// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
 /// * `25` (`12` in dynamic builds), mark Go response writes that follow a
@@ -376,8 +377,9 @@ pub(super) const SCHEMA: &str = r#"
 /// * `13` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
 ///   an object property selected by query input, as static-only builds have since `20`.
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
+/// * `27` (static-only builds), rebuild React effect state writes together with the `26` lookups.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "13"
 } else {
-    "26"
+    "27"
 };
