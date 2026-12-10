@@ -434,6 +434,13 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             packages,
         );
         mark_shared_map_lookups(&mut bodies);
+        go_host_allowlist::mark(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            std::path::Path::new(file_path),
+            packages,
+        );
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
