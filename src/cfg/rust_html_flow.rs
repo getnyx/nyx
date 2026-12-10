@@ -13,6 +13,7 @@ use super::literals::rust_encoded_maps::{MapShape, char_map_shape, rust_method_r
 use super::rust_format_dirs::StringAccessor;
 use crate::cfg::BodyCfg;
 use crate::labels::{Cap, DataLabel};
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// What an escaper has to remove or escape for a substitution to be inert.
@@ -261,11 +262,26 @@ pub fn callee_is_transparent(callee: &str) -> bool {
 /// with the HTML body sink they are.
 pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     let mut static_macros = None;
+    let mut rebound = HashMap::new();
     for body in bodies.iter_mut() {
         for info in body.graph.node_weights_mut() {
             let Some(callee) = info.call.callee.as_deref() else {
                 continue;
             };
+            if info
+                .taint
+                .labels
+                .iter()
+                .any(|l| matches!(l, DataLabel::Source(_)))
+                && let Some(method) = callee.rsplit_once('.').map(|(_, m)| m)
+            {
+                let (start, end) = info.ast.span;
+                info.rust_source_accessor = root
+                    .descendant_for_byte_range(start, end)
+                    .and_then(statement_value)
+                    .and_then(|call| source_accessor(call, method, code, &mut rebound))
+                    .map(Box::new);
+            }
             let template = callee == "format";
             let chain = callee.contains("replace") || callee.contains("collect");
             let ctor = callee.contains("::")
@@ -315,6 +331,115 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             }
         }
     }
+}
+
+/// Patterns that bind names, other than a plain `let` or parameter pattern.
+const BINDING_PARENTS: &[&str] = &[
+    "closure_parameters",
+    "match_pattern",
+    "tuple_pattern",
+    "tuple_struct_pattern",
+    "struct_pattern",
+    "field_pattern",
+    "ref_pattern",
+    "mut_pattern",
+    "slice_pattern",
+    "or_pattern",
+    "captured_pattern",
+    "reference_pattern",
+];
+
+/// Standard macros whose arguments are expressions and bind nothing.
+const EXPRESSION_MACROS: &[&str] = &[
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "panic",
+    "vec",
+];
+
+/// The declared receiver type of the request read `call`, a call of
+/// `method` on a formal of the module-level function around it that no
+/// pattern, closure or macro in that function binds again. `rebound`
+/// caches each function's names in such positions.
+fn source_accessor(
+    call: Node,
+    method: &str,
+    code: &[u8],
+    rebound: &mut HashMap<usize, HashSet<String>>,
+) -> Option<StringAccessor> {
+    let (recv, name, _) = super::rust_format_dirs::method(call, code)?;
+    if recv.kind() != "identifier" || name != method {
+        return None;
+    }
+    let formal = super::helpers::node_str(recv, code)?.trim_start_matches("r#");
+    let mut func = call.parent()?;
+    while func.kind() != "function_item" {
+        if func.kind() == "closure_expression" {
+            return None;
+        }
+        func = func.parent()?;
+    }
+    let names = rebound
+        .entry(func.start_byte())
+        .or_insert_with(|| rebound_names(func, code));
+    if names.contains(formal) {
+        return None;
+    }
+    super::rust_format_dirs::formal_type_accessor(func, formal, method, code)
+}
+
+/// Names that a pattern, closure parameter or macro other than an
+/// expression macro in the body of `func` can bind.
+fn rebound_names(func: Node, code: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Some(body) = func.child_by_field_name("body") else {
+        return names;
+    };
+    let spelling = |n: Node| super::helpers::node_str(n, code).map(|s| s.trim_start_matches("r#"));
+    let mut stack = vec![(body, false)];
+    while let Some((n, opaque)) = stack.pop() {
+        if n.kind() == "function_item" {
+            continue;
+        }
+        let mut opaque = opaque;
+        if n.kind() == "macro_invocation" {
+            let name = n
+                .child_by_field_name("macro")
+                .and_then(|m| super::helpers::node_str(m, code))
+                .unwrap_or("");
+            opaque |= !EXPRESSION_MACROS.contains(&name)
+                || !super::language::rust_returns::standard_name(name);
+        }
+        if matches!(n.kind(), "identifier" | "shorthand_field_identifier")
+            && let Some(parent) = n.parent()
+        {
+            let pattern = matches!(
+                parent.kind(),
+                "let_declaration" | "for_expression" | "let_condition" | "parameter"
+            ) && parent.child_by_field_name("pattern") == Some(n);
+            if (opaque && parent.kind() == "token_tree")
+                || pattern
+                || BINDING_PARENTS.contains(&parent.kind())
+            {
+                names.extend(spelling(n).map(str::to_owned));
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor).map(|c| (c, opaque)));
+    }
+    names
 }
 
 /// The `format!` that is the single argument of the sink call `call`, whose
@@ -662,6 +787,68 @@ pub(in crate::cfg) fn loop_escape_push_cap(stmt: Node, code: &[u8]) -> Option<Ca
     }
     let needed = bits("&<>\"'");
     (rewritten & needed == needed).then_some(Cap::HTML_ESCAPE)
+}
+
+/// The parameter that the function `func` escapes for HTML text and quoted
+/// attributes when its whole body is
+/// `let mut out = String::new(); for c in param.chars() { match c { .. } } out`
+/// with the loop [`loop_escape_push_cap`] accepts.
+pub(in crate::cfg) fn loop_escaper_param(func: Node, code: &[u8]) -> Option<String> {
+    let text = |n: Node| super::helpers::node_str(n, code);
+    let body = func.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let stmts: Vec<Node> = body
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .collect();
+    let [init, lp, tail] = stmts.as_slice() else {
+        return None;
+    };
+    if init.kind() != "let_declaration" || tail.kind() != "identifier" {
+        return None;
+    }
+    let out = text(init.child_by_field_name("pattern")?)?;
+    if text(*tail)? != out {
+        return None;
+    }
+    let lp = if lp.kind() == "expression_statement" {
+        lp.named_child(0)?
+    } else {
+        *lp
+    };
+    if lp.kind() != "for_expression" {
+        return None;
+    }
+    let input = rust_method_receiver(lp.child_by_field_name("value")?, "chars", code)?;
+    if input.kind() != "identifier" {
+        return None;
+    }
+    let input = text(input)?;
+    let params = func.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    if !params.named_children(&mut cursor).any(|p| {
+        p.child_by_field_name("pattern")
+            .is_some_and(|pat| pat.kind() == "identifier" && text(pat) == Some(input))
+    }) {
+        return None;
+    }
+    let mut matched = lp.child_by_field_name("body")?.named_child(0)?;
+    if matched.kind() == "expression_statement" {
+        matched = matched.named_child(0)?;
+    }
+    let arms = matched.child_by_field_name("body")?;
+    let mut cursor = arms.walk();
+    let last = arms.named_children(&mut cursor).last()?;
+    let mut push = last.child_by_field_name("value")?;
+    while matches!(push.kind(), "block" | "expression_statement") {
+        if push.named_child_count() != 1 {
+            return None;
+        }
+        push = push.named_child(0)?;
+    }
+    let receiver = rust_method_receiver(push, "push", code)?;
+    (text(receiver)? == out && loop_escape_push_cap(push, code) == Some(Cap::HTML_ESCAPE))
+        .then(|| input.to_owned())
 }
 
 /// Whether `name` is declared `String::new()` or `String::with_capacity(..)`

@@ -474,6 +474,13 @@ pub struct InboxRequest { value: String }
 impl InboxRequest {
     pub fn param(&self, _: &str) -> String { self.value.clone() }
     pub fn header(&self, _: &str) -> String { String::new() }
+    pub fn cookie(&self, key: &str) -> String {
+        if key.is_empty() { String::new() } else { self.value.clone() }
+    }
+    pub fn query(&self, _: &str) -> String {
+        self.value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            .replace('"', "&quot;").replace('\'', "&#39;")
+    }
 }
 pub struct PageResponse { pub status: u16, pub body: String }
 impl PageResponse {
@@ -503,6 +510,14 @@ impl LabelResponse {
             "ok",
         ),
         ("literal", "header", "<div>{}</div>", "PageResponse", "ok"),
+        ("some_path", "cookie", "<div>{}</div>", "PageResponse", "ok"),
+        (
+            "escaped",
+            "query",
+            "<div title=\\\"{}\\\">x</div>",
+            "PageResponse",
+            "ok",
+        ),
         (
             "metadata",
             "param",
@@ -555,6 +570,18 @@ impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "lo
     )
     .unwrap();
     std::fs::write(
+        root.join("forwarded.rs"),
+        markup
+            .replace("super::web::InboxRequest", "actix_web::HttpRequest")
+            .replace("let value =", "let value: String =")
+            .replace("req.param(", "req.header(")
+            + r#"
+trait Header { fn header(&self, key: &str) -> String; }
+impl Header for actix_web::HttpRequest { fn header(&self, _: &str) -> String { self.query_string().to_owned() } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
         root.join("text.rs"),
         markup.replace("super::web::PageResponse", "TextResponse")
             + "\npub struct TextResponse { pub body: String }\nimpl TextResponse { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
@@ -592,9 +619,9 @@ mod inherited;"#,
     let mut config = common::test_config(AnalysisMode::Full);
     config.scanner.verify = false;
     let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
-    // A modelled HTML sink on the same flow takes the finding over. Its
-    // taint finding starts at any request accessor the source labels name,
-    // without the construction rule's proof of what the accessor returns.
+    // A modelled HTML sink on the same flow takes the finding over. A read
+    // the project implements itself is request text unless it returns a
+    // constant (`header`, the extension trait's `param`) or escapes it.
     let mut actual: Vec<_> = diagnostics
         .iter()
         .filter(|d| d.id == "rs.html.request_markup" || html_taint(d))
@@ -615,11 +642,123 @@ mod inherited;"#,
     assert_eq!(
         actual,
         [
-            ("extension.rs", 2, 4),
-            ("literal.rs", 2, 4),
-            ("markup.rs", 2, 4)
+            ("forwarded.rs", 2, 4),
+            ("markup.rs", 2, 4),
+            ("some_path.rs", 2, 4)
         ]
     );
+}
+
+#[test]
+fn html_loop_escape_helpers_are_credited_only_when_every_character_is_handled() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    let helper = |start: &str, lt: bool| {
+        format!(
+            r#"
+fn entities(text: &str) -> String {{
+    let mut out = {start};
+    for c in text.chars() {{
+        match c {{
+            '&' => out.push_str("&amp;"),
+            {lt}'>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }}
+    }}
+    out
+}}
+"#,
+            lt = if lt {
+                "'<' => out.push_str(\"&lt;\"),\n            "
+            } else {
+                ""
+            }
+        )
+    };
+    let full = helper("String::with_capacity(text.len())", true);
+    let no_lt = helper("String::new()", false);
+    let prefixed = helper("text.to_string()", true);
+    // (file, helper, statements building `page`, reported)
+    let cases: &[(&str, &str, &str, bool)] = &[
+        (
+            "text",
+            &full,
+            r#"let page = format!("<p>{}</p>", entities(&value));"#,
+            false,
+        ),
+        (
+            "attribute",
+            &full,
+            "let safe = entities(&value);\nlet page = format!(\"<td title=\\\"{}\\\">x</td>\", safe);",
+            false,
+        ),
+        (
+            "partial",
+            &no_lt,
+            r#"let page = format!("<p>{}</p>", entities(&value));"#,
+            true,
+        ),
+        (
+            "partial_bound",
+            &no_lt,
+            "let safe = entities(&value);\nlet page = format!(\"<p>{}</p>\", safe);",
+            true,
+        ),
+        (
+            "prefixed",
+            &prefixed,
+            r#"let page = format!("<p>{}</p>", entities(&value));"#,
+            true,
+        ),
+    ];
+    for (name, helper, build, _) in cases {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!(
+                "fn render(req: &super::web::InboxRequest) -> super::web::PageResponse {{\nlet value = req.param(\"note\");\n{build}\nsuper::web::PageResponse::ok(&page)\n}}\n{helper}"
+            ),
+        )
+        .unwrap();
+    }
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| html_taint(d))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = cases
+        .iter()
+        .filter(|(_, _, _, reported)| *reported)
+        .map(|(name, _, _, _)| name.to_string())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 fn html_taint(d: &nyx_scanner::commands::scan::Diag) -> bool {

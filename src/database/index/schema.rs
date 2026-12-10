@@ -374,8 +374,10 @@ pub(super) const SCHEMA: &str = r#"
 /// * `25` (`12` in dynamic builds), mark Go response writes that follow a
 ///   literal non-HTML `Content-Type`.
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
+/// * `27` (`13` in dynamic builds), record Rust methods that return constants
+///   and Rust helpers that escape HTML with a per-character loop.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "12"
+    "13"
 } else {
-    "26"
+    "27"
 };

@@ -466,6 +466,10 @@ pub struct NodeInfo {
     /// argument as the body.
     #[serde(skip)]
     pub rust_html_response_ctor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
+    /// Rust request read `recv.method(..)` on a formal that nothing in the
+    /// function rebinds: the formal's declared type and the method.
+    #[serde(skip)]
+    pub rust_source_accessor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,
@@ -475,6 +479,13 @@ pub struct NodeInfo {
     /// A string-preserving constructor stores its argument as the response body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_stores_response_body: bool,
+    /// On a Rust entry, the parameter the function returns escaped for HTML
+    /// text and quoted attributes by a per-character loop.
+    #[serde(skip)]
+    pub rust_html_escaper_param: Option<String>,
+    /// A Rust method of an impl block returns a constant on every path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_returns_constant: bool,
     /// Exact behavior of a keyed header or cookie getter or HTTP rejection constructor.
     #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]

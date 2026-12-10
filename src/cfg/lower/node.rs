@@ -3543,9 +3543,12 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_html_template: None,
         rust_escape_chain: None,
         rust_html_response_ctor: None,
+        rust_source_accessor: None,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
+        rust_returns_constant: false,
+        rust_html_escaper_param: None,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
         #[cfg(not(feature = "dynamic"))]
@@ -3721,9 +3724,12 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_html_template: None,
         rust_escape_chain: None,
         rust_html_response_ctor: None,
+        rust_source_accessor: None,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
+        rust_returns_constant: false,
+        rust_html_escaper_param: None,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
         #[cfg(not(feature = "dynamic"))]

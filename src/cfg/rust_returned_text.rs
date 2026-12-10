@@ -83,6 +83,68 @@ pub(crate) fn constructor_stores_body(
     check() == Some(true)
 }
 
+/// What a request read returns when the project implements the method
+/// itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectRead {
+    /// Every return is a constant.
+    Constant,
+    /// Every input that reaches the return passes an HTML escaper first.
+    Escaped,
+}
+
+/// How the project method that the request read `accessor` calls bounds its
+/// result, or `None` when the method is not the project's or bounds nothing.
+///
+/// The method is the inherent method [`method_key`] resolves, or the one
+/// method of that name that a trait implementation in this file gives the
+/// receiver type as written. The trait case assumes the type has no
+/// inherent method of the same name, which method-call syntax would prefer.
+pub(crate) fn project_read(
+    accessor: &StringAccessor,
+    globals: Option<&GlobalSummaries>,
+    namespace: &str,
+) -> Option<ProjectRead> {
+    use crate::summary::ssa_summary::TaintTransform;
+    let global = globals?;
+    let key = method_key(accessor, global, namespace).or_else(|| {
+        let ty = accessor.receiver_type.as_str();
+        if !ty.contains("::") || ty.starts_with("super::") || ty.starts_with("crate::") {
+            return None;
+        }
+        // A trait is in scope in its own module; implementations of
+        // same-named traits in other files do not reach this call.
+        let qualified = format!("{ty}::{}", accessor.method);
+        let mut local = global
+            .keys_qualified(crate::symbol::Lang::Rust, &qualified)
+            .iter()
+            .filter(|key| std::path::Path::new(&key.namespace) == std::path::Path::new(namespace));
+        let key = local.next()?;
+        local.next().is_none().then_some(key)
+    })?;
+    if global.get(key)?.param_names.first()? != "self" {
+        return None;
+    }
+    if global
+        .get_body_shape(key)?
+        .node_meta
+        .get(&0)?
+        .info
+        .rust_returns_constant
+    {
+        return Some(ProjectRead::Constant);
+    }
+    let ssa = global.get_ssa(key)?;
+    let escapes = |t: &TaintTransform| matches!(t, TaintTransform::StripBits(bits) if bits.contains(crate::labels::Cap::HTML_ESCAPE));
+    let receiver = ssa.receiver_to_return.as_ref();
+    (!ssa.source_caps.contains(crate::labels::Cap::HTML_ESCAPE)
+        && (receiver.is_some() || !ssa.param_to_return.is_empty())
+        && receiver.is_none_or(escapes)
+        && ssa.param_to_return.iter().all(|(_, t)| escapes(t))
+        && ssa.param_container_to_return.is_empty())
+    .then_some(ProjectRead::Escaped)
+}
+
 impl ReturnedRequestText {
     pub(crate) fn confirmed(
         &self,
