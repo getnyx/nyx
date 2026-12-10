@@ -397,3 +397,50 @@ func HandleOtherScope(w http.ResponseWriter, r *http.Request) {
 "#;
     assert_eq!(html_lines("handles.go", code), marked(code));
 }
+
+#[test]
+fn same_name_handles_in_sibling_scopes_are_separate_variables() {
+    let code = r#"package notes
+
+import (
+	"io"
+	"net/http"
+)
+
+func HandleBothPlain(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h := w.Header()
+		h.Set("Content-Type", "text/plain")
+	} else {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return
+	}
+	w.Write(body)
+}
+
+func HandleOneHTML(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h := w.Header()
+		h.Set("Content-Type", "text/plain")
+	} else {
+		h := w.Header()
+		h.Set("Content-Type", "text/html")
+	}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleLoopInit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	for h := w.Header(); ; {
+		h.Set("Content-Type", "text/html")
+		break
+	}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+"#;
+    assert_eq!(html_lines("siblings.go", code), marked(code));
+}

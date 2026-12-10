@@ -14,7 +14,8 @@
 //! `http.ResponseWriter` formal in the function is one of the operations
 //! [`operation`] knows, outside closures, `defer` and `go`.  A header map
 //! handle `h := w.Header()` is followed when every later mention of `h` in
-//! its scope calls a header method.  A copy, a helper call, any other use of
+//! its scope calls a header method; the same name outside that scope is
+//! another variable.  A copy, a helper call, any other use of
 //! a handle or a capture can change the header unseen, so any other mention
 //! withdraws the proof for the whole body.
 //! The proof assumes the writer arrives uncommitted, which holds for a
@@ -434,24 +435,32 @@ fn header_handle<'t>(id: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
         .filter(|n| n.fkind() == "identifier" && text(*n, code) != Some("_"))
 }
 
-/// The header operations through the handle `name`.  Every other mention of
-/// the name in `function` must be a header method call on it, after its
-/// declaration and inside the declaring scope, or no proof is possible.
+/// The header operations through the handle `name`.  Every mention of the
+/// name inside the declaring scope must be a header method call on it, after
+/// its declaration, or no proof is possible.  A mention outside that scope
+/// names another variable, such as a handle of the same name in a sibling
+/// branch, and is left to its own proof.
 fn handle_operations<'t>(
     function: Node<'t>,
     name: Node<'t>,
     code: &[u8],
 ) -> Option<Vec<(Node<'t>, Op)>> {
     let declaration = name.parent()?.parent()?;
-    let scope = declaration.parent()?;
+    let mut scope = declaration.parent()?;
+    // A `for` initializer is also visible in the loop body, a sibling of its clause.
+    if scope.fkind() == "for_clause" {
+        scope = scope.parent()?;
+    }
     let spelling = text(name, code)?;
     let mut ops = Vec::new();
     for node in crate::patterns::go_jwt::descendants(function) {
         if node == name || node.fkind() != "identifier" || text(node, code) != Some(spelling) {
             continue;
         }
+        if !std::iter::successors(node.parent(), |n| n.parent()).any(|n| n == scope) {
+            continue;
+        }
         if node.start_byte() < declaration.end_byte()
-            || !std::iter::successors(node.parent(), |n| n.parent()).any(|n| n == scope)
             || std::iter::successors(node.parent(), |n| n.parent())
                 .take_while(|n| *n != function)
                 .any(|n| {
