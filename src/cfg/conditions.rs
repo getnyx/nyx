@@ -1393,6 +1393,31 @@ pub(super) fn classify_ternary_lhs(
     (lhs_text, labels)
 }
 
+/// Connect a condition node to its predecessors. A Python helper call in the condition that
+/// reads request fields in its arguments first passes through their source nodes.
+#[inline(never)]
+pub(super) fn connect_condition(
+    g: &mut Cfg,
+    condition: Node,
+    node: NodeIndex,
+    preds: &[NodeIndex],
+    edge: EdgeKind,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+) {
+    #[cfg(not(feature = "dynamic"))]
+    if let Some((first, last)) =
+        super::python_predicate::emit_field_sources(g, node, condition, code, enclosing_func)
+    {
+        connect_all(g, preds, first, edge);
+        g.add_edge(last, node, EdgeKind::Seq);
+        return;
+    }
+    #[cfg(feature = "dynamic")]
+    let _ = (condition, code, enclosing_func);
+    connect_all(g, preds, node, edge);
+}
+
 /// Recursively decompose a boolean condition into a chain of `StmtKind::If` nodes
 /// with short-circuit edges.
 ///
@@ -1518,7 +1543,7 @@ pub(super) fn build_condition_chain<'a>(
                 call_ordinal,
                 analysis_rules,
             );
-            connect_all(g, preds, node, pred_edge);
+            connect_condition(g, inner, node, preds, pred_edge, code, enclosing_func);
             (vec![node], vec![node])
         }
     }
