@@ -12,9 +12,11 @@
 //! over the body CFG and sets [`super::NodeInfo::non_html_response_write`]
 //! on each proven write.  It only tries when every mention of the
 //! `http.ResponseWriter` formal in the function is one of the operations
-//! [`operation`] knows, outside closures, `defer` and `go`.  A copy, a
-//! helper call, a header map handle or a capture can change the header
-//! unseen, so any other mention withdraws the proof for the whole body.
+//! [`operation`] knows, outside closures, `defer` and `go`.  A header map
+//! handle `h := w.Header()` is followed when every later mention of `h` in
+//! its scope calls a header method.  A copy, a helper call, any other use of
+//! a handle or a capture can change the header unseen, so any other mention
+//! withdraws the proof for the whole body.
 //! The proof assumes the writer arrives uncommitted, which holds for a
 //! function with the `http.HandlerFunc` shape that net/http calls.  A
 //! function the same file calls directly gets no proof, and summaries and
@@ -396,7 +398,82 @@ fn operations<'t>(
         if nested {
             return None;
         }
+        if let Some(handle) = header_handle(node, code) {
+            ops.extend(handle_operations(function, handle, code)?);
+            continue;
+        }
         ops.push(operation(node, imports, code)?);
+    }
+    Some(ops)
+}
+
+/// The name `h` of a header map handle `h := w.Header()` taken from the
+/// writer mention `id`.
+fn header_handle<'t>(id: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let selector = id.parent().filter(|p| p.fkind() == "selector_expression")?;
+    if selector.child_by_field_name("operand") != Some(id)
+        || text(selector.child_by_field_name("field")?, code) != Some("Header")
+    {
+        return None;
+    }
+    let call = selector.parent().filter(|c| {
+        c.fkind() == "call_expression" && c.child_by_field_name("function") == Some(selector)
+    })?;
+    if call.child_by_field_name("arguments")?.named_child_count() != 0 {
+        return None;
+    }
+    let values = call.parent().filter(|v| v.fkind() == "expression_list")?;
+    let declaration = values
+        .parent()
+        .filter(|d| d.fkind() == "short_var_declaration")?;
+    if declaration.child_by_field_name("right") != Some(values) || only_child(values) != Some(call)
+    {
+        return None;
+    }
+    only_child(declaration.child_by_field_name("left")?)
+        .filter(|n| n.fkind() == "identifier" && text(*n, code) != Some("_"))
+}
+
+/// The header operations through the handle `name`.  Every other mention of
+/// the name in `function` must be a header method call on it, after its
+/// declaration and inside the declaring scope, or no proof is possible.
+fn handle_operations<'t>(
+    function: Node<'t>,
+    name: Node<'t>,
+    code: &[u8],
+) -> Option<Vec<(Node<'t>, Op)>> {
+    let declaration = name.parent()?.parent()?;
+    let scope = declaration.parent()?;
+    let spelling = text(name, code)?;
+    let mut ops = Vec::new();
+    for node in crate::patterns::go_jwt::descendants(function) {
+        if node == name || node.fkind() != "identifier" || text(node, code) != Some(spelling) {
+            continue;
+        }
+        if node.start_byte() < declaration.end_byte()
+            || !std::iter::successors(node.parent(), |n| n.parent()).any(|n| n == scope)
+            || std::iter::successors(node.parent(), |n| n.parent())
+                .take_while(|n| *n != function)
+                .any(|n| {
+                    matches!(
+                        n.fkind(),
+                        "func_literal" | "defer_statement" | "go_statement"
+                    )
+                })
+        {
+            return None;
+        }
+        let selector = node
+            .parent()
+            .filter(|p| p.fkind() == "selector_expression")?;
+        let call = selector.parent().filter(|c| {
+            c.fkind() == "call_expression" && c.child_by_field_name("function") == Some(selector)
+        })?;
+        if selector.child_by_field_name("operand") != Some(node) {
+            return None;
+        }
+        let method = text(selector.child_by_field_name("field")?, code)?;
+        ops.push((call, header_op(method, call, code)?));
     }
     Some(ops)
 }
@@ -500,7 +577,7 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             n.call
                 .callee
                 .as_deref()
-                .is_some_and(|c| c.ends_with(".Header().Set") || c.ends_with(".Error"))
+                .is_some_and(|c| c.ends_with(".Set") || c.ends_with(".Error"))
         }) && graph.node_weights().any(|n| {
             n.taint
                 .labels
