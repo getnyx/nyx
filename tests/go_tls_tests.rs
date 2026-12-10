@@ -488,3 +488,106 @@ func ReplacedAfterUse(addr string) (*tls.Conn, error) {
 "#,
     );
 }
+
+#[test]
+fn rebinding_or_calling_before_a_restore_keeps_the_finding() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func name(c *http.Client) string {
+	resp, err := c.Get("https://inventory.internal/name")
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	return resp.Header.Get("X-Name")
+}
+
+func floor(c *http.Client) uint16 {
+	if _, err := c.Get("https://inventory.internal/ping"); err != nil {
+		return tls.VersionTLS12
+	}
+	return tls.VersionTLS13
+}
+
+func StoredThenRebound(h http.Handler) error {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	_ = cfg
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func UnstoredRebound(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	cfg.MinVersion = tls.VersionTLS10
+	cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func ParamRebound(cfg *tls.Config) {
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg = &tls.Config{}
+	_ = cfg
+}
+
+func CallBetween() *http.Client {
+	cfg := &tls.Config{}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg.ServerName = name(client)
+	cfg.InsecureSkipVerify = false
+	return client
+}
+
+func ConstantBetween() *http.Client {
+	cfg := &tls.Config{}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+	cfg.InsecureSkipVerify = true
+	cfg.ServerName = "inventory.internal"
+	cfg.InsecureSkipVerify = false
+	return client
+}
+
+func CallInRestore() *http.Client {
+	cfg := &tls.Config{}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	cfg.MinVersion = floor(client)
+	return client
+}
+
+func StoredThenReplaced(h http.Handler) error {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg.InsecureSkipVerify = true
+	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func RequestBetween(url string) (*http.Response, error) {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	client := &http.Client{Transport: tr}
+	tr.TLSClientConfig.InsecureSkipVerify = true // want: skip
+	resp, err := client.Get(url)
+	tr.TLSClientConfig.InsecureSkipVerify = false
+	return resp, err
+}
+
+func FieldRestored() *http.Client {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	tr.TLSClientConfig.InsecureSkipVerify = true
+	idle := 4
+	tr.TLSClientConfig.InsecureSkipVerify = false
+	tr.MaxIdleConns = idle
+	return &http.Client{Transport: tr}
+}
+"#,
+    );
+}

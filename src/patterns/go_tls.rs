@@ -202,6 +202,16 @@ fn inside(n: Node, outer: Node) -> bool {
     outer.start_byte() <= n.start_byte() && n.end_byte() <= outer.end_byte()
 }
 
+/// Whether evaluating `n` calls code or waits on a channel.
+fn may_run_code(n: Node) -> bool {
+    descendants(n, n.start_byte()).any(|d| {
+        d.kind() == "call_expression"
+            || (d.kind() == "unary_expression"
+                && d.child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "<-"))
+    })
+}
+
 /// `n` or its ancestor that is a statement of a statement list.
 fn statement_of(n: Node) -> Option<Node> {
     std::iter::successors(Some(n), |p| p.parent())
@@ -610,10 +620,12 @@ impl<'t> Ctx<'_, 't> {
             .min_by_key(|k| k.start_byte())
     }
 
-    /// Whether every statement between `stmt` and `kill` in their
-    /// statement list only writes fields of the variable referenced by
-    /// `refs`, so that nothing can observe the value `kill` replaces.
-    fn only_field_writes_between(&self, refs: &[Node<'t>], stmt: Node<'t>, kill: Node<'t>) -> bool {
+    /// Whether nothing between `stmt` and `kill` in their statement list
+    /// can observe the config: every statement in between only writes
+    /// fields of the variable referenced by `refs`, and neither those
+    /// statements nor `kill` call code or wait on a channel, where an
+    /// earlier holder of the config could read it.
+    fn quiet_until(&self, refs: &[Node<'t>], stmt: Node<'t>, kill: Node<'t>) -> bool {
         // `refs` are in document order.
         let is_ref = |n: Node<'t>| {
             refs.binary_search_by_key(&n.start_byte(), |r| r.start_byte())
@@ -626,10 +638,11 @@ impl<'t> Ctx<'_, 't> {
         let mut next = stmt.next_named_sibling();
         while let Some(s) = next {
             if same(s, kill) {
-                return true;
+                return !may_run_code(kill);
             }
             let writes = s.kind() == "comment"
                 || (s.kind() == "assignment_statement"
+                    && !may_run_code(s)
                     && s.child_by_field_name("left")
                         .is_some_and(|left| list_items(left).iter().all(field_of_ref)));
             if !writes {
@@ -638,6 +651,17 @@ impl<'t> Ctx<'_, 't> {
             next = s.next_named_sibling();
         }
         false
+    }
+
+    /// Whether `kill` binds the variable referenced by `refs` to another
+    /// value (`cfg = ..`), which leaves the config it held, and every
+    /// holder of that config, as it was.
+    fn rebinds(&self, refs: &[Node<'t>], kill: Node<'t>) -> bool {
+        kill.child_by_field_name("left").is_some_and(|left| {
+            list_items(left)
+                .iter()
+                .any(|t| refs.iter().any(|r| same(*r, unparen(*t))))
+        })
     }
 
     /// Whether the local declared by `decl` is used after the weak setting
@@ -667,9 +691,12 @@ impl<'t> Ctx<'_, 't> {
             self.kill(&refs, stmt, field)
         };
         let before_kill = |at: usize| kill.is_none_or(|k| at < k.end_byte());
-        // Holders from before the setting cannot see it when the next
-        // statements only write the config until the replacing write.
-        let earlier_see = kill.is_none_or(|k| !self.only_field_writes_between(&refs, stmt, k));
+        // Closures from before the setting cannot run, and holders from
+        // before it cannot look, while the next statements only write the
+        // config until the replacing write.  A rebinding replaces what
+        // closures see but not the config earlier holders keep.
+        let quiet = kill.is_some_and(|k| self.quiet_until(&refs, stmt, k));
+        let restored = quiet && kill.is_some_and(|k| !self.rebinds(&refs, k));
         refs.iter().any(|r| {
             if !matches!(self.classify(*r), Ref::Use) {
                 return false;
@@ -680,24 +707,28 @@ impl<'t> Ctx<'_, 't> {
                 .find(|p| p.kind() == "func_literal" && !inside(stmt, *p));
             in_loop
                 || closure.is_some_and(|f| {
-                    before_kill(f.start_byte()) && (earlier_see || f.start_byte() >= after)
+                    before_kill(f.start_byte()) && (!quiet || f.start_byte() >= after)
                 })
                 || (r.start_byte() >= after && before_kill(r.start_byte()))
-                || (write && earlier_see && r.end_byte() <= stmt.start_byte())
+                || (write && !restored && r.end_byte() <= stmt.start_byte())
         })
     }
 
     /// Whether a write through the `*tls.Config` parameter declared by
     /// `decl` reaches the caller: true unless a later write in the same
-    /// statement list replaces `field` before the parameter is used.
+    /// statement list replaces `field` of the caller's config before the
+    /// parameter is used.  Rebinding the parameter replaces nothing.
     fn param_reaches_caller(&self, decl: Node<'t>, stmt: Node<'t>, field: &str) -> bool {
         let Some(refs) = uses_of(decl, self.code) else {
             return true;
         };
-        let Some(kill) = self.kill(&refs, stmt, field) else {
+        let Some(kill) = self
+            .kill(&refs, stmt, field)
+            .filter(|k| !self.rebinds(&refs, *k))
+        else {
             return true;
         };
-        let earlier_see = !self.only_field_writes_between(&refs, stmt, kill);
+        let earlier_see = !self.quiet_until(&refs, stmt, kill);
         refs.iter().any(|r| {
             matches!(self.classify(*r), Ref::Use)
                 && ((earlier_see && r.end_byte() <= stmt.start_byte())
@@ -708,7 +739,7 @@ impl<'t> Ctx<'_, 't> {
     /// Whether a write to `target` (`tr.TLSClientConfig.F`) reaches the
     /// owner of `receiver`: true unless a later statement of the same
     /// statement list writes the same target and no statement in between
-    /// names the owner.
+    /// names the owner or calls code that may hold it.
     fn field_reaches_owner(&self, receiver: Node<'t>, target: Node<'t>, stmt: Node<'t>) -> bool {
         let Some(root) =
             std::iter::successors(Some(receiver), |n| n.child_by_field_name("operand"))
@@ -734,9 +765,9 @@ impl<'t> Ctx<'_, 't> {
                 && let Some(left) = k.child_by_field_name("left")
                 && list_items(left).iter().any(|t| self.text(*t) == path)
             {
-                return k.child_by_field_name("right").is_none_or(names_owner);
+                return may_run_code(k) || k.child_by_field_name("right").is_none_or(names_owner);
             }
-            if names_owner(k) {
+            if names_owner(k) || may_run_code(k) {
                 return true;
             }
             next = k.next_named_sibling();
