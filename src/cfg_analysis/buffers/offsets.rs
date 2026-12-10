@@ -92,7 +92,7 @@ pub(super) fn underwrite<'t>(
         || facts
             .lengths
             .macro_can_precede(facts.root, facts.syn.body, site)
-        || compared(&facts.syn, &origin.names)
+        || checked(&facts.syn, &origin.names, site)
     {
         return None;
     }
@@ -127,44 +127,73 @@ pub(super) fn underwrite<'t>(
     })
 }
 
-/// Whether an ordering comparison in the function compares an address
-/// computed from one of `names`. `if (p >= buf)` can keep a write through
-/// `p` from running; `i < sizeof buf` cannot.
-fn compared(syn: &FnSyntax, names: &[Node]) -> bool {
+/// Whether the function may test an address computed from one of `names`
+/// before the write at `site`: an ordering comparison anywhere
+/// (`if (p >= buf)`, but not `i < sizeof buf`), or a call that is not a
+/// write and receives one of the pointers before the write ends.  Such a
+/// call can be a range check (`if (inside(buf, n, p))`) or abort when the
+/// pointer is out of range, and either keeps the write from running.
+fn checked(syn: &FnSyntax, names: &[Node], site: Node) -> bool {
+    let all: Vec<&str> = names.iter().map(|name| syn.text(*name)).collect();
+    // A call that fills or reads the array itself (`memset(buf, ..)`) does
+    // not test where the moved pointer is.
+    let pointers: Vec<&str> = names
+        .iter()
+        .filter(|name| {
+            syn.lookup(syn.text(**name), **name)
+                .is_some_and(|d| matches!(syn.shape(d), LocalShape::Pointer { .. }))
+        })
+        .map(|name| syn.text(*name))
+        .collect();
     let mut stack = vec![syn.body];
     while let Some(n) = stack.pop() {
-        if n.kind() == "binary_expression"
+        stack.extend(n.named_children(&mut n.walk()));
+        let (mut operands, matched): (Vec<Node>, &[&str]) = if n.kind() == "binary_expression"
             && n.child_by_field_name("operator")
                 .is_some_and(|op| matches!(op.kind(), "<" | "<=" | ">" | ">="))
         {
-            let mut operands: Vec<Node> = ["left", "right"]
-                .into_iter()
-                .filter_map(|side| n.child_by_field_name(side))
-                .collect();
-            while let Some(e) = operands.pop() {
-                let e = strip(e);
-                match e.kind() {
-                    "identifier" => {
-                        if names.iter().any(|name| syn.text(*name) == syn.text(e)) {
-                            return true;
-                        }
+            (
+                ["left", "right"]
+                    .into_iter()
+                    .filter_map(|side| n.child_by_field_name(side))
+                    .collect(),
+                &all,
+            )
+        } else if n.kind() == "call_expression"
+            && n.id() != site.id()
+            && n.start_byte() < site.end_byte()
+            && !callee_name(n, syn.code).is_some_and(|name| {
+                copy_fn(name).is_some()
+                    || writes_from_start(name).is_some()
+                    || matches!(name, "strcat" | "wcscat")
+            })
+        {
+            (call_args(n), &pointers)
+        } else {
+            continue;
+        };
+        while let Some(e) = operands.pop() {
+            let e = strip(e);
+            match e.kind() {
+                "identifier" => {
+                    if matched.contains(&syn.text(e)) {
+                        return true;
                     }
-                    "binary_expression"
-                        if e.child_by_field_name("operator")
-                            .is_some_and(|op| matches!(op.kind(), "+" | "-")) =>
-                    {
-                        operands.extend(e.child_by_field_name("left"));
-                        operands.extend(e.child_by_field_name("right"));
-                    }
-                    "conditional_expression" => {
-                        operands.extend(e.child_by_field_name("consequence"));
-                        operands.extend(e.child_by_field_name("alternative"));
-                    }
-                    _ => {}
                 }
+                "binary_expression"
+                    if e.child_by_field_name("operator")
+                        .is_some_and(|op| matches!(op.kind(), "+" | "-")) =>
+                {
+                    operands.extend(e.child_by_field_name("left"));
+                    operands.extend(e.child_by_field_name("right"));
+                }
+                "conditional_expression" => {
+                    operands.extend(e.child_by_field_name("consequence"));
+                    operands.extend(e.child_by_field_name("alternative"));
+                }
+                _ => {}
             }
         }
-        stack.extend(n.named_children(&mut n.walk()));
     }
     false
 }

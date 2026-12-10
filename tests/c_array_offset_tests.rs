@@ -161,6 +161,10 @@ fn reports_writes_from_pointers_below_arrays_and_allocations() {
 
 char shared[64];
 char *lookup(int key);
+int inside(const char *base, size_t len, const char *ptr);
+void require_inside(const char *base, const char *ptr);
+void fill(char *area);
+void show(const char *text);
 static const int enabled = 1;
 static int toggled = 1;
 void bump(void) { toggled = 0; }
@@ -291,6 +295,22 @@ void undecided(const char *msg, int flag) {
     char *other = frame;
     if (toggled) other = frame - 8;
     memcpy(other, msg, 16);
+}
+void helper_checked(const char *msg) {
+    char frame[64];
+    char *cursor = frame - 8;
+    if (inside(frame, sizeof frame, cursor)) memcpy(cursor, msg, 16);
+    char *other = frame - 8;
+    require_inside(frame, other);
+    other[0] = 'a';
+}
+void array_calls(const char *msg) {
+    char frame[64];
+    fill(frame);
+    char *cursor = frame - 8;
+    memcpy(cursor, msg, 4); /* below */
+    memcpy(cursor, msg, 8); /* below */
+    show(cursor);
 }
 void header(void) {
     char *raw = malloc(64 + 16);
