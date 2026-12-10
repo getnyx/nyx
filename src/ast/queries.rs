@@ -329,6 +329,15 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go TLS rules: the query finds a config field; `go_tls` resolves the
+        // package, the constant value and whether a used config keeps it.
+        if crate::patterns::go_tls::is_rule(meta.id)
+            && !vuln_node.is_some_and(|n| {
+                crate::patterns::go_tls::confirms(meta.id, cap_node, n, self.bytes)
+            })
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.

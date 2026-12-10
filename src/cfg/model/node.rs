@@ -608,6 +608,13 @@ pub struct NodeInfo {
     /// `None` everywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_host_allowlist: Option<Box<GoHostAllowlist>>,
+    /// Go `If` node whose condition compares, in constant time, a code the
+    /// client sent with a keyed MAC the handler computed over one variable
+    /// (`if !hmac.Equal(sig, mac.Sum(nil)) { return }`).  Set after the
+    /// whole file is built (see `go_mac_verified::mark`).  `None` everywhere
+    /// else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_mac_verified: Option<Box<GoMacVerified>>,
 
     /// Rust: this `let` binds a boolean to a per-character allow-list over a
     /// plain variable (`let ok = name.chars().all(|c| ...)`), so a later
@@ -706,6 +713,22 @@ pub struct GoHostAllowlist {
     pub subject: String,
     /// Whether the host is one of the literals on the true edge (`false`
     /// for `!allowed[u.Host]` and `u.Host != "a.b"`).
+    pub holds_on_true: bool,
+}
+
+/// See [`NodeInfo::go_mac_verified`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoMacVerified {
+    /// The variable whose value the MAC covers (`target` in
+    /// `mac.Write([]byte(target))`).  Every mention of the name in the
+    /// enclosing function is that variable, and nothing takes its address or
+    /// assigns it from a closure.
+    pub value: String,
+    /// Byte span of the statement that writes the value into the MAC.
+    pub write_span: (usize, usize),
+    /// The variable holding the code the client sent.
+    pub client: String,
+    /// Whether the codes match on the true edge.
     pub holds_on_true: bool,
 }
 

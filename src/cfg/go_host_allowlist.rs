@@ -58,7 +58,7 @@ fn may_hold_checks(code: &[u8]) -> bool {
     has(b"\"net/url\"") && (has(b".Hostname()") || has(b".Host"))
 }
 
-fn field<'a>(selector: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn field<'a>(selector: Node, code: &'a [u8]) -> Option<&'a str> {
     node_str(selector.child_by_field_name("field")?, code)
 }
 
@@ -100,7 +100,7 @@ fn host_literal(n: Node, code: &[u8]) -> bool {
 
 /// The call's function as `(package identifier, selected name)` when it is a
 /// selector on a bare identifier.
-fn selector_call<'t, 'c>(call: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str)> {
+pub(super) fn selector_call<'t, 'c>(call: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str)> {
     let f = call.child_by_field_name("function")?;
     if f.fkind() != "selector_expression" {
         return None;
@@ -113,7 +113,7 @@ fn selector_call<'t, 'c>(call: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'
 }
 
 /// Whether `ident` names the standard package `path` where it appears.
-fn is_package(ident: Node, path: &str, code: &[u8]) -> bool {
+pub(super) fn is_package(ident: Node, path: &str, code: &[u8]) -> bool {
     go_import_at(ident, code).is_some_and(|i| i.path == path)
 }
 
@@ -213,7 +213,7 @@ fn checks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Check<'t>> {
 }
 
 /// The outermost function declaration around `n`; closures sit inside it.
-fn outer_function(n: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn outer_function(n: Node<'_>) -> Option<Node<'_>> {
     let mut out = None;
     let mut cur = Some(n);
     while let Some(c) = cur {
@@ -231,7 +231,7 @@ fn is_left(owner: Node, child: Node) -> bool {
 
 /// Whether the place `n` (an identifier or a selector or index chain on it)
 /// is written: assigned, incremented or has its address taken.
-fn written_place(mut n: Node<'_>) -> bool {
+pub(super) fn written_place(mut n: Node<'_>) -> bool {
     loop {
         let Some(p) = n.parent() else {
             return false;
@@ -352,7 +352,7 @@ fn declaring_statement(id: Node<'_>) -> Option<Node<'_>> {
 /// block (`{ u, _ := url.Parse(raw) }`, an `if u, err := ...` header) would
 /// otherwise stand in for the checked one.  A `:=` in the same statement
 /// list as `decl` only assigns it again.
-fn same_variable(id: Node, decl: Node, name: &str, code: &[u8]) -> bool {
+pub(super) fn same_variable(id: Node, decl: Node, name: &str, code: &[u8]) -> bool {
     if id == decl {
         return true;
     }
@@ -442,7 +442,7 @@ fn literal_hosts(value: Node, map: bool, code: &[u8]) -> bool {
 
 /// The value bound to the identifier `decl` by its declaring statement, when
 /// the statement binds exactly that one name.
-fn declared_value<'t>(decl: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+pub(super) fn declared_value<'t>(decl: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
     let p = decl.parent()?;
     match p.fkind() {
         "expression_list" => {
@@ -471,7 +471,7 @@ fn declared_value<'t>(decl: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
 
 /// The package-level `var` identifier declaring `name` in this file, when it
 /// is the only top-level declaration of that name.
-fn package_declaration<'t>(root: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
+pub(super) fn package_declaration<'t>(root: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
     let mut found = None;
     for decl in named(root) {
         let specs: Vec<Node> = match decl.fkind() {
@@ -581,18 +581,19 @@ fn proven(
     match local_set(set, map, function, code) {
         Some(proof) => proof,
         None => package_set(set, map, root, code)
-            .is_some_and(|name| packages.is_some_and(|p| p.host_set_sealed(path, &name))),
+            .is_some_and(|name| packages.is_some_and(|p| p.package_name_sealed(path, &name))),
     }
 }
 
-/// Byte ranges at which a condition node may hold the check, with whether
-/// the host is listed when that node's expression is true: the test itself,
+/// Byte ranges at which a condition node may hold the test `expr`, with
+/// whether the test holds when that node's expression is true (`holds` for
+/// `expr` itself): the test itself,
 /// each enclosing `(...)` and `!`, and the `if` statement whose whole
 /// condition it is.
-fn condition_spans(check: &Check) -> Vec<((usize, usize), bool)> {
+pub(super) fn condition_spans(expr: Node, holds: bool) -> Vec<((usize, usize), bool)> {
     let range = |n: Node| (n.start_byte(), n.end_byte());
-    let mut holds = check.holds;
-    let mut node = check.expr;
+    let mut holds = holds;
+    let mut node = expr;
     let mut out = vec![(range(node), holds)];
     while let Some(p) = node.parent() {
         match p.fkind() {
@@ -635,7 +636,7 @@ pub(super) fn mark(
         let Some(subject) = node_str(check.subject, code) else {
             continue;
         };
-        for (span, holds) in condition_spans(&check) {
+        for (span, holds) in condition_spans(check.expr, check.holds) {
             facts.insert(
                 span,
                 GoHostAllowlist {
