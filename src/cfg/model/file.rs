@@ -55,6 +55,8 @@ pub enum BodyKind {
 /// Metadata for a single executable body.
 #[derive(Debug, Clone)]
 pub struct BodyMeta {
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) format_input: Option<Box<crate::cfg::rust_format_input::FormatInput>>,
     /// Direct request data interpolated into a returned template.
     pub returned_request_text: Option<Box<crate::cfg::rust_returned_text::ReturnedRequestText>>,
     pub id: BodyId,
@@ -137,6 +139,7 @@ pub struct BodyMeta {
 
 /// A single executable body's CFG plus metadata.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "dynamic"), derive(Clone))]
 pub struct BodyCfg {
     pub meta: BodyMeta,
     pub graph: Cfg,

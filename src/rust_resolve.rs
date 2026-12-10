@@ -50,7 +50,7 @@ pub(crate) fn uncertain_module_body(scope: Node, code: &[u8]) -> bool {
             .any(|item| item.kind() == "inner_attribute_item" && uncertain_attribute(item, code))
 }
 
-fn uncertain_attribute(item: Node, code: &[u8]) -> bool {
+pub(crate) fn uncertain_attribute(item: Node, code: &[u8]) -> bool {
     !matches!(
         item.named_child(0)
             .and_then(|a| a.named_child(0))
@@ -106,6 +106,9 @@ pub(crate) fn rust_source_scopes(
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
     let mut uses_vector_arguments = false;
+    #[cfg(not(feature = "dynamic"))]
+    let mut possible_macro_exports = Vec::new();
+    let mut uses_format_input = false;
 
     let mut borrow_redirects = Vec::new();
     let mut macro_files = Vec::new();
@@ -116,12 +119,28 @@ pub(crate) fn rust_source_scopes(
         if bytes.contains(&b'!') || bytes.contains(&b'#') {
             macro_files.push(path);
         }
+        // Whitespace, comments and other forms can separate `#` from the
+        // `!` of an inner attribute, so only an outer `#[` is ruled out.
+        #[cfg(not(feature = "dynamic"))]
+        if bytes.contains(&b'!')
+            && bytes
+                .split(|b| *b == b'#')
+                .skip(1)
+                .any(|tail| tail.first().is_some_and(|b| *b != b'['))
+        {
+            possible_macro_exports.push(path);
+        }
         if let Ok(text) = std::str::from_utf8(&bytes) {
             if text.contains('#') && text.contains("path") && text.contains("mod") {
                 borrow_redirects.push(path);
             }
             uses_vector_arguments =
                 uses_vector_arguments || text.contains("args") && text.contains("vec");
+            uses_format_input = uses_format_input
+                || cfg!(not(feature = "dynamic"))
+                    && text.contains("super::")
+                    && text.contains("Request")
+                    && text.contains("format");
             uses_crate_scopes = uses_crate_scopes
                 || text.contains("HashMap")
                 || text.contains("BTreeMap")
@@ -195,8 +214,13 @@ pub(crate) fn rust_source_scopes(
     if uses_vector_arguments {
         crate_scopes.collect_vector_modules(root, &macro_files);
     }
-    let crates = ((uses_crate_scopes || uses_vector_arguments) && crate_scopes.has_bindings())
-        .then_some(crate_scopes);
+    #[cfg(not(feature = "dynamic"))]
+    if uses_format_input {
+        crate_scopes.collect_format_modules(files, &possible_macro_exports);
+    }
+    let crates = ((uses_crate_scopes || uses_vector_arguments || uses_format_input)
+        && crate_scopes.has_bindings())
+    .then_some(crate_scopes);
     if included.is_empty() {
         return Some((included, crates));
     }

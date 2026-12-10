@@ -298,6 +298,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             id: BodyId(0),
             kind: BodyKind::TopLevel,
             returned_request_text: None,
+            format_input: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),
@@ -434,6 +435,13 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             packages,
         );
         mark_shared_map_lookups(&mut bodies);
+        go_host_allowlist::mark(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            std::path::Path::new(file_path),
+            packages,
+        );
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }

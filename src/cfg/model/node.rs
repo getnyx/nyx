@@ -594,6 +594,12 @@ pub struct NodeInfo {
     /// inline `if !m[k] { return }`.  `None` everywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_lookup: Option<MembershipLookup>,
+    /// Go `If` node whose condition proves the host of a parsed URL is one of
+    /// a fixed set of literals (`!allowed[u.Hostname()]`, `u.Host == "a.b"`).
+    /// Set after the whole file is built (see `go_host_allowlist::mark`).
+    /// `None` everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_host_allowlist: Option<Box<GoHostAllowlist>>,
 
     /// Rust: this `let` binds a boolean to a per-character allow-list over a
     /// plain variable (`let ok = name.chars().all(|c| ...)`), so a later
@@ -681,6 +687,18 @@ pub struct MatchGuardBindings {
     /// `(binding, let name)` when the guarded arm is the first arm and its
     /// value is the binding itself or a plain owned copy of it.
     pub alias: Option<(String, String)>,
+}
+
+/// See [`NodeInfo::go_host_allowlist`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoHostAllowlist {
+    /// The variable holding the parsed URL (`u` in `u.Hostname()`).  Every
+    /// assignment to it in the enclosing function is a `url.Parse` call and
+    /// nothing there writes through it.
+    pub subject: String,
+    /// Whether the host is one of the literals on the true edge (`false`
+    /// for `!allowed[u.Host]` and `u.Host != "a.b"`).
+    pub holds_on_true: bool,
 }
 
 /// A `map[key]` read whose presence result lands in `result_var`.  See

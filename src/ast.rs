@@ -30,6 +30,8 @@ mod paths;
 pub(crate) mod preparation;
 mod queries;
 mod rust_crate_scope;
+#[cfg(not(feature = "dynamic"))]
+mod rust_format_input;
 mod rust_format_scope;
 pub use rust_crate_scope::RustCrateScopes;
 pub(crate) use rust_format_scope::{file_module_overridden, unambiguous_response_module};
