@@ -1,0 +1,57 @@
+{
+  "description": "A field of a local struct value stored with a literal holds that literal at a read no other write can reach first",
+  "tags": [
+    "go",
+    "constant",
+    "negative"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "the field holds the literal stored just before",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "the field holds the literal stored just before",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        29,
+        29
+      ],
+      "evidence_contains": [],
+      "notes": "the field holds the literal stored just before",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        29,
+        29
+      ],
+      "evidence_contains": [],
+      "notes": "the field holds the literal stored just before",
+      "must_not_match": true
+    }
+  ]
+}
