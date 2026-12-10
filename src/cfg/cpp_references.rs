@@ -392,7 +392,7 @@ fn rename_text(text: &mut String, renames: &[Rename], pos: usize) {
 
 fn rename_arith(a: &mut CondArith, f: &mut impl FnMut(&mut String)) {
     match a {
-        CondArith::Lit(_) => {}
+        CondArith::Lit(_) | CondArith::Bool(_) => {}
         CondArith::Var(v) => f(v),
         CondArith::Neg(inner) => rename_arith(inner, f),
         CondArith::Bin(_, l, r) => {
