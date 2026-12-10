@@ -129,6 +129,36 @@ pub fn merge_return_paths(
     }
 }
 
+/// Taint a C++ function leaves on the objects its parameters declared as
+/// references to a modifiable object name (`void read(std::string &out)`,
+/// `void fill(char *&p)`), observed when it returns.  The caller's argument
+/// is that object, so the call writes it.  Only taint the function adds is
+/// recorded: a function that overwrites or sanitizes the object still
+/// leaves the caller's own taint on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceWrites {
+    /// `(param, caps)`: the function's own sources reach the object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<(usize, Cap)>,
+    /// `(from, param, caps)`: taint of argument `from` reaches the object,
+    /// with `caps` left after the function's sanitizers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<(usize, usize, Cap)>,
+    /// Written parameters that refer to a pointer or an array (`char *&p`)
+    /// and are written through without being rebound: the taint lands in
+    /// the storage the caller's pointer addresses, which every copy of that
+    /// pointer shares.  Any other write gives the caller's variable a new
+    /// value and leaves earlier copies of it as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<usize>,
+}
+
+impl ReferenceWrites {
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.params.is_empty()
+    }
+}
+
 #[cfg(feature = "dynamic")]
 /// Precise per-parameter SSA-derived function summary.
 ///
@@ -211,6 +241,9 @@ pub struct SsaFuncSummary {
     /// `container_param` argument.
     #[serde(default)]
     pub param_to_container_store: Vec<(usize, usize)>,
+    /// C++ writes through reference parameters; see [`ReferenceWrites`].
+    #[serde(default, skip_serializing_if = "ReferenceWrites::is_empty")]
+    pub reference_writes: ReferenceWrites,
     /// Inferred return type of the function, when determinable from constructor
     /// calls or type annotations. Enables cross-file type-qualified resolution.
     #[serde(default)]
@@ -573,6 +606,9 @@ pub struct SsaFuncSummary {
     /// `container_param` argument.
     #[serde(default)]
     pub param_to_container_store: Vec<(usize, usize)>,
+    /// C++ writes through reference parameters; see [`ReferenceWrites`].
+    #[serde(default, skip_serializing_if = "ReferenceWrites::is_empty")]
+    pub reference_writes: ReferenceWrites,
     /// Inferred return type of the function, when determinable from constructor
     /// calls or type annotations. Enables cross-file type-qualified resolution.
     #[serde(default)]

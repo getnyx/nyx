@@ -95,6 +95,7 @@ pub(super) fn make_callee_body(
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         },
         opt: crate::ssa::OptimizeResult {
             const_values: crate::ssa::const_prop::ConstValues::default(),

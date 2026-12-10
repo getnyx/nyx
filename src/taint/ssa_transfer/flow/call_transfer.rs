@@ -676,7 +676,8 @@ pub(super) fn transfer_call(
                 // The by-value size after each `%s` buffer of
                 // `scanf_s("%s", buf, n)` receives no input.  The
                 // literals are the node's own call's.
-                let size_args = if node_describes_call(info, callee) {
+                let own_call = node_describes_call(info, callee);
+                let size_args = if own_call {
                     crate::labels::output_param_size_args(
                         transfer.lang.as_str(),
                         callee,
@@ -687,6 +688,20 @@ pub(super) fn transfer_call(
                 };
                 for &pos in positions {
                     if size_args.contains(&pos) {
+                        continue;
+                    }
+                    // A C++ object the call fills through a reference
+                    // (`std::getline(in, line)`) gets the input on its new
+                    // definition; a copy taken before the call keeps its
+                    // value.
+                    let mut redefined = false;
+                    for (wb_pos, def) in ssa.call_writebacks_of(inst.value) {
+                        if own_call && wb_pos == pos {
+                            merge_taint_into(state, def, return_bits, &return_origins);
+                            redefined = true;
+                        }
+                    }
+                    if redefined {
                         continue;
                     }
                     if let Some(arg_group) = args.get(pos) {
@@ -810,6 +825,7 @@ pub(super) fn transfer_call(
     // out before the move so application can still read it.
     let mut resolved_points_to: crate::summary::points_to::PointsToSummary =
         crate::summary::points_to::PointsToSummary::empty();
+    let mut resolved_reference_writes = crate::summary::ssa_summary::ReferenceWrites::default();
 
     // Resolve callee summary (used for both taint propagation and container fields)
     // Pass arity (positional-arg count) so same-name/different-arity
@@ -885,6 +901,7 @@ pub(super) fn transfer_call(
         resolved_container_to_return = resolved.param_container_to_return.clone();
         resolved_container_store = resolved.param_to_container_store.clone();
         resolved_points_to = resolved.points_to.clone();
+        resolved_reference_writes = resolved.reference_writes.clone();
 
         // Cross-call field-points-to application: walk the
         // callee's `field_points_to.param_field_writes`; for
@@ -1987,6 +2004,18 @@ pub(super) fn transfer_call(
         }
     }
 
+    if !resolved_reference_writes.is_empty() && node_describes_call(info, callee) {
+        apply_reference_writes(
+            &resolved_reference_writes,
+            args,
+            info,
+            inst,
+            ssa,
+            callee,
+            state,
+        );
+    }
+
     // Parameter-granularity points-to summary application.
     //
     // Extends the container-store channel above (which catches
@@ -2435,6 +2464,86 @@ pub(super) fn transfer_call(
     }
 
     ControlFlow::Continue(callee_return_abstract)
+}
+
+/// Writes a C++ callee makes through its reference parameters (see
+/// [`crate::summary::ssa_summary::ReferenceWrites`]), applied to the caller's
+/// arguments, which are the objects written.  Taint is only added: what the
+/// argument held before the call may survive a callee that writes it on
+/// some paths only.  When lowering gave the argument's variable a new
+/// definition after the call ([`SsaBody::call_writebacks`]), the write goes
+/// there, so a copy of the variable taken before the call keeps its value;
+/// the old value is written as well only when the callee wrote through a
+/// pointer into storage that copies of it share.  An argument of more than
+/// one name (`buf[i]`) is not an object the summary can name and is left
+/// alone.
+fn apply_reference_writes(
+    writes: &crate::summary::ssa_summary::ReferenceWrites,
+    args: &[SmallVec<[SsaValue; 2]>],
+    info: &NodeInfo,
+    inst: &SsaInst,
+    ssa: &SsaBody,
+    callee: &str,
+    state: &mut SsaTaintState,
+) {
+    let target = |pos: usize| {
+        info.call
+            .arg_uses
+            .get(pos)
+            .filter(|names| names.len() == 1)
+            .and_then(|_| args.get(pos))
+    };
+    // Argument taint before any write of this call.
+    let mut flows: Vec<(usize, VarTaint)> = Vec::new();
+    for &(from, to, caps) in &writes.params {
+        let mut written = VarTaint {
+            caps: Cap::empty(),
+            origins: SmallVec::new(),
+            uses_summary: false,
+        };
+        for &v in args.get(from).map(|a| a.as_slice()).unwrap_or_default() {
+            if let Some(taint) = state.get(v) {
+                written.caps |= taint.caps & caps;
+                for orig in &taint.origins {
+                    push_origin_bounded(&mut written.origins, *orig);
+                }
+            }
+        }
+        if !written.caps.is_empty() {
+            flows.push((to, written));
+        }
+    }
+    for &(to, caps) in &writes.sources {
+        let origin = TaintOrigin {
+            node: inst.cfg_node,
+            source_kind: crate::labels::infer_source_kind(caps, callee),
+            source_span: None,
+        };
+        flows.push((
+            to,
+            VarTaint {
+                caps,
+                origins: SmallVec::from_elem(origin, 1),
+                uses_summary: false,
+            },
+        ));
+    }
+    for (to, written) in flows {
+        let mut redefined = false;
+        for (pos, def) in ssa.call_writebacks_of(inst.value) {
+            if pos == to {
+                merge_taint_into(state, def, written.caps, &written.origins);
+                redefined = true;
+            }
+        }
+        if redefined && !writes.shared.contains(&to) {
+            continue;
+        }
+        for &v in target(to).map(|a| a.as_slice()).unwrap_or_default() {
+            merge_taint_into(state, v, written.caps, &written.origins);
+            forget_abstract_value(state, v);
+        }
+    }
 }
 
 /// Taint of the arguments at `positions` restricted to values whose variable

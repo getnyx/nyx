@@ -52,6 +52,17 @@ pub enum BodyKind {
     AnonymousFunction,
 }
 
+/// A C++ formal declared as a reference to a modifiable object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceParam {
+    /// Position in `BodyMeta::params`.
+    pub index: usize,
+    /// The referenced object is a pointer or an array (`char *&p`), so a
+    /// write through it without rebinding it lands in storage that copies
+    /// of the caller's pointer share.
+    pub indirect: bool,
+}
+
 /// Metadata for a single executable body.
 #[derive(Debug, Clone)]
 pub struct BodyMeta {
@@ -126,6 +137,10 @@ pub struct BodyMeta {
     /// body does not bind (module-level or captured variables) leave the
     /// body.  Sorted and deduplicated; empty for other languages.
     pub declared_names: Vec<String>,
+    /// C++ only: the formals declared as references to a modifiable object
+    /// (`std::string &out`, `char *&p`).  Through them the body may write
+    /// objects its caller owns.  Sorted by position; empty elsewhere.
+    pub out_reference_params: Vec<ReferenceParam>,
     #[cfg(not(feature = "dynamic"))]
     /// Accessor shape of a method (a setter storing parameters into receiver
     /// fields, a getter returning one).  PHP only; `None` elsewhere and for

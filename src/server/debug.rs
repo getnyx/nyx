@@ -1966,6 +1966,7 @@ function consume() {
                 param_to_sink_param: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 java_constant_return_owner: None,
@@ -2002,6 +2003,7 @@ function consume() {
                 param_to_sink_param: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 java_constant_return_owner: None,
@@ -2185,6 +2187,7 @@ async function recentAuditLogs() {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let facts = analyse_body(&body, BodyId(0));
