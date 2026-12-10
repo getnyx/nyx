@@ -168,8 +168,10 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     let ts_purifier = matches!(lang, "typescript" | "tsx")
         && js_package_calls::import_assignment(tree.root_node(), code, "isomorphic-dompurify")
             .is_some();
+    let mut python_sessions = None;
     let exits = if lang == "python" {
         python_bindings::with_bindings(tree.root_node(), code, || {
+            python_sessions = python_session::FileScope::enter(tree.root_node(), code);
             if python_imports.is_empty() {
                 build_top_level()
             } else {
@@ -323,6 +325,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     bodies.sort_by_key(|b| b.meta.id);
     if lang == "python" {
         python_returned_closure::resolve_calls(&mut bodies, tree.root_node(), code);
+    }
+    if let Some(sessions) = python_sessions {
+        sessions.insert_sinks(&mut bodies);
     }
 
     drop_written_file_scope_literals(&mut bodies, lang);

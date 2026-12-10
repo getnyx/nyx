@@ -86,6 +86,10 @@ pub static RULES: &[LabelRule] = &[
     // `session(...)` so accidental field projections like
     // `obj.client.session` (chained-receiver lowering) don't get
     // mis-labelled as sources.
+    //
+    // A value read back from the server-side session already crossed the
+    // trust boundary, so writing it to the session again is not a
+    // `TRUST_BOUNDARY` flow.
     LabelRule {
         matchers: &[
             "request.session",
@@ -96,7 +100,7 @@ pub static RULES: &[LabelRule] = &[
             "session.get",
             "session.pop",
         ],
-        label: DataLabel::Source(Cap::all()),
+        label: DataLabel::Source(Cap::all().difference(Cap::TRUST_BOUNDARY)),
         case_sensitive: true,
     },
     // Django-specific sources (case-sensitive to avoid request.get() dict method FP)

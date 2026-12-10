@@ -22,7 +22,9 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"lxml",
         ]
         .into_iter()
-        .any(mentions))
+        .any(mentions)
+        // Starlette and FastAPI request sessions (`python_session`).
+        || (mentions(b"session") && (mentions(b"starlette") || mentions(b"fastapi"))))
     .then(|| {
         let mut bindings = PythonBindings::build(root, code);
         bindings.track_ldap_values = track_ldap_values;

@@ -117,6 +117,7 @@ mod python_literal_collections;
 pub mod python_predicate;
 mod python_request;
 mod python_returned_closure;
+mod python_session;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
 mod python_pathlib;

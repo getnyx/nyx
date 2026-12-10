@@ -574,3 +574,110 @@ def other_word_unchecked():
 "#;
     assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
 }
+
+#[test]
+fn python_request_data_stored_in_a_session_is_a_trust_boundary_sink() {
+    let src = r#"
+import flask
+from flask import request, session
+from flask import session as store
+from django.http import HttpRequest
+from starlette.requests import Request
+
+def item_value():
+    session["nick"] = request.form["nick"]
+
+def module_value():
+    label = request.args.get("name", "") + "-guest"
+    flask.session["label"] = label
+
+def item_key():
+    flag = request.form.get("flag")
+    session[flag] = "on"
+
+def defaulted():
+    store.setdefault("theme", request.args.get("theme"))
+
+def updated():
+    lang = request.form["lang"]
+    session.update({"lang": lang})
+
+def django_view(request: HttpRequest):
+    request.session["last_search"] = request.GET.get("q", "")
+
+async def starlette_view(request: Request):
+    target = request.query_params.get("next")
+    request.session["next"] = target
+"#;
+    assert_eq!(
+        lang_taint_sink_lines(src, "python"),
+        [9, 13, 17, 20, 24, 27, 31]
+    );
+}
+
+#[test]
+fn python_session_writes_without_request_data_or_resolved_session_stay_quiet() {
+    let src = r#"
+from flask import abort, request, session
+from werkzeug.security import check_password_hash
+
+LANGUAGES = ("en", "fr")
+TOGGLES = {"beta", "compact"}
+USERS = {"admin": "pbkdf2:sha256:1$a$b"}
+
+def constant():
+    session["agreed"] = True
+
+def converted():
+    session["page"] = int(request.args.get("page", "1"))
+
+def allowlisted():
+    choice = request.args.get("lang")
+    if choice not in LANGUAGES:
+        abort(400)
+    session["lang"] = choice
+
+def allowlisted_key():
+    name = request.args.get("name")
+    if name in TOGGLES:
+        session[name] = "on"
+
+def compared():
+    mode = request.args.get("mode")
+    if mode == "dark":
+        session["mode"] = mode
+
+def read_back():
+    session["copy"] = session.get("other")
+    session["mirror"] = session["other"]
+
+def local_dict():
+    session = {}
+    session["x"] = request.args.get("x")
+    return session
+
+def other_object(holder):
+    holder.session["x"] = request.args.get("x")
+
+def logged_in():
+    name = request.form["name"]
+    stored = USERS.get(name)
+    if stored is None or not check_password_hash(stored, request.form["password"]):
+        return "denied"
+    session["user"] = name
+"#;
+    assert!(lang_taint_sink_lines(src, "python").is_empty());
+}
+
+#[test]
+fn python_one_session_store_does_not_taint_the_next() {
+    let src = r#"
+from flask import request, session
+
+def carry():
+    session["origin"] = request.args.get("origin")
+    session["fixed"] = "constant"
+    session["copy"] = session.get("other")
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [5]);
+}
