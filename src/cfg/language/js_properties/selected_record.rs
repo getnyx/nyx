@@ -7,7 +7,97 @@ use crate::cfg::js_host_guard::{
 };
 use crate::cfg::js_http_route_proof::h3::value_binding_region;
 use crate::cfg::js_returned_records::const_binding;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use tree_sitter::Node;
+
+/// Whole-file facts, computed at most once per file while its CFG is built,
+/// so the cost of the rule stays linear in the number of candidate writes.
+struct FileFacts {
+    root: usize,
+    names: Option<HashMap<String, Vec<(usize, usize)>>>,
+    native_query_methods: Option<bool>,
+    native_constructor: Option<bool>,
+    native_freeze: Option<bool>,
+}
+
+thread_local! {
+    static FILE: RefCell<Option<FileFacts>> = const { RefCell::new(None) };
+}
+
+/// Cache whole-file facts for `root` while `build` runs. Facts are only
+/// cached for this root, which stays alive for the whole call.
+pub(in crate::cfg) fn with_file_scope<R>(root: Node, build: impl FnOnce() -> R) -> R {
+    struct Restore(Option<FileFacts>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FILE.with(|file| file.replace(self.0.take()));
+        }
+    }
+    let facts = FileFacts {
+        root: root.id(),
+        names: None,
+        native_query_methods: None,
+        native_constructor: None,
+        native_freeze: None,
+    };
+    let _restore = Restore(FILE.with(|file| file.replace(Some(facts))));
+    build()
+}
+
+fn cached_flag(
+    root: Node,
+    slot: fn(&mut FileFacts) -> &mut Option<bool>,
+    compute: impl FnOnce() -> bool,
+) -> bool {
+    let known = FILE.with_borrow_mut(|file| {
+        file.as_mut()
+            .filter(|facts| facts.root == root.id())
+            .and_then(|facts| *slot(facts))
+    });
+    if let Some(value) = known {
+        return value;
+    }
+    let value = compute();
+    FILE.with_borrow_mut(|file| {
+        if let Some(facts) = file.as_mut().filter(|facts| facts.root == root.id()) {
+            *slot(facts) = Some(value);
+        }
+    });
+    value
+}
+
+/// Every node of the file that `named` accepts for `name`.
+fn name_sites<'t>(root: Node<'t>, name: &str, code: &[u8]) -> Vec<Node<'t>> {
+    let spans = FILE.with_borrow_mut(|file| {
+        let facts = file.as_mut().filter(|facts| facts.root == root.id())?;
+        let names = facts.names.get_or_insert_with(|| {
+            let mut names: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+            for n in descendants(root) {
+                if let Some(text) = node_str(n, code)
+                    && named(n, text, code)
+                {
+                    names
+                        .entry(text.to_owned())
+                        .or_default()
+                        .push((n.start_byte(), n.end_byte()));
+                }
+            }
+            names
+        });
+        Some(names.get(name).cloned().unwrap_or_default())
+    });
+    let Some(spans) = spans else {
+        return descendants(root)
+            .filter(|&n| named(n, name, code))
+            .collect();
+    };
+    spans
+        .into_iter()
+        .filter_map(|(start, end)| root.named_descendant_for_byte_range(start, end))
+        .filter(|&n| named(n, name, code))
+        .collect()
+}
 
 fn previous(n: Node) -> Option<Node> {
     let mut n = n.prev_named_sibling()?;
@@ -110,8 +200,15 @@ fn contains(region: Node, site: Node) -> bool {
 }
 
 fn bindings<'t>(root: Node<'t>, name: &str, code: &[u8]) -> Vec<Node<'t>> {
-    descendants(root)
-        .filter(|&n| named(n, name, code))
+    let sites = if root.parent().is_none() {
+        name_sites(root, name, code)
+    } else {
+        descendants(root)
+            .filter(|&n| named(n, name, code))
+            .collect()
+    };
+    sites
+        .into_iter()
         .filter_map(|n| value_binding_region(n, code))
         .collect()
 }
@@ -158,7 +255,10 @@ fn query_hosts<'t>(
         let function_name = func.child_by_field_name("name")?;
         let name = node_str(function_name, code)?;
         let previous = hosts.len();
-        for site in descendants(root).filter(|&n| n != function_name && named(n, name, code)) {
+        for site in name_sites(root, name, code)
+            .into_iter()
+            .filter(|&n| n != function_name)
+        {
             let call = site.parent()?;
             if call.fkind() != "call_expression"
                 || call.child_by_field_name("function") != Some(site)
@@ -206,25 +306,35 @@ fn browser_query(init: Node, ctor: Node, code: &[u8]) -> Option<()> {
                     .any(|&scope| contains(scope, host))
             })
         })
-        || !native_query_methods(root, code)
+        || !cached_flag(
+            root,
+            |facts| &mut facts.native_query_methods,
+            || native_query_methods(root, code),
+        )
     {
         return None;
     }
-    descendants(root)
-        .all(|n| {
-            if named(n, "URLSearchParams", code) {
-                ctor_names.iter().any(|&scope| contains(scope, n))
-                    || n.parent().is_some_and(|p| {
-                        p.fkind() == "new_expression"
-                            && p.child_by_field_name("constructor") == Some(n)
-                    })
-            } else {
-                !(n.fkind() == "property_identifier"
-                    && node_str(n, code) == Some("URLSearchParams"))
-                    && crate::cfg::js_host_guard::string_literal(n, code) != Some("URLSearchParams")
-            }
-        })
-        .then_some(())
+    cached_flag(
+        root,
+        |facts| &mut facts.native_constructor,
+        || {
+            descendants(root).all(|n| {
+                if named(n, "URLSearchParams", code) {
+                    ctor_names.iter().any(|&scope| contains(scope, n))
+                        || n.parent().is_some_and(|p| {
+                            p.fkind() == "new_expression"
+                                && p.child_by_field_name("constructor") == Some(n)
+                        })
+                } else {
+                    !(n.fkind() == "property_identifier"
+                        && node_str(n, code) == Some("URLSearchParams"))
+                        && crate::cfg::js_host_guard::string_literal(n, code)
+                            != Some("URLSearchParams")
+                }
+            })
+        },
+    )
+    .then_some(())
 }
 
 // A simple prototype inspection cannot replace a getter. Check the native
@@ -383,6 +493,14 @@ fn native_freeze(receiver: Node, code: &[u8]) -> bool {
     let Some(root) = std::iter::successors(Some(receiver), |n| n.parent()).last() else {
         return false;
     };
+    cached_flag(
+        root,
+        |facts| &mut facts.native_freeze,
+        || native_freeze_in(root, code),
+    )
+}
+
+fn native_freeze_in(root: Node, code: &[u8]) -> bool {
     descendants(root).all(|n| {
         if named(n, "Object", code) {
             return n.parent().is_some_and(|method| {
@@ -395,7 +513,11 @@ fn native_freeze(receiver: Node, code: &[u8]) -> bool {
         }
         !(n.fkind() == "property_identifier" && node_str(n, code) == Some("Object"))
             && crate::cfg::js_host_guard::string_literal(n, code) != Some("Object")
-    }) && native_query_methods(root, code)
+    }) && cached_flag(
+        root,
+        |facts| &mut facts.native_query_methods,
+        || native_query_methods(root, code),
+    )
 }
 
 pub(in crate::cfg) fn selection_key<'a>(assign: Node<'a>, code: &'a [u8]) -> Option<&'a str> {

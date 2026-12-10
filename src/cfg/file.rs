@@ -202,18 +202,31 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             logs,
             build_top_level,
         )
-    } else if !js_imports.is_empty() || ts_purifier {
-        crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
-            if ts_purifier
-                || js_imports
-                    .values()
-                    .any(|module| module == "isomorphic-dompurify")
-            {
-                js_html_sanitizers::with_default_policy_calls(tree, code, build_top_level)
-            } else {
-                build_top_level()
-            }
-        })
+    } else if is_js_ts_lang(lang) {
+        crate::cfg::language::js_properties::selected_record::with_file_scope(
+            tree.root_node(),
+            || {
+                if !js_imports.is_empty() || ts_purifier {
+                    crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
+                        if ts_purifier
+                            || js_imports
+                                .values()
+                                .any(|module| module == "isomorphic-dompurify")
+                        {
+                            js_html_sanitizers::with_default_policy_calls(
+                                tree,
+                                code,
+                                build_top_level,
+                            )
+                        } else {
+                            build_top_level()
+                        }
+                    })
+                } else {
+                    build_top_level()
+                }
+            },
+        )
     } else {
         build_top_level()
     };
@@ -298,6 +311,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             id: BodyId(0),
             kind: BodyKind::TopLevel,
             returned_request_text: None,
+            format_input: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),
