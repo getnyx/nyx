@@ -961,6 +961,7 @@ struct GoImportState {
     imports: Vec<GoImport>,
     has_database_driver: bool,
     append_logs: super::go_append_log::Sites,
+    response_bodies: super::go_mongo::response_body::Reads,
     websocket_destinations: HashMap<usize, &'static [usize]>,
     declarations: GoLocalDeclarations,
     function: Option<(usize, usize, Vec<String>)>,
@@ -969,6 +970,36 @@ struct GoImportState {
 thread_local! {
     static GO_IMPORT_VIEW: std::cell::RefCell<GoImportState> =
         std::cell::RefCell::new(GoImportState::default());
+}
+
+/// A path prefix may name the body even when the full selector reads a method.
+pub(super) fn go_response_body(selector: Node, candidate: &str) -> bool {
+    candidate
+        .split_once('.')
+        .is_some_and(|(_, field)| field == "Body")
+        && GO_IMPORT_VIEW.with_borrow(|s| {
+            !s.response_bodies.responses.is_empty()
+                && std::iter::successors(Some(selector), |n| n.child_by_field_name("operand"))
+                    .any(|n| s.response_bodies.responses.contains(&n.id()))
+        })
+}
+
+/// Resolve a request imported under an explicit alias at its actual selector.
+pub(super) fn go_request_member(selector: Node, candidate: &str) -> Option<String> {
+    let (_, field) = candidate.split_once('.')?;
+    go_aliased_request_selector(selector).then(|| format!("Request.{field}"))
+}
+
+pub(super) fn go_aliased_request_selector(selector: Node) -> bool {
+    GO_IMPORT_VIEW.with_borrow(|s| {
+        !s.response_bodies.requests.is_empty()
+            && std::iter::successors(Some(selector), |n| match n.kind() {
+                "selector_expression" => n.child_by_field_name("operand"),
+                "call_expression" => n.child_by_field_name("function"),
+                _ => None,
+            })
+            .any(|n| s.response_bodies.requests.contains(&n.id()))
+    })
 }
 
 pub(super) fn go_log_payload(call: Node) -> Option<Vec<usize>> {
@@ -1087,7 +1118,14 @@ impl GoLocalDeclarations {
 /// Run `f` with the Go file's imports published to label classification.
 /// The previous state comes back on drop, so a nested build composes.
 pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
-    with_go_file_imports(imports, "", HashMap::new(), Default::default(), f)
+    with_go_file_imports(
+        imports,
+        "",
+        HashMap::new(),
+        Default::default(),
+        Default::default(),
+        f,
+    )
 }
 
 /// Publish the file's imports and package identity for the duration of a CFG build.
@@ -1096,6 +1134,7 @@ pub(super) fn with_go_file_imports<R>(
     package: &str,
     websocket_destinations: HashMap<usize, &'static [usize]>,
     append_logs: super::go_append_log::Sites,
+    response_bodies: super::go_mongo::response_body::Reads,
     f: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<GoImportState>);
@@ -1117,6 +1156,7 @@ pub(super) fn with_go_file_imports<R>(
                 package: package.to_owned(),
                 websocket_destinations,
                 append_logs,
+                response_bodies,
                 ..GoImportState::default()
             },
         )

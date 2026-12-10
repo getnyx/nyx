@@ -56,6 +56,7 @@ pub(crate) mod go_fixed_map_slots;
 mod go_host_allowlist;
 pub(crate) mod go_http;
 mod go_log;
+mod go_mac_verified;
 mod go_mongo;
 mod go_redirect_origin;
 mod go_response_media;
@@ -288,9 +289,9 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases, ReferenceParam,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, LiteralArmValue, MapStore,
-    MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
-    PythonValue, RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, GoMacVerified,
+    LiteralArmValue, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer,
+    PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
 pub(crate) use model::node::{JsRecordInput, JsRecordRead};
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};

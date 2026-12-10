@@ -1,6 +1,6 @@
 use crate::taint::ssa_transfer::branch::path_safety::{
-    apply_go_host_allowlist_narrowing, apply_url_host_compare_narrowing,
-    path_view_root_from_source, strip_prefix_root_tainted,
+    apply_go_host_allowlist_narrowing, apply_go_mac_verified_narrowing,
+    apply_url_host_compare_narrowing, path_view_root_from_source, strip_prefix_root_tainted,
 };
 use crate::taint::ssa_transfer::branch::validation::{
     apply_charset_binding_narrowing, apply_equality_literal_narrowing,
@@ -223,6 +223,17 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
 
                 if let Some(fact) = cond_info.go_host_allowlist.as_deref() {
                     apply_go_host_allowlist_narrowing(
+                        &mut true_state,
+                        &mut false_state,
+                        fact,
+                        ssa,
+                        cfg,
+                        block.id,
+                    );
+                }
+
+                if let Some(fact) = cond_info.go_mac_verified.as_deref() {
+                    apply_go_mac_verified_narrowing(
                         &mut true_state,
                         &mut false_state,
                         fact,
