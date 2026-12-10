@@ -1517,26 +1517,22 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
                 .to_owned()
         })
         .collect();
-    if cfg!(feature = "dynamic") {
-        assert!(actual.is_empty());
-    } else {
-        assert_eq!(
-            actual,
-            BTreeSet::from([
-                "membership".into(),
-                "other_order".into(),
-                "no_content_success".into(),
-                "session_cookie".into(),
-                "fixed_lookup".into(),
-                "wildcard_lookup".into(),
-                "computed_argument".into(),
-                "inline_lookup".into(),
-                "one_word_cookie".into(),
-                "wrapped_success".into(),
-                "wrapped_refusal".into()
-            ])
-        );
-    }
+    assert_eq!(
+        actual,
+        BTreeSet::from([
+            "membership".into(),
+            "other_order".into(),
+            "no_content_success".into(),
+            "session_cookie".into(),
+            "fixed_lookup".into(),
+            "wildcard_lookup".into(),
+            "computed_argument".into(),
+            "inline_lookup".into(),
+            "one_word_cookie".into(),
+            "wrapped_success".into(),
+            "wrapped_refusal".into()
+        ])
+    );
 }
 
 #[test]
@@ -1865,29 +1861,25 @@ pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
             .collect()
     };
     let actual = files("rs.authn.timing_unsafe_compare");
-    if cfg!(feature = "dynamic") {
-        assert!(actual.is_empty());
-    } else {
-        assert_eq!(
-            actual,
-            BTreeSet::from(
-                [
-                    "reset_token",
-                    "one_time_code",
-                    "body_signature",
-                    "inline_body_signature",
-                    "stored_password",
-                    "either_credential",
-                    "mismatch_first",
-                    "both_required",
-                    "wrapped_success",
-                ]
-                .map(String::from)
-            )
-        );
-        // A constant operand decides the branch, which the denial check reports.
-        assert!(files("rs.auth.unreachable_denial").contains("constant_operand"));
-    }
+    assert_eq!(
+        actual,
+        BTreeSet::from(
+            [
+                "reset_token",
+                "one_time_code",
+                "body_signature",
+                "inline_body_signature",
+                "stored_password",
+                "either_credential",
+                "mismatch_first",
+                "both_required",
+                "wrapped_success",
+            ]
+            .map(String::from)
+        )
+    );
+    // A constant operand decides the branch, which the denial check reports.
+    assert!(files("rs.auth.unreachable_denial").contains("constant_operand"));
 }
 
 #[test]
@@ -1985,17 +1977,13 @@ impl DeskResponse {
                 .to_owned()
         })
         .collect();
-    let expected = if cfg!(feature = "dynamic") {
-        BTreeSet::new()
-    } else {
-        BTreeSet::from([
-            "early".into(),
-            "deny_first".into(),
-            "explicit_tail".into(),
-            "nested_values".into(),
-            "skipped_operand".into(),
-        ])
-    };
+    let expected = BTreeSet::from([
+        "early".into(),
+        "deny_first".into(),
+        "explicit_tail".into(),
+        "nested_values".into(),
+        "skipped_operand".into(),
+    ]);
     assert_eq!(actual, expected);
 }
 
@@ -2064,17 +2052,13 @@ impl RouteReply {
                 .to_owned()
         })
         .collect();
-    let expected = if cfg!(feature = "dynamic") {
-        BTreeSet::new()
-    } else {
-        BTreeSet::from([
-            "active.rs".into(),
-            "ordinary.rs".into(),
-            "nested.rs".into(),
-            "delivery.rs".into(),
-            "dashboard.rs".into(),
-        ])
-    };
+    let expected = BTreeSet::from([
+        "active.rs".into(),
+        "ordinary.rs".into(),
+        "nested.rs".into(),
+        "delivery.rs".into(),
+        "dashboard.rs".into(),
+    ]);
     assert_eq!(paths, expected);
 }
 
@@ -2257,21 +2241,17 @@ pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
         ),
     ];
     let actual = desk_findings(&cases, "rs.auth.client_controlled_authorization");
-    let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
-        BTreeSet::new()
-    } else {
-        [
-            "header_role",
-            "query_guard",
-            "cookie_flag",
-            "permission_level",
-            "signed_in_cookie",
-            "mutable_read",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect()
-    };
+    let expected: BTreeSet<String> = [
+        "header_role",
+        "query_guard",
+        "cookie_flag",
+        "permission_level",
+        "signed_in_cookie",
+        "mutable_read",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(actual, expected);
 }
 
@@ -2371,18 +2351,14 @@ pub fn sign_in(request: &super::desk::DeskRequest) -> super::desk::DeskResponse 
         ),
     ];
     let actual = desk_findings(&cases, "rs.authn.verify_bypass");
-    let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
-        BTreeSet::new()
-    } else {
-        [
-            "debug_header",
-            "empty_password",
-            "fixed_password",
-            "proxy_or_debug",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect()
-    };
+    let expected: BTreeSet<String> = [
+        "debug_header",
+        "empty_password",
+        "fixed_password",
+        "proxy_or_debug",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(actual, expected);
 }

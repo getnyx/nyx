@@ -1,5 +1,4 @@
 //! Crate-root extern names and Cargo dependency aliases.
-#[cfg(not(feature = "dynamic"))]
 #[path = "rust_borrow_modules.rs"]
 mod borrow_modules;
 use crate::patterns::rust::{conditional_item, has_item_macro, name_field};
@@ -29,11 +28,8 @@ impl Prelude {
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
-    #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
-    #[cfg(not(feature = "dynamic"))]
     relocated_borrow_files: BTreeSet<PathBuf>,
-    #[cfg(not(feature = "dynamic"))]
     #[serde(skip)]
     explicit_targets: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -54,7 +50,6 @@ pub(super) fn partial_rust_tree(root: &Path) -> bool {
 }
 
 impl RustCrateScopes {
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) fn check_borrow_root(
         &mut self,
         root: &Path,
@@ -70,7 +65,6 @@ impl RustCrateScopes {
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) fn standard_storage_scope(&self, file: &Path) -> bool {
         !self.partial_borrow_root
             && !self.relocated_borrow_files.contains(file)
@@ -150,7 +144,6 @@ impl RustCrateScopes {
             let manifest = parent.join("Cargo.toml");
             if let Ok(meta) = manifest.symlink_metadata() {
                 let table = meta.is_file().then(|| cargo_manifest(&manifest)).flatten();
-                #[cfg(not(feature = "dynamic"))]
                 if let Some(table) = &table {
                     self.explicit_targets
                         .extend(declared_target_paths(table).map(|path| parent.join(path)));
@@ -173,7 +166,6 @@ impl RustCrateScopes {
             file.file_name().and_then(|n| n.to_str()),
             Some("main.rs" | "lib.rs")
         );
-        #[cfg(not(feature = "dynamic"))]
         let entrypoint = entrypoint
             || self.explicit_targets.contains(file)
             || dir
@@ -273,7 +265,6 @@ impl RustCrateScopes {
     }
 
     pub(crate) fn has_bindings(&self) -> bool {
-        #[cfg(not(feature = "dynamic"))]
         if self.partial_borrow_root {
             return true;
         }
@@ -342,7 +333,6 @@ fn cargo_manifest(path: &Path) -> Option<toml::Table> {
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
-#[cfg(not(feature = "dynamic"))]
 fn declared_target_paths(table: &toml::Table) -> impl Iterator<Item = &str> {
     ["bin", "example", "test", "bench"]
         .into_iter()
@@ -352,7 +342,6 @@ fn declared_target_paths(table: &toml::Table) -> impl Iterator<Item = &str> {
         .filter_map(|target| target.get("path")?.as_str())
 }
 
-#[cfg(not(feature = "dynamic"))]
 pub(super) fn cargo_target_entrypoint(file: &Path, package: &Path) -> bool {
     crate::summary::deps::note_opaque();
     let Some(table) = cargo_manifest(&package.join("Cargo.toml")) else {

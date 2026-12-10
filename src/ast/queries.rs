@@ -633,7 +633,6 @@ impl ParsedSource<'_> {
         {
             return None;
         }
-        #[cfg(not(feature = "dynamic"))]
         if meta.id == "rs.memory.dropped_box_borrow"
             && !(cfg
                 .rust_include_paths
