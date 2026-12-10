@@ -416,3 +416,75 @@ func newTestClient() *http.Client {
         );
     }
 }
+
+#[test]
+fn large_functions_keep_the_literal_skip_verify() {
+    let mut code = String::from(
+        "package client\n\nimport (\n\t\"crypto/tls\"\n\t\"net/http\"\n)\n\nfunc Generated() *http.Transport {\n\tvar n int\n",
+    );
+    for i in 0..2000 {
+        code.push_str(&format!(
+            "\tn += {i} // generated statement padding the body\n"
+        ));
+    }
+    code.push_str("\t_ = n\n");
+    let line = code.lines().count() + 1;
+    code.push_str(
+        "\treturn &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10}}\n}\n",
+    );
+    assert!(code.len() > 64 * 1024);
+    let path = "internal/client/transport.go";
+    assert_eq!(reported(path, SKIP_VERIFY, &code), vec![line]);
+    assert_eq!(reported(path, WEAK_VERSION, &code), Vec::<usize>::new());
+}
+
+#[test]
+fn restores_seen_by_earlier_holders() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"log"
+	"net/http"
+)
+
+func StoredThenRestored(h http.Handler) error {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg.MinVersion = tls.VersionTLS10
+	cfg.ServerName = "api.internal"
+	cfg.MinVersion = tls.VersionTLS12
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func ServedBeforeRestore(h http.Handler) error {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	go srv.ListenAndServeTLS("server.crt", "server.key")
+	cfg.MinVersion = tls.VersionTLS12
+	return nil
+}
+
+func ParamLogged(cfg *tls.Config) {
+	log.Printf("config %p", cfg)
+	cfg.InsecureSkipVerify = true
+	cfg.InsecureSkipVerify = false
+}
+
+func Replaced(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS10}
+	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func ReplacedAfterUse(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS11} // want: version
+	conn, err := tls.Dial("tcp", addr, cfg)
+	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return conn, err
+}
+"#,
+    );
+}

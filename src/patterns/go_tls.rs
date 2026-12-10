@@ -101,7 +101,14 @@ pub(crate) fn confirms(rule_id: &str, key: Node, vuln: Node, code: &[u8]) -> boo
         return false;
     };
     if innermost_function(vuln).is_some_and(|f| f.end_byte() - f.start_byte() > MAX_SCOPE_BYTES) {
-        return false;
+        // Too large to follow: only the literal `InsecureSkipVerify: true`
+        // is reported, as it always was.
+        return rule_id == SKIP_VERIFY
+            && vuln.kind() == "keyed_element"
+            && vuln
+                .child_by_field_name("value")
+                .and_then(|v| v.named_child(0))
+                .is_some_and(|v| v.kind() == "true");
     }
     let tls: SmallVec<[String; 1]> = crate::cfg::go_imports(root, code)
         .into_iter()
@@ -543,8 +550,18 @@ impl<'t> Ctx<'_, 't> {
                 Ref::Use
             };
         }
-        if is_assignment_target(parent) {
-            return match parent.parent() {
+        // `*cfg = ..` replaces the config the pointer holds.
+        let target = if parent.kind() == "unary_expression"
+            && parent
+                .child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "*")
+        {
+            parent.parent().filter(|l| is_assignment_target(*l))
+        } else {
+            Some(parent).filter(|l| is_assignment_target(*l))
+        };
+        if let Some(list) = target {
+            return match list.parent() {
                 Some(stmt) => Ref::Reassign(stmt),
                 None => Ref::Use,
             };
@@ -593,6 +610,36 @@ impl<'t> Ctx<'_, 't> {
             .min_by_key(|k| k.start_byte())
     }
 
+    /// Whether every statement between `stmt` and `kill` in their
+    /// statement list only writes fields of the variable referenced by
+    /// `refs`, so that nothing can observe the value `kill` replaces.
+    fn only_field_writes_between(&self, refs: &[Node<'t>], stmt: Node<'t>, kill: Node<'t>) -> bool {
+        // `refs` are in document order.
+        let is_ref = |n: Node<'t>| {
+            refs.binary_search_by_key(&n.start_byte(), |r| r.start_byte())
+                .is_ok_and(|i| same(refs[i], n))
+        };
+        let field_of_ref = |t: &Node<'t>| {
+            t.kind() == "selector_expression"
+                && t.child_by_field_name("operand").is_some_and(is_ref)
+        };
+        let mut next = stmt.next_named_sibling();
+        while let Some(s) = next {
+            if same(s, kill) {
+                return true;
+            }
+            let writes = s.kind() == "comment"
+                || (s.kind() == "assignment_statement"
+                    && s.child_by_field_name("left")
+                        .is_some_and(|left| list_items(left).iter().all(field_of_ref)));
+            if !writes {
+                return false;
+            }
+            next = s.next_named_sibling();
+        }
+        false
+    }
+
     /// Whether the local declared by `decl` is used after the weak setting
     /// in `stmt` (which ends at `after`) before a later write replaces
     /// `field`.  `write` is set when the setting is a field write, whose
@@ -620,6 +667,9 @@ impl<'t> Ctx<'_, 't> {
             self.kill(&refs, stmt, field)
         };
         let before_kill = |at: usize| kill.is_none_or(|k| at < k.end_byte());
+        // Holders from before the setting cannot see it when the next
+        // statements only write the config until the replacing write.
+        let earlier_see = kill.is_none_or(|k| !self.only_field_writes_between(&refs, stmt, k));
         refs.iter().any(|r| {
             if !matches!(self.classify(*r), Ref::Use) {
                 return false;
@@ -629,9 +679,11 @@ impl<'t> Ctx<'_, 't> {
                 .take_while(|p| !same(*p, scope))
                 .find(|p| p.kind() == "func_literal" && !inside(stmt, *p));
             in_loop
-                || closure.is_some_and(|f| before_kill(f.start_byte()))
+                || closure.is_some_and(|f| {
+                    before_kill(f.start_byte()) && (earlier_see || f.start_byte() >= after)
+                })
                 || (r.start_byte() >= after && before_kill(r.start_byte()))
-                || (write && r.end_byte() <= stmt.start_byte())
+                || (write && earlier_see && r.end_byte() <= stmt.start_byte())
         })
     }
 
@@ -645,9 +697,10 @@ impl<'t> Ctx<'_, 't> {
         let Some(kill) = self.kill(&refs, stmt, field) else {
             return true;
         };
+        let earlier_see = !self.only_field_writes_between(&refs, stmt, kill);
         refs.iter().any(|r| {
             matches!(self.classify(*r), Ref::Use)
-                && (r.end_byte() <= stmt.start_byte()
+                && ((earlier_see && r.end_byte() <= stmt.start_byte())
                     || (r.start_byte() >= stmt.end_byte() && r.start_byte() < kill.end_byte()))
         })
     }
