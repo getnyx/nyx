@@ -726,6 +726,24 @@ fn entities(text: &str) -> String {{
             r#"let page = format!("<p>{}</p>", entities(&value));"#,
             true,
         ),
+        (
+            "appended",
+            &full,
+            "let mut safe = entities(&value);\nsafe.push_str(&value);\nlet page = format!(\"<p>{}</p>\", safe);",
+            true,
+        ),
+        (
+            "shadowed_inline",
+            &full,
+            "let entities = |s: &str| s.to_uppercase();\nlet page = format!(\"<p>{}</p>\", entities(&value));",
+            true,
+        ),
+        (
+            "shadowed",
+            &full,
+            "let entities = |s: &str| s.to_uppercase();\nlet safe = entities(&value);\nlet page = format!(\"<p>{}</p>\", safe);",
+            true,
+        ),
     ];
     for (name, helper, build, _) in cases {
         std::fs::write(
@@ -2873,6 +2891,63 @@ impl PageResponse {
         (
             "body_replaced",
             "let page = format!(\"<p>{}</p>\", value);\nlet mut out = super::web::PageResponse::ok(&page);\nout.body = String::from(\"<p>done</p>\");\nout".to_owned(),
+            false,
+        ),
+        // A value written in place after its definition holds what the
+        // write adds, whatever the definition proved.
+        (
+            "pushed_after_escape",
+            format!("let mut kept = escape_markup(&value);\nkept.push_str(&value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "pushed_after_strip",
+            format!("let mut kept = value.replace('<', \"\");\nkept.push_str(&value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "appended_through_reference",
+            format!("fn append(out: &mut String, text: &str) {{ out.push_str(text); }}\nlet mut kept = escape_markup(&value);\nappend(&mut kept, &value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "written_by_macro",
+            format!("use std::fmt::Write as _;\nlet mut kept = escape_markup(&value);\nlet _ = write!(kept, \"{{}}\", value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "escaped_or_stripped_in_url",
+            format!("let kept = if value.len() > 3 {{ escape_markup(&value) }} else {{ value.replace('\"', \"\").replace('<', \"\").replace('>', \"\").replace('\\'', \"\") }};\nlet page = format!(\"<a href=\\\"{{}}\\\">open</a>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "closure_named_like_escaper",
+            format!("let escape_markup = |s: &str| s.to_uppercase();\nlet kept = escape_markup(&value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "literal_appended_after_escape",
+            format!("let mut kept = escape_markup(&value);\nkept.push_str(\"</b>\");\nkept += \"\\n\";\nlet page = format!(\"<p><b>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "closure_named_like_escaper_inline",
+            format!("let escape_markup = |s: &str| s.to_uppercase();\nlet page = format!(\"<p>{{}}</p>\", escape_markup(&value));\n{reply}"),
+            true,
+        ),
+        (
+            "escaper_shadowed_in_inner_block",
+            format!("let size = {{ let escape_markup = |s: &str| s.len(); escape_markup(\"fixed\") }};\nlet page = format!(\"<p title=\\\"{{}}\\\">{{}}</p>\", size, escape_markup(&value));\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_read_after",
+            format!("let kept = escape_markup(&value);\nlet size = kept.len();\nlet page = format!(\"<p title=\\\"{{}}\\\">{{}}</p>\", kept, size);\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_bound_to_its_own_name",
+            format!("let escape_markup = escape_markup(&value);\nlet page = format!(\"<p>{{}}</p>\", escape_markup);\n{reply}"),
             false,
         ),
     ];

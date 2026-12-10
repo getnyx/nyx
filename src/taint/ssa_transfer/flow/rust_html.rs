@@ -24,8 +24,10 @@ pub(in crate::taint::ssa_transfer) enum Verdict {
 enum Fact {
     Known(EscapeFact),
     /// Escaped for HTML text and quoted attributes by a project method
-    /// whose summary strips `HTML_ESCAPE` from every input it returns.
-    Escaped,
+    /// whose summary strips `HTML_ESCAPE` from every input it returns, or
+    /// one of such values and values whose characters are known (the
+    /// payload, `TOP` when there are none).
+    Escaped(EscapeFact),
     /// No rewrite chain on the way: the capability decides.
     Unknown,
     Opaque,
@@ -35,9 +37,11 @@ fn meet(a: Fact, b: Fact) -> Fact {
     match (a, b) {
         (Fact::Opaque, _) | (_, Fact::Opaque) => Fact::Opaque,
         (Fact::Known(x), Fact::Known(y)) => Fact::Known(x.meet(y)),
-        (Fact::Escaped, Fact::Escaped) => Fact::Escaped,
-        (Fact::Escaped, Fact::Known(f)) | (Fact::Known(f), Fact::Escaped) if f.has_no("<>\"'") => {
-            Fact::Escaped
+        (Fact::Escaped(x), Fact::Escaped(y)) => Fact::Escaped(x.meet(y)),
+        (Fact::Escaped(x), Fact::Known(f)) | (Fact::Known(f), Fact::Escaped(x))
+            if f.has_no("<>\"'") =>
+        {
+            Fact::Escaped(x.meet(f))
         }
         _ => Fact::Unknown,
     }
@@ -77,6 +81,10 @@ impl Walk<'_, '_> {
             return Fact::Unknown;
         };
         self.path.push(v);
+        // A local written in place after this definition (`push_str`, a
+        // `&mut` borrow) can hold any text, whatever the definition proved;
+        // the write need not show in its taint.
+        let written = self.cfg[inst.cfg_node].rust_text_mutated;
         let fact = match &inst.op {
             SsaOp::Source => Fact::Known(EscapeFact::RAW),
             SsaOp::Assign(uses) if !uses.is_empty() => self.all(uses),
@@ -103,7 +111,7 @@ impl Walk<'_, '_> {
                 if let Some(read) = project {
                     match read {
                         ProjectRead::Constant => Fact::Known(EscapeFact::TOP),
-                        ProjectRead::Escaped => Fact::Escaped,
+                        ProjectRead::Escaped => Fact::Escaped(EscapeFact::TOP),
                     }
                 } else if let Some(chain) = info.rust_escape_chain.as_deref() {
                     let input = inst.uses_iter().into_iter().find(|u| {
@@ -115,7 +123,7 @@ impl Walk<'_, '_> {
                         // Escaped input stays escaped unless the chain writes
                         // markup characters of its own (`<br>` for a newline);
                         // then the capability decides, as below.
-                        Some((_, Fact::Escaped)) => {
+                        Some((_, Fact::Escaped(f))) => {
                             if chain.hops.iter().any(|h| match h {
                                 crate::cfg::rust_html_flow::Hop::Replace { new, .. } => {
                                     new.contains(['<', '>', '"', '\''])
@@ -124,7 +132,7 @@ impl Walk<'_, '_> {
                             }) {
                                 Fact::Unknown
                             } else {
-                                Fact::Escaped
+                                Fact::Escaped(chain.hops.iter().fold(f, |f, h| f.apply(h)))
                             }
                         }
                         Some((_, Fact::Known(f))) => {
@@ -150,7 +158,7 @@ impl Walk<'_, '_> {
                 {
                     self.value(*r)
                 } else if receiver.is_none() && self.call_escapes(callee, args) {
-                    Fact::Escaped
+                    Fact::Escaped(EscapeFact::TOP)
                 } else {
                     Fact::Unknown
                 }
@@ -158,7 +166,10 @@ impl Walk<'_, '_> {
             _ => Fact::Unknown,
         };
         self.path.pop();
-        fact
+        match fact {
+            Fact::Known(_) | Fact::Escaped(_) if written => Fact::Known(EscapeFact::RAW),
+            fact => fact,
+        }
     }
 
     /// Whether the free function `callee` returns every tainted argument of
@@ -284,6 +295,11 @@ pub(in crate::taint::ssa_transfer) fn template_verdict(
             continue;
         };
         let (fact, html_bit) = match wrapper.map(|w| wrapper_escapes(w, caller, transfer)) {
+            // A local closure or function pointer: the value it returns is
+            // judged as any call the engine cannot resolve, by its taint.
+            _ if wrapper.is_some_and(|w| w.starts_with("(*")) => {
+                (Fact::Unknown, caps.contains(Cap::HTML_ESCAPE))
+            }
             Some(None) => {
                 verdict = Verdict::Opaque;
                 continue;
@@ -294,8 +310,11 @@ pub(in crate::taint::ssa_transfer) fn template_verdict(
         let hole_verdict = match fact {
             Fact::Known(f) if f.meets(hole.need) => Verdict::Safe,
             Fact::Known(_) => Verdict::Unsafe,
-            Fact::Escaped if hole.need.met_by_entity_escaping() => Verdict::Safe,
-            Fact::Escaped => Verdict::Opaque,
+            // A value joined in from elsewhere can fail where escaping
+            // proves nothing, such as a URL.
+            Fact::Escaped(f) if !f.meets(hole.need) => Verdict::Unsafe,
+            Fact::Escaped(_) if hole.need.met_by_entity_escaping() => Verdict::Safe,
+            Fact::Escaped(_) => Verdict::Opaque,
             Fact::Unknown if html_bit => Verdict::Unsafe,
             Fact::Unknown if hole.need.met_by_entity_escaping() => Verdict::Safe,
             Fact::Unknown | Fact::Opaque => Verdict::Opaque,

@@ -476,6 +476,11 @@ pub struct NodeInfo {
     /// function rebinds: the formal's declared type and the method.
     #[serde(skip)]
     pub rust_source_accessor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
+    /// Rust node defining a local that the function also writes in place
+    /// (`push_str`, a `&mut` borrow, `write!`), which the definition alone
+    /// does not describe.
+    #[serde(skip)]
+    pub rust_text_mutated: bool,
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,

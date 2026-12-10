@@ -263,8 +263,54 @@ pub fn callee_is_transparent(callee: &str) -> bool {
 pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     let mut static_macros = None;
     let mut rebound = HashMap::new();
+    let mut mutated = HashMap::new();
+    let mut shadows = HashMap::new();
+    let file_fns = file_functions(root, code);
     for body in bodies.iter_mut() {
+        let (start, end) = body.meta.span;
+        let mut shadowed = None;
+        if let Some(func) = root.descendant_for_byte_range(start, end).and_then(|n| {
+            std::iter::successors(Some(n), |n| n.parent()).find(|n| n.kind() == "function_item")
+        }) {
+            let written = mutated
+                .entry(func.start_byte())
+                .or_insert_with(|| mutated_locals(func, code));
+            if !written.is_empty() {
+                for info in body.graph.node_weights_mut() {
+                    info.rust_text_mutated = info
+                        .taint
+                        .defines
+                        .iter()
+                        .chain(&info.taint.extra_defines)
+                        .any(|d| written.contains(d.trim_start_matches("r#")));
+                }
+            }
+            if !file_fns.is_empty() {
+                shadowed = Some(
+                    &*shadows
+                        .entry(func.start_byte())
+                        .or_insert_with(|| local_shadows(func, &file_fns, code)),
+                );
+            }
+        }
         for info in body.graph.node_weights_mut() {
+            // A call through a local closure or function pointer that has
+            // the name of a function of this file is not a call of that
+            // function.
+            if let Some(shadowed) = shadowed.filter(|s| !s.is_empty()) {
+                let at = info.ast.span.0;
+                if info.taint.labels.is_empty()
+                    && let Some(name) = info.call.callee.as_deref()
+                    && is_shadowed(shadowed, name, at)
+                {
+                    info.call.callee = Some(format!("(*{name})"));
+                }
+                for arg in info.arg_callees.iter_mut().flatten() {
+                    if is_shadowed(shadowed, arg, at) {
+                        *arg = format!("(*{arg})");
+                    }
+                }
+            }
             let Some(callee) = info.call.callee.as_deref() else {
                 continue;
             };
@@ -308,7 +354,9 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             if template {
                 let static_macros =
                     *static_macros.get_or_insert_with(|| only_static_macros(root, code));
-                info.rust_html_template = html_template(value, code, static_macros).map(Box::new);
+                info.rust_html_template = html_template(value, code, static_macros)
+                    .map(|t| unshadowed_wrappers(t, shadowed, value.start_byte()))
+                    .map(Box::new);
             } else if chain {
                 info.rust_escape_chain = escape_chain(value, code, false).map(Box::new);
             }
@@ -327,10 +375,112 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             if sink && let Some(mac) = inline_template(value, &callee, code) {
                 let static_macros =
                     *static_macros.get_or_insert_with(|| only_static_macros(root, code));
-                info.rust_html_template = html_template(mac, code, static_macros).map(Box::new);
+                info.rust_html_template = html_template(mac, code, static_macros)
+                    .map(|t| unshadowed_wrappers(t, shadowed, mac.start_byte()))
+                    .map(Box::new);
             }
         }
     }
+}
+
+/// Names of the functions this file declares at module level.
+fn file_functions(root: Node, code: &[u8]) -> HashSet<String> {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .filter(|n| n.kind() == "function_item")
+        .filter_map(|n| n.child_by_field_name("name"))
+        .filter_map(|n| super::helpers::node_str(n, code))
+        .map(|s| s.trim_start_matches("r#").to_owned())
+        .collect()
+}
+
+/// Local bindings in `func` of names in `fns`: for each name, the byte
+/// ranges in which a binding hides the function. A `let` binding is
+/// visible after its statement, a parameter or pattern binding after the
+/// binding itself, up to the end of the block, closure, arm or loop that
+/// holds it.
+fn local_shadows(
+    func: Node,
+    fns: &HashSet<String>,
+    code: &[u8],
+) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut shadows: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut stack: Vec<Node> = {
+        let mut cursor = func.walk();
+        func.named_children(&mut cursor).collect()
+    };
+    while let Some(n) = stack.pop() {
+        if n.kind() == "function_item" {
+            continue;
+        }
+        if n.kind() == "identifier"
+            && let Some(name) =
+                super::helpers::node_str(n, code).map(|s| s.trim_start_matches("r#"))
+            && fns.contains(name)
+            && let Some(parent) = n.parent()
+            && ((matches!(
+                parent.kind(),
+                "let_declaration" | "for_expression" | "let_condition" | "parameter"
+            ) && parent.child_by_field_name("pattern") == Some(n))
+                || BINDING_PARENTS.contains(&parent.kind()))
+        {
+            let from = if parent.kind() == "let_declaration" {
+                parent.end_byte()
+            } else {
+                n.end_byte()
+            };
+            let scope = std::iter::successors(Some(parent), |p| p.parent()).find(|p| {
+                matches!(
+                    p.kind(),
+                    "block"
+                        | "closure_expression"
+                        | "match_arm"
+                        | "for_expression"
+                        | "if_expression"
+                        | "while_expression"
+                        | "function_item"
+                )
+            });
+            if let Some(scope) = scope {
+                shadows
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push((from, scope.end_byte()));
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    shadows
+}
+
+/// Whether a local binding hides the function `name` at byte `at`.
+fn is_shadowed(shadows: &HashMap<String, Vec<(usize, usize)>>, name: &str, at: usize) -> bool {
+    shadows
+        .get(name.trim_start_matches("r#"))
+        .is_some_and(|ranges| ranges.iter().any(|&(from, to)| from <= at && at < to))
+}
+
+/// A template whose wrapper calls a local that hides a function of the
+/// same name names the local, `(*name)`, as a call through it is named.
+fn unshadowed_wrappers(
+    mut template: HtmlTemplate,
+    shadows: Option<&HashMap<String, Vec<(usize, usize)>>>,
+    at: usize,
+) -> HtmlTemplate {
+    let Some(shadows) = shadows else {
+        return template;
+    };
+    for hole in &mut template.holes {
+        if let HoleOperand::Value {
+            wrapper: Some(w), ..
+        } = &mut hole.operand
+            && is_shadowed(shadows, w, at)
+        {
+            *w = format!("(*{w})");
+        }
+    }
+    template
 }
 
 /// Patterns that bind names, other than a plain `let` or parameter pattern.
@@ -435,6 +585,154 @@ fn rebound_names(func: Node, code: &[u8]) -> HashSet<String> {
             {
                 names.extend(spelling(n).map(str::to_owned));
             }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor).map(|c| (c, opaque)));
+    }
+    names
+}
+
+/// Methods that read a string or build a new value from it and leave the
+/// receiver as it was.
+const READING_METHODS: &[&str] = &[
+    "as_bytes",
+    "as_deref",
+    "as_ref",
+    "as_str",
+    "bytes",
+    "char_indices",
+    "chars",
+    "clone",
+    "contains",
+    "ends_with",
+    "eq",
+    "eq_ignore_ascii_case",
+    "find",
+    "is_ascii",
+    "is_empty",
+    "len",
+    "lines",
+    "matches",
+    "ne",
+    "parse",
+    "repeat",
+    "replace",
+    "replacen",
+    "rfind",
+    "split",
+    "split_whitespace",
+    "splitn",
+    "starts_with",
+    "strip_prefix",
+    "strip_suffix",
+    "to_ascii_lowercase",
+    "to_ascii_uppercase",
+    "to_lowercase",
+    "to_owned",
+    "to_string",
+    "to_uppercase",
+    "trim",
+    "trim_end",
+    "trim_end_matches",
+    "trim_matches",
+    "trim_start",
+    "trim_start_matches",
+];
+
+/// Locals of `func` that it can write in place, closures included and
+/// nested items not: the receiver of a method outside [`READING_METHODS`],
+/// a `&mut` borrow, the left side of a compound assignment, the names in a
+/// `write!` or `writeln!` that writes a name's text, and any name in the
+/// arguments of a macro that is not a standard expression macro. Appending
+/// literal text (`push_str("</p>")`, `+= "\n"`) is not counted.
+fn mutated_locals(func: Node, code: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Some(body) = func.child_by_field_name("body") else {
+        return names;
+    };
+    let text = |n: Node| super::helpers::node_str(n, code).map(|s| s.trim_start_matches("r#"));
+    let literal = |n: Node| {
+        matches!(
+            n.kind(),
+            "string_literal" | "raw_string_literal" | "char_literal"
+        )
+    };
+    let add = |n: Option<Node>, names: &mut HashSet<String>| {
+        if let Some(n) = n.filter(|n| n.kind() == "identifier")
+            && let Some(name) = text(n)
+        {
+            names.insert(name.to_owned());
+        }
+    };
+    let mut stack = vec![(body, false)];
+    while let Some((n, opaque)) = stack.pop() {
+        if matches!(
+            n.kind(),
+            "function_item" | "impl_item" | "trait_item" | "mod_item"
+        ) {
+            continue;
+        }
+        let mut opaque = opaque;
+        match n.kind() {
+            "call_expression" => {
+                if let Some(f) = n
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "field_expression")
+                {
+                    let method = f.child_by_field_name("field").and_then(text);
+                    let appends_literal = matches!(method, Some("push" | "push_str"))
+                        && n.child_by_field_name("arguments").is_some_and(|a| {
+                            let mut cursor = a.walk();
+                            a.named_children(&mut cursor).all(literal)
+                        });
+                    if method.is_none_or(|m| !READING_METHODS.contains(&m)) && !appends_literal {
+                        add(f.child_by_field_name("value"), &mut names);
+                    }
+                }
+            }
+            "reference_expression" => {
+                let mut cursor = n.walk();
+                if n.children(&mut cursor)
+                    .any(|c| c.kind() == "mutable_specifier")
+                {
+                    add(n.child_by_field_name("value"), &mut names);
+                }
+            }
+            "compound_assignment_expr"
+                if n.child_by_field_name("right").is_none_or(|r| !literal(r)) =>
+            {
+                add(n.child_by_field_name("left"), &mut names)
+            }
+            "macro_invocation" => {
+                let name = n.child_by_field_name("macro").and_then(text).unwrap_or("");
+                if matches!(name, "write" | "writeln") {
+                    // The target is the first name; any other name is text
+                    // written into it.
+                    let mut written = Vec::new();
+                    let mut inner = vec![n];
+                    while let Some(t) = inner.pop() {
+                        if t.kind() == "identifier"
+                            && t.parent().is_some_and(|p| p.kind() == "token_tree")
+                        {
+                            written.push(t);
+                        }
+                        let mut cursor = t.walk();
+                        inner.extend(t.named_children(&mut cursor));
+                    }
+                    if written.len() > 1 {
+                        for t in written {
+                            add(Some(t), &mut names);
+                        }
+                    }
+                    continue;
+                }
+                opaque |= !EXPRESSION_MACROS.contains(&name)
+                    || !super::language::rust_returns::standard_name(name);
+            }
+            "identifier" if opaque && n.parent().is_some_and(|p| p.kind() == "token_tree") => {
+                add(Some(n), &mut names);
+            }
+            _ => {}
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor).map(|c| (c, opaque)));
