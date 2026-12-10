@@ -235,6 +235,25 @@ fn python_sax_reader_feed_with_feature_fires() {
     assert_unsafe("python", "unsafe_sax_reader_feed.py");
 }
 
+/// pulldom parses while its event stream is read, so a feature turned on
+/// after the call and before the read still applies.
+#[test]
+fn python_pulldom_feature_before_read_fires() {
+    assert_unsafe("python", "unsafe_pulldom_feature_before_read.py");
+}
+
+/// The parse call's arguments run before it; one of them turns the feature on.
+#[test]
+fn python_sax_feature_in_parse_arguments_fires() {
+    assert_unsafe("python", "unsafe_sax_feature_in_parse_arguments.py");
+}
+
+/// A default parse does not clear the sink of a resolving parse nested in it.
+#[test]
+fn python_sax_nested_resolving_parse_fires() {
+    assert_unsafe("python", "unsafe_sax_nested_parse.py");
+}
+
 /// A parser from a parameter or one handed to an unseen helper may have
 /// the feature on, so the parse keeps being reported.
 #[test]

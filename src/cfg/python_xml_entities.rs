@@ -282,18 +282,34 @@ fn classify_reference<'t>(ident: Node<'t>, code: &[u8]) -> Option<Reference<'t>>
     }
 }
 
-/// Whether code at `at` can run before `call` in one run of `function`:
-/// it comes first, or a loop of the function holds both.
+/// `xml.dom.pulldom` returns an event stream and parses only while it is
+/// read, so the parser's features count as they are then, not at the call.
+fn parses_lazily(path: &str) -> bool {
+    matches!(
+        path,
+        "xml.dom.pulldom.parse" | "xml.dom.pulldom.parseString"
+    )
+}
+
+/// Whether code at `at` can run before `call` in one run of `function`: it
+/// is in the statement that holds the call (its arguments and the rest of
+/// the expression may run first) or comes before it, or a loop of the
+/// function holds both.
 fn may_run_before(at: Node, call: Node, function: Node) -> bool {
-    at.start_byte() < call.start_byte()
+    let statement = std::iter::successors(Some(call), |n| n.parent())
+        .take_while(|n| n.id() != function.id())
+        .find(|n| n.parent().is_some_and(|p| p.kind() == "block"))
+        .unwrap_or(call);
+    at.start_byte() < statement.end_byte()
         || std::iter::successors(call.parent(), |n| n.parent())
             .take_while(|n| n.id() != function.id())
             .any(|n| matches!(n.kind(), "for_statement" | "while_statement") && contains(n, at))
 }
 
 /// The state of a SAX parser held in local `ident` when `call` parses
-/// with it.
-fn local_sax_parser(ident: Node, call: Node, code: &[u8]) -> Option<ExternalEntities> {
+/// with it. With `lazy`, a use anywhere in the function may come before
+/// the parse.
+fn local_sax_parser(ident: Node, call: Node, code: &[u8], lazy: bool) -> Option<ExternalEntities> {
     let name = ident.utf8_text(code).ok()?;
     let function = enclosing_function(call)?;
     // Python normalizes identifiers; another spelling could name this local.
@@ -333,7 +349,7 @@ fn local_sax_parser(ident: Node, call: Node, code: &[u8]) -> Option<ExternalEnti
             }
             Reference::Inert => {}
             Reference::Enables { at, proven } => {
-                if may_run_before(at, call, function) {
+                if lazy || may_run_before(at, call, function) {
                     if !proven {
                         return None;
                     }
@@ -354,12 +370,17 @@ fn local_sax_parser(ident: Node, call: Node, code: &[u8]) -> Option<ExternalEnti
     })
 }
 
-fn sax_parser_argument(parser: Node, call: Node, code: &[u8]) -> Option<ExternalEntities> {
+fn sax_parser_argument(
+    parser: Node,
+    call: Node,
+    code: &[u8],
+    lazy: bool,
+) -> Option<ExternalEntities> {
     let parser = unparen(parser);
     match parser.kind() {
         "none" => Some(ExternalEntities::Ignored),
         "call" => makes_default_sax_parser(parser, code).then_some(ExternalEntities::Ignored),
-        "identifier" => local_sax_parser(parser, call, code),
+        "identifier" => local_sax_parser(parser, call, code, lazy),
         _ => None,
     }
 }
@@ -405,7 +426,8 @@ fn lxml_parser_argument(parser: Node, code: &[u8]) -> bool {
 /// entities, when that is proven. `None` keeps the call's labels as they
 /// are.
 pub(in crate::cfg) fn parse_external_entities(call: Node, code: &[u8]) -> Option<ExternalEntities> {
-    if call.kind() != "call" {
+    // Every proof needs the file's import bindings.
+    if call.kind() != "call" || BINDINGS.with_borrow(|bindings| bindings.is_none()) {
         return None;
     }
     let function = unparen(call.child_by_field_name("function")?);
@@ -425,7 +447,7 @@ pub(in crate::cfg) fn parse_external_entities(call: Node, code: &[u8]) -> Option
         if takes_sax_parser(&path) {
             return match parser_argument(call, code)? {
                 None => Some(ExternalEntities::Ignored),
-                Some(parser) => sax_parser_argument(parser, call, code),
+                Some(parser) => sax_parser_argument(parser, call, code, parses_lazily(&path)),
             };
         }
         if takes_lxml_parser(&path) {
@@ -441,10 +463,40 @@ pub(in crate::cfg) fn parse_external_entities(call: Node, code: &[u8]) -> Option
         && let Some(object) = function.child_by_field_name("object")
         && object.kind() == "identifier"
     {
-        return (local_sax_parser(object, call, code)? == ExternalEntities::Resolved)
+        return (local_sax_parser(object, call, code, false)? == ExternalEntities::Resolved)
             .then_some(ExternalEntities::Resolved);
     }
     None
+}
+
+/// Whether a call nested in `call` is a standard library parse entry point
+/// not proven to ignore external entities, or a parse proven to resolve
+/// them. Its sink shares the node of `call`, so it keeps the XXE label.
+fn nested_parse_may_resolve(call: Node, code: &[u8]) -> bool {
+    let mut cursor = call.walk();
+    let mut stack: Vec<Node> = call.named_children(&mut cursor).collect();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call" {
+            let verdict = parse_external_entities(node, code);
+            if verdict == Some(ExternalEntities::Resolved) {
+                return true;
+            }
+            if verdict.is_none()
+                && node
+                    .child_by_field_name("function")
+                    .and_then(|f| qualified(f, code))
+                    .is_some_and(|path| {
+                        takes_sax_parser(&path)
+                            || matches!(path.as_str(), "xml.sax.parse" | "xml.sax.parseString")
+                    })
+            {
+                return true;
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
 }
 
 /// Drop the XXE sink of a parse proven to ignore external entities, or add
@@ -457,7 +509,7 @@ pub(in crate::cfg) fn adjust_xxe_sink(
     labels: &mut smallvec::SmallVec<[DataLabel; 2]>,
 ) {
     match parse_external_entities(call, code) {
-        Some(ExternalEntities::Ignored) => {
+        Some(ExternalEntities::Ignored) if !nested_parse_may_resolve(call, code) => {
             labels.retain_mut(|label| match label {
                 DataLabel::Sink(caps) => {
                     caps.remove(Cap::XXE);
@@ -473,6 +525,6 @@ pub(in crate::cfg) fn adjust_xxe_sink(
         {
             labels.push(DataLabel::Sink(Cap::XXE));
         }
-        Some(ExternalEntities::Resolved) | None => {}
+        Some(ExternalEntities::Ignored | ExternalEntities::Resolved) | None => {}
     }
 }
