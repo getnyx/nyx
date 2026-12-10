@@ -373,10 +373,11 @@ pub(super) const SCHEMA: &str = r#"
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
 /// * `25` (`12` in dynamic builds), mark Go response writes that follow a
 ///   literal non-HTML `Content-Type`.
-/// * `26` (`13` in dynamic builds), record taint C++ functions leave on
+/// * `26` (static-only builds), record query and form field lookups on Rust request methods.
+/// * `27` (`13` in dynamic builds), record taint C++ functions leave on
 ///   their reference parameters.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "13"
 } else {
-    "26"
+    "27"
 };
