@@ -123,6 +123,9 @@ pub struct MongoPackages {
     import_paths: BTreeMap<PathBuf, String>,
     module_roots: BTreeSet<PathBuf>,
     vendored: BTreeMap<PathBuf, vendor_imports::Packages>,
+    /// Package-level host allowlists no other file of their package mentions,
+    /// by canonical declaring file (see `go_host_allowlist`).
+    host_sets: BTreeMap<PathBuf, BTreeSet<String>>,
     /// Per package directory, the predeclared names no file of the package
     /// binds at its top level (see `go_constants`).
     predeclared: BTreeMap<PathBuf, u8>,
@@ -230,6 +233,7 @@ impl MongoPackages {
         let mut alias_candidates = Vec::new();
         let mut selected_vendored = BTreeMap::new();
         let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut host_set_candidates = Vec::new();
         // Per package directory: names its files spell at the top level, and
         // the files already read.  `None` once a file cannot be read.
         let mut top_level: BTreeMap<PathBuf, Option<(u8, BTreeSet<std::ffi::OsString>)>> =
@@ -277,6 +281,15 @@ impl MongoPackages {
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
+            if src.contains("\"net/url\"")
+                && src.contains(".Host")
+                && let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root)
+            {
+                let names = super::go_host_allowlist::package_set_names(tree.root_node(), &bytes);
+                if !names.is_empty() {
+                    host_set_candidates.push((path.clone(), names));
+                }
+            }
             if src.contains("type") && src.contains('=') {
                 alias_candidates.push(path);
             }
@@ -403,6 +416,7 @@ impl MongoPackages {
             &found.import_paths,
         );
         found.fixed_fields = fixed_fields::packages(root, files, &found, session_imports);
+        found.host_sets = super::go_host_allowlist::sealed_package_sets(files, host_set_candidates);
         found.predeclared = top_level
             .into_iter()
             .filter_map(|(dir, read)| {
@@ -414,6 +428,7 @@ impl MongoPackages {
             .collect();
         (!found.bindings.is_empty()
             || !found.module_roots.is_empty()
+            || !found.host_sets.is_empty()
             || !found.predeclared.is_empty())
         .then_some(found)
     }
@@ -433,8 +448,17 @@ impl MongoPackages {
             &self.module_roots,
             &self.vendored,
             &self.fixed_fields,
+            &self.host_sets,
             &self.predeclared,
         ))
+    }
+    /// Whether the package-level host set `name` declared in `path` is
+    /// mentioned by no other file of its package (see `go_host_allowlist`).
+    pub(super) fn host_set_sealed(&self, path: &Path, name: &str) -> bool {
+        path.canonicalize()
+            .ok()
+            .and_then(|p| self.host_sets.get(&p))
+            .is_some_and(|names| names.contains(name))
     }
     pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
         self.import_paths

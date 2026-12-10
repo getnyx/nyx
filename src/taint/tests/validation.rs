@@ -871,3 +871,90 @@ def login():
         "a non-validating wrapper must not confine the redirect; got {findings:?}"
     );
 }
+
+// Go host allowlists on a parsed URL.  The request value is the source and
+// `http.Get` or `http.Redirect` the sink.
+
+fn go_host_fixture(before: &str, body: &str) -> String {
+    format!(
+        "package main\n\nimport (\n\t\"io\"\n\t\"net/http\"\n\t\"net/url\"\n\t\"slices\"\n\t\"strings\"\n)\n\nvar _ = io.WriteString\nvar _ = slices.Contains[[]string]\nvar _ = strings.EqualFold\n\n{before}func serve(w http.ResponseWriter, r *http.Request) {{\n\tallowed := map[string]bool{{\"api.example.com\": true, \"cdn.example.com\": true}}\n\thosts := []string{{\"api.example.com\", \"cdn.example.com\"}}\n\t_ = hosts\n\traw := r.URL.Query().Get(\"url\")\n\tu, err := url.Parse(raw)\n\tif err != nil {{\n\t\treturn\n\t}}\n{body}}}\n"
+    )
+}
+
+#[test]
+fn go_listed_url_host_clears_request_and_redirect() {
+    for body in [
+        "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tif u.Scheme != \"https\" || !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(u.String())\n",
+        "\tif !slices.Contains(hosts, u.Hostname()) {\n\t\treturn\n\t}\n\treq, _ := http.NewRequest(\"GET\", u.String(), nil)\n\thttp.DefaultClient.Do(req)\n",
+        "\tif u.Hostname() != \"api.example.com\" {\n\t\treturn\n\t}\n\thttp.Get(u.String())\n",
+        "\tif u.Host == \"api.example.com:8443\" {\n\t\thttp.Get(raw)\n\t}\n",
+        "\tif strings.EqualFold(u.Hostname(), \"app.example.com\") {\n\t\thttp.Redirect(w, r, u.String(), http.StatusFound)\n\t}\n",
+        "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Redirect(w, r, raw, http.StatusFound)\n",
+    ] {
+        assert_taint_clean("go", &go_host_fixture("", body));
+    }
+}
+
+#[test]
+fn go_url_host_test_without_a_literal_proof_keeps_taint() {
+    for body in [
+        // Suffix, prefix and substring tests admit other hosts
+        // (`[::1%25.example.com]` ends in `.example.com`).
+        "\tif !strings.HasSuffix(u.Hostname(), \".example.com\") {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tif !strings.HasPrefix(u.Host, \"api.example.com\") {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tif !strings.Contains(u.Hostname(), \"example.com\") {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        // The listed branch returns.
+        "\tif allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        // The compared value is not a literal.
+        "\tif !strings.EqualFold(u.Hostname(), r.URL.Query().Get(\"want\")) {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        // An empty host is a relative reference.
+        "\tif u.Host != \"\" {\n\t\treturn\n\t}\n\thttp.Redirect(w, r, raw, http.StatusFound)\n",
+        // The set takes request keys, directly, through an alias or a callee.
+        "\tallowed[r.URL.Query().Get(\"add\")] = true\n\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tmore := allowed\n\tmore[r.URL.Query().Get(\"add\")] = true\n\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tgrow(allowed, r.URL.Query().Get(\"add\"))\n\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\thosts = append(hosts, r.URL.Query().Get(\"add\"))\n\tif !slices.Contains(hosts, u.Hostname()) {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        // The URL is changed or rebuilt after the check.
+        "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\tu.Host = r.URL.Query().Get(\"host\")\n\thttp.Get(u.String())\n",
+        "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\tretarget(u, r.URL.Query().Get(\"host\"))\n\thttp.Get(u.String())\n",
+        "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(\"https:\" + u.Path)\n",
+        "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\tref, _ := url.Parse(r.URL.Query().Get(\"ref\"))\n\thttp.Get(u.ResolveReference(ref).String())\n",
+        // A different parse is checked.
+        "\tv, _ := url.Parse(r.URL.Query().Get(\"check\"))\n\tif !allowed[v.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        // The checked name is a fixed URL; an inner block or an `if` header
+        // declares another variable of the same name for the request text.
+        "\tv, _ := url.Parse(\"https://api.example.com/\")\n\t{\n\t\tv, _ := url.Parse(raw)\n\t\tprintln(v.Hostname())\n\t}\n\tif !allowed[v.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+        "\tv, _ := url.Parse(\"https://api.example.com/\")\n\tif v, err := url.Parse(raw); err == nil {\n\t\tprintln(v.Hostname())\n\t}\n\tif !allowed[v.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n",
+    ] {
+        let src = go_host_fixture(
+            "func grow(m map[string]bool, k string) { m[k] = true }\n\nfunc retarget(u *url.URL, h string) { u.Host = h }\n\n",
+            body,
+        );
+        assert_taint_fires("go", &src);
+    }
+    // A set a call returns, and a literal set holding a key that is no plain
+    // host (an empty host is a relative reference).
+    let before =
+        "func pick(r *http.Request) map[string]bool { return map[string]bool{r.Host: true} }\n\n";
+    let body = "\tif !pick(r)[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n";
+    assert_taint_fires("go", &go_host_fixture(before, body));
+    let body = "\tlisted := map[string]bool{\"\": true, \"api.example.com\": true}\n\tif !listed[u.Host] {\n\t\treturn\n\t}\n\thttp.Redirect(w, r, raw, http.StatusFound)\n";
+    assert_taint_fires("go", &go_host_fixture("", body));
+}
+
+#[test]
+fn go_url_host_allowlist_keeps_other_sink_classes() {
+    let body = "\tif !allowed[u.Hostname()] {\n\t\treturn\n\t}\n\tio.WriteString(w, raw)\n";
+    assert_taint_fires("go", &go_host_fixture("", body));
+}
+
+#[test]
+fn go_package_level_host_set_needs_the_package_view() {
+    // A single-file analysis cannot see the rest of the package, so a
+    // package-level set is not proven fixed there; the scan's project pass
+    // proves it (see the real-world fixture `safe_url_host_allowlist.go`).
+    let before = "var listed = map[string]bool{\"api.example.com\": true}\n\n";
+    let body = "\tif !listed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n";
+    assert_taint_fires("go", &go_host_fixture(before, body));
+}

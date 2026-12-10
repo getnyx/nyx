@@ -4242,6 +4242,15 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
                         result.push((succ, Cap::OPEN_REDIRECT));
                     }
+                } else if let Some(fact) = info.go_host_allowlist.as_deref() {
+                    // Go `u, _ := url.Parse(x); if !allowed[u.Hostname()]`
+                    // over a fixed literal set: on the edge where the host is
+                    // listed, requests and redirects stay on listed hosts.
+                    // Mirrors the taint layer's
+                    // `apply_go_host_allowlist_narrowing`.
+                    if let Some(succ) = sole_successor_on_edge(idx, fact.holds_on_true, ctx) {
+                        result.push((succ, Cap::OPEN_REDIRECT | Cap::SSRF));
+                    }
                 } else if let Some(passes_on_true) = cond_url_host_guard(info, ctx) {
                     // `const u = new URL(x, base); if (u.host === TRUSTED)`:
                     // on the passing edge the parsed URL, and the string it
