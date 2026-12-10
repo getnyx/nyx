@@ -120,6 +120,9 @@ impl BinOp {
 pub enum CondArith {
     /// Integer literal.
     Lit(i64),
+    /// Boolean constant (Go `true` / `false` while they keep their
+    /// predeclared meaning).
+    Bool(bool),
     /// Identifier — resolved to a constant integer at fold time, else unknown.
     Var(String),
     /// Unary integer negation: `-x`.
@@ -145,6 +148,7 @@ impl CondArith {
     pub fn eval(&self, resolve: &impl Fn(&str) -> Option<i64>) -> Option<CondVal> {
         match self {
             CondArith::Lit(n) => Some(CondVal::Int(*n)),
+            CondArith::Bool(b) => Some(CondVal::Bool(*b)),
             CondArith::Var(name) => resolve(name).map(CondVal::Int),
             CondArith::Neg(inner) => match inner.eval(resolve)? {
                 CondVal::Int(n) => n.checked_neg().map(CondVal::Int),
@@ -203,7 +207,7 @@ impl CondArith {
     /// Collect every identifier name referenced by the tree.
     pub fn collect_vars(&self, out: &mut Vec<String>) {
         match self {
-            CondArith::Lit(_) => {}
+            CondArith::Lit(_) | CondArith::Bool(_) => {}
             CondArith::Var(name) => {
                 if !out.iter().any(|v| v == name) {
                     out.push(name.clone());

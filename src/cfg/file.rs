@@ -195,13 +195,18 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             std::path::Path::new(file_path),
         );
         let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
-        super::imports::with_go_file_imports(
-            imports,
-            package,
-            websocket_destinations,
-            logs,
-            build_top_level,
-        )
+        let predeclared = packages.map_or(0, |p| {
+            p.unshadowed_predeclared(std::path::Path::new(file_path))
+        });
+        super::go_constants::with_file_scope(code, predeclared, || {
+            super::imports::with_go_file_imports(
+                imports,
+                package,
+                websocket_destinations,
+                logs,
+                build_top_level,
+            )
+        })
     } else if !js_imports.is_empty() || ts_purifier {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
             if ts_purifier

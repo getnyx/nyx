@@ -1,0 +1,79 @@
+{
+  "description": "Go branches on true, len of a string literal and locals declared once from constants are fixed, so the request value they replace never reaches the sink",
+  "tags": [
+    "go",
+    "constant",
+    "negative"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        17,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "the branch always replaces the request value",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        27,
+        27
+      ],
+      "evidence_contains": [],
+      "notes": "the branch always replaces the request value",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        27,
+        27
+      ],
+      "evidence_contains": [],
+      "notes": "the concatenated value is a literal on every path",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        38,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "the branch always replaces the request value",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        38,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "the concatenated value is a literal on every path",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        49,
+        50
+      ],
+      "evidence_contains": [],
+      "notes": "the branch always replaces the request value",
+      "must_not_match": true
+    }
+  ]
+}
