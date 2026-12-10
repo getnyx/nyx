@@ -257,6 +257,46 @@ fn missing_version_triggers_reset() {
     assert_eq!(stored.as_deref(), Some(index::ENGINE_VERSION));
 }
 
+/// Stored Rust method bodies carry credential and client roles from schema
+/// `14` in dynamic builds and `24` in static-only builds. An index written by
+/// an earlier schema, including the `13` that dynamic builds used for
+/// property-write summaries, must be rebuilt so those roles are present.
+#[test]
+fn index_without_rust_method_roles_is_rebuilt() {
+    let older = if cfg!(feature = "dynamic") {
+        ["12", "13"]
+    } else {
+        ["20", "23"]
+    };
+    for version in older {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("nyx.sqlite");
+        let pool = index::Indexer::init(&db).unwrap();
+        populate_project(&pool, "proj", td.path());
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "UPDATE nyx_metadata SET value = ?1 WHERE key = 'schema_version'",
+                rusqlite::params![version],
+            )
+            .unwrap();
+        }
+        drop(pool);
+        let pool = index::Indexer::init(&db).unwrap();
+        for table in [
+            "function_summaries",
+            "ssa_function_summaries",
+            "ssa_function_bodies",
+        ] {
+            assert_eq!(
+                index::Indexer::count_rows(&pool, table, "proj").unwrap(),
+                0,
+                "{version} {table}"
+            );
+        }
+    }
+}
+
 #[test]
 fn multiple_opens_no_repeated_resets() {
     let td = tempfile::tempdir().unwrap();

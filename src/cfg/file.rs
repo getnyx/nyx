@@ -168,8 +168,10 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     let ts_purifier = matches!(lang, "typescript" | "tsx")
         && js_package_calls::import_assignment(tree.root_node(), code, "isomorphic-dompurify")
             .is_some();
+    let mut python_sessions = None;
     let exits = if lang == "python" {
         python_bindings::with_bindings(tree.root_node(), code, || {
+            python_sessions = python_session::FileScope::enter(tree.root_node(), code);
             if python_imports.is_empty() {
                 build_top_level()
             } else {
@@ -348,6 +350,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     if lang == "python" {
         python_returned_closure::resolve_calls(&mut bodies, tree.root_node(), code);
     }
+    if let Some(sessions) = python_sessions {
+        sessions.insert_sinks(&mut bodies);
+    }
 
     drop_written_file_scope_literals(&mut bodies, lang);
     literals::drop_address_taken_pointer_reads(&mut bodies, lang, tree.root_node(), code);
@@ -478,7 +483,6 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
-    #[cfg(not(feature = "dynamic"))]
     let rust_credential_comparisons = if lang == "rust" {
         rust_credential::collect(tree.root_node(), code)
     } else {
@@ -490,7 +494,6 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     } else {
         Vec::new()
     };
-    #[cfg(not(feature = "dynamic"))]
     let rust_client_decisions = if lang == "rust" {
         rust_client_auth::collect(tree.root_node(), code)
     } else {
@@ -581,11 +584,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     };
 
     FileCfg {
-        #[cfg(not(feature = "dynamic"))]
         rust_credential_comparisons,
         #[cfg(not(feature = "dynamic"))]
         rust_unverified_auth,
-        #[cfg(not(feature = "dynamic"))]
         rust_client_decisions,
         bodies,
         summaries,
