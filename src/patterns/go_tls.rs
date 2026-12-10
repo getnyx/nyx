@@ -17,15 +17,19 @@
 //! programs wire such a choice.  `tls` must name the `crypto/tls` import.
 //!
 //! A config held in a local is reported only when the local is used after
-//! the setting (passed, returned, stored, or captured by a closure) and no
-//! later write to the same field, in the same statement list and before
-//! that use, replaces the value.  A config used straight away
-//! (`TLSClientConfig: &tls.Config{..}`, `tls.Dial(.., &tls.Config{..})`,
-//! `return &tls.Config{..}`) or stored outside the function is reported.
-//! A write through a `*tls.Config` parameter or a `TLSClientConfig` or
-//! `TLSConfig` field reaches the caller's config, so only a later write of
-//! the same field that no `return` or jump in between can skip silences
-//! it.
+//! the setting (passed, returned, stored, captured by a closure, or the
+//! weak field read) and no later write to the same field, in the same
+//! statement list and before that use, replaces the value on every path:
+//! a `return` or jump in between, or a loop around the setting, keeps the
+//! finding.  A field write, or a `tls.Config` value assigned to the local,
+//! changes the config every earlier holder of its address or closure over
+//! it sees, possibly from another goroutine, so such a holder keeps the
+//! finding however the value is replaced later.  A config used straight
+//! away (`TLSClientConfig: &tls.Config{..}`, `tls.Dial(.., &tls.Config{..})`,
+//! `return &tls.Config{..}`), stored outside the function, or held by a
+//! named result is reported, and so is a write through a `*tls.Config`
+//! parameter or a `TLSClientConfig` or `TLSConfig` field, which reaches a
+//! config other code holds.
 //!
 //! The literal `InsecureSkipVerify: true` keeps its older reach: it is
 //! reported in any struct literal, under a condition too, unless the
@@ -203,18 +207,6 @@ fn inside(n: Node, outer: Node) -> bool {
     outer.start_byte() <= n.start_byte() && n.end_byte() <= outer.end_byte()
 }
 
-/// Whether evaluating `n` calls code or sends to or waits on a channel,
-/// where another goroutine may run.
-fn may_run_code(n: Node) -> bool {
-    descendants(n, n.start_byte()).any(|d| {
-        d.kind() == "call_expression"
-            || d.kind() == "send_statement"
-            || (d.kind() == "unary_expression"
-                && d.child_by_field_name("operator")
-                    .is_some_and(|o| o.kind() == "<-"))
-    })
-}
-
 /// Whether running the statement `s` may skip the statements after it: a
 /// `return` or `goto`, or a `break` or `continue` whose loop, `switch` or
 /// `select` is outside `s`.  Jumps inside function literals do not count.
@@ -255,6 +247,31 @@ fn between<'t>(from: Node<'t>, to: Node<'t>) -> impl Iterator<Item = Node<'t>> {
         .take_while(move |s| !same(*s, to))
 }
 
+/// Whether the parameter declared by `decl` is a named result, which every
+/// `return` hands to the caller.
+fn is_result(decl: Node) -> bool {
+    decl.parent()
+        .filter(|p| p.kind() == "parameter_declaration")
+        .and_then(|p| p.parent())
+        .is_some_and(|list| {
+            list.parent()
+                .and_then(|f| f.child_by_field_name("result"))
+                .is_some_and(|r| same(r, list))
+        })
+}
+
+/// Whether the reference `r` to a variable reaches the variable itself
+/// rather than a copy of its value: `&cfg`, or a method or field of it.
+fn shares_variable(r: Node) -> bool {
+    let outer = std::iter::successors(Some(r), |n| n.parent())
+        .take_while(|n| same(*n, r) || n.kind() == "parenthesized_expression")
+        .last()
+        .unwrap_or(r);
+    outer
+        .parent()
+        .is_some_and(|p| is_unary(p, "&") || p.kind() == "selector_expression")
+}
+
 /// `n` or its ancestor that is a statement of a statement list.
 fn statement_of(n: Node) -> Option<Node> {
     std::iter::successors(Some(n), |p| p.parent())
@@ -266,20 +283,17 @@ fn statement_of(n: Node) -> Option<Node> {
 enum Holder<'t> {
     /// Thrown away (`_ = &tls.Config{..}`).
     Unused,
-    /// Used where it is built, or stored where this function cannot follow.
+    /// Used where it is built, held by code this function cannot follow
+    /// (a caller, a named result, a field), or stored there.
     Used,
     /// A local of the function; the identifier that declares it.
     Local(Node<'t>),
-    /// A `*tls.Config` parameter; the identifier that declares it.
-    Param(Node<'t>),
-    /// A `TLSClientConfig` or `TLSConfig` field (`tr.TLSClientConfig`).
-    Field(Node<'t>),
 }
 
 /// How a reference to a local is used.
 enum Ref<'t> {
-    /// A field is read.
-    Read,
+    /// The named field is read (`""` when the value is discarded).
+    Read(&'t str),
     /// The field is written by the assignment statement.
     Write(&'t str, Node<'t>),
     /// The local itself is assigned by the assignment statement.
@@ -485,10 +499,20 @@ impl<'t> Ctx<'_, 't> {
             // A package-level variable.
             return Holder::Used;
         }
-        if stmt.kind() == "assignment_statement" {
-            return binding(target, self.code).map_or(Holder::Used, Holder::Local);
+        let decl = if stmt.kind() == "assignment_statement" {
+            match binding(target, self.code) {
+                Some(decl) => decl,
+                None => return Holder::Used,
+            }
+        } else {
+            target
+        };
+        // `cfg, err := ..` may assign a variable declared before it.
+        let declared = binding(decl, self.code).unwrap_or(decl);
+        if is_result(decl) || is_result(declared) {
+            return Holder::Used;
         }
-        Holder::Local(target)
+        Holder::Local(decl)
     }
 
     /// Whether the weak `field` of the config literal `lit` is used.
@@ -503,14 +527,7 @@ impl<'t> Ctx<'_, 't> {
                 // the variable in place, which every `&cfg` taken before
                 // sees, as with a field write.
                 let in_place = !is_unary(unparen(outermost(lit)), "&");
-                self.local_reaches_use(
-                    decl,
-                    stmt,
-                    outermost(lit).end_byte(),
-                    field,
-                    in_place,
-                    in_place,
-                )
+                self.local_reaches_use(decl, stmt, outermost(lit).end_byte(), field, in_place)
             }
             _ => true,
         }
@@ -537,7 +554,7 @@ impl<'t> Ctx<'_, 't> {
                     .child_by_field_name("field")
                     .is_some_and(|f| matches!(self.text(f), "TLSClientConfig" | "TLSConfig")) =>
             {
-                Holder::Field(receiver)
+                Holder::Used
             }
             _ => return Some(false),
         };
@@ -551,34 +568,29 @@ impl<'t> Ctx<'_, 't> {
         }
         let stmt = statement_of(stmt)?;
         Some(match holder {
-            Holder::Local(decl) => self.local_reaches_use(
-                decl,
-                stmt,
-                stmt.end_byte(),
-                field,
-                true,
-                self.holds_value(decl),
-            ),
-            Holder::Param(decl) => self.param_reaches_caller(decl, stmt, field),
-            Holder::Field(receiver) => self.field_reaches_owner(receiver, target, stmt),
+            Holder::Local(decl) => self.local_reaches_use(decl, stmt, stmt.end_byte(), field, true),
             Holder::Unused | Holder::Used => true,
         })
     }
 
     /// The holder a field write through the local declared by `decl`
-    /// reaches: a local config built in the function, a `*tls.Config`
-    /// parameter, or a local `tls.Config` value parameter.
+    /// reaches: a local config built in the function or a `tls.Config`
+    /// value parameter, or the config of the caller behind a `*tls.Config`
+    /// parameter or a named result.
     fn declared_holder(&self, decl: Node<'t>) -> Option<Holder<'t>> {
         let parent = decl.parent()?;
         if parent.kind() == "parameter_declaration" {
             let ty = parent.child_by_field_name("type")?;
-            return if ty.kind() == "pointer_type" {
-                ty.named_child(0)
-                    .filter(|t| self.is_config_type(*t))
-                    .map(|_| Holder::Param(decl))
+            let pointer = ty.kind() == "pointer_type";
+            let ty = if pointer { ty.named_child(0)? } else { ty };
+            if !self.is_config_type(ty) {
+                return None;
+            }
+            return Some(if pointer || is_result(decl) {
+                Holder::Used
             } else {
-                self.is_config_type(ty).then_some(Holder::Local(decl))
-            };
+                Holder::Local(decl)
+            });
         }
         if let Some(value) = declared_value(decl) {
             return self.is_construction(value).then_some(Holder::Local(decl));
@@ -635,7 +647,7 @@ impl<'t> Ctx<'_, 't> {
             }
             // The method value `cfg.Clone` carries the config with it.
             return if is_field_read(r) && field != "Clone" {
-                Ref::Read
+                Ref::Read(field)
             } else {
                 Ref::Use
             };
@@ -674,7 +686,7 @@ impl<'t> Ctx<'_, 't> {
                     .and_then(|i| targets.get(i))
                     .is_some_and(|t| t.kind() == "identifier" && self.text(*t) == "_")
             {
-                return Ref::Read;
+                return Ref::Read("");
             }
         }
         Ref::Use
@@ -700,56 +712,20 @@ impl<'t> Ctx<'_, 't> {
             .min_by_key(|k| k.start_byte())
     }
 
-    /// Whether nothing between `stmt` and `kill` in their statement list
-    /// can observe the config: every statement in between only writes
-    /// fields of the variable referenced by `refs`, and neither those
-    /// statements nor `kill` call code or wait on a channel, where an
-    /// earlier holder of the config could read it.
-    fn quiet_until(&self, refs: &[Node<'t>], stmt: Node<'t>, kill: Node<'t>) -> bool {
-        // `refs` are in document order.
-        let is_ref = |n: Node<'t>| {
-            refs.binary_search_by_key(&n.start_byte(), |r| r.start_byte())
-                .is_ok_and(|i| same(refs[i], n))
-        };
-        let field_of_ref = |t: &Node<'t>| {
-            t.kind() == "selector_expression"
-                && t.child_by_field_name("operand").is_some_and(is_ref)
-        };
-        let mut next = stmt.next_named_sibling();
-        while let Some(s) = next {
-            if same(s, kill) {
-                return !may_run_code(kill);
-            }
-            let writes = s.kind() == "comment"
-                || (s.kind() == "assignment_statement"
-                    && !may_run_code(s)
-                    && s.child_by_field_name("left")
-                        .is_some_and(|left| list_items(left).iter().all(field_of_ref)));
-            if !writes {
-                return false;
-            }
-            next = s.next_named_sibling();
+    /// Whether the reference `r` may see the config's `field`: it hands
+    /// the config on, or reads that field.
+    fn observes(&self, r: Node<'t>, field: &str) -> bool {
+        match self.classify(r) {
+            Ref::Use => true,
+            Ref::Read(f) => f == field,
+            Ref::Write(..) | Ref::Reassign(_) => false,
         }
-        false
-    }
-
-    /// Whether `kill` binds the variable referenced by `refs` to another
-    /// value (`cfg = ..`), which leaves the config it held, and every
-    /// holder of that config, as it was.
-    fn rebinds(&self, refs: &[Node<'t>], kill: Node<'t>) -> bool {
-        kill.child_by_field_name("left").is_some_and(|left| {
-            list_items(left)
-                .iter()
-                .any(|t| refs.iter().any(|r| same(*r, unparen(*t))))
-        })
     }
 
     /// Whether the local declared by `decl` is used after the weak setting
     /// in `stmt` (which ends at `after`) before a later write replaces
-    /// `field`.  `write` is set when the setting changes the config in
-    /// place, so that earlier uses of a pointer to it also see it.
-    /// `holds_value` is set when the local holds a `tls.Config` value, so
-    /// that assigning it is such a change too.
+    /// `field` on every path.  `write` is set when the setting changes the
+    /// config in place, so that what earlier uses took also sees it.
     fn local_reaches_use(
         &self,
         decl: Node<'t>,
@@ -757,7 +733,6 @@ impl<'t> Ctx<'_, 't> {
         after: usize,
         field: &str,
         write: bool,
-        holds_value: bool,
     ) -> bool {
         let Some(refs) = uses_of(decl, self.code) else {
             return true;
@@ -768,101 +743,31 @@ impl<'t> Ctx<'_, 't> {
         let in_loop = std::iter::successors(stmt.parent(), |p| p.parent())
             .take_while(|p| !same(*p, scope))
             .any(|p| p.kind() == "for_statement");
+        // A return or jump between the setting and the replacing write may
+        // reach a use without running the write.
         let kill = if in_loop {
             None
         } else {
             self.kill(&refs, stmt, field)
+                .filter(|k| !between(stmt, *k).any(may_leave))
         };
         let before_kill = |at: usize| kill.is_none_or(|k| at < k.end_byte());
-        // Closures from before the setting cannot run, and holders from
-        // before it cannot look, while the next statements only write the
-        // config until the replacing write.  Rebinding a pointer replaces
-        // what closures see but not the config earlier holders keep;
-        // assigning a value rewrites that config.
-        let quiet = kill.is_some_and(|k| self.quiet_until(&refs, stmt, k));
-        let restored = quiet && kill.is_some_and(|k| holds_value || !self.rebinds(&refs, k));
+        // A copy of a `tls.Config` value taken before the setting keeps the
+        // old value; the address of the variable or a method on it does not.
+        let value = self.holds_value(decl);
         refs.iter().any(|r| {
-            if !matches!(self.classify(*r), Ref::Use) {
+            if !self.observes(*r, field) {
                 return false;
             }
-            // A closure may run whenever it is called.
+            // A closure may run whenever it is called, in this goroutine
+            // or another.
             let closure = std::iter::successors(r.parent(), |p| p.parent())
                 .take_while(|p| !same(*p, scope))
                 .find(|p| p.kind() == "func_literal" && !inside(stmt, *p));
             in_loop
-                || closure.is_some_and(|f| {
-                    before_kill(f.start_byte()) && (!quiet || f.start_byte() >= after)
-                })
+                || closure.is_some_and(|f| before_kill(f.start_byte()))
                 || (r.start_byte() >= after && before_kill(r.start_byte()))
-                || (write && !restored && r.end_byte() <= stmt.start_byte())
+                || (write && r.end_byte() <= stmt.start_byte() && (!value || shares_variable(*r)))
         })
-    }
-
-    /// Whether a write through the `*tls.Config` parameter declared by
-    /// `decl` reaches the caller: true unless a later write in the same
-    /// statement list replaces `field` of the caller's config before the
-    /// parameter is used and no statement in between may return or jump
-    /// past it.  Rebinding the parameter replaces nothing.
-    fn param_reaches_caller(&self, decl: Node<'t>, stmt: Node<'t>, field: &str) -> bool {
-        let Some(refs) = uses_of(decl, self.code) else {
-            return true;
-        };
-        let Some(kill) = self
-            .kill(&refs, stmt, field)
-            .filter(|k| !self.rebinds(&refs, *k))
-        else {
-            return true;
-        };
-        // A return or jump before the later write leaves the caller's
-        // config weak.
-        if between(stmt, kill).any(may_leave) {
-            return true;
-        }
-        let earlier_see = !self.quiet_until(&refs, stmt, kill);
-        refs.iter().any(|r| {
-            matches!(self.classify(*r), Ref::Use)
-                && ((earlier_see && r.end_byte() <= stmt.start_byte())
-                    || (r.start_byte() >= stmt.end_byte() && r.start_byte() < kill.end_byte()))
-        })
-    }
-
-    /// Whether a write to `target` (`tr.TLSClientConfig.F`) reaches the
-    /// owner of `receiver`: true unless a later statement of the same
-    /// statement list writes the same target and no statement in between
-    /// names the owner, calls code that may hold it, or may return or jump
-    /// past the later write.
-    fn field_reaches_owner(&self, receiver: Node<'t>, target: Node<'t>, stmt: Node<'t>) -> bool {
-        let Some(root) =
-            std::iter::successors(Some(receiver), |n| n.child_by_field_name("operand"))
-                .last()
-                .filter(|n| n.kind() == "identifier")
-        else {
-            return true;
-        };
-        let owner = self.text(root);
-        let path = self.text(target);
-        if stmt.parent().is_none_or(|l| l.kind() != "statement_list") {
-            return true;
-        }
-        let names_owner = |n: Node<'t>| {
-            descendants(n, n.start_byte())
-                .any(|d| d.kind() == "identifier" && self.text(d) == owner)
-        };
-        let mut next = stmt.next_named_sibling();
-        while let Some(k) = next {
-            if k.kind() == "assignment_statement"
-                && k.child_by_field_name("operator")
-                    .is_some_and(|o| o.kind() == "=")
-                && let Some(left) = k.child_by_field_name("left")
-                && list_items(left).iter().any(|t| self.text(*t) == path)
-            {
-                return may_run_code(k) || k.child_by_field_name("right").is_none_or(names_owner);
-            }
-            if names_owner(k) || may_run_code(k) || may_leave(k) {
-                return true;
-            }
-            next = k.next_named_sibling();
-        }
-        true
     }
 }

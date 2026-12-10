@@ -297,11 +297,6 @@ func RestoredWrite() *tls.Config {
 	return cfg
 }
 
-func RestoredParam(cfg *tls.Config) {
-	cfg.MinVersion = tls.VersionTLS11
-	cfg.MinVersion = tls.VersionTLS13
-}
-
 func Replaced(addr string) (*tls.Conn, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS10}
 	cfg = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -313,13 +308,6 @@ func Discarded() {
 	cfg := &tls.Config{InsecureSkipVerify: true}
 	cfg.MinVersion = tls.VersionTLS10
 	_ = cfg
-}
-
-func RestoredTransport() *http.Transport {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
-	tr.TLSClientConfig.MinVersion = tls.VersionTLS10
-	tr.TLSClientConfig.MinVersion = tls.VersionTLS12
-	return tr
 }
 "#,
     );
@@ -439,65 +427,18 @@ fn large_functions_keep_the_literal_skip_verify() {
 }
 
 #[test]
-fn restores_seen_by_earlier_holders() {
+fn earlier_holders_keep_the_finding_after_a_restore() {
     assert_tls_lines(
         r#"package client
 
 import (
 	"crypto/tls"
-	"log"
+	"net"
 	"net/http"
+	"time"
 )
 
-func StoredThenRestored(h http.Handler) error {
-	cfg := &tls.Config{}
-	srv := &http.Server{Handler: h, TLSConfig: cfg}
-	cfg.MinVersion = tls.VersionTLS10
-	cfg.ServerName = "api.internal"
-	cfg.MinVersion = tls.VersionTLS12
-	return srv.ListenAndServeTLS("server.crt", "server.key")
-}
-
-func ServedBeforeRestore(h http.Handler) error {
-	cfg := &tls.Config{}
-	srv := &http.Server{Handler: h, TLSConfig: cfg}
-	cfg.MinVersion = tls.VersionTLS10 // want: version
-	go srv.ListenAndServeTLS("server.crt", "server.key")
-	cfg.MinVersion = tls.VersionTLS12
-	return nil
-}
-
-func ParamLogged(cfg *tls.Config) {
-	log.Printf("config %p", cfg)
-	cfg.InsecureSkipVerify = true
-	cfg.InsecureSkipVerify = false
-}
-
-func Replaced(addr string) (*tls.Conn, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS10}
-	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
-	return tls.Dial("tcp", addr, cfg)
-}
-
-func ReplacedAfterUse(addr string) (*tls.Conn, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS11} // want: version
-	conn, err := tls.Dial("tcp", addr, cfg)
-	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
-	return conn, err
-}
-"#,
-    );
-}
-
-#[test]
-fn rebinding_or_calling_before_a_restore_keeps_the_finding() {
-    assert_tls_lines(
-        r#"package client
-
-import (
-	"crypto/tls"
-	"net/http"
-)
+var Shared *tls.Config
 
 func name(c *http.Client) string {
 	resp, err := c.Get("https://inventory.internal/name")
@@ -515,6 +456,71 @@ func floor(c *http.Client) uint16 {
 	return tls.VersionTLS13
 }
 
+func StoredThenRestored(h http.Handler) error {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	cfg.ServerName = "api.internal"
+	cfg.MinVersion = tls.VersionTLS12
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func Serving(ln net.Listener, h http.Handler) {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	go srv.ServeTLS(ln, "server.crt", "server.key")
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	cfg.MinVersion = tls.VersionTLS12
+}
+
+func ServingValue(ln net.Listener, h http.Handler) {
+	var cfg tls.Config
+	srv := &http.Server{Handler: h, TLSConfig: &cfg}
+	go srv.ServeTLS(ln, "server.crt", "server.key")
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	cfg = tls.Config{MinVersion: tls.VersionTLS12}
+}
+
+func Polling(addr string) {
+	cfg := &tls.Config{}
+	go func() {
+		for range time.Tick(time.Second) {
+			if c, err := tls.Dial("tcp", addr, cfg); err == nil {
+				c.Close()
+			}
+		}
+	}()
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg.InsecureSkipVerify = false
+}
+
+func Published() {
+	cfg := &tls.Config{}
+	Shared = cfg
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg.InsecureSkipVerify = false
+}
+
+func Recovered(names []string, i int) {
+	cfg := &tls.Config{}
+	defer func() {
+		if recover() != nil {
+			Shared = cfg
+		}
+	}()
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg.ServerName = names[i]
+	cfg.InsecureSkipVerify = false
+}
+
+func StoredThenReplaced(h http.Handler) error {
+	cfg := &tls.Config{}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg.InsecureSkipVerify = true // want: skip
+	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
 func StoredThenRebound(h http.Handler) error {
 	cfg := &tls.Config{}
 	srv := &http.Server{Handler: h, TLSConfig: cfg}
@@ -524,33 +530,11 @@ func StoredThenRebound(h http.Handler) error {
 	return srv.ListenAndServeTLS("server.crt", "server.key")
 }
 
-func UnstoredRebound(addr string) (*tls.Conn, error) {
-	cfg := &tls.Config{}
-	cfg.MinVersion = tls.VersionTLS10
-	cfg = &tls.Config{MinVersion: tls.VersionTLS12}
-	return tls.Dial("tcp", addr, cfg)
-}
-
-func ParamRebound(cfg *tls.Config) {
-	cfg.InsecureSkipVerify = true // want: skip
-	cfg = &tls.Config{}
-	_ = cfg
-}
-
 func CallBetween() *http.Client {
 	cfg := &tls.Config{}
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
 	cfg.InsecureSkipVerify = true // want: skip
 	cfg.ServerName = name(client)
-	cfg.InsecureSkipVerify = false
-	return client
-}
-
-func ConstantBetween() *http.Client {
-	cfg := &tls.Config{}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
-	cfg.InsecureSkipVerify = true
-	cfg.ServerName = "inventory.internal"
 	cfg.InsecureSkipVerify = false
 	return client
 }
@@ -563,47 +547,44 @@ func CallInRestore() *http.Client {
 	return client
 }
 
-func StoredThenReplaced(h http.Handler) error {
-	cfg := &tls.Config{}
-	srv := &http.Server{Handler: h, TLSConfig: cfg}
-	cfg.InsecureSkipVerify = true
-	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+func ServeValue(h http.Handler) error {
+	var cfg tls.Config
+	srv := &http.Server{Handler: h, TLSConfig: &cfg}
+	cfg = tls.Config{InsecureSkipVerify: true} // want: skip
 	return srv.ListenAndServeTLS("server.crt", "server.key")
 }
 
-func RequestBetween(url string) (*http.Response, error) {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
-	client := &http.Client{Transport: tr}
-	tr.TLSClientConfig.InsecureSkipVerify = true // want: skip
-	resp, err := client.Get(url)
-	tr.TLSClientConfig.InsecureSkipVerify = false
-	return resp, err
-}
-
-func FieldRestored() *http.Client {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
-	tr.TLSClientConfig.InsecureSkipVerify = true
-	idle := 4
-	tr.TLSClientConfig.InsecureSkipVerify = false
-	tr.MaxIdleConns = idle
-	return &http.Client{Transport: tr}
+func ReplacedAfterUse(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS11} // want: version
+	conn, err := tls.Dial("tcp", addr, cfg)
+	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return conn, err
 }
 "#,
     );
 }
 
 #[test]
-fn skipped_restores_and_in_place_values_keep_the_finding() {
+fn caller_and_field_configs_keep_the_finding() {
     assert_tls_lines(
         r#"package client
 
 import (
 	"crypto/tls"
-	"errors"
-	"log"
 	"net/http"
 	"os"
 )
+
+func RestoredParam(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS11 // want: version
+	cfg.MinVersion = tls.VersionTLS13
+}
+
+func ParamRebound(cfg *tls.Config) {
+	cfg.InsecureSkipVerify = true // want: skip
+	cfg = &tls.Config{}
+	_ = cfg
+}
 
 func Trust(cfg *tls.Config, path string) error {
 	cfg.InsecureSkipVerify = true // want: skip
@@ -624,28 +605,140 @@ func PerHost(cfg *tls.Config, hosts []string) {
 	}
 }
 
-func Floor(tr *http.Transport, legacy bool) {
+func RestoredTransport() *http.Transport {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
 	tr.TLSClientConfig.MinVersion = tls.VersionTLS10 // want: version
-	if legacy {
-		return
-	}
 	tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+	return tr
 }
 
-func Handoff(url string, ready chan<- struct{}) {
+func Handoff(url string) {
 	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
 	client := &http.Client{Transport: tr}
 	go func() { _, _ = client.Get(url) }()
 	tr.TLSClientConfig.InsecureSkipVerify = true // want: skip
-	ready <- struct{}{}
 	tr.TLSClientConfig.InsecureSkipVerify = false
 }
 
-func ServeValue(h http.Handler) error {
-	var cfg tls.Config
-	srv := &http.Server{Handler: h, TLSConfig: &cfg}
+func NamedValue() (cfg tls.Config) {
 	cfg = tls.Config{InsecureSkipVerify: true} // want: skip
-	return srv.ListenAndServeTLS("server.crt", "server.key")
+	return
+}
+
+func NamedPointer() (cfg *tls.Config, err error) {
+	cfg = &tls.Config{InsecureSkipVerify: true} // want: skip
+	return
+}
+
+func NamedWrite() (cfg tls.Config) {
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	return
+}
+
+func Harden(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS12
+	cfg.InsecureSkipVerify = false
+}
+
+func NamedStrong() (cfg tls.Config) {
+	cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return
+}
+
+func NamedFromLocal() (out *tls.Config) {
+	cfg := &tls.Config{InsecureSkipVerify: true}
+	cfg.InsecureSkipVerify = false
+	out = cfg
+	return
+}
+"#,
+    );
+}
+
+#[test]
+fn skipped_or_copied_restores_keep_the_finding() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func Jumped(addr string, fast bool) (*tls.Conn, error) {
+	cfg := tls.Config{InsecureSkipVerify: true} // want: skip
+	if fast {
+		goto dial
+	}
+	cfg.InsecureSkipVerify = false
+dial:
+	return tls.Dial("tcp", addr, &cfg)
+}
+
+func JumpedWrite(addr string, legacy bool) (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	if legacy {
+		goto dial
+	}
+	cfg.MinVersion = tls.VersionTLS12
+dial:
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func Broken(addr, mode string, quick bool) (*tls.Conn, error) {
+	var cfg *tls.Config
+	switch mode {
+	case "lab":
+		cfg = &tls.Config{InsecureSkipVerify: true} // want: skip
+		if quick {
+			break
+		}
+		cfg.InsecureSkipVerify = false
+	default:
+		cfg = &tls.Config{}
+	}
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func Returned(fast bool) *tls.Config {
+	cfg := &tls.Config{}
+	cfg.InsecureSkipVerify = true // want: skip
+	if fast {
+		return cfg
+	}
+	cfg.InsecureSkipVerify = false
+	return cfg
+}
+
+func FieldCopied() *http.Client {
+	base := &tls.Config{InsecureSkipVerify: true} // want: skip
+	skip := base.InsecureSkipVerify
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: skip},
+	}}
+}
+
+func RestoreCopies(addr string) (*tls.Conn, error) {
+	cfg := tls.Config{InsecureSkipVerify: true} // want: skip
+	cfg = tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify, ServerName: "api.internal"}
+	return tls.Dial("tcp", addr, &cfg)
+}
+
+func FloorCopied(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	floor := cfg.MinVersion
+	cfg.MinVersion = tls.VersionTLS13
+	return tls.Dial("tcp", addr, &tls.Config{MinVersion: floor})
+}
+
+func Snapshot(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	cfg.MinVersion = tls.VersionTLS10 // want: version
+	snap := *cfg
+	cfg.MinVersion = tls.VersionTLS12
+	return tls.Dial("tcp", addr, &snap)
 }
 
 func Cloner() func() *tls.Config {
@@ -654,40 +747,45 @@ func Cloner() func() *tls.Config {
 	return clone
 }
 
-func Logged(cfg *tls.Config) {
-	cfg.InsecureSkipVerify = true
-	log.Printf("probing %s", "inventory.internal")
-	cfg.InsecureSkipVerify = false
-}
-
-func Checked(cfg *tls.Config, name string) (func() error, error) {
-	if name == "" {
-		return nil, errors.New("no server name")
-	}
-	cfg.MinVersion = tls.VersionTLS10
-	check := func() error { return nil }
-	cfg.MinVersion = tls.VersionTLS12
-	return check, nil
-}
-
-func Sized(tr *http.Transport, mode string) {
-	n := 2
-	tr.TLSClientConfig.InsecureSkipVerify = true
-	switch mode {
-	case "wide":
-		n = 8
-		break
-	}
-	tr.TLSClientConfig.InsecureSkipVerify = false
-	tr.MaxIdleConnsPerHost = n
-}
-
-func ServeRestored(h http.Handler) error {
+func Addressed() *tls.Config {
 	var cfg tls.Config
-	srv := &http.Server{Handler: h, TLSConfig: &cfg}
+	p := &cfg
+	cfg.MinVersion = tls.VersionTLS11 // want: version
+	return p
+}
+"#,
+    );
+}
+
+#[test]
+fn restores_before_the_config_is_shared_stay_silent() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"net"
+	"net/http"
+)
+
+type profile struct {
+	Name string
+	TLS  tls.Config
+}
+
+func keep(c tls.Config) tls.Config { return c }
+
+func Replaced(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS10}
+	*cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func UnstoredRebound(addr string) (*tls.Conn, error) {
+	cfg := &tls.Config{}
 	cfg.MinVersion = tls.VersionTLS10
-	cfg = tls.Config{MinVersion: tls.VersionTLS12}
-	return srv.ListenAndServeTLS("server.crt", "server.key")
+	cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	return tls.Dial("tcp", addr, cfg)
 }
 
 func Rebound(h http.Handler) error {
@@ -697,6 +795,76 @@ func Rebound(h http.Handler) error {
 	cfg = nil
 	_ = cfg
 	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func ValueRestored(addr string) (*tls.Conn, error) {
+	cfg := tls.Config{InsecureSkipVerify: true}
+	cfg.InsecureSkipVerify = false
+	return tls.Dial("tcp", addr, &cfg)
+}
+
+func JumpBefore(addr string, plain bool) (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	if plain {
+		goto dial
+	}
+	cfg.MinVersion = tls.VersionTLS10
+	cfg.MinVersion = tls.VersionTLS12
+dial:
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func InnerBreak(addr string, names []string) (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	cfg.InsecureSkipVerify = true
+	for _, n := range names {
+		if n == "" {
+			break
+		}
+	}
+	cfg.InsecureSkipVerify = false
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func ServedAfter(ln net.Listener, h http.Handler) {
+	cfg := &tls.Config{}
+	cfg.MinVersion = tls.VersionTLS10
+	cfg.MinVersion = tls.VersionTLS12
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	go srv.ServeTLS(ln, "server.crt", "server.key")
+}
+
+func DialerAfter(addr string) func() (*tls.Conn, error) {
+	cfg := &tls.Config{}
+	cfg.InsecureSkipVerify = true
+	cfg.InsecureSkipVerify = false
+	return func() (*tls.Conn, error) { return tls.Dial("tcp", addr, cfg) }
+}
+
+func OtherFieldRead(addr string) (*tls.Conn, error) {
+	base := &tls.Config{InsecureSkipVerify: true, ServerName: "api.internal"}
+	name := base.ServerName
+	return tls.Dial("tcp", addr, &tls.Config{ServerName: name})
+}
+
+func FloorFromCaller(addr string, floor uint16) (*tls.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS10}
+	cfg.MinVersion = floor
+	return tls.Dial("tcp", addr, cfg)
+}
+
+func CopiedBefore() profile {
+	cfg := tls.Config{MinVersion: tls.VersionTLS12}
+	snap := profile{Name: "default", TLS: cfg}
+	cfg.MinVersion = tls.VersionTLS10
+	return snap
+}
+
+func PassedBefore() tls.Config {
+	var cfg tls.Config
+	out := keep(cfg)
+	cfg.InsecureSkipVerify = true
+	return out
 }
 "#,
     );
