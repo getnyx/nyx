@@ -1,4 +1,3 @@
-#[cfg(not(feature = "dynamic"))]
 #[path = "rust_box_borrow.rs"]
 pub(crate) mod box_borrow;
 #[path = "rust_parsed_addresses.rs"]
@@ -35,7 +34,6 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::MemorySafety,
         confidence: Confidence::High,
     },
-    #[cfg(not(feature = "dynamic"))]
     Pattern {
         id: "rs.memory.dropped_box_borrow",
         description: "A raw pointer accesses a Box allocation after its owner was dropped",
@@ -78,11 +76,7 @@ pub const PATTERNS: &[Pattern] = &[
     },
     Pattern {
         id: "rs.memory.raw_extent",
-        description: if cfg!(feature = "dynamic") {
-            "Raw slice length exceeds its backing array"
-        } else {
-            "Raw slice length exceeds its initialized storage"
-        },
+        description: "Raw slice length exceeds its initialized storage",
         query: r#"(call_expression
                      function: [(scoped_identifier name: (identifier) @method)
                                 (generic_function function: (scoped_identifier name: (identifier) @method))]
