@@ -376,10 +376,10 @@ pub(super) const SCHEMA: &str = r#"
 /// * `13` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
 ///   an object property selected by query input, as static-only builds have since `20`.
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
-/// * `27` (`13` in dynamic builds), record Rust methods that return constants
+/// * `27` (`14` in dynamic builds), record Rust methods that return constants
 ///   and Rust helpers that escape HTML with a per-character loop.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "13"
+    "14"
 } else {
     "27"
 };
