@@ -209,3 +209,42 @@ def view():
 "#;
     assert_eq!(lang_taint_sink_lines(rewritten, "python"), [13]);
 }
+
+#[test]
+fn flask_request_path_stays_input_when_rule_matching_is_customised() {
+    // A custom rule class can match texts other than the literal rule.
+    let rule_class = r#"
+import os
+from flask import Flask, request
+from rules import LooseRule
+
+app = Flask(__name__)
+app.url_rule_class = LooseRule
+
+@app.route("/about")
+def about():
+    os.system("echo " + request.path)
+    return "ok"
+"#;
+    assert_eq!(lang_taint_sink_lines(rule_class, "python"), [11]);
+
+    // A preprocessor registered by hand can drop variable parts before
+    // the view is called.
+    let preprocessors = r#"
+import os
+from flask import Flask, request
+
+app = Flask(__name__)
+
+def drop_tenant(endpoint, values):
+    values.pop("tenant", None)
+
+app.url_value_preprocessors.setdefault(None, []).append(drop_tenant)
+
+@app.route("/about")
+def about():
+    os.system("echo " + request.path)
+    return "ok"
+"#;
+    assert_eq!(lang_taint_sink_lines(preprocessors, "python"), [14]);
+}

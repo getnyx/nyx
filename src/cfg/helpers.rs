@@ -1143,10 +1143,12 @@ fn first_member_label_at<'a>(
                 let mut candidate = full.as_str();
                 loop {
                     if let Some(lbl) = classify(lang, candidate, extra_labels) {
+                        // The chain below `n` holds only the fixed read and
+                        // its prefixes, so nothing under it carries a label.
                         if matches!(lbl, DataLabel::Source(_))
                             && fixed_route_path_source(lang, candidate, n, code)
                         {
-                            break;
+                            return None;
                         }
                         if candidate.len() == capped_len
                             || (matches!(lbl, DataLabel::Source(_))
