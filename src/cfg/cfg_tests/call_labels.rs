@@ -1325,6 +1325,11 @@ fn c_call_through_a_proven_local_function_pointer_names_its_target() {
             "cpp",
             "void f(char *s) {\n void (*h)(char *) = run;\n auto &r = h;\n r = other;\n h(s);\n}\n",
         ),
+        // the first call reads a file-scope pointer of the same name
+        (
+            "c",
+            "void (*h)(char *) = other;\nvoid f(char *s) {\n h(s);\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
     ];
     for (lang, body) in refused {
         let src = format!("{head}{body}");

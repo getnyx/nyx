@@ -14,8 +14,9 @@
 //! binding could write it), it is updated, assigned a cast, a call result, a
 //! conditional or another variable, or a macro body names it.  It also
 //! refuses parameters, `extern` locals, uninitialised `static` locals, arrays,
-//! names declared more than once in the function, uses outside the declaring
-//! block, functions with inline assembly, and two or more distinct targets.
+//! names declared more than once in the function, uses before the
+//! declaration or outside its block, functions with inline assembly, and two
+//! or more distinct targets.
 use super::fast_kind::FastKind;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,8 +42,21 @@ impl Params {
     }
 }
 
-/// Proven target and the byte span of the block declaring the pointer.
-type Target = Option<(String, usize, usize)>;
+/// Parent links of one function's nodes, recorded by the walk that indexes
+/// the function.  `Node::parent` searches down from the root, so its cost
+/// grows with the siblings it passes; a long function body would make every
+/// lookup linear.
+struct Parents<'t>(BTreeMap<usize, Node<'t>>);
+
+impl<'t> Parents<'t> {
+    fn of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        self.0.get(&n.id()).copied().or_else(|| n.parent())
+    }
+}
+
+/// Proven target of each local pointer of one function, by pointer name, with
+/// the byte span from the pointer's declaration to the end of its block.
+type FunctionTargets = BTreeMap<String, (String, usize, usize)>;
 
 /// File-level facts: the parameter lists of the functions the file defines
 /// or declares, names the file declares as anything else, and identifiers
@@ -57,9 +71,8 @@ struct FileFacts {
 #[derive(Default)]
 struct Cache {
     file: Option<FileFacts>,
-    /// Proven target and the byte span of the block declaring the pointer,
-    /// per (function span, pointer name).
-    targets: BTreeMap<(usize, usize, String), Target>,
+    /// Proven pointer targets per function span.
+    functions: BTreeMap<(usize, usize), FunctionTargets>,
 }
 
 thread_local! {
@@ -95,43 +108,45 @@ pub(in crate::cfg) fn spelled_callee(
         return callee;
     }
     match super::helpers::c_callee_local_pointer(call, &callee, code) {
-        Some(name) => proven_target(call, name, lang, code).unwrap_or_else(|| format!("(*{name})")),
+        Some((name, func)) => {
+            proven_target(call, func, name, lang, code).unwrap_or_else(|| format!("(*{name})"))
+        }
         None => callee,
     }
 }
 
-fn proven_target(call: Node<'_>, name: &str, lang: &str, code: &[u8]) -> Option<String> {
+/// The proven target of the call `call` through the local pointer `name` of
+/// the function `func`.
+fn proven_target(
+    call: Node<'_>,
+    func: Node<'_>,
+    name: &str,
+    lang: &str,
+    code: &[u8],
+) -> Option<String> {
     let arity = call_arity(call)?;
-    let mut func = call;
-    while func.fkind() != "function_definition" {
-        func = func.parent()?;
-    }
-    let mut root = func;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
     CURRENT.with_borrow_mut(|cell| {
         let mut local = Cache::default();
-        let cache = cell.as_mut().unwrap_or(&mut local);
-        let file = cache.file.get_or_insert_with(|| file_facts(root, code));
+        let Cache { file, functions } = cell.as_mut().unwrap_or(&mut local);
+        let file = file.get_or_insert_with(|| {
+            let mut root = func;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            file_facts(root, code)
+        });
         if file.macro_words.contains(name) {
             return None;
         }
-        let key = (func.start_byte(), func.end_byte(), name.to_string());
-        let target = match cache.targets.get(&key) {
-            Some(t) => t.clone(),
-            None => {
-                let t = pointer_target(func, name, lang, code, file);
-                cache.targets.insert(key, t.clone());
-                t
-            }
-        };
-        let (target, start, end) = target?;
-        let arities = cache.file.as_ref()?.functions.get(&target)?;
-        (call.start_byte() >= start
-            && call.end_byte() <= end
+        let targets = functions
+            .entry((func.start_byte(), func.end_byte()))
+            .or_insert_with(|| function_targets(func, lang, code, file));
+        let (target, start, end) = targets.get(name)?;
+        let arities = file.functions.get(target)?;
+        (call.start_byte() >= *start
+            && call.end_byte() <= *end
             && arities.iter().all(|p| p.accepts(arity)))
-        .then_some(target)
+        .then(|| target.clone())
     })
 }
 
@@ -302,8 +317,8 @@ fn designator<'a>(value: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
 
 /// Whether `id` (an occurrence of the pointer name) only reads the value to
 /// test it: `if (fp)`, `fp != NULL`, `!fp`, `fp && ..`, `fp ? .. : ..`.
-fn is_test_read(id: Node<'_>, code: &[u8]) -> bool {
-    let Some(p) = id.parent() else {
+fn is_test_read<'t>(id: Node<'t>, code: &[u8], parents: &Parents<'t>) -> bool {
+    let Some(p) = parents.of(id) else {
         return false;
     };
     let operator = |n: Node<'_>| n.child_by_field_name("operator").map(|o| text(o, code));
@@ -316,7 +331,7 @@ fn is_test_read(id: Node<'_>, code: &[u8]) -> bool {
         // C++ `if (fp)` / `while (fp)`.
         "condition_clause" => true,
         // C `if (fp)` / `while (fp)` / `do .. while (fp)`.
-        "parenthesized_expression" => p.parent().is_some_and(|g| {
+        "parenthesized_expression" => parents.of(p).is_some_and(|g| {
             matches!(
                 g.fkind(),
                 "if_statement" | "while_statement" | "do_statement"
@@ -330,10 +345,10 @@ fn is_test_read(id: Node<'_>, code: &[u8]) -> bool {
 
 /// Whether `id` is the function position of a call, directly (`fp(x)`) or
 /// through a dereference (`(*fp)(x)`).
-fn is_call_position(id: Node<'_>, code: &[u8]) -> bool {
+fn is_call_position<'t>(id: Node<'t>, code: &[u8], parents: &Parents<'t>) -> bool {
     let mut n = id;
     loop {
-        let Some(p) = n.parent() else {
+        let Some(p) = parents.of(n) else {
             return false;
         };
         match p.fkind() {
@@ -355,10 +370,10 @@ fn is_call_position(id: Node<'_>, code: &[u8]) -> bool {
 }
 
 /// The declaration that `id` names, when `id` is the name in a declarator.
-fn declaration_of(id: Node<'_>) -> Option<Node<'_>> {
+fn declaration_of<'t>(id: Node<'t>, parents: &Parents<'t>) -> Option<Node<'t>> {
     let mut n = id;
     loop {
-        let p = n.parent()?;
+        let p = parents.of(n)?;
         match p.fkind() {
             "declaration" | "parameter_declaration" | "optional_parameter_declaration" => {
                 let mut cursor = p.walk();
@@ -397,10 +412,15 @@ fn declaration_of(id: Node<'_>) -> Option<Node<'_>> {
 /// and pointers to pointers are refused.  In C++ a called object can also be
 /// a class with `operator()`, so the declarator must spell a pointer to
 /// function or the type must be `auto`.
-fn declares_function_pointer(decl: Node<'_>, id: Node<'_>, lang: &str) -> bool {
+fn declares_function_pointer<'t>(
+    decl: Node<'t>,
+    id: Node<'t>,
+    lang: &str,
+    parents: &Parents<'t>,
+) -> bool {
     let mut pointers = 0;
     let mut n = id;
-    while let Some(p) = n.parent() {
+    while let Some(p) = parents.of(n) {
         if p.id() == decl.id() {
             break;
         }
@@ -423,41 +443,66 @@ fn storage(decl: Node<'_>, code: &[u8], class: &str) -> bool {
     named(decl).any(|c| c.fkind() == "storage_class_specifier" && text(c, code) == class)
 }
 
-/// The one function every definition of `name` in `func` assigns, when the
-/// proof in the module comment holds, with the byte span of the block that
-/// declares the pointer (only calls inside it read this pointer).
-fn pointer_target(
-    func: Node<'_>,
-    name: &str,
-    lang: &str,
-    code: &[u8],
-    file: &FileFacts,
-) -> Option<(String, usize, usize)> {
-    let mut uses = Vec::new();
+/// The proven targets of the local pointers of `func`, from one walk over its
+/// identifiers.  Empty when the function has inline assembly.
+fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -> FunctionTargets {
+    let mut by_name: BTreeMap<&str, Vec<Node<'_>>> = BTreeMap::new();
+    let mut parents = Parents(BTreeMap::new());
     let mut stack = vec![func];
     while let Some(n) = stack.pop() {
         match n.fkind() {
-            "gnu_asm_expression" | "asm_statement" => return None,
-            "identifier" if text(n, code) == name => uses.push(n),
+            "gnu_asm_expression" | "asm_statement" => return FunctionTargets::new(),
+            "identifier" => by_name.entry(text(n, code)).or_default().push(n),
             _ => {}
         }
         let mut cursor = n.walk();
         for c in n.children(&mut cursor) {
+            parents.0.insert(c.id(), n);
             stack.push(c);
         }
     }
+    // Whether `func` declares `name` as a parameter or local, which would
+    // make a designator spelled `name` a variable rather than the file's
+    // function.
+    let declared_here = |name: &str| {
+        by_name
+            .get(name)
+            .is_some_and(|uses| uses.iter().any(|u| declaration_of(*u, &parents).is_some()))
+    };
+    by_name
+        .iter()
+        .filter_map(|(name, uses)| {
+            let target = pointer_target(name, uses, lang, code, file, &parents, &declared_here)?;
+            Some((name.to_string(), target))
+        })
+        .collect()
+}
+
+/// The one function every definition of the pointer `name`, whose
+/// occurrences in the function are `uses`, assigns, when the proof in the
+/// module comment holds, with the byte span from the declaration to the end
+/// of its block (only calls inside it read this pointer).
+fn pointer_target<'t>(
+    name: &str,
+    uses: &[Node<'t>],
+    lang: &str,
+    code: &[u8],
+    file: &FileFacts,
+    parents: &Parents<'t>,
+    declared_here: &dyn Fn(&str) -> bool,
+) -> Option<(String, usize, usize)> {
     let mut declaration = None;
     let mut targets = BTreeSet::new();
-    for id in &uses {
-        if let Some(decl) = declaration_of(*id) {
+    for id in uses {
+        if let Some(decl) = declaration_of(*id, parents) {
             if declaration.is_some()
                 || decl.fkind() != "declaration"
                 || storage(decl, code, "extern")
-                || !declares_function_pointer(decl, *id, lang)
+                || !declares_function_pointer(decl, *id, lang, parents)
             {
                 return None;
             }
-            let init = std::iter::successors(id.parent(), |p| p.parent())
+            let init = std::iter::successors(parents.of(*id), |p| parents.of(*p))
                 .take_while(|p| p.id() != decl.id())
                 .find(|p| p.fkind() == "init_declarator")
                 .and_then(|i| i.child_by_field_name("value"));
@@ -469,8 +514,8 @@ fn pointer_target(
                 None => {}
             }
             declaration = Some(decl);
-        } else if !is_call_position(*id, code) && !is_test_read(*id, code) {
-            let p = id.parent()?;
+        } else if !is_call_position(*id, code, parents) && !is_test_read(*id, code, parents) {
+            let p = parents.of(*id)?;
             let plain_write = p.fkind() == "assignment_expression"
                 && p.child_by_field_name("left")
                     .is_some_and(|l| l.id() == id.id())
@@ -482,11 +527,15 @@ fn pointer_target(
             targets.insert(designator(p.child_by_field_name("right")?, code)?);
         }
     }
-    // Every use must sit inside the block that declares the pointer, so no
-    // occurrence names a different entity and the call reads this one.
-    let block = declaration?.parent()?;
-    let inside =
-        |n: Node<'_>| n.start_byte() >= block.start_byte() && n.end_byte() <= block.end_byte();
+    // Every use must sit inside the block that declares the pointer and
+    // after the declaration, so no occurrence names a different entity (an
+    // outer variable of the same name read before the declaration) and the
+    // call reads this one.
+    let declaration = declaration?;
+    let block = parents.of(declaration)?;
+    let inside = |n: Node<'_>| {
+        n.start_byte() >= declaration.start_byte() && n.end_byte() <= block.end_byte()
+    };
     if !uses.iter().all(|u| inside(*u)) {
         return None;
     }
@@ -495,25 +544,13 @@ fn pointer_target(
     if targets.next().is_some()
         || target == name
         || !file.functions.contains_key(target)
-        || uses_declared_as_local(func, target, code)
+        || declared_here(target)
     {
         return None;
     }
-    Some((target.to_string(), block.start_byte(), block.end_byte()))
-}
-
-/// Whether `func` declares `name` as a parameter or local, which would make a
-/// designator spelled `name` a variable rather than the file's function.
-fn uses_declared_as_local(func: Node<'_>, name: &str, code: &[u8]) -> bool {
-    let mut stack = vec![func];
-    while let Some(n) = stack.pop() {
-        if n.fkind() == "identifier" && text(n, code) == name && declaration_of(n).is_some() {
-            return true;
-        }
-        let mut cursor = n.walk();
-        for c in n.children(&mut cursor) {
-            stack.push(c);
-        }
-    }
-    false
+    Some((
+        target.to_string(),
+        declaration.start_byte(),
+        block.end_byte(),
+    ))
 }

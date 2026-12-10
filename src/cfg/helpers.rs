@@ -3668,15 +3668,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The pointer name when a C / C++ call `name(..)` or `(*name)(..)`, whose
-/// callee text is `callee`, goes through a variable or parameter named
-/// `name` declared in the enclosing function (a function pointer), rather
-/// than naming a function.
-pub(super) fn c_callee_local_pointer<'a>(
-    call: Node<'_>,
+/// The pointer name and the enclosing function when a C / C++ call
+/// `name(..)` or `(*name)(..)`, whose callee text is `callee`, goes through a
+/// variable or parameter named `name` declared in that function (a function
+/// pointer), rather than naming a function.
+pub(super) fn c_callee_local_pointer<'a, 't>(
+    call: Node<'t>,
     callee: &'a str,
     code: &'a [u8],
-) -> Option<&'a str> {
+) -> Option<(&'a str, Node<'t>)> {
     if call.fkind() != "call_expression" {
         return None;
     }
@@ -3698,18 +3698,16 @@ pub(super) fn c_callee_local_pointer<'a>(
         }
         _ => return None,
     };
-    c_callee_is_local_pointer(call, name, code).then_some(name)
+    let func = c_local_pointer_function(call, name, code)?;
+    Some((name, func))
 }
 
-/// Whether a C / C++ call through the identifier `name` goes through a
-/// variable or parameter named `name` declared in the enclosing function.
-fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8]) -> bool {
+/// The enclosing function when a C / C++ call through the identifier `name`
+/// goes through a variable or parameter named `name` declared in it.
+fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
     let mut func = call;
     while func.fkind() != "function_definition" {
-        match func.parent() {
-            Some(p) => func = p,
-            None => return false,
-        }
+        func = func.parent()?;
     }
     let body = code
         .get(func.start_byte()..func.end_byte())
@@ -3749,6 +3747,8 @@ fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8]) -> bool {
             }
             *slot = Some((key, names));
         }
-        slot.as_ref().is_some_and(|(_, names)| names.contains(name))
+        slot.as_ref()
+            .is_some_and(|(_, names)| names.contains(name))
+            .then_some(func)
     })
 }
