@@ -373,11 +373,13 @@ pub(super) const SCHEMA: &str = r#"
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
 /// * `25` (`12` in dynamic builds), mark Go response writes that follow a
 ///   literal non-HTML `Content-Type`.
+/// * `13` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
+///   an object property selected by query input, as static-only builds have since `20`.
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
-/// * `27` (`13` in dynamic builds), C++ writes to a declared standard container
+/// * `27` (`14` in dynamic builds), C++ writes to a declared standard container
 ///   store the argument their overload keeps.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "13"
+    "14"
 } else {
     "27"
 };

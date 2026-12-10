@@ -17,7 +17,7 @@ use tree_sitter::Node;
 /// this give no proof.
 const MAX_STATES: usize = 8;
 const MAX_ELEMENTS: usize = 32;
-const MAX_REFERENCES: usize = 64;
+pub(super) const MAX_REFERENCES: usize = 64;
 /// Nested conditionals deeper than this give no proof.
 const MAX_DEPTH: usize = 16;
 
@@ -200,7 +200,12 @@ fn classify_reference<'t>(ident: Node<'t>, code: &[u8]) -> Option<Reference<'t>>
 /// Every variable occurrence of `name` under `node`, stopping past
 /// [`MAX_REFERENCES`]. Attribute names (`self.argv`) and keyword names
 /// (`f(argv=..)`) are not variables.
-fn collect_references<'t>(node: Node<'t>, name: &[u8], code: &[u8], out: &mut Vec<Node<'t>>) {
+pub(super) fn collect_references<'t>(
+    node: Node<'t>,
+    name: &[u8],
+    code: &[u8],
+    out: &mut Vec<Node<'t>>,
+) {
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
         if out.len() > MAX_REFERENCES {
@@ -224,7 +229,7 @@ fn collect_references<'t>(node: Node<'t>, name: &[u8], code: &[u8], out: &mut Ve
     }
 }
 
-fn is_nested_scope(node: Node) -> bool {
+pub(super) fn is_nested_scope(node: Node) -> bool {
     matches!(
         node.kind(),
         "function_definition"
@@ -239,7 +244,7 @@ fn is_nested_scope(node: Node) -> bool {
     )
 }
 
-fn contains(outer: Node, inner: Node) -> bool {
+pub(super) fn contains(outer: Node, inner: Node) -> bool {
     outer.start_byte() <= inner.start_byte() && inner.end_byte() <= outer.end_byte()
 }
 
@@ -257,6 +262,20 @@ fn flatten_literal<'t>(node: Node<'t>, out: &mut Vec<ArgvElement<'t>>) -> Option
         out.push(ArgvElement { node, opaque: true });
     }
     (out.len() <= MAX_ELEMENTS).then_some(())
+}
+
+/// The function whose own body holds `node`, with no nested scope (lambda,
+/// comprehension, class body) in between.
+pub(super) fn enclosing_function(node: Node) -> Option<Node> {
+    for ancestor in std::iter::successors(node.parent(), |n| n.parent()) {
+        if ancestor.kind() == "function_definition" {
+            return Some(ancestor);
+        }
+        if is_nested_scope(ancestor) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Apply one mutation statement to every reconstructed value.
@@ -475,17 +494,7 @@ pub(in crate::cfg) fn built_argv<'t>(call: Node<'t>, code: &[u8]) -> Option<Buil
         return None;
     }
     let name = argument.utf8_text(code).ok()?;
-    let mut function = None;
-    for ancestor in std::iter::successors(call.parent(), |n| n.parent()) {
-        if ancestor.kind() == "function_definition" {
-            function = Some(ancestor);
-            break;
-        }
-        if is_nested_scope(ancestor) {
-            return None;
-        }
-    }
-    let function = function?;
+    let function = enclosing_function(call)?;
     // Python normalizes identifiers; another spelling could name this list.
     if !function.utf8_text(code).ok()?.is_ascii() {
         return None;

@@ -20,6 +20,9 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"elementpath",
             b"configparser",
             b"lxml",
+            b"xml.sax",
+            b"xml.dom",
+            b"from xml import",
         ]
         .into_iter()
         .any(mentions))
@@ -71,6 +74,8 @@ enum BindingKind {
     Import(String),
     RelativeImport(String),
     Value(Span),
+    /// `name += value` and the other augmented assignments, by statement.
+    Update(Span),
     Iteration(Span),
     Parameter(Span),
     ModuleFunction(Span),
@@ -143,9 +148,13 @@ impl PythonBindings {
                         let position = iterable.map_or(left.end_byte(), |right| right.end_byte());
                         visit_assignment_targets(left, &mut |name| {
                             let kind = if left.kind() == "identifier" {
-                                iterable.map_or(BindingKind::Shadow, |right| {
-                                    BindingKind::Iteration(span(right))
-                                })
+                                match iterable {
+                                    Some(right) => BindingKind::Iteration(span(right)),
+                                    None if node.kind() == "augmented_assignment" => {
+                                        BindingKind::Update(span(node))
+                                    }
+                                    None => BindingKind::Shadow,
+                                }
                             } else {
                                 BindingKind::Shadow
                             };
@@ -174,9 +183,22 @@ impl PythonBindings {
                     } else {
                         ("alias", parent)
                     };
+                    // A walrus can run before a read spelled earlier in the
+                    // same statement (`f(x) if (x := g()) else None`), so it
+                    // binds from the start of that statement.
+                    let position = if node.kind() == "named_expression" {
+                        std::iter::successors(Some(node), |n| n.parent())
+                            .find(|n| {
+                                n.parent()
+                                    .is_none_or(|p| matches!(p.kind(), "block" | "module"))
+                            })
+                            .map_or(node.end_byte(), |statement| statement.start_byte())
+                    } else {
+                        node.end_byte()
+                    };
                     if let Some(target) = node.child_by_field_name(field) {
                         visit_assignment_targets(target, &mut |name| {
-                            index.record(context, name, node.end_byte(), BindingKind::Shadow, code);
+                            index.record(context, name, position, BindingKind::Shadow, code);
                         });
                     }
                 }
@@ -256,7 +278,7 @@ impl PythonBindings {
 
     /// A proof that depends on native methods can rule out visible
     /// attribute writes, including writes through aliases.
-    pub(super) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
+    pub(crate) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
         self.uses_attribute_setter
             || names
                 .iter()
@@ -385,7 +407,7 @@ impl PythonBindings {
 
     /// Resolve an imported callable through a bounded chain of simple aliases.
     /// Package-relative targets retain their leading dots.
-    pub(super) fn qualify_imported_alias(&self, expression: Node, code: &[u8]) -> Option<String> {
+    pub(crate) fn qualify_imported_alias(&self, expression: Node, code: &[u8]) -> Option<String> {
         fn resolve(
             bindings: &PythonBindings,
             expression: Node,
@@ -483,7 +505,7 @@ impl PythonBindings {
             .ok()
     }
 
-    pub(super) fn module_function<'tree>(
+    pub(crate) fn module_function<'tree>(
         &self,
         expression: Node<'tree>,
         code: &[u8],
@@ -531,6 +553,73 @@ impl PythonBindings {
             return None;
         }
         self.assigned_value(expression, code)
+    }
+
+    /// The augmented assignment (`name += value`) that last bound the name,
+    /// when it dominates the use the way [`Self::assigned_value`] requires.
+    pub(crate) fn updating_statement<'t>(
+        &self,
+        expression: Node<'t>,
+        code: &[u8],
+    ) -> Option<Node<'t>> {
+        let expression = unparen(expression);
+        if self.has_non_ascii_identifiers || expression.kind() != "identifier" {
+            return None;
+        }
+        let BindingKind::Update(span) = self.resolve(expression, code)?.kind else {
+            return None;
+        };
+        node_at_span(expression, span).filter(|node| node.kind() == "augmented_assignment")
+    }
+
+    /// Whether every write of this function local is a plain `name = value`
+    /// or `name op= value` statement outside any `try` or `with` statement,
+    /// so a control flow graph of the function sees each write and no
+    /// handled exception or suppressing context manager can skip one.
+    /// The graph has no nodes for the `else` clause of a `while` loop, so a
+    /// write there fails too.  Parameters, `global` and `nonlocal` names,
+    /// captures, loop targets, walrus and pattern bindings, imports,
+    /// deletions and unpacking fail.
+    pub(crate) fn local_writes_visible(&self, identifier: Node, code: &[u8]) -> bool {
+        self.local_bindings(identifier, code)
+            .is_some_and(|bindings| {
+                !bindings.is_empty()
+                    && bindings.iter().all(|binding| {
+                        let (BindingKind::Value(span) | BindingKind::Update(span)) = binding.kind
+                        else {
+                            return false;
+                        };
+                        node_at_span(identifier, span).is_some_and(|write| {
+                            std::iter::successors(write.parent(), |node| node.parent())
+                                .take_while(|node| node.kind() != "function_definition")
+                                .all(|node| {
+                                    !matches!(node.kind(), "try_statement" | "with_statement")
+                                        && !(node.kind() == "else_clause"
+                                            && node
+                                                .parent()
+                                                .is_some_and(|p| p.kind() == "while_statement"))
+                                })
+                        })
+                    })
+            })
+    }
+
+    /// Whether this function local is bound by one plain `name = value`
+    /// statement only, which [`Self::local_writes_visible`] accepts.  Every
+    /// SSA value of the name then comes from that one write.
+    pub(crate) fn local_written_once(&self, identifier: Node, code: &[u8]) -> bool {
+        self.local_writes_visible(identifier, code)
+            && self
+                .local_bindings(identifier, code)
+                .is_some_and(|bindings| {
+                    matches!(
+                        bindings,
+                        [Binding {
+                            kind: BindingKind::Value(_),
+                            ..
+                        }]
+                    )
+                })
     }
 
     pub(super) fn same_binding(&self, left: Node, right: Node, code: &[u8]) -> bool {
