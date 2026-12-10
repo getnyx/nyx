@@ -120,6 +120,9 @@ impl BinOp {
 pub enum CondArith {
     /// Integer literal.
     Lit(i64),
+    /// Boolean constant (Go `true` / `false` while they keep their
+    /// predeclared meaning).
+    Bool(bool),
     /// Identifier — resolved to a constant integer at fold time, else unknown.
     Var(String),
     /// Unary integer negation: `-x`.
@@ -145,6 +148,7 @@ impl CondArith {
     pub fn eval(&self, resolve: &impl Fn(&str) -> Option<i64>) -> Option<CondVal> {
         match self {
             CondArith::Lit(n) => Some(CondVal::Int(*n)),
+            CondArith::Bool(b) => Some(CondVal::Bool(*b)),
             CondArith::Var(name) => resolve(name).map(CondVal::Int),
             CondArith::Neg(inner) => match inner.eval(resolve)? {
                 CondVal::Int(n) => n.checked_neg().map(CondVal::Int),
@@ -172,10 +176,12 @@ impl CondArith {
                     BinOp::BitAnd => arith(Some(lhs & rhs)),
                     BinOp::BitOr => arith(Some(lhs | rhs)),
                     BinOp::BitXor => arith(Some(lhs ^ rhs)),
-                    BinOp::LeftShift => u32::try_from(rhs)
-                        .ok()
-                        .and_then(|s| lhs.checked_shl(s))
-                        .map(CondVal::Int),
+                    // `checked_shl` only rejects a shift past the width; a
+                    // bit shifted out or into the sign is overflow as well.
+                    BinOp::LeftShift => u32::try_from(rhs).ok().and_then(|s| {
+                        let v = lhs.checked_shl(s)?;
+                        (v >> s == lhs).then_some(CondVal::Int(v))
+                    }),
                     BinOp::RightShift => u32::try_from(rhs)
                         .ok()
                         .and_then(|s| lhs.checked_shr(s))
@@ -203,7 +209,7 @@ impl CondArith {
     /// Collect every identifier name referenced by the tree.
     pub fn collect_vars(&self, out: &mut Vec<String>) {
         match self {
-            CondArith::Lit(_) => {}
+            CondArith::Lit(_) | CondArith::Bool(_) => {}
             CondArith::Var(name) => {
                 if !out.iter().any(|v| v == name) {
                     out.push(name.clone());

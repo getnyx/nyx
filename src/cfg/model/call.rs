@@ -378,6 +378,11 @@ pub struct CallMeta {
     /// `receiver` (see [`RustCollectionCall`]).  `None` for every other node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_collection: Option<RustCollectionCall>,
+    /// C++: family of the standard container the receiver of this
+    /// `recv.method(..)` write is declared as (see `cfg::cpp_containers`).
+    /// `None` for every other node, including receivers of unknown type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpp_container: Option<CppContainer>,
     /// Java: service kind of the call's receiver taken from its declared
     /// type (a field, formal or local such as `private JdbcTemplate jdbc;`).
     /// Spring injects these receivers, so no constructor in the method body
@@ -422,6 +427,19 @@ pub enum RustCollectionCall {
     /// empty list when it changes none.  Such a node has no SSA instruction
     /// of its own, so the pass reads its writes from here.
     HeaderWrites(Box<[Box<str>]>),
+}
+
+/// Family of a C++ standard library container, which decides the argument a
+/// write method stores (see `ssa::pointsto::classify_cpp_std_container_op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CppContainer {
+    /// `vector`, `deque`, `list`, `forward_list`, `inplace_vector`: element
+    /// writes other than at an end take a position first.
+    Sequence,
+    /// `set`, `map` and their `multi`, `unordered` and `flat` forms.
+    Associative,
+    /// `stack`, `queue`, `priority_queue`.
+    Adaptor,
 }
 
 /// The dynamic target of a Go decode sink.  Either way the decode is a

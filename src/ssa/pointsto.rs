@@ -4,6 +4,7 @@
 //! across all supported languages so that taint flows correctly through
 //! collection operations.
 
+use crate::cfg::{CppContainer, NodeInfo};
 use crate::labels::bare_method_name;
 use crate::symbol::Lang;
 use smallvec::SmallVec;
@@ -112,6 +113,96 @@ pub fn classify_container_op(callee: &str, lang: Lang) -> Option<ContainerOp> {
         Lang::Php => classify_php(method),
         Lang::C | Lang::Cpp => classify_cpp(method),
         Lang::Rust => classify_rust(method),
+    }
+}
+
+/// [`classify_container_op`] for the call of `info`, where a C++ write on a
+/// receiver declared as a standard container is read by its overload (see
+/// [`classify_cpp_std_container_op`]).  `callee` is the callee being
+/// classified, which may be the node's outer callee.
+pub fn classify_container_op_at(callee: &str, lang: Lang, info: &NodeInfo) -> Option<ContainerOp> {
+    if lang == Lang::Cpp
+        && let Some(family) = info.call.cpp_container
+        && info.call.callee.as_deref() == Some(callee)
+        && let Some((_, method)) = callee.split_once('.')
+    {
+        return classify_cpp_std_container_op(method, family, info.call.arg_uses.len());
+    }
+    classify_container_op(callee, lang)
+}
+
+/// `v.clear();` on a receiver declared as a standard container, which the
+/// CFG records as a new definition of `v` (see `cfg::cpp_containers`).
+pub fn is_cpp_std_container_clear(callee: &str, info: &NodeInfo) -> bool {
+    info.call.cpp_container.is_some()
+        && info.call.callee.as_deref() == Some(callee)
+        && info.call.arg_uses.is_empty()
+        && callee
+            .split_once('.')
+            .is_some_and(|(recv, m)| m == "clear" && info.taint.defines.as_deref() == Some(recv))
+}
+
+/// The write a call with `arity` arguments performs on a receiver declared
+/// as a standard library container, by the overload the argument count
+/// selects (ISO C++ [sequence.reqmts], [associative.reqmts], [unord.req],
+/// [container.adaptors]).  A position, a count or a hint is never stored.
+///
+/// * `insert` and `insert_after` take `(pos, value)`, `(pos, init_list)`,
+///   `(pos, count, value)` or `(pos, first, last)` on a sequence, and
+///   `(value)`, `(init_list)`, `(hint, value)` or `(first, last)` on a keyed
+///   container.  The last argument is the value, the list, or the end of the
+///   copied range, which denotes the same source sequence as its start.
+/// * `emplace(pos, args..)`, `emplace_after(pos, args..)` and
+///   `emplace_hint(hint, args..)` build the element from the arguments after
+///   the position; `emplace_back`, `emplace_front` and the keyed and adaptor
+///   `emplace(args..)` from all of them.
+/// * `insert_or_assign(key, value)` and `try_emplace(key, args..)` store
+///   under the key.  A leading hint moves the key and value one place;
+///   `try_emplace` cannot tell the two forms apart by count, so a hinted
+///   call stores its key as well, which is part of the element.
+/// * `assign(count, value)` and `assign(first, last)` store their second
+///   argument, `assign(init_list)` its first, `resize(count, value)` its
+///   second.
+/// * `push_front`, the adaptor `push`, and the `*_range` writes store their
+///   value or range; the sequence `insert_range(pos, range)` its second.
+///
+/// Reads and the other writes keep the name-only model of [`classify_cpp`].
+pub fn classify_cpp_std_container_op(
+    method: &str,
+    family: CppContainer,
+    arity: usize,
+) -> Option<ContainerOp> {
+    use CppContainer::{Adaptor, Associative, Sequence};
+    let from = |first: usize| {
+        Some(ContainerOp::Store {
+            value_args: (first..arity).collect(),
+            index_arg: None,
+        })
+    };
+    match (family, method) {
+        (Sequence, "insert" | "insert_after") if arity >= 2 => from(arity - 1),
+        (Associative, "insert") if arity >= 1 => from(arity - 1),
+        (Sequence, "emplace" | "emplace_after") | (Associative, "emplace_hint") => from(1),
+        (Sequence, "emplace_back" | "emplace_front") | (Associative | Adaptor, "emplace") => {
+            from(0)
+        }
+        (Associative, "insert_or_assign") if arity == 2 => store_indexed(1, 0),
+        (Associative, "insert_or_assign") if arity == 3 => store_indexed(2, 1),
+        (Associative, "try_emplace") => Some(ContainerOp::Store {
+            value_args: (1..arity).collect(),
+            index_arg: Some(0),
+        }),
+        (Sequence, "assign" | "resize") if arity == 2 => from(1),
+        (Sequence, "assign") if arity == 1 => from(0),
+        (Sequence, "insert_range") if arity == 2 => from(1),
+        (Sequence, "push_front" | "append_range" | "prepend_range" | "assign_range")
+        | (Associative, "insert_range")
+        | (Adaptor, "push" | "push_range")
+            if arity == 1 =>
+        {
+            from(0)
+        }
+        _ => classify_cpp(method),
     }
 }
 
@@ -480,6 +571,94 @@ mod tests {
             Some(ContainerOp::Load { index_arg }) => assert_eq!(index_arg, Some(0)),
             other => panic!("expected indexed Load, got {other:?}"),
         }
+    }
+
+    fn stored(op: Option<ContainerOp>) -> Option<(Vec<usize>, Option<usize>)> {
+        match op? {
+            ContainerOp::Store {
+                value_args,
+                index_arg,
+            } => Some((value_args.to_vec(), index_arg)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn cpp_std_container_writes_store_the_overloads_value() {
+        use CppContainer::{Adaptor, Associative, Sequence};
+        let op = |m, f, n| stored(classify_cpp_std_container_op(m, f, n));
+        // vector::insert(pos, value) / (pos, ilist) / (pos, count, value) /
+        // (pos, first, last): the last argument only.
+        assert_eq!(op("insert", Sequence, 2), Some((vec![1], None)));
+        assert_eq!(op("insert", Sequence, 3), Some((vec![2], None)));
+        assert_eq!(op("insert_after", Sequence, 3), Some((vec![2], None)));
+        // set::insert(value) / (hint, value).
+        assert_eq!(op("insert", Associative, 1), Some((vec![0], None)));
+        assert_eq!(op("insert", Associative, 2), Some((vec![1], None)));
+        // emplace builds the element from the arguments after the position.
+        assert_eq!(op("emplace", Sequence, 3), Some((vec![1, 2], None)));
+        assert_eq!(op("emplace_hint", Associative, 3), Some((vec![1, 2], None)));
+        assert_eq!(op("emplace", Associative, 2), Some((vec![0, 1], None)));
+        assert_eq!(op("emplace", Adaptor, 1), Some((vec![0], None)));
+        assert_eq!(op("emplace_back", Sequence, 2), Some((vec![0, 1], None)));
+        // Keyed writes: the value under the key, the key after a hint.
+        assert_eq!(
+            op("insert_or_assign", Associative, 2),
+            Some((vec![1], Some(0)))
+        );
+        assert_eq!(
+            op("insert_or_assign", Associative, 3),
+            Some((vec![2], Some(1)))
+        );
+        assert_eq!(
+            op("try_emplace", Associative, 3),
+            Some((vec![1, 2], Some(0)))
+        );
+        // assign(count, value) / (ilist), resize(count, value).
+        assert_eq!(op("assign", Sequence, 2), Some((vec![1], None)));
+        assert_eq!(op("assign", Sequence, 1), Some((vec![0], None)));
+        assert_eq!(op("resize", Sequence, 2), Some((vec![1], None)));
+        assert_eq!(classify_cpp_std_container_op("resize", Sequence, 1), None);
+        assert_eq!(op("push_front", Sequence, 1), Some((vec![0], None)));
+        assert_eq!(op("insert_range", Sequence, 2), Some((vec![1], None)));
+        // Reads and the plain appends keep the name-only model.
+        assert_eq!(op("push_back", Sequence, 1), Some((vec![0], None)));
+        assert!(matches!(
+            classify_cpp_std_container_op("back", Sequence, 0),
+            Some(ContainerOp::Load { .. })
+        ));
+    }
+
+    #[test]
+    fn cpp_std_container_model_needs_a_declared_receiver() {
+        let mut info = NodeInfo::default();
+        info.call.callee = Some("v.insert".into());
+        info.call.arg_uses = vec![vec!["v".into()], vec![], vec!["x".into()]];
+        // Without a declared family, `insert` keeps the name-only model.
+        assert_eq!(
+            stored(classify_container_op_at("v.insert", Lang::Cpp, &info)),
+            Some((vec![0], None))
+        );
+        info.call.cpp_container = Some(CppContainer::Sequence);
+        assert_eq!(
+            stored(classify_container_op_at("v.insert", Lang::Cpp, &info)),
+            Some((vec![2], None))
+        );
+        info.call.callee = Some("v.clear".into());
+        info.call.arg_uses.clear();
+        assert!(!is_cpp_std_container_clear("v.clear", &info));
+        info.taint.defines = Some("v".into());
+        assert!(is_cpp_std_container_clear("v.clear", &info));
+        info.call.cpp_container = None;
+        assert!(!is_cpp_std_container_clear("v.clear", &info));
+        info.call.cpp_container = Some(CppContainer::Sequence);
+        info.call.callee = Some("v.insert".into());
+        info.call.arg_uses = vec![vec!["v".into()], vec![], vec!["x".into()]];
+        // The family belongs to the node's own callee only.
+        assert_eq!(
+            stored(classify_container_op_at("w.insert", Lang::Cpp, &info)),
+            Some((vec![0], None))
+        );
     }
 
     /// W5: synthetic `__index_get__` is recognised as an indexed load

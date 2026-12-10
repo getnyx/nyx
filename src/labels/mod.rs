@@ -56,7 +56,8 @@ pub use gates::{
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
 pub(crate) use go::{
-    GO_TEMPLATE_APIS, GoTemplateApi, binding_is_literal_string as go_binding_is_literal_string,
+    GO_TEMPLATE_APIS, GoTemplateApi, PURE_STRING_CALLS as GO_PURE_STRING_CALLS,
+    binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,
     bound_expression as go_bound_expression, composite_of_literals as go_composite_of_literals,
     database_method as go_database_method, declaration_binding as go_declaration_binding,

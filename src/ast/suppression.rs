@@ -728,7 +728,7 @@ fn python_fold_is_trusted(
 ) -> bool {
     use crate::cfg::{BinOp, CondArith};
     match arith {
-        CondArith::Lit(_) => true,
+        CondArith::Lit(_) | CondArith::Bool(_) => true,
         CondArith::Var(name) => visible(name),
         CondArith::Neg(inner) => python_fold_is_trusted(inner, visible),
         CondArith::Bin(op, left, right) => {

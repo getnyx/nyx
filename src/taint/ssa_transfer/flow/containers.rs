@@ -618,7 +618,7 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
     #[cfg(not(feature = "dynamic"))] inline_source: Option<(Cap, &SmallVec<[TaintOrigin; 2]>)>,
 ) -> bool {
     let lang = transfer.lang;
-    use crate::ssa::pointsto::{ContainerOp, classify_container_op};
+    use crate::ssa::pointsto::{ContainerOp, classify_container_op, classify_container_op_at};
 
     // Rust `vec![a, b]` proven local: the elements are stored into the new
     // vector, which reads its elements from the heap from here on.
@@ -652,7 +652,18 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
         } else {
             None
         };
-    let by_callee = classify_container_op(callee, lang);
+    // `v.clear();` on a declared standard container defines a new value of
+    // `v` (see `cfg::cpp_containers`), which holds nothing.  The value
+    // before the call is left alone: a copy or an element read from it
+    // keeps what it held.
+    if lang == Lang::Cpp
+        && crate::ssa::pointsto::is_cpp_std_container_clear(callee, info)
+        && inst.var_name.as_deref() == callee.split_once('.').map(|(recv, _)| recv)
+    {
+        state.remove(inst.value);
+        return true;
+    }
+    let by_callee = classify_container_op_at(callee, lang, info);
     // The read was a plain call before (`m.get(k).unwrap()`), which carried
     // the receiver's and the arguments' taint.
     let rust_method_op = rust_method.and_then(|m| classify_container_op(m, lang));

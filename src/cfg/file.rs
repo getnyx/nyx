@@ -206,14 +206,19 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             std::path::Path::new(file_path),
         );
         let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
-        super::imports::with_go_file_imports(
-            imports,
-            package,
-            websocket_destinations,
-            logs,
-            response_bodies,
-            build_top_level,
-        )
+        let predeclared = packages.map_or(0, |p| {
+            p.unshadowed_predeclared(std::path::Path::new(file_path))
+        });
+        super::go_constants::with_file_scope(code, predeclared, || {
+            super::imports::with_go_file_imports(
+                imports,
+                package,
+                websocket_destinations,
+                logs,
+                response_bodies,
+                build_top_level,
+            )
+        })
     } else if is_js_ts_lang(lang) {
         crate::cfg::language::js_properties::selected_record::with_file_scope(
             tree.root_node(),
@@ -479,6 +484,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         );
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
+    }
+    if lang == "cpp" {
+        cpp_containers::mark(&mut bodies, tree.root_node(), code);
     }
     let rust_credential_comparisons = if lang == "rust" {
         rust_credential::collect(tree.root_node(), code)

@@ -2592,19 +2592,44 @@ pub fn binding_is_own_executable(
     }
 }
 
+/// Go standard library calls, by package, whose result is spelled only by
+/// their arguments.
+pub(crate) const PURE_STRING_CALLS: &[(&str, &[&str])] = &[
+    ("fmt", &["Sprintf", "Sprint", "Sprintln"]),
+    (
+        "strings",
+        &[
+            "ToUpper",
+            "ToLower",
+            "TrimSpace",
+            "Trim",
+            "TrimLeft",
+            "TrimRight",
+            "TrimPrefix",
+            "TrimSuffix",
+            "Replace",
+            "ReplaceAll",
+            "Repeat",
+        ],
+    ),
+];
+
 /// True when the Go expression `expr` can only be a string spelled by
 /// literals in the code: a string literal, a parenthesised expression or a
-/// `+` of such expressions, or an identifier `resolve` proves holds one.
-/// Calls, conversions, index and field reads and channel receives are not.
+/// `+` of such expressions, a call of [`PURE_STRING_CALLS`] over such
+/// arguments ([`pure_call_of_literals`]), or an identifier or a field read
+/// `resolve` proves holds one.  Other calls, conversions, index reads and
+/// channel receives are not.
 pub fn expr_is_literal_string(
     expr: tree_sitter::Node,
+    code: &[u8],
     resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
     match expr.kind() {
         kind if is_string_literal(kind) => true,
         "parenthesized_expression" => expr
             .named_child(0)
-            .is_some_and(|e| expr_is_literal_string(e, resolve)),
+            .is_some_and(|e| expr_is_literal_string(e, code, resolve)),
         "binary_expression" => {
             expr.child_by_field_name("operator")
                 .is_some_and(|o| o.kind() == "+")
@@ -2613,9 +2638,104 @@ pub fn expr_is_literal_string(
                     expr.child_by_field_name("right"),
                 ]
                 .into_iter()
-                .all(|side| side.is_some_and(|e| expr_is_literal_string(e, resolve)))
+                .all(|side| side.is_some_and(|e| expr_is_literal_string(e, code, resolve)))
         }
-        "identifier" => resolve(expr),
+        "call_expression" => pure_call_of_literals(expr, code, resolve),
+        "identifier" | "selector_expression" => resolve(expr),
+        _ => false,
+    }
+}
+
+/// A call of [`PURE_STRING_CALLS`] through the standard package itself (an
+/// import of `fmt` or `strings` in this file that no local shadows) whose
+/// arguments are integer literals or strings [`expr_is_literal_string`]
+/// accepts.  `fmt` formats its operands through their own methods
+/// (`String`, `Format`), so past the format string it takes literals only,
+/// and a format taking its width from an operand (`%*d`) is refused.  A
+/// spread argument (`args...`) is not a literal.
+fn pure_call_of_literals(
+    call: tree_sitter::Node,
+    code: &[u8],
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    let Some((package, function)) = package_call(call, code) else {
+        return false;
+    };
+    let pure = PURE_STRING_CALLS
+        .iter()
+        .any(|(p, fs)| *p == package && fs.contains(&function));
+    let standard = call_function(call)
+        .and_then(|f| f.child_by_field_name("operand"))
+        .and_then(|operand| crate::cfg::go_import_at(operand, code))
+        .is_some_and(|import| import.path == package);
+    if !pure || !standard {
+        return false;
+    }
+    let Some(list) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = list.walk();
+    let args: Vec<_> = list
+        .children(&mut cursor)
+        .filter(|a| a.is_named() && !a.is_extra())
+        .collect();
+    let spread = list
+        .children(&mut list.walk())
+        .any(|c| !c.is_named() && c.kind() == "...");
+    !spread
+        && args.iter().enumerate().all(|(i, arg)| {
+            let mut arg = *arg;
+            while arg.kind() == "parenthesized_expression" {
+                match arg.named_child(0) {
+                    Some(inner) => arg = inner,
+                    None => return false,
+                }
+            }
+            if is_integer_literal(arg) {
+                return true;
+            }
+            if package == "fmt" && i > 0 {
+                return literal_only(arg);
+            }
+            // A width or precision read from an operand (`%*d`) is not
+            // spelled by the format.
+            if package == "fmt" && arg.utf8_text(code).is_ok_and(|t| t.contains('*')) {
+                return false;
+            }
+            expr_is_literal_string(arg, code, resolve)
+        })
+}
+
+/// An integer literal, negated or not.
+fn is_integer_literal(node: tree_sitter::Node) -> bool {
+    match node.kind() {
+        "int_literal" => true,
+        "unary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "-")
+                && node
+                    .child_by_field_name("operand")
+                    .is_some_and(|o| o.kind() == "int_literal")
+        }
+        _ => false,
+    }
+}
+
+/// A string literal or a `+` of string literals, with no name at all.
+fn literal_only(node: tree_sitter::Node) -> bool {
+    match node.kind() {
+        kind if is_string_literal(kind) => true,
+        "parenthesized_expression" => node.named_child(0).is_some_and(literal_only),
+        "binary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "+")
+                && [
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ]
+                .into_iter()
+                .all(|side| side.is_some_and(literal_only))
+        }
         _ => false,
     }
 }
@@ -2634,14 +2754,14 @@ pub fn binding_is_literal_string(
 ) -> bool {
     match bound_value(stmt, name, code) {
         Some(Bound::Value(value)) => {
-            expr_is_literal_string(value, resolve)
+            expr_is_literal_string(value, code, resolve)
                 || crate::cfg::go_fixed_map_slots::read_is_literal_string(value, code)
         }
         Some(Bound::Zero(ty)) => ty.is_some_and(|t| {
             t.kind() == "type_identifier" && t.utf8_text(code).ok() == Some("string")
         }),
         Some(Bound::Append(target, value)) => {
-            resolve(target) && expr_is_literal_string(value, resolve)
+            resolve(target) && expr_is_literal_string(value, code, resolve)
         }
         _ => false,
     }

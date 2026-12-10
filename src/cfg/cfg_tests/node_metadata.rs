@@ -487,6 +487,24 @@ fn cond_arith_eval_is_sound() {
         CondArith::Bin(BinOp::Mul, lit(i64::MAX), lit(2)).eval(&r86),
         None
     );
+    // A left shift that drops a bit or reaches the sign overflows too
+    // (`1 << 63` is a positive constant in Go).
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(1), lit(63)).eval(&r86),
+        None
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(3), lit(62)).eval(&r86),
+        None
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(-1), lit(63)).eval(&r86),
+        Some(CondVal::Int(i64::MIN))
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(5), lit(2)).eval(&r86),
+        Some(CondVal::Int(20))
+    );
 
     // Bare integer at the top level is not a branch condition → eval_bool None.
     assert_eq!(CondArith::Lit(1).eval_bool(&r86), None);

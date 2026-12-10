@@ -53,6 +53,10 @@ impl<'t> Bindings<'_, 't> {
         visited: &mut HashSet<SsaValue>,
         depth: usize,
     ) -> bool {
+        // Only `go_expr_is_literal_string` hands over a field read.
+        if ident.kind() == "selector_expression" {
+            return field_holds_literal(ident, self.code);
+        }
         let Ok(name) = ident.utf8_text(self.code) else {
             return false;
         };
@@ -193,7 +197,7 @@ pub(crate) fn literal_strings_at(
         binding: crate::labels::go_binding_is_literal_string,
     };
     exprs.iter().all(|e| {
-        crate::labels::go_expr_is_literal_string(*e, &mut |ident| {
+        crate::labels::go_expr_is_literal_string(*e, code, &mut |ident| {
             walk.ident_holds(&operands, ident, &mut HashSet::new(), 0)
         })
     })
@@ -206,7 +210,7 @@ pub(crate) fn literal_strings_at(
 pub(crate) fn branches_folded_on_literals_only(cfg: &Cfg, ssa: &SsaBody) -> bool {
     fn reads_variable(a: &CondArith) -> bool {
         match a {
-            CondArith::Lit(_) => false,
+            CondArith::Lit(_) | CondArith::Bool(_) => false,
             CondArith::Var(_) => true,
             CondArith::Neg(inner) => reads_variable(inner),
             CondArith::Bin(_, l, r) => reads_variable(l) || reads_variable(r),
@@ -241,4 +245,247 @@ pub(crate) fn branches_folded_on(
             Terminator::Branch { .. } | Terminator::Switch { .. }
         ) || info.cond_arith.as_ref().is_some_and(|a| accept(n, a))
     })
+}
+
+/// Whether the Go field read `read` (`req.ID`) can only hold a string literal
+/// stored by a statement every path to the read passes.  `req` must be a
+/// struct value of this function that SSA sees every write of
+/// (`crate::labels::go_local_writes_visible`): declared once, never
+/// addressed, and not reached by `goto`.  Every mention of it must be the
+/// declaration or a read or write of a field its struct type declares by
+/// name, outside any function literal and not addressed (`&req.ID`), so no
+/// method, alias, closure or pointer can change the field unseen.  The
+/// closest earlier statement accessing this field, in the statement list
+/// holding the read or one around it, must assign it a string literal, and
+/// the statement holding the read in that list accesses the field nowhere
+/// else, so a loop around the read cannot store anything after it.
+fn field_holds_literal(read: Node, code: &[u8]) -> bool {
+    let (Some(operand), Some(field)) = (
+        read.child_by_field_name("operand"),
+        read.child_by_field_name("field")
+            .and_then(|f| f.utf8_text(code).ok()),
+    ) else {
+        return false;
+    };
+    let Ok(name) = operand.utf8_text(code) else {
+        return false;
+    };
+    if operand.kind() != "identifier" || !crate::labels::go_local_writes_visible(operand, code) {
+        return false;
+    }
+    let Some(declared) = crate::labels::go_local_binding(operand, name, code) else {
+        return false;
+    };
+    let Some(fields) = struct_fields(declared, code) else {
+        return false;
+    };
+    if !fields.contains(&field) {
+        return false;
+    }
+    let Some(function) = std::iter::successors(Some(read), |n| n.parent())
+        .find(|n| matches!(n.kind(), "function_declaration" | "method_declaration"))
+    else {
+        return false;
+    };
+    let field_access = |ident: Node| -> bool {
+        if ident.id() == declared.id() {
+            return true;
+        }
+        let Some(sel) = ident.parent().filter(|p| {
+            p.kind() == "selector_expression"
+                && p.child_by_field_name("operand").map(|o| o.id()) == Some(ident.id())
+                && p.child_by_field_name("field")
+                    .and_then(|f| f.utf8_text(code).ok())
+                    .is_some_and(|f| fields.contains(&f))
+        }) else {
+            return false;
+        };
+        let mut outer = sel;
+        while let Some(p) = outer.parent()
+            && p.kind() == "parenthesized_expression"
+        {
+            outer = p;
+        }
+        let addressed = outer.parent().is_some_and(|p| {
+            p.kind() == "unary_expression"
+                && p.child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "&")
+        });
+        let called = outer.parent().is_some_and(|p| {
+            p.kind() == "call_expression"
+                && p.child_by_field_name("function").map(|f| f.id()) == Some(outer.id())
+        });
+        let in_literal = std::iter::successors(ident.parent(), |n| n.parent())
+            .take_while(|n| n.id() != function.id())
+            .any(|n| n.kind() == "func_literal");
+        !addressed && !called && !in_literal
+    };
+    if !identifiers_named(function, name, code)
+        .into_iter()
+        .all(field_access)
+    {
+        return false;
+    }
+    // Mentions of this field. The others cannot change it: every mention is
+    // a plain field access.
+    let accesses = |node| {
+        identifiers_named(node, name, code)
+            .into_iter()
+            .filter(|ident| {
+                ident
+                    .parent()
+                    .and_then(|sel| sel.child_by_field_name("field"))
+                    .and_then(|f| f.utf8_text(code).ok())
+                    == Some(field)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut held = read;
+    while let Some(parent) = held.parent() {
+        if parent.id() == function.id() {
+            return false;
+        }
+        if parent.kind() == "statement_list" {
+            let earlier: Vec<Node> = parent
+                .named_children(&mut parent.walk())
+                .take_while(|s| s.end_byte() <= held.start_byte())
+                .collect();
+            if let Some(last) = earlier.into_iter().rev().find(|s| !accesses(*s).is_empty()) {
+                return stores_literal(last, name, field, code)
+                    && accesses(held).iter().all(|m| m.id() == operand.id());
+            }
+        }
+        held = parent;
+    }
+    false
+}
+
+/// Every identifier `name` in `node`.
+fn identifiers_named<'t>(node: Node<'t>, name: &str, code: &[u8]) -> Vec<Node<'t>> {
+    let mut found = Vec::new();
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" && n.utf8_text(code).ok() == Some(name) {
+            found.push(n);
+        }
+        stack.extend(n.named_children(&mut n.walk()));
+    }
+    found
+}
+
+/// The fields a struct value bound at `declared` has by name: from its
+/// composite literal (`T{...}`, `struct{...}{...}`) or its `var name T`
+/// declaration, with `T` a non-generic struct type declared in this function
+/// or at the top of this file.
+fn struct_fields<'c>(declared: Node, code: &'c [u8]) -> Option<Vec<&'c str>> {
+    let mut stmt = declared.parent()?;
+    if stmt.kind() == "expression_list" {
+        stmt = stmt.parent()?;
+    }
+    let ty = match stmt.kind() {
+        "short_var_declaration" => {
+            let (left, right) = (
+                stmt.child_by_field_name("left")?,
+                stmt.child_by_field_name("right")?,
+            );
+            let values: Vec<Node> = right.named_children(&mut right.walk()).collect();
+            let names: Vec<Node> = left.named_children(&mut left.walk()).collect();
+            if names.len() != values.len() {
+                return None;
+            }
+            let i = names.iter().position(|n| n.id() == declared.id())?;
+            let value = values[i];
+            if value.kind() != "composite_literal" {
+                return None;
+            }
+            value.child_by_field_name("type")?
+        }
+        "var_spec" if stmt.child_by_field_name("value").is_none() => {
+            stmt.child_by_field_name("type")?
+        }
+        _ => return None,
+    };
+    let body = match ty.kind() {
+        "struct_type" => ty,
+        "type_identifier" => {
+            let type_name = ty.utf8_text(code).ok()?;
+            let spec = match crate::labels::go_local_binding(ty, type_name, code) {
+                Some(local) => local.parent()?,
+                None => {
+                    let mut root = ty;
+                    while let Some(p) = root.parent() {
+                        root = p;
+                    }
+                    let mut specs = Vec::new();
+                    for decl in root.named_children(&mut root.walk()) {
+                        if decl.kind() == "type_declaration" {
+                            specs.extend(decl.named_children(&mut decl.walk()).filter(|s| {
+                                s.child_by_field_name("name")
+                                    .and_then(|n| n.utf8_text(code).ok())
+                                    == Some(type_name)
+                            }));
+                        }
+                    }
+                    let [spec] = specs[..] else {
+                        return None;
+                    };
+                    spec
+                }
+            };
+            if spec.kind() != "type_spec" || spec.child_by_field_name("type_parameters").is_some() {
+                return None;
+            }
+            spec.child_by_field_name("type")
+                .filter(|t| t.kind() == "struct_type")?
+        }
+        _ => return None,
+    };
+    let list = body
+        .named_children(&mut body.walk())
+        .find(|c| c.kind() == "field_declaration_list")?;
+    let mut fields = Vec::new();
+    for decl in list.named_children(&mut list.walk()) {
+        if decl.kind() == "field_declaration" {
+            for n in decl.children_by_field_name("name", &mut decl.walk()) {
+                fields.push(n.utf8_text(code).ok()?);
+            }
+        }
+    }
+    Some(fields)
+}
+
+/// Whether `stmt` is `name.field = <string literals>` and nothing else.
+fn stores_literal(stmt: Node, name: &str, field: &str, code: &[u8]) -> bool {
+    if stmt.kind() != "assignment_statement"
+        || stmt
+            .child_by_field_name("operator")
+            .is_none_or(|o| o.kind() != "=")
+    {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        stmt.child_by_field_name("left"),
+        stmt.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    fn single(list: Node<'_>) -> Option<Node<'_>> {
+        if list.kind() != "expression_list" {
+            return Some(list);
+        }
+        let items: Vec<Node> = list.named_children(&mut list.walk()).collect();
+        (items.len() == 1).then(|| items[0])
+    }
+    let (Some(target), Some(value)) = (single(left), single(right)) else {
+        return false;
+    };
+    target.kind() == "selector_expression"
+        && target
+            .child_by_field_name("operand")
+            .is_some_and(|o| o.kind() == "identifier" && o.utf8_text(code).ok() == Some(name))
+        && target
+            .child_by_field_name("field")
+            .and_then(|f| f.utf8_text(code).ok())
+            == Some(field)
+        && crate::labels::go_expr_is_literal_string(value, code, &mut |_| false)
 }
