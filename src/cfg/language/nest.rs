@@ -1022,6 +1022,7 @@ pub(in crate::cfg) fn lower_html_return(
             span: (ret.start_byte(), ret.end_byte()),
             enclosing_func: enclosing_func.map(str::to_owned),
         },
+        synthetic_sink: true,
         ..Default::default()
     });
     *call_ordinal += 1;
