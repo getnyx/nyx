@@ -365,7 +365,6 @@ impl ParsedFile<'_> {
                     stable_hash: 0,
                 });
             };
-            #[cfg(not(feature = "dynamic"))]
             if let Some(globals) = global_summaries {
                 for candidate in &self.file_cfg.rust_credential_comparisons {
                     if candidate.confirmed(globals, &namespace, self.source.path, scan_root)
