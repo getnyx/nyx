@@ -121,6 +121,92 @@ pub(in crate::cfg) fn go_writes_to_fresh_digest(call: Node, code: &[u8]) -> bool
     }) && args.all(|arg| !descendants(arg).any(|n| n.kind() == "call_expression"))
 }
 
+/// A call of the standard library's `filepath.Ext` or `path.Ext`, through a
+/// package name the file imports from `path/filepath` or `path` and no local
+/// declaration in scope rebinds.  The result is empty or runs from the last
+/// `.` of the final element, so it holds one dot, at its start.
+/// `filepath.Ext` stops at the separators of the platform the program runs
+/// on, which are the ones its file calls split on.  `path.Ext` stops at `/`
+/// only, so on Windows its result can hold `\`.  Either way the value is not
+/// a root and can neither be nor hold a `..` component, so it cannot move a
+/// path out of the directory the program's own text names.  Callers clear
+/// only `Cap::FILE_IO`: the request still picks the extension's text for
+/// every other sink.
+pub(in crate::cfg) fn go_std_extension_call(call: Node, code: &[u8]) -> bool {
+    let Some((package, "Ext")) = crate::cfg::go_http::selector_call(call, code) else {
+        return false;
+    };
+    go_import_at(package, code).is_some_and(|i| matches!(i.path.as_str(), "path/filepath" | "path"))
+}
+
+/// [`go_std_extension_call`] when the call is the whole value `ast` binds,
+/// assigns or returns (`ext := filepath.Ext(name)`), parentheses aside, or
+/// is the text a standard `strings` case or trim call of that value works on
+/// (`strings.ToLower(filepath.Ext(name))`): those only change the case of
+/// letters or drop characters, so no dot or separator is added.  A call
+/// inside a larger expression takes its label in the nested-call tree
+/// instead, where the other operands keep their capabilities.
+pub(in crate::cfg) fn go_std_extension_value(ast: Node, call: Node, code: &[u8]) -> bool {
+    use crate::cfg::go_http::selector_call;
+    use crate::patterns::go_jwt::unparen;
+    const TEXT_KEEPING: &[&str] = &[
+        "ToLower",
+        "ToUpper",
+        "TrimSpace",
+        "Trim",
+        "TrimLeft",
+        "TrimRight",
+        "TrimPrefix",
+        "TrimSuffix",
+    ];
+    let mut wrappers: SmallVec<[Node; 2]> = SmallVec::new();
+    let mut value = call;
+    loop {
+        match selector_call(value, code) {
+            Some((_, "Ext")) => break,
+            Some((package, function)) if TEXT_KEEPING.contains(&function) => {
+                let Some(text) = value.child_by_field_name("arguments").and_then(|args| {
+                    args.named_children(&mut args.walk())
+                        .find(|a| !a.is_extra())
+                }) else {
+                    return false;
+                };
+                wrappers.push(package);
+                value = unparen(text);
+            }
+            _ => return false,
+        }
+    }
+    let mut node = call;
+    while node != ast {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let direct = match parent.fkind() {
+            "parenthesized_expression" | "return_statement" | "expression_statement" => true,
+            "expression_list" | "var_declaration" => parent.named_child_count() == 1,
+            "short_var_declaration" => parent.child_by_field_name("right") == Some(node),
+            "assignment_statement" => {
+                parent.child_by_field_name("right") == Some(node)
+                    && parent
+                        .child_by_field_name("operator")
+                        .and_then(|op| op.utf8_text(code).ok())
+                        == Some("=")
+            }
+            "var_spec" => parent.child_by_field_name("value") == Some(node),
+            _ => false,
+        };
+        if !direct {
+            return false;
+        }
+        node = parent;
+    }
+    wrappers
+        .iter()
+        .all(|p| go_import_at(*p, code).is_some_and(|i| i.path == "strings"))
+        && go_std_extension_call(value, code)
+}
+
 /// First concrete expression inside an `expression_list` (or the node itself
 /// when it is already a single expression).  Returns `None` for
 /// multi-value RHS lists (`a, b := f()`), where the binding target's type is

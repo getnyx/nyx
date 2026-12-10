@@ -17,7 +17,9 @@ use crate::cfg::expressions::numeric_values::{
     collect_format_macro_method_idents, collect_numeric_confined_value_idents,
 };
 use crate::cfg::expressions::strings::{lead_ident_of, template_prefix_of, url_operand_nodes};
-use crate::cfg::language::go::{go_writer_arg_is_non_response, go_writes_to_fresh_digest};
+use crate::cfg::language::go::{
+    go_std_extension_value, go_writer_arg_is_non_response, go_writes_to_fresh_digest,
+};
 use crate::cfg::language::java_types::{
     html_escape_only_sink_or_non_sink, java_empty_generic_map_constructor,
     java_statement_add_batch, java_veto_non_reflective_lookup,
@@ -1927,6 +1929,15 @@ pub(in crate::cfg) fn push_node<'a>(
                 }
             }
         }
+    }
+
+    // Go `filepath.Ext` / `path.Ext` cannot carry a traversal (see
+    // `go_std_extension_call`).
+    if lang == "go"
+        && call_ast.is_some_and(|cn| go_std_extension_value(ast, cn, code))
+        && !labels.contains(&DataLabel::Sanitizer(Cap::FILE_IO))
+    {
+        labels.push(DataLabel::Sanitizer(Cap::FILE_IO));
     }
 
     // Go `fmt.Fprint*` / `io.WriteString` into `os.Stderr` / `os.Stdout`

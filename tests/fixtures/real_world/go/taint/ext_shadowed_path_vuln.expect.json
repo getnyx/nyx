@@ -1,0 +1,23 @@
+{
+  "description": "A local named `path` hides the package; its `Ext` method is not the standard one.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "file-extension"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        18,
+        18
+      ],
+      "notes": "local shadows the path package"
+    }
+  ]
+}

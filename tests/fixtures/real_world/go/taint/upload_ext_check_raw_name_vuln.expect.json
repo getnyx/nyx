@@ -1,0 +1,23 @@
+{
+  "description": "Checking the extension against an allowlist does not clean the file name that reaches the path.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "file-extension"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        24,
+        24
+      ],
+      "notes": "raw file name reaches os.Create"
+    }
+  ]
+}

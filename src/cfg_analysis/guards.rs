@@ -4313,6 +4313,20 @@ fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Ca
     } else {
         Cap::empty()
     };
+    // A Go `filepath.Ext` / `path.Ext` the CFG builder resolved through the
+    // file's imports clears FILE_IO in the nested-call tree, not through a
+    // label rule.  Only calls placed straight in the sink's argument list
+    // count, as for `arg_callees`.
+    if ctx.lang == Lang::Go
+        && let Some(tree) = info.call.nested_calls.as_deref()
+        && let Some(anchor) = tree.anchor
+    {
+        for call in &tree.calls {
+            if call.parent == Some(anchor) {
+                caps |= call.label_strip & Cap::FILE_IO;
+            }
+        }
+    }
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {
