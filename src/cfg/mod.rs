@@ -138,6 +138,8 @@ mod rust_shell_words;
 pub(crate) mod rust_spawn;
 mod rust_std_names;
 mod rust_string_mutation;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_unverified_auth;
 pub mod safe_fields;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod ts_repository;
