@@ -20,13 +20,15 @@ use std::collections::BTreeMap;
 type Span = (usize, usize);
 
 /// One item store: the assignment's span, the container text the store node
-/// defines, the identifiers of a key that contains no call, and the member
-/// source read on the right-hand side.
+/// defines, the identifiers of a key that contains no call, the member
+/// source read on the right-hand side, and whether the stored value is a
+/// boolean or a length, which carries no request text.
 struct Store {
     span: Span,
     container: String,
     key: Vec<String>,
     source: Option<String>,
+    scalar: bool,
 }
 
 #[derive(Default)]
@@ -87,7 +89,10 @@ impl FileScope {
                         span: store.span,
                         enclosing_func: info.ast.enclosing_func.clone(),
                     };
-                    let mut args = vec![vec![value]];
+                    let mut args = Vec::new();
+                    if !store.scalar {
+                        args.push(vec![value]);
+                    }
                     let key = (!store.key.is_empty()).then(|| {
                         let name = format!("__nyx_session_key_{}", index.index());
                         args.push(vec![name.clone()]);
@@ -101,6 +106,9 @@ impl FileScope {
                             ..Default::default()
                         }
                     });
+                    if args.is_empty() {
+                        continue;
+                    }
                     let uses = args.iter().flatten().cloned().collect();
                     let sink = NodeInfo {
                         kind: StmtKind::Call,
@@ -191,12 +199,14 @@ fn collect(root: Node, code: &[u8], bindings: &PythonBindings) -> Option<Sites> 
                 let Some(container) = text_of(unparen(object), code) else {
                     continue;
                 };
-                let source = node.child_by_field_name("right").and_then(|value| {
+                let right = node.child_by_field_name("right");
+                let source = right.and_then(|value| {
                     match first_member_label_with_node(value, "python", code, None)? {
                         (DataLabel::Source(_), member) => text_of(member, code),
                         _ => None,
                     }
                 });
+                let scalar = right.is_some_and(|value| scalar_value(value, code, bindings, 0));
                 let mut idents = Vec::new();
                 if !has_call_descendant(key, "python") {
                     collect_idents(key, code, &mut idents);
@@ -206,6 +216,7 @@ fn collect(root: Node, code: &[u8], bindings: &PythonBindings) -> Option<Sites> 
                     container,
                     key: idents,
                     source,
+                    scalar,
                 });
             }
             "call" => {
@@ -235,6 +246,34 @@ fn collect(root: Node, code: &[u8], bindings: &PythonBindings) -> Option<Sites> 
     sites.stores.sort_by_key(|store| store.span);
     sites.calls.sort_unstable();
     Some(sites)
+}
+
+/// The expression evaluates to a boolean (a comparison, `not`, or `and` /
+/// `or` of such) or to the result of the builtin `len`, directly or through
+/// the one assignment of a local that reaches it.
+fn scalar_value(value: Node, code: &[u8], bindings: &PythonBindings, depth: u8) -> bool {
+    let value = unparen(value);
+    match value.kind() {
+        "comparison_operator" | "not_operator" | "true" | "false" => true,
+        "boolean_operator" => {
+            depth < 8
+                && ["left", "right"].iter().all(|field| {
+                    value
+                        .child_by_field_name(field)
+                        .is_some_and(|side| scalar_value(side, code, bindings, depth + 1))
+                })
+        }
+        "call" => value
+            .child_by_field_name("function")
+            .is_some_and(|function| bindings.unshadowed_builtin(function, "len", code)),
+        "identifier" => {
+            depth < 8
+                && bindings
+                    .constant_candidate(value, code)
+                    .is_some_and(|right| scalar_value(right, code, bindings, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 fn has_comma(subscript: Node) -> bool {

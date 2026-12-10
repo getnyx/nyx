@@ -681,3 +681,68 @@ def carry():
 "#;
     assert_eq!(lang_taint_sink_lines(src, "python"), [5]);
 }
+
+#[test]
+fn python_session_booleans_and_lengths_carry_no_request_text() {
+    let src = r#"
+from flask import request, session
+
+def inline():
+    session["mail"] = request.form.get("mail") == "yes"
+    session["ref"] = request.args.get("ref") is not None
+    session["chars"] = len(request.form.get("text", ""))
+
+def through_locals():
+    wants = request.form.get("mail") in ("yes", "y")
+    absent = not request.args.get("ref")
+    session["wants"] = wants
+    session["both"] = wants and absent
+"#;
+    assert!(lang_taint_sink_lines(src, "python").is_empty());
+}
+
+#[test]
+fn python_session_values_that_keep_request_text_are_still_reported() {
+    let src = r#"
+from flask import request, session
+
+def len(text):
+    return text.strip()
+
+def or_default():
+    session["name"] = request.form.get("name") or "anon"
+
+def string_operand():
+    session["mixed"] = (request.form.get("a") == "1") and request.form.get("b")
+
+def rebound():
+    value = request.form.get("x") == "1"
+    if request.form.get("raw"):
+        value = request.form["raw"]
+    session["value"] = value
+
+def shadowed_len():
+    session["text"] = len(request.form["text"])
+
+def request_key():
+    name = request.form["name"]
+    session[name] = request.form.get("on") == "1"
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [8, 11, 17, 20, 24]);
+}
+
+#[test]
+fn python_environment_values_stored_in_a_session_stay_operator_config() {
+    let src = r#"
+import os
+from flask import request, session
+
+def region():
+    session["region"] = os.environ["REGION"]
+    session["zone"] = os.environ.get("ZONE", "a")
+
+def labelled():
+    session["label"] = os.environ.get("PREFIX", "") + request.form["label"]
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [10]);
+}

@@ -238,6 +238,9 @@ impl Ctx<'_, '_, '_> {
     /// `params`, `$_GET`).
     fn is_attacker_source(&self, n: Node) -> bool {
         const MAX_TEXT: usize = 256;
+        if self.lang == "python" && is_python_item_store_target(n) {
+            return false;
+        }
         let text = match n.kind() {
             "call"
             | "call_expression"
@@ -540,6 +543,23 @@ fn is_binding_target(n: Node) -> bool {
                 .iter()
                 .any(|f| same(p.child_by_field_name(f), child))
     })
+}
+
+/// True when `n` is the container of a Python item store
+/// (`session` in `session["k"] = v`): the statement writes it and does not
+/// read it as the stored value.
+fn is_python_item_store_target(n: Node) -> bool {
+    n.parent()
+        .filter(|subscript| {
+            subscript.kind() == "subscript" && same(subscript.child_by_field_name("value"), n)
+        })
+        .and_then(|subscript| {
+            let assignment = subscript.parent()?;
+            (assignment.kind() == "assignment"
+                && same(assignment.child_by_field_name("left"), subscript))
+            .then_some(())
+        })
+        .is_some()
 }
 
 /// First positional argument of a call's argument list.
