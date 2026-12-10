@@ -512,3 +512,44 @@ fn selected_record_reports_typescript_writes() {
         );
     }
 }
+
+#[test]
+fn selected_record_judges_each_write_in_a_file_with_many() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let mut js = String::new();
+    let mut expected = Vec::new();
+    for i in 0..120 {
+        let shadow = match i % 3 {
+            0 => "",
+            1 => "const location = { search: '?slot=top' };",
+            _ => "const URLSearchParams = Map;",
+        };
+        let start = js.lines().count();
+        js.push_str(&format!(
+            "export function place{i}(value) {{
+    {shadow}
+    const params = new URLSearchParams(location.search);
+    const slot = params.get('slot');
+    const slots = {{ top: {{}}, side: {{}} }};
+    const chosen = slots[slot];
+    chosen.mark = value;
+    return slots;
+}}
+"
+        ));
+        if shadow.is_empty() {
+            expected.push(start + 7);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("slots.js"), js).unwrap();
+    let findings = common::scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let mut reported: Vec<usize> = findings
+        .iter()
+        .filter(|f| f.id.starts_with("taint-prototype-pollution"))
+        .map(|f| f.line)
+        .collect();
+    reported.sort_unstable();
+    reported.dedup();
+    assert_eq!(reported, expected);
+}
