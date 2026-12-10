@@ -451,6 +451,12 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         Vec::new()
     };
     #[cfg(not(feature = "dynamic"))]
+    let rust_unverified_auth = if lang == "rust" {
+        rust_unverified_auth::collect(tree.root_node(), code)
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "dynamic"))]
     let rust_client_decisions = if lang == "rust" {
         rust_client_auth::collect(tree.root_node(), code)
     } else {
@@ -543,6 +549,8 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     FileCfg {
         #[cfg(not(feature = "dynamic"))]
         rust_credential_comparisons,
+        #[cfg(not(feature = "dynamic"))]
+        rust_unverified_auth,
         #[cfg(not(feature = "dynamic"))]
         rust_client_decisions,
         bodies,
