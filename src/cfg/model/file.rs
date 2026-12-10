@@ -178,11 +178,9 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 /// All CFGs for a file.
 #[derive(Debug)]
 pub struct FileCfg {
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
     #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_unverified_auth: Vec<crate::cfg::rust_unverified_auth::Finding>,
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_client_decisions: Vec<crate::cfg::rust_client_auth::Decision>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,
@@ -291,5 +289,21 @@ impl BodyCfg {
             self.graph.add_edge(store, next, kind);
         }
         self.graph.add_edge(after, store, EdgeKind::Seq);
+    }
+
+    /// Insert a synthetic node that every path into `before` passes first.
+    pub(in crate::cfg) fn insert_before(&mut self, before: NodeIndex, node: NodeInfo) {
+        use petgraph::visit::EdgeRef;
+        let node = self.graph.add_node(node);
+        while let Some((edge, prev, kind)) = self
+            .graph
+            .edges_directed(before, petgraph::Direction::Incoming)
+            .next()
+            .map(|e| (e.id(), e.source(), *e.weight()))
+        {
+            self.graph.remove_edge(edge);
+            self.graph.add_edge(prev, node, kind);
+        }
+        self.graph.add_edge(node, before, EdgeKind::Seq);
     }
 }

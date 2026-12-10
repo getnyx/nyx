@@ -43,7 +43,6 @@ pub(crate) fn has_uncertain_attribute(f: Node, code: &[u8]) -> bool {
         .any(|item| uncertain_attribute(item, code))
 }
 
-#[cfg(not(feature = "dynamic"))]
 pub(crate) fn uncertain_module_body(scope: Node, code: &[u8]) -> bool {
     scope.has_error()
         || scope
@@ -111,7 +110,6 @@ pub(crate) fn rust_source_scopes(
     let mut possible_macro_exports = Vec::new();
     let mut uses_format_input = false;
 
-    #[cfg(not(feature = "dynamic"))]
     let mut borrow_redirects = Vec::new();
     let mut macro_files = Vec::new();
     let mut any_rust = false;
@@ -133,7 +131,6 @@ pub(crate) fn rust_source_scopes(
             possible_macro_exports.push(path);
         }
         if let Ok(text) = std::str::from_utf8(&bytes) {
-            #[cfg(not(feature = "dynamic"))]
             if text.contains('#') && text.contains("path") && text.contains("mod") {
                 borrow_redirects.push(path);
             }
@@ -147,9 +144,7 @@ pub(crate) fn rust_source_scopes(
             uses_crate_scopes = uses_crate_scopes
                 || text.contains("HashMap")
                 || text.contains("BTreeMap")
-                || (cfg!(not(feature = "dynamic"))
-                    && text.contains("from_raw_parts")
-                    && text.contains("collect"))
+                || (text.contains("from_raw_parts") && text.contains("collect"))
                 || text.contains("assume_init")
                 || text.contains("set_len")
                 || (text.contains("as") && text.contains('*'));
@@ -213,7 +208,6 @@ pub(crate) fn rust_source_scopes(
     if !any_rust {
         return None;
     }
-    #[cfg(not(feature = "dynamic"))]
     if uses_crate_scopes {
         crate_scopes.check_borrow_root(root, files, &borrow_redirects);
     }

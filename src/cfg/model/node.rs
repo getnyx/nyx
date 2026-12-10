@@ -493,11 +493,9 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_returns_constant: bool,
     /// Exact behavior of a keyed header or cookie getter or HTTP rejection constructor.
-    #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,
     /// Keyed header, cookie or query getter, or HTTP success or rejection constructor.
-    #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_client_role: Option<crate::cfg::rust_client_auth::MethodRole>,
     /// Rust only: this node binds the final component of a `std::path::Path`

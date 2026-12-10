@@ -154,6 +154,11 @@ impl Cap {
     /// mistaken for one.
     pub const OPERATOR_CONFIG: Cap = Cap::DATA_EXFIL.union(Cap::ENV_VAR);
 
+    /// Capabilities of a value read back from a server-side session.  It
+    /// may hold request data stored earlier, so every sink stays live, but
+    /// storing it in the session again crosses no trust boundary.
+    pub const SESSION_READ: Cap = Cap::all().difference(Cap::TRUST_BOUNDARY);
+
     /// Capabilities a caught exception value can carry.
     ///
     /// An exception's message and stack text can embed attacker input, so
