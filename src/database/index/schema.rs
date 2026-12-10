@@ -371,10 +371,12 @@ pub(super) const SCHEMA: &str = r#"
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
 /// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
-/// * `25` (`12` in dynamic builds), record taint C++ functions leave on
+/// * `25` (`12` in dynamic builds), mark Go response writes that follow a
+///   literal non-HTML `Content-Type`.
+/// * `26` (`13` in dynamic builds), record taint C++ functions leave on
 ///   their reference parameters.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "12"
+    "13"
 } else {
-    "25"
+    "26"
 };

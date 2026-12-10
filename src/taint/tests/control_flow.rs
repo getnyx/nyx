@@ -1144,6 +1144,61 @@ def constant_sink():
     assert_taint_clean("python", src);
 }
 
+#[test]
+fn python_request_header_and_cookie_names_flow_through_loop_binding() {
+    let src = r#"
+from flask import request, Request as IncomingRequest
+from django.http import HttpRequest
+
+def header_name():
+    name = "default"
+    for key in request.headers.keys():
+        name = key
+    return open(name)
+
+def cookie_name(incoming: IncomingRequest):
+    for key in incoming.cookies.keys():
+        return open(key)
+
+def django_header_name(req: HttpRequest):
+    for key in req.headers.keys():
+        return open(key)
+
+def django_meta_name(req: HttpRequest):
+    for key in req.META.keys():
+        return open(key)
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [9, 13, 17, 21]);
+}
+
+#[test]
+fn python_request_header_names_require_request_identity() {
+    let src = r#"
+from flask import request
+from django.http import HttpRequest
+
+def counted_only():
+    total = 0
+    for key in request.headers.keys():
+        total += 1
+    return open("/srv/report-%d" % total)
+
+def untyped_receiver(req):
+    for key in req.headers.keys():
+        open(key)
+
+def unlisted_django_field(req: HttpRequest):
+    for key in req.session_store.keys():
+        open(key)
+
+def rebound_headers():
+    request.headers = {"fixed": "value"}
+    for key in request.headers.keys():
+        open(key)
+"#;
+    assert_taint_clean("python", src);
+}
+
 // ── Branch and loop headers carry their condition only ─────────────────
 //
 // A sink call in an `if` / loop body is its own node.  The header must not

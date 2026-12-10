@@ -7,6 +7,7 @@ mod exceptions;
 mod functions;
 mod go_decode;
 mod go_mongo;
+mod go_response_media;
 mod imports;
 mod java;
 mod loops_and_switches;
