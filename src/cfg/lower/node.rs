@@ -255,7 +255,7 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "python"
         && labels.is_empty()
         && let Some(HeaderExpr::Iterable(iterable)) = header
-        && let Some(source) = python_shapes::flask_request_key_source(iterable, code)
+        && let Some(source) = python_shapes::request_key_source(iterable, code)
         && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
     {
         labels.push(label);
@@ -3572,6 +3572,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        go_host_allowlist: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
@@ -3749,6 +3750,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        go_host_allowlist: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {

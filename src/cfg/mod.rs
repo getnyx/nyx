@@ -51,6 +51,7 @@ mod go_append_log;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_fixed_map_slots;
+mod go_host_allowlist;
 pub(crate) mod go_http;
 mod go_log;
 mod go_mongo;
@@ -101,6 +102,7 @@ mod literals;
 mod module_consts;
 mod nested_calls;
 mod params;
+mod python_argv;
 pub(crate) mod python_bindings;
 mod python_configparser;
 #[cfg(not(feature = "dynamic"))]
@@ -140,6 +142,8 @@ mod rust_shell_words;
 pub(crate) mod rust_spawn;
 mod rust_std_names;
 mod rust_string_mutation;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_unverified_auth;
 pub mod safe_fields;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod ts_repository;
@@ -279,7 +283,7 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, LiteralArmValue, MapStore,
     MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
     PythonValue, RhsShape, StmtKind,
 };

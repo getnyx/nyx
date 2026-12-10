@@ -1566,6 +1566,357 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
 }
 
 #[test]
+fn request_secrets_compared_with_ordinary_equality_decide_authentication() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gate.rs"), r#"
+use std::collections::HashMap;
+pub struct GateRequest { pub query: HashMap<String, String>, pub headers: HashMap<String, String>, pub cookies: HashMap<String, String>, pub raw: String }
+impl GateRequest {
+    pub fn query(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn body_text(&self) -> String { self.raw.clone() }
+}
+pub struct GateResponse { pub status: u16, pub body: String }
+impl GateResponse {
+    pub fn granted(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn refused(msg: &str) -> Self { Self { status: 403, body: msg.to_owned() } }
+    pub fn invalid(msg: &str) -> Self { Self { status: 400, body: msg.to_owned() } }
+}
+"#).unwrap();
+    let helpers = r#"
+fn issued_code(_: &str) -> String { "kitchen-door-7731".to_string() }
+fn derive_code(seed: &str, window: u64) -> String { format!("{seed}{window}") }
+fn clock_window() -> u64 { 4242 }
+fn sign(key: &str, text: &str) -> String { format!("{key}:{}", text.len()) }
+fn saved_password(account: &str) -> Option<String> { if account.is_empty() { None } else { Some(account.repeat(2)) } }
+fn known_pair() -> (String, String) { ("operator".to_string(), "lantern-oak".to_string()) }
+fn digest_of(text: &str) -> String { text.chars().rev().collect() }
+fn expected_for(request: &super::gate::GateRequest) -> String { request.body_text() }
+fn finish_reset(account: &str, fresh: &str) -> super::gate::GateResponse { let _ = fresh; super::gate::GateResponse::granted(&format!("reset {}", account)) }
+fn audited_reset(account: &str, fresh: &str) -> super::gate::GateResponse { let _ = audit(fresh); super::gate::GateResponse::granted(account) }
+fn audit(text: &str) -> usize { text.len() }
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
+"#;
+    let handler = |key: &str, setup: &str, branch: &str| {
+        format!(
+            r#"{helpers}
+pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
+    let account = request.query("account");
+    let secret = request.{key};
+    {setup}
+    {branch}
+}}
+"#
+        )
+    };
+    let decide = |cond: &str| {
+        format!(
+            r#"if {cond} {{ super::gate::GateResponse::granted("open") }} else {{ super::gate::GateResponse::refused("closed") }}"#
+        )
+    };
+    let cases: Vec<(&str, String)> = vec![
+        // Reported: an incoming secret decides between success and rejection.
+        (
+            "reset_token",
+            handler(
+                r#"query("reset_token")"#,
+                "let expected = issued_code(&account);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "one_time_code",
+            handler(
+                r#"query("otp_code")"#,
+                "let seed = issued_code(&account); let expected = derive_code(&seed, clock_window());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let payload = request.body_text(); let expected = sign("hook-key", &payload);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "stored_password",
+            handler(
+                r#"query("password")"#,
+                "let stored = saved_password(&account).unwrap_or_default();",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "either_credential",
+            handler(
+                r#"query("password")"#,
+                "let (known_user, known_pass) = known_pair();",
+                r#"if account == known_user || secret == known_pass { return super::gate::GateResponse::granted("open"); }
+    super::gate::GateResponse::refused("closed")"#,
+            ),
+        ),
+        (
+            "mismatch_first",
+            handler(
+                r#"cookie("remember_token")"#,
+                "let stored = issued_code(&account);",
+                r#"if secret != stored { super::gate::GateResponse::refused("closed") } else { super::gate::GateResponse::granted("open") }"#,
+            ),
+        ),
+        (
+            "both_required",
+            handler(
+                r#"query("api_key")"#,
+                "let (known_user, known_key) = known_pair();",
+                &decide("account == known_user && secret == known_key"),
+            ),
+        ),
+        (
+            "wrapped_success",
+            handler(
+                r#"query("reset_token")"#,
+                r#"let fresh = request.query("fresh"); let expected = issued_code(&account);"#,
+                r#"if secret == expected { finish_reset(&account, &fresh) } else { super::gate::GateResponse::refused("closed") }"#,
+            ),
+        ),
+        // Silent: no secret, no server value, or no authentication decision.
+        (
+            "unproven_success",
+            handler(
+                r#"query("reset_token")"#,
+                r#"let fresh = request.query("fresh"); let expected = issued_code(&account);"#,
+                r#"if secret == expected { audited_reset(&account, &fresh) } else { super::gate::GateResponse::refused("closed") }"#,
+            ),
+        ),
+        (
+            "confirmation",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat");"#,
+                &decide("secret == again"),
+            ),
+        ),
+        (
+            "copied_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.trim().to_string();"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "later_shadow",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.clone(); let again = issued_code(&account);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "inline_read",
+            handler(
+                r#"query("password")"#,
+                "",
+                &decide(r#"secret == request.query("password_repeat")"#),
+            ),
+        ),
+        (
+            "whole_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(request);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "self_derived",
+            handler(
+                r#"query("password")"#,
+                "let expected = digest_of(&secret);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "hashed_input",
+            handler(
+                r#"query("password")"#,
+                "let digest = digest_of(&secret); let stored = issued_code(&account);",
+                &decide("digest == stored"),
+            ),
+        ),
+        (
+            "identifier",
+            handler(
+                r#"query("account_id")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "hardware_address",
+            handler(
+                r#"query("mac")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "working_directory",
+            handler(
+                r#"query("pwd")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "forgery_token",
+            handler(
+                r#"header("X-CSRF-Token")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "page_token",
+            handler(
+                r#"query("next_page_token")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "length_check",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret.len() == stored.len()"),
+            ),
+        ),
+        (
+            "empty_check",
+            handler(r#"query("password")"#, "", &decide(r#"secret == """#)),
+        ),
+        (
+            "constant_time",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("constant_time_eq(secret.as_bytes(), stored.as_bytes())"),
+            ),
+        ),
+        (
+            "malformed_input",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                r#"if secret == stored { super::gate::GateResponse::granted("open") } else { super::gate::GateResponse::invalid("closed") }"#,
+            ),
+        ),
+        (
+            "rebound_by_tuple",
+            handler(
+                r#"query("password")"#,
+                "let (secret, stored) = known_pair();",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "unread_body",
+            handler(
+                "body_text()",
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "inline_body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let expected = sign("hook-key", &request.body_text());"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "reworked_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.replace(' ', "");"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "converted_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = String::from(again);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "copied_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(&request.clone());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "constant_operand",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored || true"),
+            ),
+        ),
+    ];
+    for (name, source) in &cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let files = |id: &str| -> BTreeSet<String> {
+        findings
+            .iter()
+            .filter(|d| d.id == id)
+            .map(|d| {
+                std::path::Path::new(&d.path)
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let actual = files("rs.authn.timing_unsafe_compare");
+    if cfg!(feature = "dynamic") {
+        assert!(actual.is_empty());
+    } else {
+        assert_eq!(
+            actual,
+            BTreeSet::from(
+                [
+                    "reset_token",
+                    "one_time_code",
+                    "body_signature",
+                    "inline_body_signature",
+                    "stored_password",
+                    "either_credential",
+                    "mismatch_first",
+                    "both_required",
+                    "wrapped_success",
+                ]
+                .map(String::from)
+            )
+        );
+        // A constant operand decides the branch, which the denial check reports.
+        assert!(files("rs.auth.unreachable_denial").contains("constant_operand"));
+    }
+}
+
+#[test]
 fn constant_operand_cannot_select_a_denial_response() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
