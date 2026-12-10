@@ -54,6 +54,67 @@ pub(super) fn native_string_get(
     bindings: &PythonBindings,
     mut proves_native_value: impl FnMut(Node) -> bool,
 ) -> Option<()> {
+    replay_writes(call, code, bindings, true, |_, _, value| {
+        proves_native_value(value).then_some(())
+    })
+    .map(|_| ())
+}
+
+/// The value a `parser.get(section, option)` returns: the last value the
+/// same fresh local parser stored under that section and option.  With the
+/// default interpolation only a string spelled without `%` is returned as
+/// stored.  `None` when no such write is seen or the option name is not
+/// plain ASCII (the default option transform lowercases it).
+pub(crate) fn stored_option_value<'t>(
+    call: Node<'t>,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> Option<Node<'t>> {
+    if code
+        .windows(b"optionxform".len())
+        .any(|part| part == b"optionxform")
+    {
+        return None;
+    }
+    let args = arguments(call)?;
+    let wanted_section = string_key(*args.first()?, code)?;
+    let wanted_option = string_key(*args.get(1)?, code)?;
+    if !wanted_option.is_ascii() {
+        return None;
+    }
+    let mut stored = None;
+    let interpolates = replay_writes(call, code, bindings, false, |section, option, value| {
+        let option = string_key(option, code)?;
+        if !option.is_ascii() {
+            return None;
+        }
+        if string_key(section, code)? == wanted_section
+            && option.eq_ignore_ascii_case(wanted_option)
+        {
+            stored = Some(value);
+        }
+        Some(())
+    })?;
+    let value = stored?;
+    if interpolates && bound_string(value, code, bindings)?.contains('%') {
+        return None;
+    }
+    Some(value)
+}
+
+/// Replay what happens to a fresh local parser between its construction and
+/// the lookup `call`, a `get` whose result is assigned to a name.  Only
+/// section creation and `set` calls with string section and option names
+/// may come between; each `set` is handed to `on_set`.  Returns whether the
+/// parser uses the default interpolation.  `interpolating_only` limits the
+/// parser to `ConfigParser`.
+fn replay_writes<'t>(
+    call: Node<'t>,
+    code: &[u8],
+    bindings: &PythonBindings,
+    interpolating_only: bool,
+    mut on_set: impl FnMut(Node<'t>, Node<'t>, Node<'t>) -> Option<()>,
+) -> Option<bool> {
     let function = unparen(call.child_by_field_name("function")?);
     if function
         .child_by_field_name("attribute")?
@@ -110,7 +171,11 @@ pub(super) fn native_string_get(
 
     let receiver = unparen(function.child_by_field_name("object")?);
     let init = unparen(bindings.constant_candidate(receiver, code)?);
-    if init.kind() != "call" || parser_receiver(init, code, bindings) != Some(true) {
+    if init.kind() != "call" {
+        return None;
+    }
+    let interpolates = parser_receiver(init, code, bindings)?;
+    if interpolating_only && !interpolates {
         return None;
     }
     let name = receiver.utf8_text(code).ok()?;
@@ -135,7 +200,7 @@ pub(super) fn native_string_get(
         std::iter::successors(start.next_named_sibling(), |node| node.next_named_sibling());
     for statement in between.filter(|node| !node.is_extra()).take(16) {
         if statement.id() == end.id() {
-            return Some(());
+            return Some(interpolates);
         }
         let write = statement
             .named_child(0)
@@ -161,9 +226,7 @@ pub(super) fn native_string_get(
             ("set", [section, option, value]) => {
                 string_key(*section, code)?;
                 string_key(*option, code)?;
-                if !proves_native_value(*value) {
-                    return None;
-                }
+                on_set(*section, *option, *value)?;
             }
             _ => return None,
         }
