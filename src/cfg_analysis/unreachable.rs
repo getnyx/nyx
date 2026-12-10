@@ -50,8 +50,10 @@ impl CfgAnalysis for UnreachableCode {
 
             let info = &ctx.cfg[idx];
 
-            // Skip synthetic Entry/Exit nodes
-            if matches!(info.kind, StmtKind::Entry | StmtKind::Exit) {
+            // Skip synthetic Entry/Exit nodes, and sinks the builder adds for
+            // an effect no written call performs: a dead `return` of a web
+            // handler is plain dead code, not a dead sink call.
+            if matches!(info.kind, StmtKind::Entry | StmtKind::Exit) || info.synthetic_sink {
                 continue;
             }
 

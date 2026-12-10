@@ -124,6 +124,7 @@ mod python_match;
 mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
+mod python_xml_entities;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_client_auth;
 mod rust_collections;
