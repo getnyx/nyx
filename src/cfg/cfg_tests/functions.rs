@@ -426,3 +426,85 @@ fn flask_schema_parser_and_formatter_overrides() {
         );
     }
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_parser_stacks_bind_schema_class_text_fields() {
+    let source = r#"
+from flask import Blueprint
+from flask_apispec import use_kwargs, marshal_with
+from flask_login import login_required
+from marshmallow import Schema, fields, validate
+from audit import logged
+bp = Blueprint("notes", __name__)
+
+class NoteSchema(Schema):
+    body = fields.Str()
+    count = fields.Int()
+    kind = fields.Str(validate=[validate.Length(max=9), validate.OneOf(["a", "b"])])
+    link = fields.Url(validate=validate.Length(max=90))
+    tags = fields.List(fields.Str())
+    sizes = fields.List(fields.Int())
+    note = fields.Str(attribute="memo")
+
+    class Meta:
+        exclude = ("link",)
+
+class Loader(NoteSchema):
+    def load(self, data, **kwargs):
+        return {"body": "fixed"}
+
+note_schema = NoteSchema()
+
+@bp.route("/a")
+@login_required
+@use_kwargs(note_schema)
+@marshal_with(note_schema)
+def stacked(body=None, count=None, kind=None, link=None, tags=None, sizes=None, note=None, memo=None):
+    return body
+
+@bp.route("/b")
+@logged
+@use_kwargs(NoteSchema)
+def unknown_wrapper(body=None):
+    return body
+
+@bp.route("/c")
+@use_kwargs(NoteSchema(many=True))
+def many(body=None):
+    return body
+
+@bp.route("/d")
+@use_kwargs(Loader())
+def custom_load(body=None):
+    return body
+
+@bp.route("/e")
+@use_kwargs(NoteSchema(exclude=("body",)))
+def excluded(body=None, tags=None):
+    return body
+"#;
+    let cfg = parse_to_file_cfg(
+        source.as_bytes(),
+        "python",
+        tree_sitter_python::LANGUAGE.into(),
+    );
+    let bound = |name: &str| {
+        let body = cfg
+            .bodies
+            .iter()
+            .find(|body| body.meta.name.as_deref() == Some(name))
+            .unwrap();
+        body.meta
+            .params
+            .iter()
+            .zip(&body.meta.param_route_capture)
+            .filter_map(|(param, &flag)| flag.then_some(param.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bound("stacked"), ["body", "tags", "memo"]);
+    assert_eq!(bound("excluded"), ["tags"]);
+    for name in ["unknown_wrapper", "many", "custom_load"] {
+        assert!(bound(name).is_empty(), "{name}");
+    }
+}

@@ -1095,6 +1095,13 @@ fn first_member_label_at<'a>(
     extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
     own_args: Option<Node<'a>>,
 ) -> Option<(DataLabel, Node<'a>)> {
+    #[cfg(not(feature = "dynamic"))]
+    if lang == "python"
+        && matches!(n.fkind(), "subscript" | "call")
+        && crate::cfg::python_flask_fields::request_field_read(n, code)
+    {
+        return Some((DataLabel::Source(crate::labels::Cap::all()), n));
+    }
     match n.fkind() {
         "member_expression" | "attribute" | "selector_expression" => {
             if let Some(full) = member_expr_text_full(n, code) {
