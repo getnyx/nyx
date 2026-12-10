@@ -48,19 +48,8 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
     // ── Tier A: TLS misconfiguration ───────────────────────────────────
-    Pattern {
-        id: "go.transport.insecure_skip_verify",
-        description: "InsecureSkipVerify: true disables TLS certificate validation",
-        query: r#"(keyed_element
-                     (literal_element
-                       (identifier) @k (#eq? @k "InsecureSkipVerify"))
-                     (literal_element (true)))
-                   @vuln"#,
-        severity: Severity::High,
-        tier: PatternTier::A,
-        category: PatternCategory::InsecureTransport,
-        confidence: Confidence::High,
-    },
+    super::go_tls::SKIP_VERIFY_PATTERN,
+    super::go_tls::WEAK_VERSION_PATTERN,
     // ── Tier A: Weak crypto ────────────────────────────────────────────
     Pattern {
         id: "go.crypto.md5",
