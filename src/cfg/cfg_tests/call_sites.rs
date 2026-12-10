@@ -796,3 +796,66 @@ fn assert_c_macro_tokens(code: &str, grammar: Language) {
         }
     }
 }
+
+#[test]
+fn cpp_container_family_follows_the_receiver_declaration() {
+    let src = br#"#include <vector>
+#include <set>
+typedef std::vector<char *> Lines;
+class Queue { public: void insert(int at, const char *v); };
+std::vector<int> shared;
+struct Holder {
+    void add(int id) { ids.insert(ids.end(), id); }
+    void reset();
+    std::set<int> ids;
+};
+void Holder::reset() { shared.insert(shared.end(), 1); }
+void fill() { shared.insert(shared.end(), 2); }
+void run(std::deque<int> &d, const char *s) {
+    Lines lines;
+    lines.insert(lines.end(), 1, 0);
+    vector<int> bare;
+    bare.insert(bare.end(), 1);
+    Queue q;
+    q.insert(0, s);
+    d.emplace(d.begin(), 1);
+    {
+        Queue lines;
+        lines.insert(1, s);
+    }
+    auto copy = lines;
+    copy.insert(copy.end(), 0);
+}
+"#;
+    let cfg = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
+    let families: Vec<(String, Option<CppContainer>)> = cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter_map(|n| Some((n.call.callee.clone()?, n.call.cpp_container)))
+        .filter(|(callee, _)| callee.ends_with(".insert") || callee.ends_with(".emplace"))
+        .collect();
+    let seq = Some(CppContainer::Sequence);
+    assert_eq!(
+        families,
+        [
+            // A member declared after the method.
+            ("ids.insert".to_string(), Some(CppContainer::Associative)),
+            // An out-of-line method may see a member named `shared`.
+            ("shared.insert".to_string(), None),
+            ("shared.insert".to_string(), seq),
+            // Through the typedef.
+            ("lines.insert".to_string(), seq),
+            // Unqualified without `using namespace std`.
+            ("bare.insert".to_string(), None),
+            // A project class.
+            ("q.insert".to_string(), None),
+            // A parameter.
+            ("d.emplace".to_string(), seq),
+            // The inner block's own `lines` shadows the vector.
+            ("lines.insert".to_string(), None),
+            // `auto` is not read.
+            ("copy.insert".to_string(), None),
+        ]
+    );
+}

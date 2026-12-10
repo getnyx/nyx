@@ -38,6 +38,7 @@ mod blocks;
 mod c_labels;
 
 mod c_identifier_macros;
+mod cpp_containers;
 mod cpp_variadic_defaults;
 pub use cpp_variadic_defaults::CppVariadicDefaults;
 
@@ -272,7 +273,7 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
+    CallMeta, CalleeNesting, CppContainer, GoDecodeTarget, HoistedSink, PythonConfigAccess,
     PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
