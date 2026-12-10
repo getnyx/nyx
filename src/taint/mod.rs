@@ -528,6 +528,8 @@ pub fn analyse_file(
             );
             analyse_file_with_lowered(
                 file_cfg,
+                #[cfg(not(feature = "dynamic"))]
+                None,
                 local_summaries,
                 global_summaries,
                 caller_lang,
@@ -555,6 +557,7 @@ pub fn analyse_file(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn analyse_file_with_lowered(
     file_cfg: &FileCfg,
+    #[cfg(not(feature = "dynamic"))] refined: Option<&HashMap<BodyId, BodyCfg>>,
     local_summaries: &FuncSummaries,
     global_summaries: Option<&GlobalSummaries>,
     caller_lang: Lang,
@@ -579,6 +582,8 @@ pub(crate) fn analyse_file_with_lowered(
         crate::cfg::safe_fields::with_safe_lookup_fields(Some(&file_cfg.safe_lookup_fields), || {
             analyse_file_with_lowered_inner(
                 file_cfg,
+                #[cfg(not(feature = "dynamic"))]
+                refined,
                 local_summaries,
                 global_summaries,
                 caller_lang,
@@ -596,6 +601,7 @@ pub(crate) fn analyse_file_with_lowered(
 #[allow(clippy::too_many_arguments)]
 fn analyse_file_with_lowered_inner(
     file_cfg: &FileCfg,
+    #[cfg(not(feature = "dynamic"))] refined: Option<&HashMap<BodyId, BodyCfg>>,
     local_summaries: &FuncSummaries,
     global_summaries: Option<&GlobalSummaries>,
     caller_lang: Lang,
@@ -684,6 +690,8 @@ fn analyse_file_with_lowered_inner(
 
     let mut all_findings = analyse_multi_body(
         file_cfg,
+        #[cfg(not(feature = "dynamic"))]
+        refined,
         caller_lang,
         caller_namespace,
         local_summaries,
@@ -1766,6 +1774,7 @@ fn analyse_body_with_seed(
 /// functions that modify global state, feeding taint back to other functions.
 fn analyse_multi_body(
     file_cfg: &FileCfg,
+    #[cfg(not(feature = "dynamic"))] refined: Option<&HashMap<BodyId, BodyCfg>>,
     lang: Lang,
     namespace: &str,
     local_summaries: &FuncSummaries,
@@ -1810,6 +1819,10 @@ fn analyse_multi_body(
     // ── Pass 1: lexical containment propagation ──────────────────────
     for &idx in &order {
         let body = &file_cfg.bodies[idx];
+        #[cfg(not(feature = "dynamic"))]
+        let body = refined
+            .and_then(|bodies| bodies.get(&body.meta.id))
+            .unwrap_or(body);
         // Determine seed from parent body's exit state.  For bodies nested
         // two or more levels deep, merge in the top-level (`BodyId(0)`)
         // seed so the `global_seed` ancestor lookup's `BodyId(0)` leg can
