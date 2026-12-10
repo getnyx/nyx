@@ -1,5 +1,5 @@
 {
-  "description": "A local named `path` hides the package; its `Ext` method is not the standard one.",
+  "description": "`path.Ext` is not a path sanitizer: on Windows its result can hold `\\` and name a root once the dot is cut off.",
   "tags": [
     "taint",
     "path-traversal",
@@ -14,10 +14,10 @@
       "rule_id": "taint-unsanitised-flow",
       "must_match": true,
       "line_range": [
-        18,
-        18
+        15,
+        15
       ],
-      "notes": "local shadows the path package"
+      "notes": "path.Ext result without its dot is the whole path"
     }
   ]
 }

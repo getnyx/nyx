@@ -121,22 +121,24 @@ pub(in crate::cfg) fn go_writes_to_fresh_digest(call: Node, code: &[u8]) -> bool
     }) && args.all(|arg| !descendants(arg).any(|n| n.kind() == "call_expression"))
 }
 
-/// A call of the standard library's `filepath.Ext` or `path.Ext`, through a
-/// package name the file imports from `path/filepath` or `path` and no local
-/// declaration in scope rebinds.  The result is empty or runs from the last
-/// `.` of the final element, so it holds one dot, at its start.
-/// `filepath.Ext` stops at the separators of the platform the program runs
-/// on, which are the ones its file calls split on.  `path.Ext` stops at `/`
-/// only, so on Windows its result can hold `\`.  Either way the value is not
-/// a root and can neither be nor hold a `..` component, so it cannot move a
-/// path out of the directory the program's own text names.  Callers clear
+/// A call of the standard library's `filepath.Ext`, through a package name
+/// the file imports from `path/filepath` and no local declaration in scope
+/// rebinds.  The result is empty or runs from the last `.` after the last
+/// separator of the platform the program runs on, so it holds one dot, at
+/// its start, and no separator its file calls split on.  It cannot be or
+/// hold a `..` component or a root, so it cannot move a path out of the
+/// directory the program's own text names.  With the dot cut off, a Windows
+/// value such as `C:x` is still one name, which only a path that starts with
+/// it reads as a drive.  `path.Ext` is not listed: it stops at `/` only, so
+/// on Windows its result can hold `\` and, once the dot is cut off, name a
+/// root, as `path.Base` is left out of the sanitizer labels.  Callers clear
 /// only `Cap::FILE_IO`: the request still picks the extension's text for
 /// every other sink.
 pub(in crate::cfg) fn go_std_extension_call(call: Node, code: &[u8]) -> bool {
     let Some((package, "Ext")) = crate::cfg::go_http::selector_call(call, code) else {
         return false;
     };
-    go_import_at(package, code).is_some_and(|i| matches!(i.path.as_str(), "path/filepath" | "path"))
+    go_import_at(package, code).is_some_and(|i| i.path == "path/filepath")
 }
 
 /// [`go_std_extension_call`] when the call is the whole value `ast` binds,

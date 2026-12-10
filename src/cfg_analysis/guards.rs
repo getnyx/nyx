@@ -4313,10 +4313,10 @@ fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Ca
     } else {
         Cap::empty()
     };
-    // A Go `filepath.Ext` / `path.Ext` the CFG builder resolved through the
-    // file's imports clears FILE_IO in the nested-call tree, not through a
-    // label rule.  Only calls placed straight in the sink's argument list
-    // count, as for `arg_callees`.
+    // A Go `filepath.Ext` the CFG builder resolved through the file's imports
+    // clears FILE_IO in the nested-call tree, not through a label rule.  Only
+    // calls with no other call between them and the sink count, as an
+    // argument or an operand of one (`"/srv/x" + filepath.Ext(name)`).
     if ctx.lang == Lang::Go
         && let Some(tree) = info.call.nested_calls.as_deref()
         && let Some(anchor) = tree.anchor
@@ -4614,6 +4614,11 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 )
             )
         {
+            continue;
+        }
+        // A Go binding of a sanitizing call around the source
+        // (`k := kind(r.FormValue("n"))`) holds none of the sink's caps.
+        if go_value_is_sanitizing_call(ctx, info, sink_caps) {
             continue;
         }
         // Source node defines a variable that the sink reads → source-derived
@@ -5308,6 +5313,56 @@ fn elem_read_pinned(cfg: &crate::cfg::Cfg, sink_info: &crate::cfg::NodeInfo, v: 
     !sink_info.elem_base_unstable && defs <= 1
 }
 
+/// Whether the SSA summary of `callee` returns every parameter with `caps`
+/// stripped and adds no source of its own.  The local summary's sanitizer
+/// caps only say that a sanitizer is called somewhere in the body, not that
+/// its result is returned.
+fn summary_returns_stripped(ctx: &AnalysisContext, callee: &str, caps: Cap) -> bool {
+    let Some(ssa_summaries) = ctx.ssa_summaries else {
+        return false;
+    };
+    let leaf = callee_leaf_name(callee);
+    ssa_summaries.iter().any(|(k, s)| {
+        k.lang == ctx.lang
+            && k.name == leaf
+            && s.source_caps.is_empty()
+            && !s.param_to_return.is_empty()
+            && s.param_to_return
+                .iter()
+                .all(|(_, t)| matches!(t, TaintTransform::StripBits(c) if (caps & !*c).is_empty()))
+    })
+}
+
+/// Whether the value of the Go statement `info` is one call of a helper whose
+/// summary clears `caps` ([`summary_returns_stripped`]), with every operand
+/// of the statement inside that call.  A source call nested in its arguments
+/// (`k := kind(r.FormValue("n"))`) gives the statement its Source label and
+/// callee, but not the value it binds.
+fn go_value_is_sanitizing_call(
+    ctx: &AnalysisContext,
+    info: &crate::cfg::NodeInfo,
+    caps: Cap,
+) -> bool {
+    if ctx.lang != Lang::Go || caps.is_empty() {
+        return false;
+    }
+    let Some(tree) = info.call.nested_calls.as_deref() else {
+        return false;
+    };
+    let mut tops = (0u16..)
+        .zip(&tree.calls)
+        .filter(|(_, c)| c.parent.is_none());
+    let Some((top, call)) = tops.next() else {
+        return false;
+    };
+    tops.next().is_none()
+        && tree
+            .uses
+            .iter()
+            .all(|u| u.call.is_some_and(|c| tree.call_within(c, top)))
+        && summary_returns_stripped(ctx, &call.callee, caps)
+}
+
 /// True when every value reaching the sink's payload positions comes, through
 /// copies, string building and joins, from calls to project functions whose
 /// summaries sanitize all of `sink_caps`, or is a constant.  At least one such
@@ -5345,25 +5400,10 @@ fn sink_payload_from_sanitizing_callee(
         return false;
     }
 
-    // The helper's SSA summary says what it returns: every parameter reaches
-    // the return with the sink's caps stripped, and the return adds no
-    // source.  The local summary's sanitizer caps only say that a sanitizer
-    // is called somewhere in the body, not that its result is returned.
-    let Some(ssa_summaries) = ctx.ssa_summaries else {
+    if ctx.ssa_summaries.is_none() {
         return false;
-    };
-    let sanitizes = |callee: &str| {
-        let leaf = callee_leaf_name(callee);
-        ssa_summaries.iter().any(|(k, s)| {
-            k.lang == ctx.lang
-                && k.name == leaf
-                && s.source_caps.is_empty()
-                && !s.param_to_return.is_empty()
-                && s.param_to_return.iter().all(|(_, t)| {
-                    matches!(t, TaintTransform::StripBits(c) if (sink_caps & !*c).is_empty())
-                })
-        })
-    };
+    }
+    let sanitizes = |callee: &str| summary_returns_stripped(ctx, callee, sink_caps);
 
     const MAX_VALUES: usize = 64;
     let mut seen: HashSet<SsaValue> = HashSet::new();
@@ -5399,6 +5439,11 @@ fn sink_payload_from_sanitizing_callee(
         match &def.op {
             SsaOp::Const(_) => {}
             SsaOp::Call { callee, .. } if sanitizes(callee) => found = true,
+            SsaOp::Call { .. }
+                if go_value_is_sanitizing_call(ctx, &ctx.cfg[def.cfg_node], sink_caps) =>
+            {
+                found = true
+            }
             SsaOp::Assign(uses) => stack.extend(uses.iter().copied()),
             SsaOp::Phi(operands) => stack.extend(operands.iter().map(|(_, v)| *v)),
             _ => return false,
