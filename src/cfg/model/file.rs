@@ -124,6 +124,10 @@ pub struct BodyMeta {
     /// body does not bind (module-level or captured variables) leave the
     /// body.  Sorted and deduplicated; empty for other languages.
     pub declared_names: Vec<String>,
+    /// C++ only: positions in `params` of the formals declared as references
+    /// to a modifiable object (`std::string &out`, `char *&p`).  Through them
+    /// the body may write objects its caller owns.  Sorted; empty elsewhere.
+    pub out_reference_params: Vec<usize>,
     #[cfg(not(feature = "dynamic"))]
     /// Accessor shape of a method (a setter storing parameters into receiver
     /// fields, a getter returning one).  PHP only; `None` elsewhere and for

@@ -38,6 +38,7 @@ mod blocks;
 mod c_labels;
 
 mod c_identifier_macros;
+mod cpp_references;
 mod cpp_variadic_defaults;
 pub use cpp_variadic_defaults::CppVariadicDefaults;
 

@@ -2641,7 +2641,7 @@ fn lower_all_functions_from_bodies_inner(
             } else {
                 None
             };
-            let summary = ssa_transfer::extract_ssa_func_summary(
+            let summary = ssa_transfer::extract_ssa_func_summary_full(
                 &func_ssa,
                 &body.graph,
                 local_summaries,
@@ -2653,8 +2653,11 @@ fn lower_all_functions_from_bodies_inner(
                 mod_aliases_ref,
                 locator,
                 Some(formal_params),
+                None,
                 formal_destructured,
                 param_types_ref,
+                None,
+                Some(&body.meta.out_reference_params),
             );
 
             // Phase 10 — annotate entry-point summaries.  The pass-2
@@ -3153,6 +3156,7 @@ fn rerun_extraction_with_augmented_summaries(
             formal_destructured,
             param_types_ref,
             Some(&callee.opt.alias_result),
+            Some(&body.meta.out_reference_params),
         );
 
         // Whether this body calls a `confines_path_return` helper — the only

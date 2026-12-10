@@ -51,6 +51,10 @@ pub(in crate::taint::ssa_transfer) struct ResolvedSummary {
     pub(in crate::taint::ssa_transfer) param_container_to_return: Vec<usize>,
     /// (src_param, container_param) pairs: src taint stored into container.
     pub(in crate::taint::ssa_transfer) param_to_container_store: Vec<(usize, usize)>,
+    /// Taint the callee leaves on objects its C++ reference formals name.
+    /// Populated only via `convert_ssa_to_resolved`.
+    pub(in crate::taint::ssa_transfer) reference_writes:
+        crate::summary::ssa_summary::ReferenceWrites,
     /// Inferred return type from cross-file SSA summary.
     pub(in crate::taint::ssa_transfer) return_type: Option<crate::ssa::type_facts::TypeKind>,
     /// Abstract domain fact for the return value.
@@ -146,6 +150,7 @@ pub(in crate::taint::ssa_transfer) fn func_summary_to_resolved(
         param_to_return_strip: vec![],
         param_container_to_return: vec![],
         param_to_container_store: vec![],
+        reference_writes: Default::default(),
         return_type: None,
         return_abstract: None,
         source_to_callback: vec![],
@@ -377,6 +382,7 @@ pub(in crate::taint::ssa_transfer) fn convert_ssa_to_resolved_for_caller(
             param_to_return_strip,
             param_container_to_return: ssa_sum.param_container_to_return.clone(),
             param_to_container_store: ssa_sum.param_to_container_store.clone(),
+            reference_writes: ssa_sum.reference_writes.clone(),
             return_type: ssa_sum.return_type.clone(),
             return_abstract: ssa_sum.return_abstract.clone(),
             source_to_callback: ssa_sum.source_to_callback.clone(),
@@ -417,6 +423,7 @@ pub(in crate::taint::ssa_transfer) fn convert_ssa_to_resolved_for_caller(
             param_to_return_strip,
             param_container_to_return: ssa_sum.param_container_to_return.clone(),
             param_to_container_store: ssa_sum.param_to_container_store.clone(),
+            reference_writes: ssa_sum.reference_writes.clone(),
             return_type: ssa_sum.return_type.clone(),
             return_abstract: ssa_sum.return_abstract.clone(),
             source_to_callback: ssa_sum.source_to_callback.clone(),
@@ -522,6 +529,23 @@ pub(in crate::taint::ssa_transfer) fn merge_resolved_summaries_fanout(
     for pair in r.param_to_container_store {
         if !acc.param_to_container_store.contains(&pair) {
             acc.param_to_container_store.push(pair);
+        }
+    }
+    // Reference writes: any implementer may run, so union what each adds.
+    for (idx, caps) in r.reference_writes.sources {
+        match acc
+            .reference_writes
+            .sources
+            .iter_mut()
+            .find(|(i, _)| *i == idx)
+        {
+            Some(slot) => slot.1 |= caps,
+            None => acc.reference_writes.sources.push((idx, caps)),
+        }
+    }
+    for flow in r.reference_writes.params {
+        if !acc.reference_writes.params.contains(&flow) {
+            acc.reference_writes.params.push(flow);
         }
     }
 

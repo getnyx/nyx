@@ -288,6 +288,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     if matches!(lang, "c" | "cpp") {
         c_labels::connect_detached_labels(body_ast, code, &mut fn_graph, fn_entry);
     }
+    if lang == "cpp" {
+        cpp_references::resolve_local_aliases(&mut fn_graph, ast, code);
+    }
 
     // ── 4) Light-weight dataflow on the body graph ────────────────────
     let mut var_taint = HashMap::<String, Cap>::new();
@@ -505,6 +508,12 @@ pub(in crate::cfg) fn build_function_arm<'a>(
                 BodyKind::NamedFunction
             },
             name: if is_anon { None } else { Some(fn_name.clone()) },
+            // Before `params` takes the names.
+            out_reference_params: if lang == "cpp" {
+                cpp_references::out_reference_params(ast, code, &param_names)
+            } else {
+                Vec::new()
+            },
             params: param_names,
             param_types,
             param_destructured_fields,
