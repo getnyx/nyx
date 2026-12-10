@@ -20,6 +20,63 @@ fn http_type(ty: Node, name: &str, imports: &Imports, code: &[u8]) -> bool {
     })
 }
 
+/// `qualifier` names the imported net/http package, not a local of that name.
+fn net_http_package(qualifier: Node, imports: &Imports, code: &[u8]) -> bool {
+    node_str(qualifier, code).is_some_and(|name| {
+        imports.get(name).is_some_and(|p| p == "net/http")
+            && !go_name_bound_locally(qualifier, name, code)
+    })
+}
+
+/// The local `id` is declared as an http.Client, or initialised with an
+/// `http.Client{..}` literal, its address or `http.DefaultClient`.  A Go
+/// variable keeps its declared type, so a later store cannot change it.
+fn client_binding(id: Node, name: &str, imports: &Imports, code: &[u8]) -> bool {
+    let Some(parent) = id.parent() else {
+        return false;
+    };
+    if parent
+        .child_by_field_name("type")
+        .is_some_and(|ty| http_type(ty, "Client", imports, code))
+    {
+        return true;
+    }
+    let statement = if parent.kind() == "expression_list" {
+        parent.parent()
+    } else {
+        Some(parent)
+    };
+    let Some((mut value, None)) = statement.and_then(|s| go_bound_expression(s, name, code)) else {
+        return false;
+    };
+    value = crate::patterns::go_jwt::unparen(value);
+    if value.kind() == "unary_expression"
+        && value
+            .child_by_field_name("operator")
+            .and_then(|op| node_str(op, code))
+            == Some("&")
+        && let Some(operand) = value.child_by_field_name("operand")
+    {
+        value = operand;
+    }
+    match value.kind() {
+        "composite_literal" => value
+            .child_by_field_name("type")
+            .is_some_and(|ty| http_type(ty, "Client", imports, code)),
+        "selector_expression" => {
+            value
+                .child_by_field_name("field")
+                .and_then(|f| node_str(f, code))
+                == Some("DefaultClient")
+                && value
+                    .child_by_field_name("operand")
+                    .filter(|q| q.kind() == "identifier")
+                    .is_some_and(|q| net_http_package(q, imports, code))
+        }
+        _ => false,
+    }
+}
+
 /// Only package functions with a single, explicit *http.Client result.
 pub(super) fn client_factories(root: Node, code: &[u8], imports: &Imports) -> BTreeSet<String> {
     if !imports.values().any(|p| p == "net/http") {
@@ -140,14 +197,31 @@ pub(in crate::cfg) fn reads(
             let Some((call, Some(0))) = go_bound_expression(short, name, code) else {
                 continue;
             };
-            let Some((client, "Do")) = selector_call(call, code) else {
+            let Some((client, method)) = selector_call(call, code) else {
                 continue;
             };
+            if !matches!(method, "Do" | "Get" | "Head" | "Post" | "PostForm") {
+                continue;
+            }
             match client.kind() {
-                "identifier" => declarations
-                    .binding(client, node_str(client, code).unwrap_or_default(), code)
-                    .and_then(|n| n.parent()?.child_by_field_name("type"))
-                    .is_some_and(|ty| http_type(ty, "Client", &imports, code)),
+                // `http.Get(url)` and the other package helpers send through the default client.
+                "identifier" if method != "Do" && net_http_package(client, &imports, code) => true,
+                "selector_expression" => {
+                    client
+                        .child_by_field_name("field")
+                        .and_then(|f| node_str(f, code))
+                        == Some("DefaultClient")
+                        && client
+                            .child_by_field_name("operand")
+                            .filter(|q| q.kind() == "identifier")
+                            .is_some_and(|q| net_http_package(q, &imports, code))
+                }
+                "identifier" => {
+                    let name = node_str(client, code).unwrap_or_default();
+                    declarations
+                        .binding(client, name, code)
+                        .is_some_and(|id| client_binding(id, name, &imports, code))
+                }
                 "call_expression" => client
                     .child_by_field_name("function")
                     .filter(|f| f.kind() == "identifier")
@@ -264,10 +338,11 @@ fn client_argument(
         return false;
     };
     client.kind() == "identifier"
-        && node_str(client, code)
-            .and_then(|name| declarations.binding(client, name, code))
-            .and_then(|n| n.parent()?.child_by_field_name("type"))
-            .is_some_and(|ty| http_type(ty, "Client", imports, code))
+        && node_str(client, code).is_some_and(|name| {
+            declarations
+                .binding(client, name, code)
+                .is_some_and(|id| client_binding(id, name, imports, code))
+        })
 }
 
 fn writes_body(

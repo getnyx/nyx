@@ -322,3 +322,85 @@ func Upstream(w http.ResponseWriter, r *http.Request) {
     assert_eq!(taint, expected);
     assert!(origins.iter().all(|o| o.0 == inbound || o.0 == mixed));
 }
+
+#[test]
+fn package_helper_and_literal_client_responses_are_not_request_bodies() {
+    let source = r#"package inbox
+import ("io"; "encoding/json"; "net/http")
+
+type envelope struct { Body io.Reader }
+type fake struct{}
+func (fake) Get(string) (*envelope, error) { return nil, nil }
+
+func packageGet(u string) {
+    r, err := http.Get(u)
+    if err != nil { return }
+    defer r.Body.Close()
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields)
+}
+func packagePost(u string) {
+    r, _ := http.Post(u, "text/plain", nil)
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields)
+}
+func defaultClient(q *http.Request) {
+    r, _ := http.DefaultClient.Do(q)
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields)
+}
+func literalClient(q *http.Request) {
+    c := &http.Client{Timeout: 0}
+    r, _ := c.Do(q)
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields)
+}
+func valueClient(u string) {
+    var c = http.Client{}
+    r, _ := c.Get(u)
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields)
+}
+func lookalikeLiteral(u string) {
+    c := &fake{}
+    r, _ := c.Get(u)
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields) // report
+}
+func shadowedPackage(u string) {
+    http := fake{}
+    r, _ := http.Get(u)
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields) // report
+}
+func inbound(r *http.Request) {
+    data, _ := io.ReadAll(r.Body)
+    var fields map[string]any
+    json.Unmarshal(data, &fields) // report
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fetch.go"), source).unwrap();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let reported: BTreeSet<_> = scan_no_index(dir.path(), &config)
+        .unwrap()
+        .iter()
+        .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+        .map(|f| f.line)
+        .collect();
+    let expected: BTreeSet<_> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.ends_with("// report"))
+        .map(|(i, _)| i + 1)
+        .collect();
+    assert_eq!(reported, expected);
+}
