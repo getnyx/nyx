@@ -15,8 +15,9 @@
 //! conditional or another variable, or a macro body names it.  It also
 //! refuses parameters, `extern` locals, uninitialised `static` locals, arrays,
 //! names declared more than once in the function, uses before the
-//! declaration or outside its block, functions with inline assembly, and two
-//! or more distinct targets.
+//! declaration or outside its block, functions with inline assembly, a target
+//! whose name the function declares again (a parameter, local or nested
+//! function), and two or more distinct targets.
 use super::fast_kind::FastKind;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -448,11 +449,22 @@ fn storage(decl: Node<'_>, code: &[u8], class: &str) -> bool {
 fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -> FunctionTargets {
     let mut by_name: BTreeMap<&str, Vec<Node<'_>>> = BTreeMap::new();
     let mut parents = Parents(BTreeMap::new());
+    // Functions defined inside `func` (GNU C nested functions, members of a
+    // local C++ class), whose names hide the file's functions there.
+    let mut nested = BTreeSet::new();
     let mut stack = vec![func];
     while let Some(n) = stack.pop() {
         match n.fkind() {
             "gnu_asm_expression" | "asm_statement" => return FunctionTargets::new(),
             "identifier" => by_name.entry(text(n, code)).or_default().push(n),
+            "function_definition" if n.id() != func.id() => {
+                if let Some((name, _)) = n
+                    .child_by_field_name("declarator")
+                    .and_then(|d| function_declarator(d, code))
+                {
+                    nested.insert(name);
+                }
+            }
             _ => {}
         }
         let mut cursor = n.walk();
@@ -461,13 +473,14 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             stack.push(c);
         }
     }
-    // Whether `func` declares `name` as a parameter or local, which would
-    // make a designator spelled `name` a variable rather than the file's
-    // function.
+    // Whether `func` declares `name` as a parameter, a local or a nested
+    // function, which would make a designator spelled `name` something other
+    // than the file's function.
     let declared_here = |name: &str| {
-        by_name
-            .get(name)
-            .is_some_and(|uses| uses.iter().any(|u| declaration_of(*u, &parents).is_some()))
+        nested.contains(name)
+            || by_name
+                .get(name)
+                .is_some_and(|uses| uses.iter().any(|u| declaration_of(*u, &parents).is_some()))
     };
     by_name
         .iter()

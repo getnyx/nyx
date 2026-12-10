@@ -2769,6 +2769,7 @@ fn c_function_pointer_calls_reach_their_proven_target() {
         "variadic_pointer.c",
         "variadic_pointer_safe.c",
         "shadowed_pointer_safe.c",
+        "nested_function_safe.c",
     ] {
         let marked: HashSet<usize> = std::fs::read_to_string(dir.join(name))
             .unwrap()

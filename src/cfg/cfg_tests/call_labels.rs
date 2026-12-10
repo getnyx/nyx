@@ -1330,6 +1330,11 @@ fn c_call_through_a_proven_local_function_pointer_names_its_target() {
             "c",
             "void (*h)(char *) = other;\nvoid f(char *s) {\n h(s);\n void (*h)(char *) = run;\n h(s);\n}\n",
         ),
+        // a GNU nested function hides the file's function of the same name
+        (
+            "c",
+            "void f(char *s) {\n void run(char *t) { (void)t; }\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
     ];
     for (lang, body) in refused {
         let src = format!("{head}{body}");
