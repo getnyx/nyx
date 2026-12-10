@@ -85,7 +85,7 @@ pub(super) const HTTP_ONLY_PATTERN: Pattern = Pattern {
 /// Size limit of the function a cookie is judged in, and of the file whose
 /// other functions may configure a session store.  A judgement walks the
 /// scope of the local it follows; a larger function is generated code.
-const MAX_SCOPE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_SCOPE_BYTES: usize = 64 * 1024;
 
 /// How deep `const` and struct field references are followed.
 const MAX_RESOLVE_DEPTH: u8 = 4;
@@ -297,7 +297,7 @@ fn judge(vuln: Node, code: &[u8]) -> Option<Verdict> {
     }
 }
 
-fn is_function(n: Node) -> bool {
+pub(super) fn is_function(n: Node) -> bool {
     matches!(
         n.kind(),
         "function_declaration" | "method_declaration" | "func_literal"
@@ -305,7 +305,7 @@ fn is_function(n: Node) -> bool {
 }
 
 /// The outermost function around `n`.
-fn outer_function(n: Node) -> Option<Node> {
+pub(super) fn outer_function(n: Node) -> Option<Node> {
     std::iter::successors(n.parent(), |p| p.parent())
         .filter(|p| is_function(*p))
         .last()
@@ -314,7 +314,7 @@ fn outer_function(n: Node) -> Option<Node> {
 /// Named nodes under `root` (itself included) that start at or after byte
 /// `from`, in document order, walked with one cursor that skips subtrees
 /// ending before `from`.
-fn descendants(root: Node, from: usize) -> impl Iterator<Item = Node> {
+pub(super) fn descendants(root: Node, from: usize) -> impl Iterator<Item = Node> {
     let mut cursor = root.walk();
     let mut done = false;
     std::iter::from_fn(move || {
@@ -339,7 +339,7 @@ fn descendants(root: Node, from: usize) -> impl Iterator<Item = Node> {
 /// The node a local declared by the identifier `decl` is visible in: the
 /// statement list, `if`, `for`, `switch` or select case that declares it,
 /// or the function of a parameter.  `None` at package level.
-fn decl_scope(decl: Node) -> Option<Node> {
+pub(super) fn decl_scope(decl: Node) -> Option<Node> {
     std::iter::successors(decl.parent(), |p| p.parent())
         .find(|p| {
             matches!(
@@ -359,7 +359,7 @@ fn decl_scope(decl: Node) -> Option<Node> {
         .filter(|s| s.kind() != "source_file")
 }
 
-fn unparen(mut n: Node) -> Node {
+pub(super) fn unparen(mut n: Node) -> Node {
     while n.kind() == "parenthesized_expression" {
         match n.named_child(0) {
             Some(inner) => n = inner,
@@ -369,17 +369,17 @@ fn unparen(mut n: Node) -> Node {
     n
 }
 
-fn is_unary(n: Node, op: &str) -> bool {
+pub(super) fn is_unary(n: Node, op: &str) -> bool {
     n.kind() == "unary_expression"
         && n.child_by_field_name("operator")
             .is_some_and(|o| o.kind() == op)
 }
 
-fn same(a: Node, b: Node) -> bool {
+pub(super) fn same(a: Node, b: Node) -> bool {
     a.id() == b.id()
 }
 
-fn call_args(call: Node) -> SmallVec<[Node; 4]> {
+pub(super) fn call_args(call: Node) -> SmallVec<[Node; 4]> {
     call.child_by_field_name("arguments")
         .map(|a| {
             a.named_children(&mut a.walk())
@@ -389,20 +389,20 @@ fn call_args(call: Node) -> SmallVec<[Node; 4]> {
         .unwrap_or_default()
 }
 
-fn list_items(list: Node) -> SmallVec<[Node; 4]> {
+pub(super) fn list_items(list: Node) -> SmallVec<[Node; 4]> {
     list.named_children(&mut list.walk())
         .filter(|c| !c.is_extra())
         .collect()
 }
 
 /// Index of `item` in the expression list `list`.
-fn index_in(list: Node, item: Node) -> Option<usize> {
+pub(super) fn index_in(list: Node, item: Node) -> Option<usize> {
     list_items(list).iter().position(|c| same(*c, item))
 }
 
 /// `e` with the parentheses and `&` around it: the expression its parent
 /// sees.
-fn outermost(mut e: Node) -> Node {
+pub(super) fn outermost(mut e: Node) -> Node {
     while let Some(p) = e.parent() {
         if p.kind() == "parenthesized_expression" || is_unary(p, "&") {
             e = p;
@@ -414,7 +414,7 @@ fn outermost(mut e: Node) -> Node {
 }
 
 /// Whether `list` is the target list of an assignment statement.
-fn is_assignment_target(list: Node) -> bool {
+pub(super) fn is_assignment_target(list: Node) -> bool {
     list.kind() == "expression_list"
         && list.parent().is_some_and(|p| {
             p.kind() == "assignment_statement"
@@ -424,7 +424,7 @@ fn is_assignment_target(list: Node) -> bool {
 
 /// The right-hand value written to target `target` of an assignment, when
 /// the statement is a plain `=` with as many values as targets.
-fn assigned_value<'t>(target: Node<'t>) -> Option<Node<'t>> {
+pub(super) fn assigned_value<'t>(target: Node<'t>) -> Option<Node<'t>> {
     let left = target.parent()?;
     let stmt = left.parent()?;
     if stmt
@@ -486,7 +486,7 @@ fn role(ident: Node) -> Role {
 
 /// Whether reference `r` only reads a field (`r.F`): no write, no address,
 /// no method call that may change it.
-fn is_field_read(r: Node) -> bool {
+pub(super) fn is_field_read(r: Node) -> bool {
     let Some(sel) = r.parent().filter(|p| {
         p.kind() == "selector_expression"
             && p.child_by_field_name("operand").is_some_and(|o| same(o, r))
@@ -529,6 +529,160 @@ fn starts_negative(e: Node) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The local declaration of the identifier `ident` in scope where it is
+/// written, `None` when it names a package-level declaration.
+pub(super) fn binding<'t>(ident: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    crate::labels::go_local_binding(ident, ident.utf8_text(code).unwrap_or(""), code)
+}
+
+/// Every reference to the local the identifier `decl` declares: the
+/// identifiers spelling its name after it in its scope.  `None` when the
+/// scope declares the name again after it, since a reference may then
+/// mean that other variable, when `decl` is a `:=` that reuses a
+/// variable the scope declared before (code before it may hold it), or
+/// when the scope is too large.
+pub(super) fn uses_of<'t>(decl: Node<'t>, code: &[u8]) -> Option<SmallVec<[Node<'t>; 8]>> {
+    let scope = decl_scope(decl)?;
+    if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
+        return None;
+    }
+    if binding(decl, code)
+        .is_some_and(|earlier| !same(earlier, decl) && earlier.start_byte() >= scope.start_byte())
+    {
+        return None;
+    }
+    let name = decl.utf8_text(code).unwrap_or("");
+    let mut out = SmallVec::new();
+    for node in descendants(scope, decl.end_byte()) {
+        if node.kind() != "identifier" || node.utf8_text(code).unwrap_or("") != name {
+            continue;
+        }
+        match role(node) {
+            Role::Declaration => return None,
+            Role::Key => {}
+            Role::Reference => out.push(node),
+        }
+    }
+    Some(out)
+}
+
+/// The value a declaring identifier is initialised with
+/// (`x := v`, `var x = v`, `const x = v`).
+pub(super) fn declared_value(decl: Node<'_>) -> Option<Node<'_>> {
+    let parent = decl.parent()?;
+    match parent.kind() {
+        "expression_list" => {
+            let stmt = parent.parent()?;
+            if stmt.kind() != "short_var_declaration" {
+                return None;
+            }
+            let i = index_in(parent, decl)?;
+            let right = list_items(stmt.child_by_field_name("right")?);
+            (right.len() == list_items(parent).len())
+                .then(|| right.get(i).copied())
+                .flatten()
+        }
+        "var_spec" | "const_spec" => {
+            let mut cursor = parent.walk();
+            let names: SmallVec<[Node; 2]> =
+                parent.children_by_field_name("name", &mut cursor).collect();
+            let i = names.iter().position(|n| same(*n, decl))?;
+            let values = list_items(parent.child_by_field_name("value")?);
+            (values.len() == names.len())
+                .then(|| values.get(i).copied())
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// Keyed fields of a struct literal, `None` when an element is
+/// positional.
+pub(super) fn keyed_fields<'t>(
+    lit: Node<'t>,
+    code: &'t [u8],
+) -> Option<SmallVec<[(&'t str, Node<'t>); 8]>> {
+    let body = lit.child_by_field_name("body")?;
+    let mut out = SmallVec::new();
+    let mut cursor = body.walk();
+    for element in body.named_children(&mut cursor) {
+        match element.kind() {
+            "keyed_element" => {
+                let key = element.child_by_field_name("key")?.named_child(0)?;
+                let value = element.child_by_field_name("value")?.named_child(0)?;
+                if key.kind() != "identifier" {
+                    return None;
+                }
+                out.push((key.utf8_text(code).unwrap_or(""), value));
+            }
+            "comment" => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The initializer of the `const` an identifier names: the local
+/// declaration in scope where it is written, else a package-level one in
+/// the file `root`.
+pub(super) fn const_initializer<'t>(
+    ident: Node<'t>,
+    root: Node<'t>,
+    code: &[u8],
+) -> Option<Node<'t>> {
+    if let Some(decl) = binding(ident, code) {
+        if decl.parent()?.kind() != "const_spec" {
+            return None;
+        }
+        return declared_value(decl);
+    }
+    let name = ident.utf8_text(code).unwrap_or("");
+    let mut cursor = root.walk();
+    for decl in root.named_children(&mut cursor) {
+        if decl.kind() != "const_declaration" {
+            continue;
+        }
+        let mut dw = decl.walk();
+        for spec in decl.named_children(&mut dw) {
+            let mut sw = spec.walk();
+            let named = spec
+                .children_by_field_name("name", &mut sw)
+                .find(|n| n.utf8_text(code).unwrap_or("") == name);
+            if let Some(n) = named {
+                return declared_value(n);
+            }
+        }
+    }
+    None
+}
+
+/// `opts.F` where `opts` is a local declared as a keyed struct literal and
+/// every reference to it only reads a field: the expression the literal
+/// gives `F`.  A field the literal leaves out may be promoted from an
+/// embedded struct, so it is not resolved.
+pub(super) fn literal_field<'t>(sel: Node<'t>, code: &'t [u8]) -> Option<Node<'t>> {
+    let operand = sel.child_by_field_name("operand")?;
+    if operand.kind() != "identifier" {
+        return None;
+    }
+    let field = sel.child_by_field_name("field")?.utf8_text(code).ok()?;
+    let decl = binding(operand, code)?;
+    if !uses_of(decl, code)?.iter().all(|r| is_field_read(*r)) {
+        return None;
+    }
+    let mut lit = unparen(declared_value(decl)?);
+    if is_unary(lit, "&") {
+        lit = unparen(lit.child_by_field_name("operand")?);
+    }
+    if lit.kind() != "composite_literal" {
+        return None;
+    }
+    keyed_fields(lit, code)?
+        .into_iter()
+        .find(|(key, _)| *key == field)
+        .map(|(_, value)| value)
 }
 
 struct Ctx<'t> {
@@ -579,91 +733,15 @@ impl<'t> Ctx<'t> {
     /// The local declaration of the identifier `ident` in scope where it
     /// is written, `None` when it names a package-level declaration.
     fn binding(&self, ident: Node<'t>) -> Option<Node<'t>> {
-        crate::labels::go_local_binding(ident, self.text(ident), self.code)
+        binding(ident, self.code)
     }
 
-    /// Every reference to the local the identifier `decl` declares: the
-    /// identifiers spelling its name after it in its scope.  `None` when the
-    /// scope declares the name again after it, since a reference may then
-    /// mean that other variable, when `decl` is a `:=` that reuses a
-    /// variable the scope declared before (code before it may hold it), or
-    /// when the scope is too large.
     fn uses_of(&self, decl: Node<'t>) -> Option<SmallVec<[Node<'t>; 8]>> {
-        let scope = decl_scope(decl)?;
-        if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
-            return None;
-        }
-        if self.binding(decl).is_some_and(|earlier| {
-            !same(earlier, decl) && earlier.start_byte() >= scope.start_byte()
-        }) {
-            return None;
-        }
-        let name = self.text(decl);
-        let mut out = SmallVec::new();
-        for node in descendants(scope, decl.end_byte()) {
-            if node.kind() != "identifier" || self.text(node) != name {
-                continue;
-            }
-            match role(node) {
-                Role::Declaration => return None,
-                Role::Key => {}
-                Role::Reference => out.push(node),
-            }
-        }
-        Some(out)
+        uses_of(decl, self.code)
     }
 
-    /// The value a declaring identifier is initialised with
-    /// (`x := v`, `var x = v`, `const x = v`).
-    fn declared_value(&self, decl: Node<'t>) -> Option<Node<'t>> {
-        let parent = decl.parent()?;
-        match parent.kind() {
-            "expression_list" => {
-                let stmt = parent.parent()?;
-                if stmt.kind() != "short_var_declaration" {
-                    return None;
-                }
-                let i = index_in(parent, decl)?;
-                let right = list_items(stmt.child_by_field_name("right")?);
-                (right.len() == list_items(parent).len())
-                    .then(|| right.get(i).copied())
-                    .flatten()
-            }
-            "var_spec" | "const_spec" => {
-                let mut cursor = parent.walk();
-                let names: SmallVec<[Node; 2]> =
-                    parent.children_by_field_name("name", &mut cursor).collect();
-                let i = names.iter().position(|n| same(*n, decl))?;
-                let values = list_items(parent.child_by_field_name("value")?);
-                (values.len() == names.len())
-                    .then(|| values.get(i).copied())
-                    .flatten()
-            }
-            _ => None,
-        }
-    }
-
-    /// Keyed fields of a struct literal, `None` when an element is
-    /// positional.
     fn keyed_fields(&self, lit: Node<'t>) -> Option<SmallVec<[(&'t str, Node<'t>); 8]>> {
-        let body = lit.child_by_field_name("body")?;
-        let mut out = SmallVec::new();
-        let mut cursor = body.walk();
-        for element in body.named_children(&mut cursor) {
-            match element.kind() {
-                "keyed_element" => {
-                    let key = element.child_by_field_name("key")?.named_child(0)?;
-                    let value = element.child_by_field_name("value")?.named_child(0)?;
-                    if key.kind() != "identifier" {
-                        return None;
-                    }
-                    out.push((self.text(key), value));
-                }
-                "comment" => {}
-                _ => return None,
-            }
-        }
-        Some(out)
+        keyed_fields(lit, self.code)
     }
 
     /// The constant `v` stands for: a literal, a `const`, or a field of a
@@ -686,67 +764,10 @@ impl<'t> Ctx<'t> {
             {
                 Some(v)
             }
-            "identifier" => self.const_value(v, depth),
-            "selector_expression" => self.struct_field(v, depth),
+            "identifier" => self.constant(const_initializer(v, self.root, self.code)?, depth + 1),
+            "selector_expression" => self.constant(literal_field(v, self.code)?, depth + 1),
             _ => None,
         }
-    }
-
-    /// The value of the `const` an identifier names: the local declaration
-    /// in scope where it is written, else a package-level one in this file.
-    fn const_value(&self, ident: Node<'t>, depth: u8) -> Option<Node<'t>> {
-        if let Some(decl) = self.binding(ident) {
-            if decl.parent()?.kind() != "const_spec" {
-                return None;
-            }
-            return self.constant(self.declared_value(decl)?, depth + 1);
-        }
-        let name = self.text(ident);
-        let mut cursor = self.root.walk();
-        for decl in self.root.named_children(&mut cursor) {
-            if decl.kind() != "const_declaration" {
-                continue;
-            }
-            let mut dw = decl.walk();
-            for spec in decl.named_children(&mut dw) {
-                let mut sw = spec.walk();
-                let named = spec
-                    .children_by_field_name("name", &mut sw)
-                    .find(|n| self.text(*n) == name);
-                if let Some(n) = named {
-                    return self.constant(self.declared_value(n)?, depth + 1);
-                }
-            }
-        }
-        None
-    }
-
-    /// `opts.F` where `opts` is a local declared as a keyed struct literal
-    /// and every reference to it only reads a field: the value the literal
-    /// gives `F`.  A field the literal leaves out may be promoted from an
-    /// embedded struct, so it is not resolved.
-    fn struct_field(&self, sel: Node<'t>, depth: u8) -> Option<Node<'t>> {
-        let operand = sel.child_by_field_name("operand")?;
-        if operand.kind() != "identifier" {
-            return None;
-        }
-        let field = self.text(sel.child_by_field_name("field")?);
-        let decl = self.binding(operand)?;
-        if !self.uses_of(decl)?.iter().all(|r| is_field_read(*r)) {
-            return None;
-        }
-        let mut lit = unparen(self.declared_value(decl)?);
-        if is_unary(lit, "&") {
-            lit = unparen(lit.child_by_field_name("operand")?);
-        }
-        if lit.kind() != "composite_literal" {
-            return None;
-        }
-        let (_, value) = self
-            .keyed_fields(lit)?
-            .into_iter()
-            .find(|(key, _)| *key == field)?;
-        self.constant(value, depth + 1)
     }
 
     /// `Off` for a constant `false`; anything else may be true.
