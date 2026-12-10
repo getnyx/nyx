@@ -1,0 +1,23 @@
+{
+  "description": "`filepath` bound to a package outside the standard library proves nothing about its `Ext`.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "file-extension"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        14,
+        14
+      ],
+      "notes": "non-standard package named filepath"
+    }
+  ]
+}

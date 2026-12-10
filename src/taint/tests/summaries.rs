@@ -2184,3 +2184,38 @@ fn rust_repeated_literal_local_stays_independent() {
     }"#;
     assert!(return_edge_params(source, Lang::Rust, "pick").is_empty());
 }
+
+// ── Rust per-character escaping loops ────────────────────────────────────
+
+#[test]
+fn rust_character_loop_escaper_strips_html_from_its_parameter() {
+    use crate::summary::ssa_summary::TaintTransform;
+    let helper = |start: &str, arms: &str, after: &str| {
+        format!(
+            "fn entity(text: &str) -> String {{\n    let mut out = {start};\n    for c in text.chars() {{\n        match c {{\n{arms}            other => out.push(other),\n        }}\n    }}\n{after}    out\n}}\n"
+        )
+    };
+    let all = "            '&' => out.push_str(\"&amp;\"),\n            '<' => out.push_str(\"&lt;\"),\n            '>' => out.push_str(\"&gt;\"),\n            '\"' => out.push_str(\"&quot;\"),\n            '\\'' => out.push_str(\"&#39;\"),\n";
+    let strips = |src: &str| {
+        summary_of(src.as_bytes(), Lang::Rust, "entity")
+            .map(|s| s.param_to_return)
+            .unwrap_or_default()
+            .iter()
+            .any(|(i, t)| {
+                *i == 0 && matches!(t, TaintTransform::StripBits(b) if b.contains(Cap::HTML_ESCAPE))
+            })
+    };
+    for start in ["String::new()", "String::with_capacity(text.len())"] {
+        assert!(strips(&helper(start, all, "")), "{start}");
+    }
+    // A missing character, a markup write after the loop, or a start that
+    // already holds input keeps the parameter's HTML capability.
+    let no_lt = all.replace("            '<' => out.push_str(\"&lt;\"),\n", "");
+    assert!(!strips(&helper("String::new()", &no_lt, "")));
+    assert!(!strips(&helper(
+        "String::new()",
+        all,
+        "    out.push_str(text);\n"
+    )));
+    assert!(!strips(&helper("text.to_string()", all, "")));
+}

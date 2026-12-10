@@ -477,6 +477,10 @@ impl Builder<'_> {
             label_strip |= Cap::HTML_ESCAPE;
             labelled = true;
         }
+        if self.lang == "go" && super::language::go::go_std_extension_call(call, self.code) {
+            label_strip |= Cap::FILE_IO;
+            labelled = true;
+        }
         if !callee.is_empty() {
             // A Java stream accessor on a child process or a local resource
             // carries no Source label (see `java_stream_source_is_local`).

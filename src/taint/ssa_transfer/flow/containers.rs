@@ -806,6 +806,16 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                     }
                 }
             }
+            // A Rust append the CFG proved an escaper (a character loop
+            // that pushes only characters it did not rewrite) stores the
+            // value without the capabilities it escapes.
+            if lang == Lang::Rust {
+                for label in &info.taint.labels {
+                    if let DataLabel::Sanitizer(bits) = label {
+                        val_caps.remove(*bits);
+                    }
+                }
+            }
             if let Some(roles) = info.bson_structure.as_deref() {
                 val_caps.remove(Cap::NOSQL_QUERY);
                 let mut structure = SmallVec::<[TaintOrigin; 2]>::new();
