@@ -3752,3 +3752,21 @@ fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Opti
             .then_some(func)
     })
 }
+
+/// Media types a browser does not render as a document or run script in.
+/// The type before `;` is compared case-insensitively.  SVG, XML, XHTML,
+/// HTML, event streams and every other type stay HTML sinks.
+pub(super) fn non_html_media_type(value: &str) -> bool {
+    let media = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media.as_str(),
+        "application/json" | "text/plain" | "text/csv" | "application/octet-stream"
+    ) || (media.starts_with("application/")
+        && media.ends_with("+json")
+        && !media.contains(['{', '}']))
+}

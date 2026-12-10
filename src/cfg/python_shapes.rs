@@ -20,15 +20,20 @@ use crate::cfg::fast_kind::FastKind;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule, classify_all};
 use tree_sitter::Node;
 
-/// A Flask request's form and query field names are user input.
-pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'static str> {
+/// The field names of a request's form, query, header and cookie collections
+/// are user input, like their values: a client picks every name it sends.
+/// The request is Flask's imported global or a parameter annotated with the
+/// Flask or Django request class.
+pub(super) fn request_key_source(iterable: Node, code: &[u8]) -> Option<&'static str> {
     let collection = flask_key_collection(iterable, code)?;
     BINDINGS.with_borrow(|bindings| {
         let bindings = bindings.as_ref()?;
         let qualified = bindings.qualify_imported_alias(collection, code);
-        let (field, request_attribute) =
+        let (class, field, request_attribute) =
             match qualified.as_deref().and_then(|path| path.rsplit_once('.')) {
-                Some(("flask.request" | "flask.globals.request", field)) => (field, "request"),
+                Some(("flask.request" | "flask.globals.request", field)) => {
+                    (RequestClass::Flask, field, "request")
+                }
                 _ => {
                     let collection = follow_assigned_aliases(collection, code, bindings)?;
                     let receiver = collection.child_by_field_name("object")?;
@@ -36,24 +41,61 @@ pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'
                     let formal = bindings.parameter(receiver, code)?;
                     let annotation = formal.child_by_field_name("type")?;
                     let annotation = annotation.named_child(0).unwrap_or(annotation);
-                    if !matches!(
-                        bindings.qualify_imported_alias(annotation, code).as_deref(),
-                        Some("flask.Request" | "flask.wrappers.Request")
-                    ) {
-                        return None;
-                    }
+                    let class = match bindings.qualify_imported_alias(annotation, code).as_deref() {
+                        Some("flask.Request" | "flask.wrappers.Request") => RequestClass::Flask,
+                        Some("django.http.HttpRequest" | "django.http.request.HttpRequest") => {
+                            RequestClass::Django
+                        }
+                        _ => return None,
+                    };
                     let field = collection
                         .child_by_field_name("attribute")?
                         .utf8_text(code)
                         .ok()?;
-                    (field, "Request")
+                    (class, field, "Request")
                 }
             };
+        let request_attribute = match class {
+            RequestClass::Flask => request_attribute,
+            RequestClass::Django => "HttpRequest",
+        };
         if bindings.attributes_may_be_written(&[request_attribute, field, "keys"]) {
             return None;
         }
-        flask_request_collection_source(field)
+        match class {
+            RequestClass::Flask => flask_request_key_collection_source(field),
+            RequestClass::Django => django_request_key_collection_source(field),
+        }
     })
+}
+
+#[derive(Clone, Copy)]
+enum RequestClass {
+    Flask,
+    Django,
+}
+
+/// Werkzeug collections whose keys a client chooses: form and query field
+/// names, header names and cookie names.
+fn flask_request_key_collection_source(field: &str) -> Option<&'static str> {
+    match field {
+        "headers" => Some("flask.request.headers"),
+        "cookies" => Some("flask.request.cookies"),
+        _ => flask_request_collection_source(field),
+    }
+}
+
+/// The same collections of a Django `HttpRequest`. `META` holds the client's
+/// headers under `HTTP_` names next to the server's own variables.
+fn django_request_key_collection_source(field: &str) -> Option<&'static str> {
+    match field {
+        "GET" => Some("django.request.GET"),
+        "POST" => Some("django.request.POST"),
+        "COOKIES" => Some("django.request.COOKIES"),
+        "META" => Some("django.request.META"),
+        "headers" => Some("django.request.headers"),
+        _ => None,
+    }
 }
 
 fn flask_key_collection<'tree>(iterable: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
@@ -969,24 +1011,10 @@ pub(crate) fn yaml_loader_is_safe(call: Node, code: &[u8]) -> bool {
 /// render as HTML.
 pub(crate) fn response_content_type_is_non_html(raw: &str) -> bool {
     let body = raw.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-    let Some(value) = ["\"\"\"", "'''", "\"", "'"]
+    ["\"\"\"", "'''", "\"", "'"]
         .iter()
         .find_map(|q| body.strip_prefix(q)?.strip_suffix(q))
-    else {
-        return false;
-    };
-    let media = value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        media.as_str(),
-        "application/json" | "text/plain" | "text/csv" | "application/octet-stream"
-    ) || (media.starts_with("application/")
-        && media.ends_with("+json")
-        && !media.contains(['{', '}']))
+        .is_some_and(super::helpers::non_html_media_type)
 }
 
 /// True when the body argument of a `make_response` / `HttpResponse` call

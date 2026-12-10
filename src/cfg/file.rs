@@ -426,6 +426,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     if lang == "go" {
         language::go::mark_fixed_return_calls(&mut bodies, tree.root_node(), code);
         go_text_template::mark(&mut bodies, tree.root_node(), code);
+        go_response_media::mark(&mut bodies, tree.root_node(), code);
         go_mongo::annotate(
             &mut bodies,
             &mut summaries,
