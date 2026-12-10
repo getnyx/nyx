@@ -651,6 +651,7 @@ pub(super) fn lower_return(
             span: (ret.start_byte(), ret.end_byte()),
             enclosing_func,
         },
+        synthetic_sink: true,
         ..Default::default()
     });
     *call_ordinal += 1;
