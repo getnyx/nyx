@@ -30,6 +30,9 @@ pub(super) struct ParsedFile<'a> {
     /// `build_body_const_facts` accounted for 13.6% of wall-clock and a
     /// single-pass cache collapses that to ~4.5%.
     pub(super) body_const_facts_cache: OnceCell<Vec<Option<cfg_analysis::BodyConstFacts>>>,
+    /// File-scope integer facts of a C or C++ file, shared by every string
+    /// copy proof in the file.
+    pub(super) c_file_constants: OnceCell<cfg_analysis::buffers::FileConstants>,
 }
 
 impl<'a> ParsedFile<'a> {
@@ -55,6 +58,7 @@ impl<'a> ParsedFile<'a> {
             lang_rules,
             has_lang_rules,
             body_const_facts_cache: OnceCell::new(),
+            c_file_constants: OnceCell::new(),
         }
     }
 

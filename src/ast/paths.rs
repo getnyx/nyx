@@ -220,6 +220,8 @@ pub(super) fn is_test_suppressible_pattern(id: &str) -> bool {
         || crate::patterns::go_cookie::is_rule(id)
         // Test clients talk to throwaway servers with self-signed certificates.
         || crate::patterns::go_tls::is_rule(id)
+        // Test servers compare fixture credentials.
+        || id == crate::patterns::go_credential::RULE_ID
 }
 
 /// Directory components of `path` (the file name itself excluded).

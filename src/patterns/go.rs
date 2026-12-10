@@ -13,6 +13,7 @@ pub const PATTERNS: &[Pattern] = &[
     super::go_jwt::UNPINNED_ALGORITHM_PATTERN,
     super::go_cookie::SECURE_PATTERN,
     super::go_cookie::HTTP_ONLY_PATTERN,
+    super::go_credential::PATTERN,
     // ── Tier A: Command execution ──────────────────────────────────────
     Pattern {
         id: "go.cmdi.exec_command",

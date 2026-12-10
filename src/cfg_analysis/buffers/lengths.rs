@@ -379,6 +379,83 @@ fn enclosing_statement(n: Node) -> Option<Node> {
     None
 }
 
+impl<'t, 'c> FileNames<'t, 'c> {
+    /// One pass over the file: declared type names, macro names and the
+    /// identifiers macro bodies use.
+    pub(super) fn collect(root: Node<'t>, code: &'c [u8]) -> Self {
+        let text = |n: Node| -> &'c str { n.utf8_text(code).unwrap_or("") };
+        let mut out = FileNames::default();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let declared = match n.kind() {
+                "type_definition" => {
+                    let mut cursor = n.walk();
+                    for name in n.children_by_field_name("declarator", &mut cursor) {
+                        out.declared_types.insert(text(name));
+                    }
+                    None
+                }
+                "alias_declaration" | "class_specifier" | "struct_specifier"
+                | "union_specifier" | "enum_specifier" => n.child_by_field_name("name"),
+                _ => None,
+            };
+            if let Some(name) = declared {
+                out.declared_types.insert(text(name));
+            }
+            if !out.possible_wide_binding
+                && n.child_count() == 0
+                && matches!(text(n), "wcscpy" | "wcscat" | "std")
+            {
+                // A direct call site cannot declare its callee. Any other
+                // occurrence merits ordinary lexical lookup.
+                let mut callee = n;
+                while let Some(parent) = callee
+                    .parent()
+                    .filter(|p| p.kind() == "qualified_identifier")
+                {
+                    callee = parent;
+                }
+                out.possible_wide_binding = !callee.parent().is_some_and(|p| {
+                    p.kind() == "call_expression"
+                        && p.child_by_field_name("function") == Some(callee)
+                });
+            }
+            if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
+                if let Some(id) = n.child_by_field_name("name") {
+                    out.possible_wide_binding |= matches!(text(id), "wcscpy" | "wcscat" | "std");
+                    out.directives.entry(text(id)).or_default().push(n);
+                }
+                if let Some(v) = n.child_by_field_name("value") {
+                    out.words.extend(
+                        text(v)
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|w| !w.is_empty()),
+                    );
+                }
+                continue;
+            }
+            if n.kind() == "preproc_call"
+                && n.child_by_field_name("directive")
+                    .is_some_and(|d| text(d) == "#undef")
+                && let Some(id) = n.child_by_field_name("argument")
+            {
+                out.directives.entry(text(id).trim()).or_default().push(n);
+            }
+            let mut cursor = n.walk();
+            stack.extend(n.named_children(&mut cursor));
+        }
+        for directives in out.directives.values_mut() {
+            directives.sort_unstable_by_key(|n| n.start_byte());
+        }
+        out
+    }
+
+    /// Whether a macro of the file is named `name` or its body uses it.
+    pub(super) fn macro_mentions(&self, name: &str) -> bool {
+        self.directives.contains_key(name) || self.words.contains(name)
+    }
+}
+
 impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
     pub(super) fn new(
         body: Node<'t>,
@@ -434,76 +511,8 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
     /// Identifiers macro bodies of the file use.  A macro naming a local
     /// can write it where the function body shows no write.
     fn macros(&self, root: Node<'t>) -> &FileNames<'t, 'c> {
-        self.macros.get_or_init(|| {
-            let mut out = FileNames::default();
-            let mut stack = vec![root];
-            while let Some(n) = stack.pop() {
-                let declared = match n.kind() {
-                    "type_definition" => {
-                        let mut cursor = n.walk();
-                        for name in n.children_by_field_name("declarator", &mut cursor) {
-                            out.declared_types.insert(self.text(name));
-                        }
-                        None
-                    }
-                    "alias_declaration" | "class_specifier" | "struct_specifier"
-                    | "union_specifier" | "enum_specifier" => n.child_by_field_name("name"),
-                    _ => None,
-                };
-                if let Some(name) = declared {
-                    out.declared_types.insert(self.text(name));
-                }
-                if !out.possible_wide_binding
-                    && n.child_count() == 0
-                    && matches!(self.text(n), "wcscpy" | "wcscat" | "std")
-                {
-                    // A direct call site cannot declare its callee. Any other
-                    // occurrence merits ordinary lexical lookup.
-                    let mut callee = n;
-                    while let Some(parent) = callee
-                        .parent()
-                        .filter(|p| p.kind() == "qualified_identifier")
-                    {
-                        callee = parent;
-                    }
-                    out.possible_wide_binding = !callee.parent().is_some_and(|p| {
-                        p.kind() == "call_expression"
-                            && p.child_by_field_name("function") == Some(callee)
-                    });
-                }
-                if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
-                    if let Some(id) = n.child_by_field_name("name") {
-                        out.possible_wide_binding |=
-                            matches!(self.text(id), "wcscpy" | "wcscat" | "std");
-                        out.directives.entry(self.text(id)).or_default().push(n);
-                    }
-                    if let Some(v) = n.child_by_field_name("value") {
-                        out.words.extend(
-                            self.text(v)
-                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .filter(|w| !w.is_empty()),
-                        );
-                    }
-                    continue;
-                }
-                if n.kind() == "preproc_call"
-                    && n.child_by_field_name("directive")
-                        .is_some_and(|d| self.text(d) == "#undef")
-                    && let Some(id) = n.child_by_field_name("argument")
-                {
-                    out.directives
-                        .entry(self.text(id).trim())
-                        .or_default()
-                        .push(n);
-                }
-                let mut cursor = n.walk();
-                stack.extend(n.named_children(&mut cursor));
-            }
-            for directives in out.directives.values_mut() {
-                directives.sort_unstable_by_key(|n| n.start_byte());
-            }
-            out
-        })
+        self.macros
+            .get_or_init(|| FileNames::collect(root, self.code))
     }
 
     /// Whether compilation can include the directive on a path reaching the

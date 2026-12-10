@@ -833,3 +833,246 @@ fn rust_collection_written_outside_the_heap_stays_tainted() {
         assert_taint_fires("rust", &rust_fixture("", body));
     }
 }
+
+#[test]
+fn python_in_memory_buffer_carries_written_text() {
+    let src = r#"
+import io
+from io import BytesIO
+from flask import request
+
+def written():
+    buf = io.StringIO()
+    buf.write("/srv/")
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+
+def written_lines():
+    buf = BytesIO()
+    buf.writelines([b"/srv/", request.args.get("name").encode()])
+    return open(buf.getvalue())
+
+def read_back():
+    buf = io.StringIO()
+    buf.write(request.args.get("name"))
+    buf.seek(0)
+    return open(buf.read())
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [10, 15, 21]);
+}
+
+#[test]
+fn python_in_memory_buffer_keeps_other_buffers_and_earlier_reads_clean() {
+    let src = r#"
+import io
+from flask import request
+
+def other_buffer():
+    dirty = io.StringIO()
+    dirty.write(request.args.get("name"))
+    clean = io.StringIO()
+    clean.write("/srv/index")
+    return open(clean.getvalue())
+
+def read_before_write():
+    buf = io.StringIO()
+    buf.write("/srv/index")
+    path = buf.getvalue()
+    buf.write(request.args.get("name"))
+    return open(path)
+"#;
+    assert_taint_clean("python", src);
+}
+
+#[test]
+fn python_in_memory_buffer_honours_an_allowlist_on_the_written_text() {
+    let src = r#"
+import io
+from flask import request
+
+PAGES = {"about", "help"}
+
+def allowlisted():
+    page = request.args.get("p")
+    if page not in PAGES:
+        return None
+    buf = io.StringIO()
+    buf.write("/srv/pages/")
+    buf.write(page)
+    return open(buf.getvalue())
+
+def second_write_unchecked():
+    page = request.args.get("p")
+    if page not in PAGES:
+        return None
+    buf = io.StringIO()
+    buf.write(page)
+    buf.write(request.args.get("suffix"))
+    return open(buf.getvalue())
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
+}
+
+#[test]
+fn python_in_memory_buffer_requires_the_io_class() {
+    let local_class = r#"
+from flask import request
+
+class StringIO:
+    def write(self, text):
+        self.size = len(text)
+
+    def getvalue(self):
+        return "/srv/static/summary.txt"
+
+def local_class():
+    buf = StringIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+"#;
+    assert_taint_clean("python", local_class);
+    let imported = r#"
+import io
+from reporting.buffers import BytesIO
+from flask import request
+
+def project_class():
+    buf = BytesIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+
+def io_class():
+    buf = io.StringIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+"#;
+    assert_eq!(lang_taint_sink_lines(imported, "python"), [14]);
+}
+
+#[test]
+fn python_container_store_ignores_validation_of_a_newer_value_of_the_name() {
+    let src = r#"
+import os
+import subprocess
+from flask import request
+
+MODES = {"fast", "slow"}
+
+def list_copied_before_rebind():
+    mode = request.args.get("a")
+    saved = mode
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    words = ["run"]
+    words.append(saved)
+    os.system(" ".join(words))
+
+def argv_copied_before_rebind():
+    mode = request.args.get("a")
+    saved = mode
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    argv = ["sh", "-c"]
+    argv.append(saved)
+    subprocess.run(argv)
+
+def current_value():
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    words = ["run"]
+    words.append(mode)
+    os.system(" ".join(words))
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [16, 26]);
+}
+
+// Go local maps created in the statement list that reads them. The request
+// value is the source and `os.ReadFile` or `exec.Command` the sink.
+
+const GO_MAP_SLOTS: &str = r#"    files := make(map[string]string)
+    files["asked"] = name
+    files["fallback"] = "index.txt"
+"#;
+
+fn go_fixture(body: &str, sink: &str) -> String {
+    format!(
+        "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n)\n\nfunc serve(w http.ResponseWriter, r *http.Request) {{\n    name := r.URL.Query().Get(\"name\")\n{body}    {sink}\n}}\n"
+    )
+}
+
+const GO_READ_FILE: &str = "data, _ := os.ReadFile(\"/srv/\" + picked)\n    w.Write(data)";
+const GO_RUN: &str = "out, _ := exec.Command(picked).Output()\n    w.Write(out)";
+
+#[test]
+fn go_map_read_of_a_literal_slot_is_clean() {
+    for read in [
+        "    picked := files[\"fallback\"]\n",
+        // A key never stored reads the zero value.
+        "    picked := files[\"other\"]\n",
+        "    var picked = files[\"other\"]\n",
+    ] {
+        assert_taint_clean(
+            "go",
+            &go_fixture(&format!("{GO_MAP_SLOTS}{read}"), GO_READ_FILE),
+        );
+    }
+    let literal = "    files := map[string]string{\"asked\": name, \"fallback\": \"index.txt\"}\n    picked := files[\"fallback\"]\n";
+    assert_taint_clean("go", &go_fixture(literal, GO_READ_FILE));
+}
+
+#[test]
+fn go_map_read_keeps_unproven_slots() {
+    let read = "    picked := files[\"fallback\"]\n";
+    for between in [
+        "    files[\"fallback\"] = name\n",
+        "    other := files\n    other[\"fallback\"] = name\n",
+        "    if len(name) > 2 {\n        files[\"fallback\"] = name\n    }\n",
+        "    for k, v := range r.URL.Query() {\n        files[k] = v[0]\n    }\n",
+        "    keep(files, name)\n",
+        "    set := func() { files[\"fallback\"] = name }\n    set()\n",
+        "    p := &files\n    (*p)[\"fallback\"] = name\n",
+        "    slot := r.URL.Query().Get(\"slot\")\n    files[slot] = name\n",
+        "    files = map[string]string{\"fallback\": name}\n",
+    ] {
+        let src = format!(
+            "{}func keep(m map[string]string, v string) {{ m[\"fallback\"] = v }}\n",
+            go_fixture(&format!("{GO_MAP_SLOTS}{between}{read}"), GO_READ_FILE)
+        );
+        assert_taint_fires("go", &src);
+    }
+    for read in [
+        "    picked := files[\"asked\"]\n",
+        "    picked := files[\"fallback\"] + name\n",
+    ] {
+        assert_taint_fires(
+            "go",
+            &go_fixture(&format!("{GO_MAP_SLOTS}{read}"), GO_READ_FILE),
+        );
+    }
+}
+
+#[test]
+fn go_map_read_in_a_loop_sees_stores_after_it() {
+    let body = "    files := make(map[string]string)\n    for i := 0; i < 2; i++ {\n        picked := files[\"fallback\"]\n        data, _ := os.ReadFile(picked)\n        w.Write(data)\n        files[\"fallback\"] = name\n    }\n";
+    assert_taint_fires("go", &go_fixture(body, ""));
+}
+
+#[test]
+fn go_map_choice_of_literal_commands_is_clean() {
+    let tools = "    tools := map[string]string{\"disk\": \"df\", \"clock\": \"uptime\"}\n    tools[\"who\"] = \"whoami\"\n";
+    let src = go_fixture(&format!("{tools}    picked := tools[name]\n"), GO_RUN);
+    assert_taint_clean("go", &src);
+    for extra in [
+        "    tools[\"custom\"] = r.URL.Query().Get(\"cmd\")\n",
+        "    tools[name] = name\n",
+    ] {
+        let src = go_fixture(
+            &format!("{tools}{extra}    picked := tools[name]\n"),
+            GO_RUN,
+        );
+        assert!(lang_taint_sink_lines(&src, "go").contains(&15), "{src}");
+    }
+}
