@@ -5,6 +5,7 @@ use super::parsed_file::ParsedFile;
 use crate::cfg::BodyId;
 use crate::commands::scan::Diag;
 use crate::labels::{Cap, DataLabel};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// Map the second segment of a pattern ID (e.g. "cmdi" from "py.cmdi.os_system")
@@ -90,6 +91,11 @@ pub(super) struct TaintSuppressionCtx {
     /// canonical enough to subsume language-specific AST rule IDs such as
     /// `py.cmdi.subprocess_shell` or `c.cmdi.system`.
     specific_taint_finding_caps_by_line: HashMap<usize, u32>,
+    /// Python bodies lowered for [`python_payload_is_constant`], by index in
+    /// `file_cfg.bodies`, once per body however many matches it holds.
+    /// `None` when lowering failed or a branch was folded on a condition the
+    /// proof does not trust.
+    python_payload_ssa: RefCell<HashMap<usize, Option<crate::ssa::SsaBody>>>,
 }
 
 /// Spans of sinks the SSA engine proved read only constants and proven
@@ -108,6 +114,7 @@ impl TaintSuppressionCtx {
         !self.should_suppress(&diagnostic.id, diagnostic.line)
             && !self.is_redundant_ast_pattern(&diagnostic.id, diagnostic.line)
             && !go_payload_is_literal(parsed, diagnostic)
+            && !python_payload_is_constant(parsed, diagnostic, &self.python_payload_ssa)
             && !c_string_operation_is_proven(parsed, diagnostic)
     }
 
@@ -403,6 +410,7 @@ impl TaintSuppressionCtx {
             source_killed_bodies,
             interproc_sanitizer_caps_by_body,
             specific_taint_finding_caps_by_line,
+            python_payload_ssa: RefCell::default(),
         }
     }
 
@@ -584,6 +592,183 @@ fn go_payload_is_literal(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         code,
         &exprs,
     )
+}
+
+/// Whether a Python code execution, command execution or deserialization
+/// pattern match is on a call whose payload is proven constant on every
+/// SSA definition reaching the call (see `queries::python_code`).  The
+/// function's SSA form is lowered without copy propagation and with constant
+/// branches folded.  A fold is trusted only on integer arithmetic over
+/// locals written once, by a statement the graph sees, since the folder
+/// looks a variable up by name; and never on `/`, `%` or `<<`, whose Python
+/// meaning differs from the folder's.
+fn python_payload_is_constant(
+    parsed: &ParsedFile,
+    diagnostic: &Diag,
+    lowered: &RefCell<HashMap<usize, Option<crate::ssa::SsaBody>>>,
+) -> bool {
+    use super::queries::python_code;
+    if parsed.source.lang_slug != "python" || !python_code::is_payload_rule(&diagnostic.id) {
+        return false;
+    }
+    let tree = &parsed.source.tree;
+    let code = parsed.source.bytes;
+    let (Some(row), Some(column)) = (
+        diagnostic.line.checked_sub(1),
+        diagnostic.col.checked_sub(1),
+    ) else {
+        return false;
+    };
+    let point = tree_sitter::Point { row, column };
+    let Some(anchor) = tree.root_node().descendant_for_point_range(point, point) else {
+        return false;
+    };
+    let Some(call) = std::iter::successors(Some(anchor), |n| n.parent())
+        .find(|n| n.kind() == "call")
+        .filter(|c| {
+            c.child_by_field_name("function").is_some_and(|f| {
+                f.start_byte() <= anchor.start_byte() && anchor.end_byte() <= f.end_byte()
+            })
+        })
+    else {
+        return false;
+    };
+    // The call must run in the body of the function around it, not in a
+    // lambda, class body or comprehension of its own.
+    let Some(function) = std::iter::successors(call.parent(), |n| n.parent()).find(|n| {
+        matches!(
+            n.kind(),
+            "function_definition"
+                | "lambda"
+                | "class_definition"
+                | "module"
+                | "list_comprehension"
+                | "dictionary_comprehension"
+                | "set_comprehension"
+                | "generator_expression"
+        )
+    }) else {
+        return false;
+    };
+    if function.kind() != "function_definition" {
+        return false;
+    }
+    let (start, end) = (call.start_byte(), call.end_byte());
+    let Some((body_index, body)) = parsed
+        .file_cfg
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.meta.span.0 <= start && end <= b.meta.span.1)
+        .min_by_key(|(_, b)| b.meta.span.1 - b.meta.span.0)
+        .filter(|(_, b)| {
+            function.start_byte() <= b.meta.span.0 && b.meta.span.1 <= function.end_byte()
+        })
+    else {
+        return false;
+    };
+    let Some(node) = body
+        .graph
+        .node_indices()
+        .filter(|&n| {
+            let (s, e) = body.graph[n].ast.span;
+            s <= start && end <= e
+        })
+        .min_by_key(|&n| {
+            let (s, e) = body.graph[n].ast.span;
+            e - s
+        })
+    else {
+        return false;
+    };
+    let bindings = parsed.source.python_bindings();
+    let root = tree.root_node();
+    let mut lowered = lowered.borrow_mut();
+    let Some(ssa) = lowered
+        .entry(body_index)
+        .or_insert_with(|| {
+            let ssa = crate::cfg_analysis::go_values::lower_unpropagated(body)?;
+            let trusted_fold = |n: petgraph::graph::NodeIndex, arith: &crate::cfg::CondArith| {
+                python_fold_is_trusted(arith, &mut |name| {
+                    let (s, e) = body.graph[n].ast.span;
+                    root.descendant_for_byte_range(s, e)
+                        .and_then(|condition| first_identifier(condition, name, code))
+                        .is_some_and(|ident| bindings.local_written_once(ident, code))
+                })
+            };
+            crate::cfg_analysis::go_values::branches_folded_on(&body.graph, &ssa, trusted_fold)
+                .then_some(ssa)
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    let reads = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| b.body.iter())
+        .filter(|inst| inst.cfg_node == node)
+        .flat_map(|inst| inst.uses_iter())
+        .collect();
+    let site = python_code::SsaSite {
+        cfg: &body.graph,
+        ssa,
+        root,
+        reads,
+    };
+    python_code::payload_is_constant(&diagnostic.id, call, code, bindings, Some(&site))
+}
+
+/// Integer arithmetic with Python's meaning whose every variable passes
+/// `visible`.  Python's `/` is true division, its `%` follows the divisor's
+/// sign and its `<<` never overflows, so none of them folds.
+fn python_fold_is_trusted(
+    arith: &crate::cfg::CondArith,
+    visible: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    use crate::cfg::{BinOp, CondArith};
+    match arith {
+        CondArith::Lit(_) | CondArith::Bool(_) => true,
+        CondArith::Var(name) => visible(name),
+        CondArith::Neg(inner) => python_fold_is_trusted(inner, visible),
+        CondArith::Bin(op, left, right) => {
+            !matches!(op, BinOp::Div | BinOp::Mod | BinOp::LeftShift)
+                && python_fold_is_trusted(left, visible)
+                && python_fold_is_trusted(right, visible)
+        }
+    }
+}
+
+/// The first identifier spelled `name` in `node`, not inside a nested
+/// suite or scope.
+fn first_identifier<'t>(
+    node: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if current.kind() == "identifier" && current.utf8_text(code) == Ok(name) {
+            return Some(current);
+        }
+        if matches!(
+            current.kind(),
+            "block"
+                | "function_definition"
+                | "lambda"
+                | "class_definition"
+                | "list_comprehension"
+                | "dictionary_comprehension"
+                | "set_comprehension"
+                | "generator_expression"
+        ) {
+            continue;
+        }
+        let mut cursor = current.walk();
+        let children: Vec<_> = current.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    None
 }
 
 /// Resolve the diagnostic to its enclosing call and function before applying

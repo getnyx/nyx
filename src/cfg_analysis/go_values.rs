@@ -216,6 +216,17 @@ pub(crate) fn branches_folded_on_literals_only(cfg: &Cfg, ssa: &SsaBody) -> bool
             CondArith::Bin(_, l, r) => reads_variable(l) || reads_variable(r),
         }
     }
+    branches_folded_on(cfg, ssa, |_, arith| !reads_variable(arith))
+}
+
+/// True unless some branch of the body lost an edge to constant folding on
+/// a condition `accept` rejects, or on one without integer arithmetic.
+/// `accept` gets the `If` or `Loop` node and its arithmetic.
+pub(crate) fn branches_folded_on(
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    accept: impl Fn(NodeIndex, &CondArith) -> bool,
+) -> bool {
     cfg.node_indices().all(|n| {
         let info = &cfg[n];
         if !matches!(info.kind, StmtKind::If | StmtKind::Loop) {
@@ -232,7 +243,7 @@ pub(crate) fn branches_folded_on_literals_only(cfg: &Cfg, ssa: &SsaBody) -> bool
         matches!(
             block.terminator,
             Terminator::Branch { .. } | Terminator::Switch { .. }
-        ) || info.cond_arith.as_ref().is_some_and(|a| !reads_variable(a))
+        ) || info.cond_arith.as_ref().is_some_and(|a| accept(n, a))
     })
 }
 
