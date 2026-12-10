@@ -483,6 +483,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
+    if lang == "cpp" {
+        cpp_containers::mark(&mut bodies, tree.root_node(), code);
+    }
     let rust_credential_comparisons = if lang == "rust" {
         rust_credential::collect(tree.root_node(), code)
     } else {
