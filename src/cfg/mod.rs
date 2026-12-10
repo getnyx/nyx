@@ -120,6 +120,7 @@ mod python_literal_collections;
 pub mod python_predicate;
 mod python_request;
 mod python_returned_closure;
+mod python_session;
 pub(crate) use python_configparser::stored_option_value as python_config_stored_value;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
@@ -127,10 +128,8 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod python_xml_entities;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_client_auth;
 mod rust_collections;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_credential;
 mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
