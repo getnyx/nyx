@@ -4505,9 +4505,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
 ///
-/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
-/// when the callee is a call on the outer callee's receiver chain, the node
-/// records that call's arguments, so its positions line up.
+/// Go `db.QueryRow(q, v).Scan(&x)` and Rust `builder.insert_header(p).finish()`
+/// are rebound together with their arguments: when the callee is a call on
+/// the outer callee's receiver chain, the node records that call's arguments,
+/// so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -4517,7 +4518,7 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
-                || (lang == Lang::Go
+                || (matches!(lang, Lang::Go | Lang::Rust)
                     && info.call.callee.as_deref().is_some_and(|callee| {
                         let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
                         outer
@@ -5633,6 +5634,14 @@ impl CfgAnalysis for UnguardedSink {
             // writer type, so the flow is not confirmed here (`!has_taint`)
             // and the structural finding would be a twin false positive.
             if !has_taint && go_fprintf_writer_non_response(ctx, *sink, sink_caps) {
+                continue;
+            }
+
+            // Go response write after a literal non-HTML `Content-Type`
+            // (`cfg::go_response_media`): the taint engine drops
+            // `HTML_ESCAPE` on the same node.
+            if !has_taint && sink_caps == Cap::HTML_ESCAPE && ctx.cfg[*sink].non_html_response_write
+            {
                 continue;
             }
 

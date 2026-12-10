@@ -834,6 +834,161 @@ fn rust_collection_written_outside_the_heap_stays_tainted() {
     }
 }
 
+#[test]
+fn python_in_memory_buffer_carries_written_text() {
+    let src = r#"
+import io
+from io import BytesIO
+from flask import request
+
+def written():
+    buf = io.StringIO()
+    buf.write("/srv/")
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+
+def written_lines():
+    buf = BytesIO()
+    buf.writelines([b"/srv/", request.args.get("name").encode()])
+    return open(buf.getvalue())
+
+def read_back():
+    buf = io.StringIO()
+    buf.write(request.args.get("name"))
+    buf.seek(0)
+    return open(buf.read())
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [10, 15, 21]);
+}
+
+#[test]
+fn python_in_memory_buffer_keeps_other_buffers_and_earlier_reads_clean() {
+    let src = r#"
+import io
+from flask import request
+
+def other_buffer():
+    dirty = io.StringIO()
+    dirty.write(request.args.get("name"))
+    clean = io.StringIO()
+    clean.write("/srv/index")
+    return open(clean.getvalue())
+
+def read_before_write():
+    buf = io.StringIO()
+    buf.write("/srv/index")
+    path = buf.getvalue()
+    buf.write(request.args.get("name"))
+    return open(path)
+"#;
+    assert_taint_clean("python", src);
+}
+
+#[test]
+fn python_in_memory_buffer_honours_an_allowlist_on_the_written_text() {
+    let src = r#"
+import io
+from flask import request
+
+PAGES = {"about", "help"}
+
+def allowlisted():
+    page = request.args.get("p")
+    if page not in PAGES:
+        return None
+    buf = io.StringIO()
+    buf.write("/srv/pages/")
+    buf.write(page)
+    return open(buf.getvalue())
+
+def second_write_unchecked():
+    page = request.args.get("p")
+    if page not in PAGES:
+        return None
+    buf = io.StringIO()
+    buf.write(page)
+    buf.write(request.args.get("suffix"))
+    return open(buf.getvalue())
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
+}
+
+#[test]
+fn python_in_memory_buffer_requires_the_io_class() {
+    let local_class = r#"
+from flask import request
+
+class StringIO:
+    def write(self, text):
+        self.size = len(text)
+
+    def getvalue(self):
+        return "/srv/static/summary.txt"
+
+def local_class():
+    buf = StringIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+"#;
+    assert_taint_clean("python", local_class);
+    let imported = r#"
+import io
+from reporting.buffers import BytesIO
+from flask import request
+
+def project_class():
+    buf = BytesIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+
+def io_class():
+    buf = io.StringIO()
+    buf.write(request.args.get("name"))
+    return open(buf.getvalue())
+"#;
+    assert_eq!(lang_taint_sink_lines(imported, "python"), [14]);
+}
+
+#[test]
+fn python_container_store_ignores_validation_of_a_newer_value_of_the_name() {
+    let src = r#"
+import os
+import subprocess
+from flask import request
+
+MODES = {"fast", "slow"}
+
+def list_copied_before_rebind():
+    mode = request.args.get("a")
+    saved = mode
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    words = ["run"]
+    words.append(saved)
+    os.system(" ".join(words))
+
+def argv_copied_before_rebind():
+    mode = request.args.get("a")
+    saved = mode
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    argv = ["sh", "-c"]
+    argv.append(saved)
+    subprocess.run(argv)
+
+def current_value():
+    mode = request.args.get("b")
+    if mode not in MODES:
+        return "bad"
+    words = ["run"]
+    words.append(mode)
+    os.system(" ".join(words))
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [16, 26]);
+}
+
 // Go local maps created in the statement list that reads them. The request
 // value is the source and `os.ReadFile` or `exec.Command` the sink.
 

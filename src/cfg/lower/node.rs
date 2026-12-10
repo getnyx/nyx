@@ -255,7 +255,7 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "python"
         && labels.is_empty()
         && let Some(HeaderExpr::Iterable(iterable)) = header
-        && let Some(source) = python_shapes::flask_request_key_source(iterable, code)
+        && let Some(source) = python_shapes::request_key_source(iterable, code)
         && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
     {
         labels.push(label);
@@ -3527,6 +3527,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3701,6 +3702,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
