@@ -304,6 +304,23 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go credential comparisons report only when one side is a request
+        // credential, the other a value the server holds, and the result
+        // decides a rejection (see `go_credential`).
+        if meta.id == crate::patterns::go_credential::RULE_ID
+            && !vuln_node.is_some_and(|cmp| {
+                self.go_credentials
+                    .get_or_init(|| {
+                        crate::patterns::go_credential::GoCredentialIndex::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(cmp)
+            })
+        {
+            return None;
+        }
         // Go cookie rules: the query finds a cookie construction or write;
         // `go_cookie` resolves the packages and judges the sent attributes.
         if crate::patterns::go_cookie::is_rule(meta.id)
