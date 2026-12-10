@@ -592,9 +592,12 @@ mod inherited;"#,
     let mut config = common::test_config(AnalysisMode::Full);
     config.scanner.verify = false;
     let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
-    let actual: Vec<_> = diagnostics
+    // A modelled HTML sink on the same flow takes the finding over. Its
+    // taint finding starts at any request accessor the source labels name,
+    // without the construction rule's proof of what the accessor returns.
+    let mut actual: Vec<_> = diagnostics
         .iter()
-        .filter(|d| d.id == "rs.html.request_markup")
+        .filter(|d| d.id == "rs.html.request_markup" || html_taint(d))
         .map(|d| {
             let evidence = d.evidence.as_ref().unwrap();
             (
@@ -608,7 +611,22 @@ mod inherited;"#,
             )
         })
         .collect();
-    assert_eq!(actual, [("markup.rs", 2, 3)]);
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            ("extension.rs", 2, 4),
+            ("literal.rs", 2, 4),
+            ("markup.rs", 2, 4)
+        ]
+    );
+}
+
+fn html_taint(d: &nyx_scanner::commands::scan::Diag) -> bool {
+    d.id.starts_with("taint-unsanitised-flow")
+        && d.evidence
+            .as_ref()
+            .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0)
 }
 
 #[test]
@@ -631,8 +649,10 @@ pub fn escape(value: &str) -> String { value.replace('<', "&lt;") }
     )
     .unwrap();
     // (file, format arguments, reported rule ids)
-    let markup: &[&str] = &["rs.html.request_markup"];
-    let both: &[&str] = &["rs.html.request_markup", "rs.redirect.meta_refresh"];
+    // The response constructor is a modelled HTML sink, so the taint
+    // finding at the constructor replaces the construction finding.
+    let markup: &[&str] = &["taint-unsanitised-flow"];
+    let both: &[&str] = &["taint-unsanitised-flow", "rs.redirect.meta_refresh"];
     let none: &[&str] = &[];
     let cases: &[(&str, &str, &[&str])] = &[
         (
@@ -758,7 +778,9 @@ pub fn escape(value: &str) -> String { value.replace('<', "&lt;") }
     let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
     let mut actual: Vec<_> = diagnostics
         .iter()
-        .filter(|d| d.id == "rs.html.request_markup" || d.id == "rs.redirect.meta_refresh")
+        .filter(|d| {
+            d.id == "rs.html.request_markup" || d.id == "rs.redirect.meta_refresh" || html_taint(d)
+        })
         .map(|d| {
             let evidence = d.evidence.as_ref().unwrap();
             assert_eq!(evidence.source.as_ref().unwrap().line, 2);
@@ -769,7 +791,7 @@ pub fn escape(value: &str) -> String { value.replace('<', "&lt;") }
                     .to_str()
                     .unwrap()
                     .to_owned(),
-                d.id.clone(),
+                d.id.split(' ').next().unwrap().to_owned(),
                 d.line,
             )
         })
@@ -777,9 +799,13 @@ pub fn escape(value: &str) -> String { value.replace('<', "&lt;") }
     actual.sort_unstable();
     let mut expected: Vec<_> = cases
         .iter()
-        .flat_map(|(name, _, ids)| {
-            ids.iter()
-                .map(move |id| ((*name).to_owned(), (*id).to_owned(), 3))
+        .flat_map(|(name, arguments, ids)| {
+            // The taint finding is at the constructor after the template.
+            let reply = 4 + arguments.matches('\n').count();
+            ids.iter().map(move |id| {
+                let line = if id.starts_with("taint") { reply } else { 3 };
+                ((*name).to_owned(), (*id).to_owned(), line)
+            })
         })
         .collect();
     expected.sort_unstable();
@@ -2034,4 +2060,232 @@ pub fn sign_in(request: &super::desk::DeskRequest) -> super::desk::DeskResponse 
         .collect()
     };
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn html_template_substitutions_are_judged_where_they_land() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    let entities = r#".replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")"#;
+    let reply = "super::web::PageResponse::ok(&page)";
+    // (file, handler body after `let value = req.param("note");`, reported)
+    let cases: Vec<(&str, String, bool)> = vec![
+        (
+            "nested_format",
+            format!("let line = format!(\"Note: {{}}\", value);\nlet page = format!(\"<p>{{}}</p>\", line);\n{reply}"),
+            true,
+        ),
+        (
+            "struct_field",
+            format!("let card = Card {{ title: req.param(\"title\") }};\nlet page = format!(\"<h3 class='t'>{{}}</h3>\", card.title);\n{reply}"),
+            true,
+        ),
+        (
+            "error_arm",
+            format!("match value.parse::<u32>() {{\nOk(n) => {{ let page = format!(\"<p>{{}}</p>\", n); {reply} }}\nErr(_) => {{ let page = format!(\"<p>bad {{}}</p>\", value); {reply} }}\n}}"),
+            true,
+        ),
+        (
+            "two_holes",
+            format!("let page = format!(\"<p>{{}}</p><p>{{}}</p>\", \"fixed\", value);\n{reply}"),
+            true,
+        ),
+        (
+            "brackets_stripped_in_attribute",
+            format!("let kept = value.replace('<', \"\").replace('>', \"\");\nlet page = format!(\"<input value=\\\"{{}}\\\">\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "brackets_stripped_by_strings_in_attribute",
+            format!("let kept = value.replace(\"<\", \"\").replace(\">\", \"\");\nlet page = format!(\"<input value=\\\"{{}}\\\">\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_url",
+            format!("let kept = value{entities};\nlet page = format!(\"<a href=\\\"{{}}\\\">open</a>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_handler",
+            format!("let kept = value{entities};\nlet page = format!(\"<b onclick=\\\"show({{}})\\\">x</b>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "double_quote_only_in_single_quotes",
+            format!("let kept = value.replace('\"', \"&quot;\");\nlet page = format!(\"<b title='{{}}'>x</b>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_text",
+            format!("let kept = value{entities};\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "entities_in_attribute",
+            format!("let kept = value{entities};\nlet page = format!(\"<b title=\\\"{{}}\\\">x</b>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "brackets_stripped_in_text",
+            format!("let kept = value.replace('<', \"\");\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_in_arguments",
+            format!("let page = format!(\"<b title=\\\"{{}}\\\">x</b>\", escape_markup(&value));\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_in_field",
+            format!("let card = Card {{ title: escape_markup(&value) }};\nlet page = format!(\"<h3>{{}}</h3>\", card.title);\n{reply}"),
+            false,
+        ),
+        (
+            "script_string",
+            format!("let kept = value.replace('\\\\', \"\\\\\\\\\").replace('\"', \"\\\\\\\"\").replace('<', \"\\\\u003c\");\nlet page = format!(\"<script>let note = \\\"{{}}\\\";</script>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "script_string_backslash_last",
+            format!("let kept = value.replace('\"', \"\\\\\\\"\").replace('\\\\', \"\\\\\\\\\").replace('<', \"\\\\u003c\");\nlet page = format!(\"<script>let note = \\\"{{}}\\\";</script>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "percent_encoded_url",
+            format!("let kept: String = value.bytes().map(|b| match b {{\nb'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => String::from(b as char),\n_ => format!(\"%{{:02X}}\", b),\n}}).collect();\nlet page = format!(\"<img src='{{}}'>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "character_map_in_text",
+            format!("let kept = value.chars().map(|c| match c {{\n'<' => \"&lt;\".to_string(),\n'&' => \"&amp;\".to_string(),\nc => c.to_string(),\n}}).collect::<String>();\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "character_map_in_attribute",
+            format!("let kept = value.chars().map(|c| match c {{\n'<' => \"&lt;\".to_string(),\n'&' => \"&amp;\".to_string(),\nc => c.to_string(),\n}}).collect::<String>();\nlet page = format!(\"<b title=\\\"{{}}\\\">x</b>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "rebuilt_in_loop",
+            format!("let mut kept = String::new();\nfor c in value.chars() {{ if c != '<' {{ kept.push(c); }} }}\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "json_text",
+            format!("let page = format!(\"{{{{\\\"note\\\": \\\"{{}}\\\"}}}}\", value);\n{reply}"),
+            false,
+        ),
+        (
+            "plain_text",
+            format!("let page = format!(\"Saved {{}}\", value);\n{reply}"),
+            false,
+        ),
+        (
+            "body_replaced",
+            "let page = format!(\"<p>{}</p>\", value);\nlet mut out = super::web::PageResponse::ok(&page);\nout.body = String::from(\"<p>done</p>\");\nout".to_owned(),
+            false,
+        ),
+    ];
+    for (name, body, _) in &cases {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!(
+                "struct Card {{ title: String }}\nfn escape_markup(s: &str) -> String {{ s{entities} }}\npub fn render(req: &super::web::InboxRequest) -> super::web::PageResponse {{\nlet value = req.param(\"note\");\n{body}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("lib.rs"), "mod web;").unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let actual: BTreeSet<String> = diagnostics
+        .iter()
+        .filter(|d| html_taint(d) || d.id == "rs.html.request_markup")
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected: BTreeSet<String> = cases
+        .iter()
+        .filter(|(_, _, reported)| *reported)
+        .map(|(name, _, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn actix_bodies_proven_not_html_are_not_html_sinks() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nactix-web = \"4\"\nserde_json = \"1\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"use actix_web::{HttpRequest, HttpResponse};
+
+pub async fn as_json(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let body = format!("{{\"note\": \"{}\"}}", note);
+    HttpResponse::Ok().content_type("application/json").body(body)
+}
+
+pub async fn as_markup(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let body = format!("<p>{}</p>", note);
+    HttpResponse::Ok().content_type("text/html").body(body)
+}
+
+pub async fn serialized(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().body(serde_json::to_string(&note).unwrap())
+}
+
+pub async fn escaped(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    HttpResponse::Ok().content_type("text/html").body(format!("<p title=\"{}\">{}</p>", note, note))
+}
+
+pub async fn escaped_link(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    let body = format!("<a href=\"{}\">open</a>", note);
+    HttpResponse::Ok().content_type("text/html").body(body)
+}
+"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut lines: Vec<usize> = diagnostics
+        .iter()
+        .filter(|d| html_taint(d))
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    // `as_markup` and the entity-escaped value that starts a link.
+    assert_eq!(lines, [12, 28]);
 }

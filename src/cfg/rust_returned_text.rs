@@ -57,6 +57,32 @@ pub struct ReturnedRequestText {
     constructor: Option<StringAccessor>,
 }
 
+/// Whether the constructor `ctor` stores its text argument as the body of
+/// a response whose media type it leaves to the framework default.
+pub(crate) fn constructor_stores_body(
+    ctor: &StringAccessor,
+    globals: Option<&GlobalSummaries>,
+    namespace: &str,
+) -> bool {
+    let check = || {
+        let global = globals?;
+        let key = method_key(ctor, global, namespace)?;
+        let owner = ctor.receiver_type.rsplit("::").next()?;
+        if !global.direct_supertypes_of(key.lang, owner).is_empty() {
+            return None;
+        }
+        let declaration = global.get(key)?;
+        if declaration.param_names.first()? == "self" {
+            return None;
+        }
+        let body = global.get_body_shape(key)?;
+        Some(body.node_meta.get(&0).is_some_and(|entry| {
+            entry.info.rust_forwards_text && entry.info.rust_stores_response_body
+        }))
+    };
+    check() == Some(true)
+}
+
 impl ReturnedRequestText {
     pub(crate) fn confirmed(
         &self,

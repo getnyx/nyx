@@ -1892,7 +1892,9 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "rust" && !labels.iter().any(|l| matches!(l, DataLabel::Sanitizer(_))) {
         if let Some(cn) = call_ast {
             if cn.fkind() == "call_expression" || cn.fkind() == "method_call_expression" {
-                if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code) {
+                if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code)
+                    .or_else(|| crate::cfg::rust_html_flow::entity_escape_cap(cn, code))
+                {
                     labels.push(DataLabel::Sanitizer(caps));
                 }
             }
@@ -3537,6 +3539,9 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        rust_html_template: None,
+        rust_escape_chain: None,
+        rust_html_response_ctor: None,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
@@ -3711,6 +3716,9 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        rust_html_template: None,
+        rust_escape_chain: None,
+        rust_html_response_ctor: None,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,

@@ -1,0 +1,1168 @@
+//! Rust HTML response bodies built with `format!`: where each substitution
+//! lands in the markup, which character rewrites a value went through on its
+//! way there, and which response constructors in return position receive the
+//! text as their body.
+//!
+//! Escaping is judged per substitution. Element text needs `<` neutralised,
+//! a quoted attribute its quote, a URL attribute its quote and every
+//! character a scheme needs, and a script, style, event handler, unquoted
+//! attribute or tag position a word alphabet: entity escaping does not make
+//! a value safe there.
+use super::html_template::{HOLE, HolePlace, hole_place};
+use super::literals::rust_encoded_maps::{MapShape, char_map_shape, rust_method_receiver};
+use super::rust_format_dirs::StringAccessor;
+use crate::cfg::BodyCfg;
+use crate::labels::{Cap, DataLabel};
+use tree_sitter::Node;
+
+/// What an escaper has to remove or escape for a substitution to be inert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Element text or raw text other than script and style: `<`.
+    Lt,
+    /// Inside a comment: `>`.
+    Gt,
+    /// A plain attribute value delimited by this quote.
+    Quote(u8),
+    /// A URL attribute delimited by this quote whose value the substitution
+    /// starts: the quote, `:` and `&` (an entity can spell a colon).
+    Url(u8),
+    /// A JavaScript string delimited by this quote inside a script block.
+    ScriptString(u8),
+    /// Script, style, event handler, unquoted attribute or tag position:
+    /// only a word alphabet is inert.
+    Alphabet,
+}
+
+impl Need {
+    /// Whether a value escaped for HTML text and quoted attributes (the
+    /// meaning of the `HTML_ESCAPE` capability) is inert here.
+    pub fn met_by_entity_escaping(self) -> bool {
+        matches!(self, Self::Lt | Self::Gt | Self::Quote(_))
+    }
+}
+
+/// How a substitution reads its value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoleOperand {
+    /// A literal constant.
+    Literal,
+    /// A variable or a field path below it, optionally passed through one
+    /// function call (`escape(&x)`).
+    Value {
+        root: String,
+        wrapper: Option<String>,
+    },
+    /// Anything else.
+    Opaque,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateHole {
+    pub operand: HoleOperand,
+    pub need: Need,
+}
+
+/// A `format!` whose template is HTML, with one entry per substitution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlTemplate {
+    pub holes: Vec<TemplateHole>,
+}
+
+/// One rewrite of a character escaping chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hop {
+    /// `.replace(old, new)` with literal arguments.
+    Replace { old: String, new: String },
+    /// A per-character map (see [`MapShape`]).
+    Map {
+        mapped: u128,
+        written: u128,
+        passed: u128,
+        default_pass: bool,
+    },
+}
+
+/// A chain of character rewrites applied to the variable `input`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscapeChain {
+    pub input: String,
+    pub hops: Vec<Hop>,
+}
+
+const ALL: u128 = u128::MAX;
+
+fn bits(s: &str) -> u128 {
+    s.chars()
+        .filter(char::is_ascii)
+        .fold(0, |b, c| b | (1u128 << (c as u32)))
+}
+
+fn bit(c: char) -> u128 {
+    if c.is_ascii() { 1u128 << (c as u32) } else { 0 }
+}
+
+/// What is known about the characters of a string value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscapeFact {
+    /// ASCII characters the value cannot contain.
+    pub absent: u128,
+    /// Characters that only occur preceded by an escaping backslash.
+    pub backslashed: u128,
+    /// Every backslash in the value starts an escape pair.
+    pub backslashes_paired: bool,
+}
+
+impl EscapeFact {
+    /// Text that can hold anything.
+    pub const RAW: Self = Self {
+        absent: 0,
+        backslashed: 0,
+        backslashes_paired: false,
+    };
+    /// Identity of [`Self::meet`]: a value that holds no input.
+    pub const TOP: Self = Self {
+        absent: ALL,
+        backslashed: ALL,
+        backslashes_paired: true,
+    };
+
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            absent: self.absent & other.absent,
+            backslashed: self.backslashed & other.backslashed,
+            backslashes_paired: self.backslashes_paired && other.backslashes_paired,
+        }
+    }
+
+    pub fn apply(mut self, hop: &Hop) -> Self {
+        match hop {
+            Hop::Replace { old, new } => {
+                let introduced = bits(new);
+                let mut chars = old.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => {
+                        self.absent = (self.absent | bit(c)) & !introduced;
+                        let pair = new.strip_prefix('\\').and_then(|rest| {
+                            let mut it = rest.chars();
+                            it.next().filter(|_| it.next().is_none())
+                        });
+                        if c == '\\' && pair == Some('\\') {
+                            // Doubling every backslash unpairs earlier escapes.
+                            self.backslashes_paired = true;
+                            self.backslashed = 0;
+                        } else if pair == Some(c) {
+                            self.backslashed &= !introduced;
+                            if self.backslashes_paired {
+                                self.backslashed |= bit(c);
+                            }
+                        } else {
+                            self.backslashed &= !introduced;
+                            if c == '\\' || trailing_backslash(new) {
+                                self.backslashes_paired = false;
+                                self.backslashed = 0;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Removing a longer string can join its neighbours.
+                        self.absent &= !introduced;
+                        self.backslashed = 0;
+                        self.backslashes_paired = false;
+                    }
+                }
+            }
+            Hop::Map {
+                mapped,
+                written,
+                passed,
+                default_pass,
+            } => {
+                self.absent = if *default_pass {
+                    (self.absent | mapped) & !written
+                } else {
+                    ALL & !written & !(passed & !self.absent)
+                };
+                self.backslashed = 0;
+                self.backslashes_paired = self.absent & bit('\\') != 0;
+            }
+        }
+        self
+    }
+
+    pub fn has_no(self, chars: &str) -> bool {
+        let b = bits(chars);
+        self.absent & b == b
+    }
+
+    pub fn meets(self, need: Need) -> bool {
+        match need {
+            Need::Lt => self.has_no("<"),
+            Need::Gt => self.has_no(">"),
+            Need::Quote(q) => self.has_no(&(q as char).to_string()),
+            Need::Url(q) => self.has_no(":&") && self.has_no(&(q as char).to_string()),
+            Need::ScriptString(q) => {
+                let q = bit(q as char);
+                self.has_no("<")
+                    && (self.absent & q != 0 || self.backslashed & q != 0)
+                    && (self.backslashes_paired || self.has_no("\\"))
+            }
+            Need::Alphabet => {
+                let word =
+                    bits("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.~%");
+                self.absent | word == ALL
+            }
+        }
+    }
+}
+
+/// Whether `s` ends in an odd run of backslashes, which would escape the
+/// character that follows it.
+fn trailing_backslash(s: &str) -> bool {
+    s.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1
+}
+
+/// Methods that return the receiver's text unchanged or with case or
+/// surrounding whitespace changed, which no escaper relies on.
+fn transparent_method(name: &str) -> bool {
+    matches!(
+        name,
+        "as_str"
+            | "as_ref"
+            | "as_deref"
+            | "clone"
+            | "to_string"
+            | "to_owned"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "to_lowercase"
+            | "to_uppercase"
+            | "to_ascii_lowercase"
+            | "to_ascii_uppercase"
+            | "unwrap"
+            | "unwrap_or_default"
+    )
+}
+
+/// The method name after the last `.` of an SSA callee.
+pub fn callee_is_transparent(callee: &str) -> bool {
+    transparent_method(callee.rsplit('.').next().unwrap_or(callee))
+}
+
+/// Annotate Rust format nodes with their HTML template, character rewrite
+/// chains with their hops, and response constructors in return position
+/// with the HTML body sink they are.
+pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+    let mut static_macros = None;
+    for body in bodies.iter_mut() {
+        for info in body.graph.node_weights_mut() {
+            let Some(callee) = info.call.callee.as_deref() else {
+                continue;
+            };
+            let template = callee == "format";
+            let chain = callee.contains("replace") || callee.contains("collect");
+            let ctor = callee.contains("::")
+                && !info
+                    .taint
+                    .labels
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Sink(_)));
+            let body_sink = info
+                .taint
+                .labels
+                .contains(&DataLabel::Sink(Cap::HTML_ESCAPE));
+            if !template && !chain && !ctor && !body_sink {
+                continue;
+            }
+            let (start, end) = info.ast.span;
+            let Some(node) = root.descendant_for_byte_range(start, end) else {
+                continue;
+            };
+            let Some(value) = statement_value(node) else {
+                continue;
+            };
+            if template {
+                let static_macros =
+                    *static_macros.get_or_insert_with(|| only_static_macros(root, code));
+                info.rust_html_template = html_template(value, code, static_macros).map(Box::new);
+            } else if chain {
+                info.rust_escape_chain = escape_chain(value, code, false).map(Box::new);
+            }
+            if ctor && let Some(accessor) = response_constructor(value, code) {
+                info.taint.labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+                info.call.sink_payload_args = Some(vec![0]);
+                info.rust_html_response_ctor = Some(Box::new(accessor));
+            } else if body_sink && non_html_body(value, code) {
+                info.non_html_response_write = true;
+            }
+        }
+    }
+}
+
+/// Whether the file's standard names are unknown only because of item
+/// macros that define statics (`lazy_static!`, `thread_local!`), which
+/// cannot rebind `format!`. An include, a glob import, an extern crate or
+/// `macro_use` can.
+fn only_static_macros(root: Node, code: &[u8]) -> bool {
+    let mut stack = vec![root];
+    let mut seen = 0usize;
+    while let Some(scope) = stack.pop() {
+        let mut c = scope.walk();
+        for mut item in scope.named_children(&mut c) {
+            if item.kind() == "expression_statement"
+                && let Some(inner) = item.named_child(0)
+            {
+                item = inner;
+            }
+            seen += 1;
+            if seen > 4096 {
+                return false;
+            }
+            match item.kind() {
+                "macro_invocation" => {
+                    let name = item
+                        .child_by_field_name("macro")
+                        .and_then(|m| super::helpers::node_str(m, code))
+                        .unwrap_or("");
+                    if !matches!(
+                        name.trim_start_matches("::"),
+                        "lazy_static"
+                            | "lazy_static::lazy_static"
+                            | "thread_local"
+                            | "std::thread_local"
+                    ) {
+                        return false;
+                    }
+                }
+                "extern_crate_declaration" | "macro_definition" => return false,
+                "use_declaration" => {
+                    let mut uc = item.walk();
+                    let mut stack = vec![item];
+                    while let Some(n) = stack.pop() {
+                        if n.kind() == "use_wildcard" {
+                            return false;
+                        }
+                        stack.extend(n.named_children(&mut uc).collect::<Vec<_>>());
+                    }
+                }
+                "attribute_item" | "inner_attribute_item" => {
+                    if super::helpers::node_str(item, code).is_none_or(|t| {
+                        t.contains("macro_use") || t.contains("no_implicit_prelude")
+                    }) {
+                        return false;
+                    }
+                }
+                "mod_item" => {
+                    if let Some(body) = item.child_by_field_name("body") {
+                        stack.push(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// The expression a statement evaluates: the value of `let x = <v>;`, of an
+/// assignment or of a `return`, or the expression itself.
+fn statement_value(mut n: Node) -> Option<Node> {
+    loop {
+        n = match n.kind() {
+            "expression_statement" | "return_expression" => n.named_child(0)?,
+            "let_declaration" => n.child_by_field_name("value")?,
+            "assignment_expression" => n.child_by_field_name("right")?,
+            "reference_expression" => n.child_by_field_name("value")?,
+            _ => return Some(n),
+        };
+    }
+}
+
+fn literal_text(n: Node, code: &[u8]) -> Option<String> {
+    match n.kind() {
+        "string_literal" | "raw_string_literal" | "char_literal" => {
+            super::literals::rust_literal_value(n, code)
+        }
+        _ => None,
+    }
+}
+
+/// The hops of `x.replace(..)..` and `x.chars().map(..).collect()` chains,
+/// with transparent methods between them.
+///
+/// With `typed_input`, a character map must read a variable declared a
+/// standard string, as a sanitizer capability requires.
+fn escape_chain(value: Node, code: &[u8], typed_input: bool) -> Option<EscapeChain> {
+    let mut hops = Vec::new();
+    let mut node = value;
+    for _ in 0..24 {
+        match node.kind() {
+            "identifier" => return base(hops, super::helpers::node_str(node, code)?),
+            "reference_expression" | "parenthesized_expression" => {
+                node = node
+                    .child_by_field_name("value")
+                    .or_else(|| node.named_child(0))?;
+            }
+            "call_expression" => {
+                let func = node.child_by_field_name("function")?;
+                let args = node.child_by_field_name("arguments")?;
+                let method = match func.kind() {
+                    "field_expression" => {
+                        super::helpers::node_str(func.child_by_field_name("field")?, code)?
+                    }
+                    "generic_function" => {
+                        let inner = func.child_by_field_name("function")?;
+                        if inner.kind() != "field_expression" {
+                            return None;
+                        }
+                        super::helpers::node_str(inner.child_by_field_name("field")?, code)?
+                    }
+                    _ => return None,
+                };
+                let count = args.named_child_count();
+                match method {
+                    "replace" if count == 2 => {
+                        let old = literal_text(args.named_child(0)?, code)?;
+                        let new = literal_text(args.named_child(1)?, code)?;
+                        if old.is_empty() {
+                            return None;
+                        }
+                        hops.push(Hop::Replace { old, new });
+                        node = rust_method_receiver(node, "replace", code)?;
+                    }
+                    "collect" if count == 0 => {
+                        let map = rust_method_receiver(node, "collect", code)?;
+                        let iter = rust_method_receiver(map, "map", code)?;
+                        let MapShape {
+                            mapped,
+                            written,
+                            passed,
+                            default_pass,
+                        } = char_map_shape(
+                            node,
+                            iter,
+                            map.child_by_field_name("arguments")?,
+                            code,
+                            typed_input,
+                        )?;
+                        hops.push(Hop::Map {
+                            mapped,
+                            written,
+                            passed,
+                            default_pass,
+                        });
+                        node = rust_method_receiver(iter, "chars", code)
+                            .or_else(|| rust_method_receiver(iter, "bytes", code))?;
+                    }
+                    m if count == 0 && transparent_method(m) => {
+                        node = func.child_by_field_name("value")?;
+                    }
+                    _ => return base(hops, ""),
+                }
+            }
+            _ => return base(hops, ""),
+        }
+    }
+    None
+}
+
+/// The chain that ends at a base expression. A base other than a variable
+/// (`input` empty) can hold any text.
+fn base(mut hops: Vec<Hop>, input: &str) -> Option<EscapeChain> {
+    if hops.is_empty() {
+        return None;
+    }
+    hops.reverse();
+    Some(EscapeChain {
+        input: input.to_owned(),
+        hops,
+    })
+}
+
+/// Whether a chain applied to arbitrary text leaves no `<`, `>`, `"` or `'`
+/// in it, which makes it an escaper for element text and quoted attributes.
+pub(in crate::cfg) fn entity_escape_cap(call: Node, code: &[u8]) -> Option<Cap> {
+    let chain = escape_chain(call, code, true)?;
+    let fact = chain
+        .hops
+        .iter()
+        .fold(EscapeFact::RAW, |fact, hop| fact.apply(hop));
+    fact.has_no("<>\"'").then_some(Cap::HTML_ESCAPE)
+}
+
+/// A `format!` whose template is HTML.
+fn html_template(mac: Node, code: &[u8], static_macros: bool) -> Option<HtmlTemplate> {
+    if !super::rust_request::unshadowed_format(mac, code)
+        || !(static_macros || super::language::rust_returns::standard_name("format"))
+    {
+        return None;
+    }
+    let tokens = mac.named_child(1).filter(|n| n.kind() == "token_tree")?;
+    let segments = super::expressions::numeric_values::split_format_macro_segments(tokens);
+    let (first, args) = segments.split_first()?;
+    let [template] = first.as_slice() else {
+        return None;
+    };
+    if !matches!(template.kind(), "string_literal" | "raw_string_literal") {
+        return None;
+    }
+    let template = super::literals::rust_literal_value(*template, code)?;
+
+    // Positional and named arguments.
+    let mut positional: Vec<&[Node]> = Vec::new();
+    let mut named: Vec<(&str, &[Node])> = Vec::new();
+    for arg in args {
+        match arg.as_slice() {
+            [name, eq, rest @ ..]
+                if name.kind() == "identifier" && eq.kind() == "=" && !rest.is_empty() =>
+            {
+                named.push((super::helpers::node_str(*name, code)?, rest));
+            }
+            tokens => {
+                if !named.is_empty() {
+                    return None;
+                }
+                positional.push(tokens);
+            }
+        }
+    }
+
+    enum Arg<'a> {
+        Index(usize),
+        Name(&'a str),
+    }
+    let mut text = String::with_capacity(template.len());
+    let mut refs: Vec<(usize, Arg)> = Vec::new();
+    let mut next = 0usize;
+    let mut rest = template.as_str();
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '{' | '}' if rest.starts_with(c) => {
+                rest = &rest[1..];
+                text.push(c);
+            }
+            '{' => {
+                let close = rest.find('}')?;
+                let inner = &rest[..close];
+                rest = &rest[close + 1..];
+                let (arg, spec) = inner.split_once(':').unwrap_or((inner, ""));
+                if spec.contains(['$', '*']) || inner.contains('{') {
+                    return None;
+                }
+                let arg = arg.trim();
+                let r = if arg.is_empty() {
+                    next += 1;
+                    Arg::Index(next - 1)
+                } else if let Ok(i) = arg.parse::<usize>() {
+                    Arg::Index(i)
+                } else {
+                    Arg::Name(arg)
+                };
+                refs.push((text.len(), r));
+                text.push(HOLE);
+            }
+            '}' | HOLE => return None,
+            c => text.push(c),
+        }
+    }
+    if refs.is_empty() {
+        return None;
+    }
+    let mut holes = Vec::with_capacity(refs.len());
+    for (offset, r) in refs {
+        let tokens = match r {
+            Arg::Index(i) => Some(*positional.get(i)?),
+            Arg::Name(name) => named.iter().find(|(n, _)| *n == name).map(|(_, t)| *t),
+        };
+        let operand = match (tokens, r) {
+            (Some(tokens), _) => match hole_operand(tokens, code) {
+                HoleOperand::Value {
+                    root,
+                    wrapper: None,
+                } => {
+                    let wrapper = first_field(tokens, code)
+                        .and_then(|field| field_wrapper(mac, &root, field, code));
+                    HoleOperand::Value { root, wrapper }
+                }
+                operand => operand,
+            },
+            (None, Arg::Name(name)) => HoleOperand::Value {
+                root: name.to_owned(),
+                wrapper: None,
+            },
+            (None, Arg::Index(_)) => return None,
+        };
+        let need = need_at(&text, offset)?;
+        holes.push(TemplateHole { operand, need });
+    }
+    Some(HtmlTemplate { holes })
+}
+
+/// The field read by an operand `root.field..`.
+fn first_field<'c>(tokens: &[Node], code: &'c [u8]) -> Option<&'c str> {
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t.kind(), "&" | "mutable_specifier" | "mut"))?;
+    match tokens.get(start..start + 3)? {
+        [root, dot, field]
+            if root.kind() == "identifier" && dot.kind() == "." && field.kind() == "identifier" =>
+        {
+            super::helpers::node_str(*field, code)
+        }
+        _ => None,
+    }
+}
+
+/// The function that wraps the initializer of `root.field` when `root` is
+/// bound earlier in the same block by `let root = Type { field: f(..), .. }`.
+/// The operand then reads that function's result.
+fn field_wrapper(scope: Node, root: &str, field: &str, code: &[u8]) -> Option<String> {
+    let mut stmt = scope;
+    while stmt.parent()?.kind() != "block" {
+        stmt = stmt.parent()?;
+    }
+    let mut prev = stmt.prev_named_sibling();
+    while let Some(decl) = prev {
+        prev = decl.prev_named_sibling();
+        if decl.kind() != "let_declaration" {
+            continue;
+        }
+        let pattern = decl.child_by_field_name("pattern")?;
+        if pattern.kind() != "identifier" || super::helpers::node_str(pattern, code)? != root {
+            continue;
+        }
+        let value = decl.child_by_field_name("value")?;
+        if value.kind() != "struct_expression" {
+            return None;
+        }
+        let body = value.child_by_field_name("body")?;
+        let mut c = body.walk();
+        let init = body
+            .named_children(&mut c)
+            .filter(|f| f.kind() == "field_initializer")
+            .find(|f| {
+                f.child_by_field_name("field")
+                    .and_then(|n| super::helpers::node_str(n, code))
+                    == Some(field)
+            })?;
+        let call = init.child_by_field_name("value")?;
+        if call.kind() != "call_expression"
+            || call
+                .child_by_field_name("arguments")
+                .is_none_or(|a| a.named_child_count() != 1)
+        {
+            return None;
+        }
+        let func = call.child_by_field_name("function")?;
+        if !matches!(func.kind(), "identifier" | "scoped_identifier") {
+            return None;
+        }
+        return super::helpers::node_str(func, code).map(str::to_owned);
+    }
+    None
+}
+
+/// URL-valued attributes, where a value that starts the attribute can pick
+/// the scheme.
+const URL_ATTRIBUTES: &[&str] = &[
+    "action",
+    "archive",
+    "background",
+    "cite",
+    "classid",
+    "codebase",
+    "data",
+    "dynsrc",
+    "formaction",
+    "href",
+    "icon",
+    "longdesc",
+    "lowsrc",
+    "manifest",
+    "ping",
+    "poster",
+    "profile",
+    "src",
+    "srcset",
+    "usemap",
+    "xlink:href",
+];
+
+fn need_at(text: &str, offset: usize) -> Option<Need> {
+    Some(match hole_place(text, offset)? {
+        HolePlace::Text => Need::Lt,
+        HolePlace::Comment => Need::Gt,
+        HolePlace::Tag => Need::Alphabet,
+        HolePlace::RawText { element, start } => {
+            if element.eq_ignore_ascii_case("script") {
+                match script_string_quote(&text[start..offset]) {
+                    Some(q) => Need::ScriptString(q),
+                    None => Need::Alphabet,
+                }
+            } else if element.eq_ignore_ascii_case("style") {
+                Need::Alphabet
+            } else {
+                Need::Lt
+            }
+        }
+        HolePlace::Attribute { name, quote, .. } => {
+            let Some(q) = quote else {
+                return Some(Need::Alphabet);
+            };
+            let name = name.to_ascii_lowercase();
+            if name.starts_with("on") || name == "style" {
+                Need::Alphabet
+            } else if URL_ATTRIBUTES.contains(&name.as_str()) {
+                let open = text[..offset].rfind(q as char)?;
+                let prefix = &text[open + 1..offset];
+                if prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | HOLE))
+                {
+                    Need::Url(q)
+                } else {
+                    Need::Quote(q)
+                }
+            } else {
+                Need::Quote(q)
+            }
+        }
+    })
+}
+
+/// The quote of the JavaScript string literal that is open at the end of
+/// `code`, or `None` when the end lies outside every string. A template
+/// literal or a comment counts as outside.
+fn script_string_quote(code: &str) -> Option<u8> {
+    let bytes = code.as_bytes();
+    let mut open: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match open {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == q || b == b'\n' {
+                    open = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => open = Some(b),
+                b'`' => return None,
+                b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => return None,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    open
+}
+
+/// The operand tokens of one format argument.
+fn hole_operand(tokens: &[Node], code: &[u8]) -> HoleOperand {
+    let mut tokens = tokens;
+    while let [first, rest @ ..] = tokens
+        && matches!(first.kind(), "&" | "mutable_specifier" | "mut")
+    {
+        tokens = rest;
+    }
+    let text = |n: &Node| super::helpers::node_str(*n, code);
+    match tokens {
+        [single] => match single.kind() {
+            "string_literal" | "raw_string_literal" | "char_literal" | "integer_literal"
+            | "float_literal" | "boolean_literal" => HoleOperand::Literal,
+            "identifier" | "self" => match text(single) {
+                Some(name) => HoleOperand::Value {
+                    root: name.to_owned(),
+                    wrapper: None,
+                },
+                None => HoleOperand::Opaque,
+            },
+            _ => HoleOperand::Opaque,
+        },
+        [head, ..] if matches!(head.kind(), "identifier" | "self") => {
+            path_operand(tokens, code).unwrap_or(HoleOperand::Opaque)
+        }
+        _ => HoleOperand::Opaque,
+    }
+}
+
+/// `a.b.c`, `a.b.method()` with a transparent method, or `f(&a.b)` /
+/// `m::f(a)` with one plain argument.
+fn path_operand(tokens: &[Node], code: &[u8]) -> Option<HoleOperand> {
+    let text = |n: &Node| super::helpers::node_str(*n, code);
+    let mut i = 0;
+    let mut path = String::new();
+    // A leading `a::b::f` names a function.
+    while let (Some(name), Some(sep)) = (tokens.get(i), tokens.get(i + 1)) {
+        if sep.kind() != "::" || name.kind() != "identifier" {
+            break;
+        }
+        path.push_str(text(name)?);
+        path.push_str("::");
+        i += 2;
+    }
+    let first = tokens.get(i)?;
+    if !matches!(first.kind(), "identifier" | "self") {
+        return None;
+    }
+    if let Some(call) = tokens.get(i + 1).filter(|t| t.kind() == "token_tree") {
+        if i + 2 != tokens.len() {
+            return None;
+        }
+        path.push_str(text(first)?);
+        let mut c = call.walk();
+        let inner: Vec<Node> = call
+            .children(&mut c)
+            .filter(|n| !matches!(n.kind(), "(" | ")"))
+            .collect();
+        return match hole_operand(&inner, code) {
+            HoleOperand::Value {
+                root,
+                wrapper: None,
+            } => Some(HoleOperand::Value {
+                root,
+                wrapper: Some(path),
+            }),
+            _ => None,
+        };
+    }
+    if !path.is_empty() {
+        return None;
+    }
+    let root = text(first)?.to_owned();
+    i += 1;
+    // `.field` steps, optionally ending in a transparent method call.
+    while i < tokens.len() {
+        if tokens[i].kind() != "." {
+            return None;
+        }
+        let name = tokens.get(i + 1).filter(|n| n.kind() == "identifier")?;
+        match tokens.get(i + 2) {
+            Some(args) if args.kind() == "token_tree" => {
+                if args.named_child_count() != 0 || !transparent_method(text(name)?) {
+                    return None;
+                }
+                i += 3;
+            }
+            _ => i += 2,
+        }
+    }
+    Some(HoleOperand::Value {
+        root,
+        wrapper: None,
+    })
+}
+
+/// `Type::ctor(arg)` returned from a function declared to return `Type`,
+/// either as its value or from a `return`. The constructor still has to be
+/// shown to store `arg` as the response body.
+fn response_constructor(call: Node, code: &[u8]) -> Option<StringAccessor> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let callee = call.child_by_field_name("function")?;
+    if callee.kind() != "scoped_identifier" {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let ty = super::helpers::node_str(callee.child_by_field_name("path")?, code)?;
+    let method = super::helpers::node_str(callee.child_by_field_name("name")?, code)?;
+    let function = returned_from(call)?;
+    let declared = super::helpers::node_str(function.child_by_field_name("return_type")?, code)?;
+    // A generic parameter can share the name of the response type.
+    let response = super::rust_request::is_handler_response_type(function, ty)
+        && (function.child_by_field_name("type_parameters").is_none() || ty.contains("::"));
+    (declared == ty && response).then(|| StringAccessor {
+        receiver_type: ty.to_owned(),
+        method: method.to_owned(),
+    })
+}
+
+/// The function whose result `expr` is: its tail value through blocks,
+/// `if` branches and `match` arms, or the value of a `return`.
+fn returned_from(expr: Node) -> Option<Node> {
+    let mut n = expr;
+    for _ in 0..64 {
+        let parent = n.parent()?;
+        match parent.kind() {
+            "return_expression" => {
+                let mut up = parent;
+                loop {
+                    up = up.parent()?;
+                    match up.kind() {
+                        "function_item" => return Some(up),
+                        "closure_expression" | "async_block" => return None,
+                        _ => {}
+                    }
+                }
+            }
+            "block" => {
+                let last = parent
+                    .named_child(u32::try_from(parent.named_child_count().checked_sub(1)?).ok()?)?;
+                if last != n {
+                    return None;
+                }
+            }
+            "expression_statement" => {
+                // A block-like expression in tail position is wrapped
+                // without a semicolon.
+                let mut c = parent.walk();
+                if parent.children(&mut c).any(|t| t.kind() == ";") {
+                    return None;
+                }
+            }
+            "if_expression" => {
+                if parent.child_by_field_name("condition") == Some(n) {
+                    return None;
+                }
+            }
+            "else_clause" | "match_block" => {}
+            "match_arm" => {
+                if parent.child_by_field_name("value") != Some(n) {
+                    return None;
+                }
+            }
+            "match_expression" => {
+                if parent.child_by_field_name("body") != Some(n) {
+                    return None;
+                }
+            }
+            "function_item" => {
+                return (parent.child_by_field_name("body") == Some(n)).then_some(parent);
+            }
+            _ => return None,
+        }
+        n = parent;
+    }
+    None
+}
+
+/// A body sink whose response is not HTML: a literal non-HTML content type
+/// on the builder that receives the body, or a body serialized by
+/// `serde_json`.
+fn non_html_body(call: Node, code: &[u8]) -> bool {
+    if call.kind() != "call_expression" {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    if args.named_child_count() == 1
+        && args
+            .named_child(0)
+            .and_then(|a| statement_value(a))
+            .is_some_and(|a| serde_json_text(a, code))
+    {
+        return true;
+    }
+    // Walk the builder chain below the body call.
+    let mut node = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "field_expression")
+        .and_then(|f| f.child_by_field_name("value"));
+    for _ in 0..16 {
+        let Some(n) = node else {
+            return false;
+        };
+        if n.kind() != "call_expression" {
+            return false;
+        }
+        let Some(func) = n.child_by_field_name("function") else {
+            return false;
+        };
+        if func.kind() == "field_expression"
+            && let Some(name) = func
+                .child_by_field_name("field")
+                .and_then(|f| super::helpers::node_str(f, code))
+            && name == "content_type"
+            && let Some(arg) = n
+                .child_by_field_name("arguments")
+                .filter(|a| a.named_child_count() == 1)
+                .and_then(|a| a.named_child(0))
+        {
+            return literal_text(arg, code).is_some_and(|t| non_html_media(&t));
+        }
+        node = (func.kind() == "field_expression")
+            .then(|| func.child_by_field_name("value"))
+            .flatten();
+    }
+    false
+}
+
+fn non_html_media(media: &str) -> bool {
+    let essence = media
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/json"
+        || essence == "text/plain"
+        || essence == "text/csv"
+        || essence == "application/octet-stream"
+}
+
+/// `serde_json::to_string(..)` and friends, with `unwrap`, `expect`,
+/// `unwrap_or_default` or `?` after them.
+fn serde_json_text(mut n: Node, code: &[u8]) -> bool {
+    for _ in 0..4 {
+        match n.kind() {
+            "try_expression" => match n.named_child(0) {
+                Some(inner) => n = inner,
+                None => return false,
+            },
+            "call_expression" => {
+                let Some(func) = n.child_by_field_name("function") else {
+                    return false;
+                };
+                match func.kind() {
+                    "field_expression" => {
+                        let name = func
+                            .child_by_field_name("field")
+                            .and_then(|f| super::helpers::node_str(f, code));
+                        if !matches!(name, Some("unwrap" | "expect" | "unwrap_or_default")) {
+                            return false;
+                        }
+                        match func.child_by_field_name("value") {
+                            Some(inner) => n = inner,
+                            None => return false,
+                        }
+                    }
+                    "scoped_identifier" => {
+                        return matches!(
+                            super::helpers::node_str(func, code),
+                            Some(
+                                "serde_json::to_string"
+                                    | "serde_json::to_string_pretty"
+                                    | "serde_json::to_vec"
+                                    | "serde_json::to_vec_pretty"
+                            )
+                        );
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn need(template: &str) -> Option<Need> {
+        let offset = template.find(HOLE)?;
+        need_at(template, offset)
+    }
+
+    #[test]
+    fn hole_needs_follow_markup_context() {
+        assert_eq!(need("<p>\u{FFFF}</p>"), Some(Need::Lt));
+        assert_eq!(need("<input value=\"\u{FFFF}\">"), Some(Need::Quote(b'"')));
+        assert_eq!(need("<input value='\u{FFFF}'>"), Some(Need::Quote(b'\'')));
+        assert_eq!(need("<input value=\u{FFFF}>"), Some(Need::Alphabet));
+        assert_eq!(need("<a href='\u{FFFF}'>x</a>"), Some(Need::Url(b'\'')));
+        assert_eq!(
+            need("<a href='/u/\u{FFFF}'>x</a>"),
+            Some(Need::Quote(b'\''))
+        );
+        assert_eq!(
+            need("<b onclick=\"go('\u{FFFF}')\">x</b>"),
+            Some(Need::Alphabet)
+        );
+        assert_eq!(
+            need("<script>var n=\"\u{FFFF}\";</script>"),
+            Some(Need::ScriptString(b'"'))
+        );
+        assert_eq!(
+            need("<script>var n=\u{FFFF};</script>"),
+            Some(Need::Alphabet)
+        );
+        assert_eq!(
+            need("<style>p{color:\u{FFFF}}</style>"),
+            Some(Need::Alphabet)
+        );
+        assert_eq!(need("<head><title>\u{FFFF}</title></head>"), Some(Need::Lt));
+        assert_eq!(need("<p>a</p><!-- \u{FFFF} -->"), Some(Need::Gt));
+        assert_eq!(need("{\"name\": \"\u{FFFF}\"}"), None);
+        assert_eq!(need("Hello, \u{FFFF}!"), None);
+    }
+
+    fn replace(old: &str, new: &str) -> Hop {
+        Hop::Replace {
+            old: old.into(),
+            new: new.into(),
+        }
+    }
+
+    #[test]
+    fn entity_chain_meets_text_and_quoted_attributes_only() {
+        let fact = [
+            replace("&", "&amp;"),
+            replace("<", "&lt;"),
+            replace(">", "&gt;"),
+            replace("\"", "&quot;"),
+            replace("'", "&#x27;"),
+        ]
+        .iter()
+        .fold(EscapeFact::RAW, |f, h| f.apply(h));
+        assert!(fact.meets(Need::Lt));
+        assert!(fact.meets(Need::Quote(b'"')));
+        assert!(fact.meets(Need::Quote(b'\'')));
+        assert!(!fact.meets(Need::Url(b'"')));
+        assert!(!fact.meets(Need::Alphabet));
+    }
+
+    #[test]
+    fn stripping_angle_brackets_leaves_the_quote() {
+        let fact = [replace("<", ""), replace(">", "")]
+            .iter()
+            .fold(EscapeFact::RAW, |f, h| f.apply(h));
+        assert!(fact.meets(Need::Lt));
+        assert!(!fact.meets(Need::Quote(b'"')));
+    }
+
+    #[test]
+    fn javascript_string_escape_needs_backslashes_first() {
+        let escaped = [
+            replace("\\", "\\\\"),
+            replace("\"", "\\\""),
+            replace("<", "\\u003c"),
+        ]
+        .iter()
+        .fold(EscapeFact::RAW, |f, h| f.apply(h));
+        assert!(escaped.meets(Need::ScriptString(b'"')));
+        assert!(!escaped.meets(Need::ScriptString(b'\'')));
+        let late = [
+            replace("\"", "\\\""),
+            replace("\\", "\\\\"),
+            replace("<", "\\u003c"),
+        ]
+        .iter()
+        .fold(EscapeFact::RAW, |f, h| f.apply(h));
+        assert!(!late.meets(Need::ScriptString(b'"')));
+    }
+
+    #[test]
+    fn map_with_pass_through_default_keeps_unmapped_characters() {
+        let hop = Hop::Map {
+            mapped: bits("<>&\""),
+            written: bits("&lt;gtamp;quo"),
+            passed: 0,
+            default_pass: true,
+        };
+        let fact = EscapeFact::RAW.apply(&hop);
+        assert!(fact.meets(Need::Lt));
+        assert!(fact.meets(Need::Quote(b'"')));
+        assert!(!fact.meets(Need::Quote(b'\'')));
+    }
+}

@@ -129,6 +129,7 @@ pub(crate) mod rust_credential;
 mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
 mod rust_fs;
+pub(crate) mod rust_html_flow;
 mod rust_meta_refresh;
 mod rust_receivers;
 mod rust_redirect_origin;

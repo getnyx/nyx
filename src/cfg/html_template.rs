@@ -16,6 +16,26 @@ pub(super) enum HoleContext<'a> {
     Attribute { tag: &'a str },
 }
 
+/// Where the substitution lands, in the terms an escaper has to meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HolePlace<'a> {
+    /// Ordinary element content.
+    Text,
+    /// The content of a raw text element such as `script`, `style` or
+    /// `textarea`, which runs from byte `start` to its end tag.
+    RawText { element: &'a str, start: usize },
+    /// Inside an HTML comment.
+    Comment,
+    /// Inside a tag, outside every attribute value.
+    Tag,
+    /// The value of attribute `name`, written with `quote` or unquoted.
+    Attribute {
+        tag: &'a str,
+        name: &'a str,
+        quote: Option<u8>,
+    },
+}
+
 /// HTML elements, including obsolete ones that browsers still parse.
 const ELEMENTS: &[&str] = &[
     "a",
@@ -169,13 +189,21 @@ fn space(b: u8) -> bool {
 /// The context of the single [`HOLE`] in `text` when `text` is an HTML
 /// template, `None` otherwise.
 pub(super) fn hole_context(text: &str) -> Option<HoleContext<'_>> {
-    let hole = text.find(HOLE)?;
+    Some(match hole_place(text, text.find(HOLE)?)? {
+        HolePlace::Attribute { tag, .. } => HoleContext::Attribute { tag },
+        _ => HoleContext::Markup,
+    })
+}
+
+/// Where byte offset `hole` of `text` lands when `text` is an HTML template,
+/// `None` otherwise.
+pub(super) fn hole_place(text: &str, hole: usize) -> Option<HolePlace<'_>> {
     // A structured payload that carries markup inside a string value.
     if text.trim_start().starts_with(['{', '[']) {
         return None;
     }
     let bytes = text.as_bytes();
-    let mut context = HoleContext::Markup;
+    let mut context = HolePlace::Text;
     let mut evidence = false;
     let mut foreign = 0usize;
     let mut i = 0;
@@ -187,6 +215,9 @@ pub(super) fn hole_context(text: &str) -> Option<HoleContext<'_>> {
             i = comment
                 .find("-->")
                 .map_or(text.len(), |end| open + 4 + end + 3);
+            if (open..i).contains(&hole) {
+                context = HolePlace::Comment;
+            }
             continue;
         }
         if let Some(declaration) = rest.strip_prefix("<!") {
@@ -224,14 +255,15 @@ pub(super) fn hole_context(text: &str) -> Option<HoleContext<'_>> {
                 return None;
             }
         }
-        let (end, in_value) = tag_end(bytes, name_end, hole)?;
+        let (end, value) = tag_end(bytes, name_end, hole)?;
         if (open..end).contains(&hole) {
-            context = if in_value && !closing {
-                HoleContext::Attribute {
+            context = match value {
+                Some((name_start, name_end, quote)) if !closing => HolePlace::Attribute {
                     tag: &text[open..end],
-                }
-            } else {
-                HoleContext::Markup
+                    name: &text[name_start..name_end],
+                    quote,
+                },
+                _ => HolePlace::Tag,
             };
         }
         i = end;
@@ -246,6 +278,12 @@ pub(super) fn hole_context(text: &str) -> Option<HoleContext<'_>> {
             }
         } else if foreign == 0 && named(RAW_TEXT, name) {
             i = end_tag(text, end, name).unwrap_or(text.len());
+            if (end..i).contains(&hole) {
+                context = HolePlace::RawText {
+                    element: name,
+                    start: end,
+                };
+            }
         }
     }
     evidence.then_some(context)
@@ -261,13 +299,17 @@ fn custom_element(name: &str) -> bool {
 }
 
 /// The byte after the `>` that ends the tag whose attributes start at `i`,
-/// and whether `hole` lies inside one of its attribute values.
-fn tag_end(bytes: &[u8], mut i: usize, hole: usize) -> Option<(usize, bool)> {
-    let mut in_value = false;
+/// and, when `hole` lies inside one of its attribute values, that
+/// attribute's name span and quote.
+type HoleValue = Option<(usize, usize, Option<u8>)>;
+
+fn tag_end(bytes: &[u8], mut i: usize, hole: usize) -> Option<(usize, HoleValue)> {
+    let mut in_value = None;
     loop {
         while bytes.get(i).is_some_and(|&b| space(b) || b == b'/') {
             i += 1;
         }
+        let name_start = i;
         match bytes.get(i)? {
             b'>' => return Some((i + 1, in_value)),
             _ => i += 1,
@@ -278,6 +320,7 @@ fn tag_end(bytes: &[u8], mut i: usize, hole: usize) -> Option<(usize, bool)> {
         {
             i += 1;
         }
+        let name_end = i;
         while bytes.get(i).copied().is_some_and(space) {
             i += 1;
         }
@@ -288,22 +331,24 @@ fn tag_end(bytes: &[u8], mut i: usize, hole: usize) -> Option<(usize, bool)> {
         while bytes.get(i).copied().is_some_and(space) {
             i += 1;
         }
-        let (start, end) = match *bytes.get(i)? {
+        let (start, end, quote) = match *bytes.get(i)? {
             quote @ (b'"' | b'\'') => {
                 let start = i + 1;
                 let end = start + bytes[start..].iter().position(|&b| b == quote)?;
                 i = end + 1;
-                (start, end)
+                (start, end, Some(quote))
             }
             _ => {
                 let start = i;
                 while bytes.get(i).is_some_and(|&b| !space(b) && b != b'>') {
                     i += 1;
                 }
-                (start, i)
+                (start, i, None)
             }
         };
-        in_value |= (start..end).contains(&hole);
+        if (start..end).contains(&hole) {
+            in_value = Some((name_start, name_end, quote));
+        }
     }
 }
 

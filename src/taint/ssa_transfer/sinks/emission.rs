@@ -852,6 +852,39 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             }
         }
 
+        // Rust: a body that a literal content type or `serde_json` proves
+        // is not HTML, and a response constructor whose body is not an
+        // HTML template with a substitution unsafe where it lands, or whose
+        // constructor is not shown to store the text as the body.
+        if transfer.lang == Lang::Rust && sink_caps.contains(Cap::HTML_ESCAPE) {
+            let keep = if info.non_html_response_write {
+                false
+            } else if let Some(ctor) = info.rust_html_response_ctor.as_deref() {
+                crate::cfg::rust_returned_text::constructor_stores_body(
+                    ctor,
+                    transfer.global_summaries,
+                    transfer.namespace,
+                ) && match &inst.op {
+                    SsaOp::Call { args, .. } => args.first().is_some_and(|group| {
+                        group.iter().any(|v| {
+                            crate::taint::ssa_transfer::flow::rust_html::payload_verdict(
+                                *v, cfg, ssa, transfer, &state,
+                            ) == Some(crate::taint::ssa_transfer::flow::rust_html::Verdict::Unsafe)
+                        })
+                    }),
+                    _ => false,
+                }
+            } else {
+                true
+            };
+            if !keep {
+                sink_caps &= !Cap::HTML_ESCAPE;
+                if sink_caps.is_empty() {
+                    continue;
+                }
+            }
+        }
+
         // Go same-request self-redirect suppression.
         //
         // `http.Redirect(w, r, url, code)` whose URL string arg is derived

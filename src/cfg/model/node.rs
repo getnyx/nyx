@@ -453,6 +453,19 @@ pub struct NodeInfo {
     /// Rust format of a trusted directory followed by one checked string operand.
     #[serde(default)]
     pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,
+    /// Rust `format!` with an HTML template: each substitution's operand and
+    /// what an escaper has to neutralise where it lands.
+    #[serde(skip)]
+    pub rust_html_template: Option<Box<crate::cfg::rust_html_flow::HtmlTemplate>>,
+    /// Rust chain of literal character rewrites (`replace`, per-character
+    /// maps) applied to one variable.
+    #[serde(skip)]
+    pub rust_escape_chain: Option<Box<crate::cfg::rust_html_flow::EscapeChain>>,
+    /// Rust `Type::ctor(text)` returned from a function declared to return
+    /// `Type`: an HTML body sink once the constructor is shown to store its
+    /// argument as the body.
+    #[serde(skip)]
+    pub rust_html_response_ctor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,

@@ -334,6 +334,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     module_consts::resolve_root_idents(&mut bodies, lang, code);
     if lang == "rust" {
         literals::mark_rust_path_shapes(&mut bodies, tree.root_node(), code);
+        rust_html_flow::mark(&mut bodies, tree.root_node(), code);
         rust_spawn::mark_whole_command_names(&mut bodies, tree.root_node(), code);
     }
 

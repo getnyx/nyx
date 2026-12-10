@@ -53,7 +53,7 @@ fn collects_string(call: Node, code: &[u8]) -> bool {
 
 /// The receiver of `call` when it is a `receiver.name(..)` method call (a
 /// turbofish on the method is allowed).
-pub(super) fn rust_method_receiver<'t>(
+pub(in crate::cfg) fn rust_method_receiver<'t>(
     call: Node<'t>,
     name: &str,
     code: &[u8],
@@ -153,6 +153,13 @@ fn check_standard_names(root: Node, code: &[u8]) -> Option<()> {
 }
 
 fn string_input(recv: Node, code: &[u8]) -> bool {
+    declared_string(recv, code) == Some(true)
+}
+
+/// Whether the variable `recv` is declared a standard string: `None` when
+/// no declaration with a type was found or the standard names are not
+/// known to be in scope.
+fn declared_string(recv: Node, code: &[u8]) -> Option<bool> {
     fn check(recv: Node, code: &[u8]) -> Option<bool> {
         let name = recv.utf8_text(code).ok()?;
         let mut stmt = recv;
@@ -215,13 +222,48 @@ fn string_input(recv: Node, code: &[u8]) -> bool {
         }
         None
     }
-    check(recv, code) == Some(true)
+    check(recv, code)
+}
+
+/// What a per-character map over string input does: the characters its
+/// arms rewrite, the ASCII text those arms write, the characters arms pass
+/// through unchanged, and whether a final catch-all passes its input.
+pub(in crate::cfg) struct MapShape {
+    pub mapped: AsciiBits,
+    pub written: AsciiBits,
+    pub passed: AsciiBits,
+    pub default_pass: bool,
 }
 
 /// A bounded ASCII map of string input cannot introduce delimiters into a
 /// text node or attribute when every output character is unreserved or '%'.
 /// A catch-all that passes its input through leaves the alphabet unbounded.
 pub(super) fn bounded_map_html_cap(call: Node, iter: Node, args: Node, code: &[u8]) -> Option<Cap> {
+    let shape = char_map_shape(call, iter, args, code, true)?;
+    let allowed = ascii_bits(
+        ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain("-._~%".chars()),
+    );
+    (!shape.default_pass && (shape.written | shape.passed) & !allowed == 0)
+        .then_some(Cap::HTML_ESCAPE)
+}
+
+/// The shape of `iter.map(closure).collect::<String>()` when `iter` is
+/// `x.chars()` or `x.bytes()` of a string variable and the closure is one
+/// `match` over its parameter whose arms write literal text or the input.
+///
+/// With `typed_input`, the mapped variable must also be declared a standard
+/// string: a capability for every sink class rests on that. Character facts
+/// only need the standard iterator adaptors, whatever yields the characters.
+pub(in crate::cfg) fn char_map_shape(
+    call: Node,
+    iter: Node,
+    args: Node,
+    code: &[u8],
+    typed_input: bool,
+) -> Option<MapShape> {
     if args.named_child_count() != 1 || !collects_string(call, code) {
         return None;
     }
@@ -260,7 +302,14 @@ pub(super) fn bounded_map_html_cap(call: Node, iter: Node, args: Node, code: &[u
     let block = body.child_by_field_name("body")?;
 
     let mut complete = false;
-    let mut written: AsciiBits = 0;
+    let mut shape = MapShape {
+        mapped: 0,
+        written: 0,
+        passed: 0,
+        default_pass: false,
+    };
+    // A character goes to the first arm that matches it.
+    let mut covered: AsciiBits = 0;
     let mut cursor = block.walk();
     for (i, arm) in block.named_children(&mut cursor).enumerate() {
         if i >= MAX_MAP_ARMS {
@@ -295,25 +344,34 @@ pub(super) fn bounded_map_html_cap(call: Node, iter: Node, args: Node, code: &[u
         };
         let names = [Some(param.as_str()), binding.as_deref()];
         let out = rust_map_arm_output(arm.child_by_field_name("value")?, &names, bytes, code)?;
-        written |= out.ascii;
+        shape.written |= out.ascii;
         match set {
-            None if out.pass => return None,
             None => {
+                shape.default_pass = out.pass;
                 complete = true;
                 break;
             }
-            Some(set) if out.pass => written |= set,
-            Some(_) => {}
+            Some(set) => {
+                let fresh = set & !covered;
+                covered |= set;
+                if out.pass {
+                    shape.passed |= fresh;
+                } else {
+                    shape.mapped |= fresh;
+                }
+            }
         }
     }
-
-    let allowed = ascii_bits(
-        ('a'..='z')
-            .chain('A'..='Z')
-            .chain('0'..='9')
-            .chain("-._~%".chars()),
-    );
-    (complete && written & !allowed == 0 && string_input(recv, code)).then_some(Cap::HTML_ESCAPE)
+    let input = if typed_input {
+        string_input(recv, code)
+    } else {
+        let mut root = recv;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        check_standard_names(root, code).is_some() && declared_string(recv, code) != Some(false)
+    };
+    (complete && input).then_some(shape)
 }
 
 /// The ASCII characters a literal pattern matches: a char or byte literal,
