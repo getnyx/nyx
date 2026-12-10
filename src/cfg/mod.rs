@@ -52,6 +52,7 @@ mod go_append_log;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_fixed_map_slots;
+mod go_host_allowlist;
 pub(crate) mod go_http;
 mod go_log;
 mod go_mongo;
@@ -282,7 +283,7 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, LiteralArmValue, MapStore,
     MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
     PythonValue, RhsShape, StmtKind,
 };
