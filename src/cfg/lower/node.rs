@@ -3581,6 +3581,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         go_host_allowlist: None,
+        go_mac_verified: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
@@ -3755,6 +3756,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         go_host_allowlist: None,
+        go_mac_verified: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
