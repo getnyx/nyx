@@ -318,3 +318,129 @@ func (n *notes) Get(w http.ResponseWriter, r *http.Request) {
 "#;
     assert_eq!(html_lines("mirror.go", code), marked(code));
 }
+
+#[test]
+fn header_map_handles_follow_the_same_rules() {
+    let code = r#"package notes
+
+import (
+	"io"
+	"net/http"
+)
+
+func HandlePlain(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return
+	}
+	w.Write(body)
+}
+
+func HandleHTML(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html")
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleAfterCommit(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	w.WriteHeader(http.StatusOK)
+	h.Set("Content-Type", "text/plain")
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleRemoved(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain")
+	h.Del("Content-Type")
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleIndexed(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain")
+	h["Content-Type"] = []string{"text/html"}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func rewrite(h http.Header) {
+	h.Set("Content-Type", "text/html")
+}
+
+func HandlePassed(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain")
+	rewrite(h)
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleShadowed(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html")
+	if r.FormValue("plain") != "" {
+		h := http.Header{}
+		h.Set("Content-Type", "text/plain")
+	}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleOtherScope(w http.ResponseWriter, r *http.Request) {
+	if r.FormValue("plain") != "" {
+		h := w.Header()
+		h.Set("Content-Type", "text/plain")
+	}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+"#;
+    assert_eq!(html_lines("handles.go", code), marked(code));
+}
+
+#[test]
+fn same_name_handles_in_sibling_scopes_are_separate_variables() {
+    let code = r#"package notes
+
+import (
+	"io"
+	"net/http"
+)
+
+func HandleBothPlain(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h := w.Header()
+		h.Set("Content-Type", "text/plain")
+	} else {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return
+	}
+	w.Write(body)
+}
+
+func HandleOneHTML(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h := w.Header()
+		h.Set("Content-Type", "text/plain")
+	} else {
+		h := w.Header()
+		h.Set("Content-Type", "text/html")
+	}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+
+func HandleLoopInit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	for h := w.Header(); ; {
+		h.Set("Content-Type", "text/html")
+		break
+	}
+	w.Write([]byte(r.FormValue("note"))) // report
+}
+"#;
+    assert_eq!(html_lines("siblings.go", code), marked(code));
+}

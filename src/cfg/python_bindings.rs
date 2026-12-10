@@ -20,6 +20,9 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"elementpath",
             b"configparser",
             b"lxml",
+            b"xml.sax",
+            b"xml.dom",
+            b"from xml import",
         ]
         .into_iter()
         .any(mentions)
