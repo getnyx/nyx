@@ -3147,7 +3147,7 @@ pub fn extract_ssa_func_summary_full(
     };
 
     let (param_container_to_return, param_to_container_store) =
-        extract_container_flow_summary(ssa, lang, effective_params);
+        extract_container_flow_summary(ssa, cfg, lang, effective_params);
 
     // Parameter-granularity points-to summary.
     let points_to = crate::ssa::param_points_to::analyse_param_points_to(
@@ -3957,10 +3957,11 @@ fn trace_to_param(
 ///   is stored into container_param's contents
 pub(crate) fn extract_container_flow_summary(
     ssa: &SsaBody,
+    cfg: &Cfg,
     lang: Lang,
     formal_param_count: usize,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
-    use crate::ssa::pointsto::{ContainerOp, classify_container_op};
+    use crate::ssa::pointsto::{ContainerOp, classify_container_op, classify_container_op_at};
 
     let inst_map = build_inst_map(ssa);
     let mut container_to_return: HashSet<usize> = HashSet::new();
@@ -4007,7 +4008,10 @@ pub(crate) fn extract_container_flow_summary(
                 ..
             } = &inst.op
             {
-                let op = match classify_container_op(callee, lang) {
+                let op = match cfg.node_weight(inst.cfg_node).map_or_else(
+                    || classify_container_op(callee, lang),
+                    |info| classify_container_op_at(callee, lang, info),
+                ) {
                     Some(ContainerOp::Store { value_args, .. }) => value_args,
                     _ => continue,
                 };

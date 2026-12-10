@@ -378,10 +378,12 @@ pub(super) const SCHEMA: &str = r#"
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
 /// * `14` (dynamic builds), record the credential and client roles of Rust
 ///   request and response methods, as static builds do.
-/// * `27` (`15` in dynamic builds), record taint C++ functions leave on
+/// * `27` (`15` in dynamic builds), C++ writes to a declared standard container
+///   store the argument their overload keeps.
+/// * `28` (`16` in dynamic builds), record taint C++ functions leave on
 ///   their reference parameters.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "15"
+    "16"
 } else {
-    "27"
+    "28"
 };

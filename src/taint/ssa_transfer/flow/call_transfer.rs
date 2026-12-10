@@ -771,13 +771,19 @@ pub(super) fn transfer_call(
             .into_iter()
             .flatten()
             .any(|name| crate::ssa::pointsto::classify_container_op(name, Lang::Java).is_some());
+    // The same holds for a write to a receiver declared as a C++ standard
+    // container: a project method named `insert` is not its target.
+    let known_container_call = local_java_map_call
+        || (transfer.lang == Lang::Cpp
+            && info.call.cpp_container.is_some()
+            && info.call.callee.as_deref() == Some(callee));
 
     // Context-sensitive inline analysis: attempt before summary fallback.
     // Only for intra-file calls when context sensitivity is enabled.
     // Only claims resolution when the inline result produces non-empty
     // return taint, otherwise falls through to summary for cases like
     // receiver-only method calls where summary propagation is needed.
-    if !local_java_map_call && transfer.inline_cache.is_some() && transfer.context_depth < 1 {
+    if !known_container_call && transfer.inline_cache.is_some() && transfer.context_depth < 1 {
         if let Some(result) =
             inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
         {
@@ -862,7 +868,7 @@ pub(super) fn transfer_call(
     // no call of this node, so its text must not bind to a same-leaf
     // project function (`MailPit.search`); the wrapping call is
     // resolved through `outer_callee` below.
-    let callee_summary = if local_java_map_call
+    let callee_summary = if known_container_call
         || info.call.callee_nesting == CalleeNesting::Hoisted
     {
         None
@@ -1072,7 +1078,7 @@ pub(super) fn transfer_call(
     // `storeInto(req.query.input, items)` → callee="req.query.input"),
     // the outer_callee preserves the original. Resolve it too for
     // container fields that depend on the wrapping function's summary.
-    if !local_java_map_call && resolved_container_store.is_empty() {
+    if !known_container_call && resolved_container_store.is_empty() {
         if let Some(ref oc) = info.call.outer_callee {
             if let Some(ref resolved) = resolve_callee_hinted(
                 transfer,
@@ -1116,7 +1122,7 @@ pub(super) fn transfer_call(
     // A setter whose argument holds a classified source
     // (`$o->setEmail($_POST['email'])`) has the source as its callee
     // and itself as the outer callee.
-    if !local_java_map_call
+    if !known_container_call
         && callee_summary
             .as_ref()
             .is_none_or(|r| r.field_flow.param_to_self_field.is_empty())
@@ -1284,7 +1290,7 @@ pub(super) fn transfer_call(
     // failed and explicit labels are absent, try constructing a type-qualified
     // callee name from the receiver's inferred type (e.g., client.send →
     // HttpClient.send when client is typed as HttpClient).
-    if !local_java_map_call && !resolved_callee && info.taint.labels.is_empty() {
+    if !known_container_call && !resolved_callee && info.taint.labels.is_empty() {
         let declared = info.call.receiver_decl_type.as_ref();
         if (receiver.is_some() && (transfer.type_facts.is_some() || state.path_env.is_some()))
             || declared.is_some()
