@@ -1,0 +1,68 @@
+{
+  "description": "fmt and strings calls over request text or not from the standard packages keep the request text",
+  "tags": [
+    "go",
+    "constant",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        15,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "request text reaches the query text",
+      "must_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [
+        23,
+        23
+      ],
+      "evidence_contains": [],
+      "notes": "request text reaches the query text",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        31,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "request text reaches the query text",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        42,
+        42
+      ],
+      "evidence_contains": [],
+      "notes": "request text reaches the query text",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        51,
+        51
+      ],
+      "evidence_contains": [],
+      "notes": "request text reaches the query text",
+      "must_match": true
+    }
+  ]
+}

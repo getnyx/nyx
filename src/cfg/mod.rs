@@ -49,6 +49,7 @@ mod env_reads;
 
 mod fast_kind;
 mod go_append_log;
+mod go_constants;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_fixed_map_slots;
