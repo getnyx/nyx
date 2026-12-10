@@ -100,7 +100,7 @@ pub static RULES: &[LabelRule] = &[
             "session.get",
             "session.pop",
         ],
-        label: DataLabel::Source(Cap::all().difference(Cap::TRUST_BOUNDARY)),
+        label: DataLabel::Source(Cap::SESSION_READ),
         case_sensitive: true,
     },
     // Django-specific sources (case-sensitive to avoid request.get() dict method FP)

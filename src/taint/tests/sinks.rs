@@ -746,3 +746,44 @@ def labelled():
 "#;
     assert_eq!(lang_taint_sink_lines(src, "python"), [10]);
 }
+
+#[test]
+fn python_session_reads_mixed_with_environment_values_stay_session_data() {
+    let src = r#"
+import os
+from flask import request, session
+
+def badge():
+    label = session.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+    session["badge"] = label
+
+def banner():
+    session["banner"] = f"{session.get('locale', 'en')}-{os.environ['SITE_CODE']}"
+
+def from_request():
+    label = request.args.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+    session["badge"] = label
+
+def joined():
+    return session.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+
+def store_joined():
+    session["joined"] = joined()
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [14]);
+}
+
+#[test]
+fn python_environment_values_mixed_with_partial_request_sources_keep_attacker_caps() {
+    let src = r#"
+import os
+import sqlite3
+from flask import request
+
+def raw_query():
+    text = os.environ.get("PREFIX", "") + request.query_string.decode()
+    conn = sqlite3.connect("app.db")
+    return conn.execute("SELECT * FROM t WHERE c = '" + text + "'").fetchall()
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [9]);
+}
