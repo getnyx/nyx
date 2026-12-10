@@ -5,7 +5,7 @@
 //! rewrite chains between its source and the template. Without such a chain
 //! the `HTML_ESCAPE` capability decides, which proves safety only where
 //! entity escaping does.
-use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate};
+use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate, Need};
 use crate::cfg::rust_returned_text::ProjectRead;
 use crate::taint::ssa_transfer::calls::resolve::resolve_callee;
 use crate::taint::ssa_transfer::sinks::labels::defining_inst;
@@ -415,7 +415,8 @@ pub(in crate::taint::ssa_transfer) fn inline_verdict(
 }
 
 /// The verdict on the HTML template a response constructor receives as
-/// `payload`, through plain copies. `None` when the payload is not one.
+/// `payload`, through plain copies and text appended to it afterwards
+/// (`page.push_str(..)`, `page += ..`). `None` when the payload is not one.
 pub(in crate::taint::ssa_transfer) fn payload_verdict(
     payload: SsaValue,
     cfg: &Cfg,
@@ -424,16 +425,76 @@ pub(in crate::taint::ssa_transfer) fn payload_verdict(
     state: &SsaTaintState,
 ) -> Option<Verdict> {
     let mut v = payload;
+    // What the appended text allows, wherever the template left off.
+    let mut appended = Verdict::Safe;
     for _ in 0..8 {
         let inst = defining_inst(ssa, v)?;
         match &inst.op {
             SsaOp::Assign(uses) if uses.len() == 1 => v = uses[0],
+            SsaOp::Assign(uses)
+                if uses.len() > 1
+                    && inst.var_name.is_some()
+                    && ssa.def_of(uses[0]).var_name == inst.var_name =>
+            {
+                for &u in &uses[1..] {
+                    match append_verdict(u, cfg, ssa, transfer, state) {
+                        Verdict::Unsafe => return Some(Verdict::Unsafe),
+                        Verdict::Opaque => appended = Verdict::Opaque,
+                        Verdict::Safe => {}
+                    }
+                }
+                v = uses[0];
+            }
             SsaOp::Call { .. } => {
                 let template = cfg[inst.cfg_node].rust_html_template.as_deref()?;
-                return Some(template_verdict(inst, template, cfg, ssa, transfer, state));
+                return Some(
+                    match template_verdict(inst, template, cfg, ssa, transfer, state) {
+                        Verdict::Safe => appended,
+                        verdict => verdict,
+                    },
+                );
             }
             _ => return None,
         }
     }
     None
+}
+
+/// The verdict on text `u` appended to an HTML body after its template,
+/// where the markup context is not known: input that can carry both `<`
+/// and quotes breaks out of element text and of any quoted attribute.
+fn append_verdict(
+    u: SsaValue,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> Verdict {
+    let Some(caps) = state.get(u).map(|t| t.caps).filter(|c| !c.is_empty()) else {
+        return match clean(ssa, u) {
+            Fact::Opaque => Verdict::Opaque,
+            _ => Verdict::Safe,
+        };
+    };
+    let caller = cfg[ssa.def_of(u).cfg_node]
+        .ast
+        .enclosing_func
+        .as_deref()
+        .unwrap_or("");
+    let mut walk = Walk {
+        cfg,
+        transfer,
+        caller,
+        ssa,
+        state,
+        path: SmallVec::new(),
+        steps: 0,
+    };
+    let breaks_out = |f: EscapeFact| !f.meets(Need::Lt) && !f.meets(Need::Quote(b'"'));
+    match walk.value(u) {
+        Fact::Known(f) if breaks_out(f) => Verdict::Unsafe,
+        Fact::Escaped(f) if breaks_out(f) => Verdict::Unsafe,
+        Fact::Unknown if caps.contains(Cap::HTML_ESCAPE) => Verdict::Unsafe,
+        _ => Verdict::Opaque,
+    }
 }

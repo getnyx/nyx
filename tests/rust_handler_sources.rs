@@ -2940,6 +2940,22 @@ impl PageResponse {
             format!("let size = {{ let escape_markup = |s: &str| s.len(); escape_markup(\"fixed\") }};\nlet page = format!(\"<p title=\\\"{{}}\\\">{{}}</p>\", size, escape_markup(&value));\n{reply}"),
             false,
         ),
+        // Text appended to the page after its template.
+        (
+            "literal_appended_to_raw_page",
+            format!("let mut page = format!(\"<div><p>{{}}</p>\", value);\npage.push_str(\"</div>\");\n{reply}"),
+            true,
+        ),
+        (
+            "raw_appended_to_escaped_page",
+            format!("let mut page = format!(\"<div><p>{{}}</p>\", escape_markup(&value));\npage.push_str(&value);\n{reply}"),
+            true,
+        ),
+        (
+            "literal_appended_to_escaped_page",
+            format!("let mut page = format!(\"<div><p>{{}}</p>\", escape_markup(&value));\npage += \"</div>\";\n{reply}"),
+            false,
+        ),
         (
             "escaper_read_after",
             format!("let kept = escape_markup(&value);\nlet size = kept.len();\nlet page = format!(\"<p title=\\\"{{}}\\\">{{}}</p>\", kept, size);\n{reply}"),

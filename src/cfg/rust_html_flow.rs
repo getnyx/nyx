@@ -422,7 +422,8 @@ fn local_shadows(
                 parent.kind(),
                 "let_declaration" | "for_expression" | "let_condition" | "parameter"
             ) && parent.child_by_field_name("pattern") == Some(n))
-                || BINDING_PARENTS.contains(&parent.kind()))
+                || (BINDING_PARENTS.contains(&parent.kind())
+                    && parent.child_by_field_name("type") != Some(n)))
         {
             let from = if parent.kind() == "let_declaration" {
                 parent.end_byte()
