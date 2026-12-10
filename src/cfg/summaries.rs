@@ -4,13 +4,13 @@ use crate::cfg::*;
 /// the early body summary. Other arguments can carry an unrelated value.
 pub(super) fn reads_sink_operand(info: &NodeInfo, lang: &str, caps: Cap, name: &str) -> bool {
     let format = matches!(lang, "c" | "cpp") && caps == Cap::FMT_STRING;
-    let property_key = !cfg!(feature = "dynamic")
-        && matches!(lang, "javascript" | "typescript" | "tsx")
+    let property_key = matches!(lang, "javascript" | "typescript" | "tsx")
         && caps == Cap::PROTOTYPE_POLLUTION
-        && matches!(
-            info.call.callee.as_deref(),
-            Some("__index_set__" | "__selected_property_write__")
-        );
+        && match info.call.callee.as_deref() {
+            Some("__index_set__") => !cfg!(feature = "dynamic"),
+            Some("__selected_property_write__") => true,
+            _ => false,
+        };
     if (format || property_key)
         && let Some(positions) = info.call.sink_payload_args.as_deref()
         && !positions.is_empty()
