@@ -139,6 +139,115 @@ impl<'t> Bindings<'_, 't> {
     }
 }
 
+/// Whether the Go call at `call_span` is an unqualified call of `callee`, a
+/// function this file declares and no local in scope rebinds, whose value a
+/// short variable declaration, a plain assignment or a `var` spec binds
+/// (directly or inside an expression of that value), and whether every
+/// name it binds is a local whose writes the SSA form sees
+/// (`crate::labels::go_local_writes_visible`: one declaration in the
+/// function, no address taken, no write from a function literal).  The
+/// names are checked at their first read after the statement; a name never
+/// read again in the function fails.
+pub(crate) fn helper_binding_visible(
+    root: Node,
+    code: &[u8],
+    call_span: (usize, usize),
+    callee: &str,
+) -> bool {
+    let Some(call) = root.descendant_for_byte_range(call_span.0, call_span.1) else {
+        return false;
+    };
+    let Some(function) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if call.kind() != "call_expression"
+        || (call.start_byte(), call.end_byte()) != call_span
+        || function.kind() != "identifier"
+        || function.utf8_text(code).ok() != Some(callee)
+        || crate::labels::go_name_bound_locally(function, callee, code)
+    {
+        return false;
+    }
+    let mut cursor = root.walk();
+    if !root.named_children(&mut cursor).any(|d| {
+        d.kind() == "function_declaration"
+            && d.child_by_field_name("name")
+                .and_then(|n| n.utf8_text(code).ok())
+                == Some(callee)
+    }) {
+        return false;
+    }
+    let mut value = call;
+    let (statement, targets) = loop {
+        let Some(parent) = value.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "short_var_declaration" if parent.child_by_field_name("right") == Some(value) => {
+                break (parent, parent.child_by_field_name("left"));
+            }
+            "assignment_statement"
+                if parent.child_by_field_name("right") == Some(value)
+                    && parent
+                        .child_by_field_name("operator")
+                        .and_then(|o| o.utf8_text(code).ok())
+                        == Some("=") =>
+            {
+                break (parent, parent.child_by_field_name("left"));
+            }
+            "var_spec" if parent.child_by_field_name("value") == Some(value) => {
+                break (parent, Some(parent));
+            }
+            "expression_list"
+            | "parenthesized_expression"
+            | "binary_expression"
+            | "index_expression"
+            | "slice_expression"
+            | "selector_expression" => value = parent,
+            _ => return false,
+        }
+    };
+    let Some(targets) = targets else {
+        return false;
+    };
+    let names: Vec<&str> = if statement.kind() == "var_spec" {
+        let mut cursor = targets.walk();
+        targets
+            .children_by_field_name("name", &mut cursor)
+            .filter_map(|n| n.utf8_text(code).ok())
+            .collect()
+    } else {
+        let mut cursor = targets.walk();
+        let list: Vec<Node> = if targets.kind() == "expression_list" {
+            targets.named_children(&mut cursor).collect()
+        } else {
+            vec![targets]
+        };
+        if list.iter().any(|t| t.kind() != "identifier") {
+            return false;
+        }
+        list.iter().filter_map(|t| t.utf8_text(code).ok()).collect()
+    };
+    let Some(scope) = std::iter::successors(statement.parent(), |p| p.parent()).find(|p| {
+        matches!(
+            p.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        )
+    }) else {
+        return false;
+    };
+    !names.is_empty()
+        && names.iter().filter(|n| **n != "_").all(|name| {
+            crate::patterns::go_jwt::descendants(scope)
+                .find(|n| {
+                    n.start_byte() >= statement.end_byte()
+                        && n.kind() == "identifier"
+                        && n.utf8_text(code).ok() == Some(*name)
+                })
+                .is_some_and(|read| crate::labels::go_local_writes_visible(read, code))
+        })
+}
+
 /// SSA of `body` with constant branches folded and no copy propagation or
 /// dead code removal, so the value an identifier reads still carries that
 /// identifier's name.  After copy propagation `alias := cmd` would hand

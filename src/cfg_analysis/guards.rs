@@ -5332,22 +5332,32 @@ fn summary_returns_stripped(ctx: &AnalysisContext, callee: &str, caps: Cap) -> b
         return false;
     };
     let leaf = callee_leaf_name(callee);
-    ssa_summaries.iter().any(|(k, s)| {
-        k.lang == ctx.lang
-            && k.name == leaf
-            && s.source_caps.is_empty()
-            && !s.param_to_return.is_empty()
-            && s.param_to_return
-                .iter()
-                .all(|(_, t)| matches!(t, TaintTransform::StripBits(c) if (caps & !*c).is_empty()))
-    })
+    ssa_summaries
+        .iter()
+        .any(|(k, s)| k.lang == ctx.lang && k.name == leaf && summary_strips(s, caps))
+}
+
+fn summary_strips(s: &crate::summary::ssa_summary::SsaFuncSummary, caps: Cap) -> bool {
+    s.source_caps.is_empty()
+        && !s.param_to_return.is_empty()
+        && s.param_to_return
+            .iter()
+            .all(|(_, t)| matches!(t, TaintTransform::StripBits(c) if (caps & !*c).is_empty()))
 }
 
 /// Whether the value of the Go statement `info` is one call of a helper whose
-/// summary clears `caps` ([`summary_returns_stripped`]), with every operand
-/// of the statement inside that call.  A source call nested in its arguments
-/// (`k := kind(r.FormValue("n"))`) gives the statement its Source label and
-/// callee, but not the value it binds.
+/// summary clears `caps`, with every operand of the statement inside that
+/// call.  A source call nested in its arguments (`k := kind(r.FormValue("n"))`)
+/// gives the statement its Source label and callee, but not the value it
+/// binds.
+///
+/// The call must name a function of this file without a qualifier, no local
+/// may rebind that name, and every summary of a free function of that name
+/// must clear `caps`: a method's summary does not cover its receiver, and a
+/// same-named method or local function value is another callee.  The names
+/// the statement binds must be locals whose writes the SSA form sees, since
+/// an assignment from a function literal or through a pointer
+/// (`fill(&k, r.FormValue("raw"))`) can replace the helper's value unseen.
 fn go_value_is_sanitizing_call(
     ctx: &AnalysisContext,
     info: &crate::cfg::NodeInfo,
@@ -5356,7 +5366,11 @@ fn go_value_is_sanitizing_call(
     if ctx.lang != Lang::Go || caps.is_empty() {
         return false;
     }
-    let Some(tree) = info.call.nested_calls.as_deref() else {
+    let (Some(tree), Some(syntax), Some(ssa_summaries)) = (
+        info.call.nested_calls.as_deref(),
+        ctx.tree,
+        ctx.ssa_summaries,
+    ) else {
         return false;
     };
     let mut tops = (0u16..)
@@ -5365,12 +5379,28 @@ fn go_value_is_sanitizing_call(
     let Some((top, call)) = tops.next() else {
         return false;
     };
-    tops.next().is_none()
-        && tree
+    if tops.next().is_some()
+        || !tree
             .uses
             .iter()
             .all(|u| u.call.is_some_and(|c| tree.call_within(c, top)))
-        && summary_returns_stripped(ctx, &call.callee, caps)
+    {
+        return false;
+    }
+    let mut free_functions = ssa_summaries.iter().filter(|(k, _)| {
+        k.lang == ctx.lang
+            && k.name == call.callee
+            && k.container.is_empty()
+            && k.kind == crate::symbol::FuncKind::Function
+    });
+    free_functions.clone().next().is_some()
+        && free_functions.all(|(_, s)| summary_strips(s, caps))
+        && super::go_values::helper_binding_visible(
+            syntax.root_node(),
+            ctx.source_bytes,
+            call.span,
+            &call.callee,
+        )
 }
 
 /// True when every value reaching the sink's payload positions comes, through

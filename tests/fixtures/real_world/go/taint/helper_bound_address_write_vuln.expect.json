@@ -1,0 +1,23 @@
+{
+  "description": "The address of a variable bound from a sanitizing helper goes to a function that stores the raw request value in it.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_match": true,
+      "line_range": [
+        22,
+        22
+      ],
+      "notes": "write through a pointer after the helper binding"
+    }
+  ]
+}

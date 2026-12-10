@@ -1,0 +1,32 @@
+{
+  "description": "A helper that returns `filepath.Base` of a request value, bound to a variable, gives a single path element.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "notes": "helper result bound to a variable"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_not_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "notes": "helper result bound to a variable"
+    }
+  ]
+}
