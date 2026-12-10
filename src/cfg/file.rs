@@ -441,6 +441,13 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             std::path::Path::new(file_path),
             packages,
         );
+        go_mac_verified::mark(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            std::path::Path::new(file_path),
+            packages,
+        );
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }

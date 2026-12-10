@@ -369,11 +369,141 @@ fn go_host_pinned_uses_stay_on_host(
     true
 }
 
+/// Go keyed-MAC check on a request value: `mac := hmac.New(sha256.New,
+/// key); mac.Write([]byte(v)); if !hmac.Equal(sig, mac.Sum(nil)) { return }`
+/// (see [`crate::cfg::GoMacVerified`] for what the condition node proves
+/// about the MAC, the key and the comparison).
+///
+/// Where the codes match, the value of `v` the MAC covers is one the server
+/// signed, so `Cap::SSRF` and `Cap::OPEN_REDIRECT` are cleared from it; every
+/// other capability keeps its taint.  The value is bound by SSA: it must be
+/// the value of `v` live at the branch, and the MAC write must read that very
+/// value.  The code compared with the MAC must carry request taint at the
+/// branch.  Every use of the value must forward it unchanged (see
+/// [`mac_value_reaches_sinks_unchanged`]).
+pub(in crate::taint::ssa_transfer) fn apply_go_mac_verified_narrowing(
+    true_state: &mut SsaTaintState,
+    false_state: &mut SsaTaintState,
+    fact: &crate::cfg::GoMacVerified,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    block: BlockId,
+) {
+    const CAPS: Cap = Cap::OPEN_REDIRECT.union(Cap::SSRF);
+    let Some(value) = reaching_def_at_block_end(&fact.value, ssa, block) else {
+        return;
+    };
+    let Some(client) = reaching_def_at_block_end(&fact.client, ssa, block) else {
+        return;
+    };
+    if true_state.get(client).is_none() {
+        return;
+    }
+    let in_write = |inst: &SsaInst| {
+        let (start, end) = cfg[inst.cfg_node].ast.span;
+        start >= fact.write_span.0 && end <= fact.write_span.1
+    };
+    let written = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| b.phis.iter().chain(b.body.iter()))
+        .any(|i| in_write(i) && i.uses_iter().contains(&value));
+    if !written || !mac_value_reaches_sinks_unchanged(value, &in_write, ssa, cfg) {
+        return;
+    }
+    let state = if fact.holds_on_true {
+        true_state
+    } else {
+        false_state
+    };
+    clear_value_cap(state, value, CAPS);
+}
+
+/// Whether every use of the authenticated `value`, other than the MAC write,
+/// keeps request and redirect sinks on exactly that value.
+///
+/// The MAC covers `value` itself, not text built from it: `value + "@x"`, a
+/// decode or a parse of it may name another destination.  Because the
+/// narrowing clears taint on `value`, anything derived from it would inherit
+/// the cleared state, so the narrowing holds only when each use of `value`
+/// (or of a phi that selects it) is
+/// * a phi;
+/// * an argument of a request or redirect sink spelled as the variable's own
+///   name, never the receiver; or
+/// * any other instruction whose result reaches no request or redirect sink,
+///   with `value` passed to a call only as a whole argument.
+fn mac_value_reaches_sinks_unchanged(
+    value: SsaValue,
+    in_write: &dyn Fn(&SsaInst) -> bool,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> bool {
+    const CAPS: Cap = Cap::OPEN_REDIRECT.union(Cap::SSRF);
+    let mut pinned: Vec<SsaValue> = vec![value];
+    let mut derived: Vec<SsaValue> = Vec::new();
+    let mut next = 0;
+    while let Some(&cur) = pinned.get(next) {
+        next += 1;
+        for inst in ssa
+            .blocks
+            .iter()
+            .flat_map(|b| b.phis.iter().chain(b.body.iter()))
+        {
+            if in_write(inst) || !inst.uses_iter().contains(&cur) {
+                continue;
+            }
+            match &inst.op {
+                SsaOp::Phi(_) => {
+                    if !pinned.contains(&inst.value) {
+                        pinned.push(inst.value);
+                    }
+                }
+                SsaOp::Call {
+                    callee,
+                    args,
+                    receiver,
+                    ..
+                } => {
+                    if *receiver == Some(cur) {
+                        derived.push(inst.value);
+                        continue;
+                    }
+                    let info = &cfg[inst.cfg_node];
+                    let whole = args.iter().enumerate().all(|(i, group)| {
+                        !group.contains(&cur) || bare_name_arg(info, callee, args, i) == Some(cur)
+                    });
+                    if !whole {
+                        return false;
+                    }
+                    let sink = info
+                        .taint
+                        .labels
+                        .iter()
+                        .any(|l| matches!(l, DataLabel::Sink(c) if c.intersects(CAPS)));
+                    if !sink {
+                        derived.push(inst.value);
+                    }
+                }
+                _ => derived.push(inst.value),
+            }
+        }
+    }
+    !values_reach_sink(&derived, ssa, cfg, CAPS)
+}
+
 /// Whether `seed`, or any value computed from it, is an argument or receiver
 /// of a call labelled as a sink for `caps`.
 fn value_reaches_sink(seed: SsaValue, ssa: &SsaBody, cfg: &Cfg, caps: Cap) -> bool {
-    let mut derived: HashSet<SsaValue> = HashSet::new();
-    derived.insert(seed);
+    values_reach_sink(&[seed], ssa, cfg, caps)
+}
+
+/// Whether any of `seeds`, or any value computed from them, is an argument
+/// or receiver of a call labelled as a sink for `caps`.
+fn values_reach_sink(seeds: &[SsaValue], ssa: &SsaBody, cfg: &Cfg, caps: Cap) -> bool {
+    if seeds.is_empty() {
+        return false;
+    }
+    let mut derived: HashSet<SsaValue> = seeds.iter().copied().collect();
     let mut changed = true;
     while changed {
         changed = false;

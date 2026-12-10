@@ -958,3 +958,128 @@ fn go_package_level_host_set_needs_the_package_view() {
     let body = "\tif !listed[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(raw)\n";
     assert_taint_fires("go", &go_host_fixture(before, body));
 }
+
+// Go keyed-MAC checks on a request value.  `next` is the request value the
+// handler authenticates, `sig` the code the client sent, `key` a fixed
+// non-empty key, and `http.Redirect` or `http.Get` the sink.
+
+fn go_mac_fixture(before: &str, body: &str) -> String {
+    format!(
+        "package main\n\nimport (\n\t\"crypto/hmac\"\n\t\"crypto/sha256\"\n\t\"crypto/subtle\"\n\t\"encoding/base64\"\n\t\"encoding/hex\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/url\"\n\t\"os\"\n)\n\nvar _ = base64.StdEncoding\nvar _ = subtle.ConstantTimeCompare\nvar _ = io.WriteString\nvar _ = url.QueryUnescape\nvar _ = os.Getenv\n\n{before}func serve(w http.ResponseWriter, r *http.Request) {{\n\tkey := []byte(\"link-signing-key\")\n\tnext := r.URL.Query().Get(\"next\")\n\tsig := r.URL.Query().Get(\"sig\")\n{body}}}\n"
+    )
+}
+
+/// The MAC over `next` under `key`, hex encoded into `want`.
+const GO_MAC_WANT: &str = "\tmac := hmac.New(sha256.New, key)\n\tmac.Write([]byte(next))\n\twant := hex.EncodeToString(mac.Sum(nil))\n";
+
+#[test]
+fn go_mac_verified_value_clears_request_and_redirect() {
+    let rejected = "\tif !hmac.Equal([]byte(sig), []byte(want)) {\n\t\treturn\n\t}\n";
+    for body in [
+        format!("{GO_MAC_WANT}{rejected}\thttp.Redirect(w, r, next, http.StatusFound)\n"),
+        format!("{GO_MAC_WANT}{rejected}\thttp.Get(next)\n"),
+        format!(
+            "{GO_MAC_WANT}\tif hmac.Equal([]byte(sig), []byte(want)) {{\n\t\thttp.Redirect(w, r, next, http.StatusFound)\n\t}}\n"
+        ),
+        format!(
+            "{GO_MAC_WANT}\tif subtle.ConstantTimeCompare([]byte(want), []byte(sig)) == 0 {{\n\t\treturn\n\t}}\n\thttp.Redirect(w, r, next, http.StatusFound)\n"
+        ),
+        "\tgot, err := hex.DecodeString(sig)\n\tif err != nil {\n\t\treturn\n\t}\n\tmac := hmac.New(sha256.New, []byte(\"fetch-signing-key\"))\n\tmac.Write([]byte(next))\n\tif subtle.ConstantTimeCompare(got, mac.Sum(nil)) != 1 {\n\t\treturn\n\t}\n\thttp.Get(next)\n".to_string(),
+        "\tmac := hmac.New(sha256.New, key)\n\tmac.Write([]byte(next))\n\tif !hmac.Equal([]byte(sig), []byte(base64.RawURLEncoding.EncodeToString(mac.Sum(nil)))) {\n\t\treturn\n\t}\n\thttp.Redirect(w, r, next, http.StatusFound)\n".to_string(),
+    ] {
+        assert_taint_clean("go", &go_mac_fixture("", &body));
+    }
+}
+
+#[test]
+fn go_mac_check_without_a_proof_keeps_taint() {
+    let rejected = "\tif !hmac.Equal([]byte(sig), []byte(want)) {\n\t\treturn\n\t}\n";
+    let redirect = "\thttp.Redirect(w, r, next, http.StatusFound)\n";
+    let with_mac = |mac: &str| {
+        format!("{mac}\twant := hex.EncodeToString(mac.Sum(nil))\n{rejected}{redirect}")
+    };
+    for body in [
+        // The MAC covers another value, a concatenation, or two writes.
+        with_mac(
+            "\tother := r.URL.Query().Get(\"other\")\n\tmac := hmac.New(sha256.New, key)\n\tmac.Write([]byte(other))\n",
+        ),
+        with_mac(
+            "\texp := r.URL.Query().Get(\"exp\")\n\tmac := hmac.New(sha256.New, key)\n\tmac.Write([]byte(next + exp))\n",
+        ),
+        with_mac(
+            "\texp := r.URL.Query().Get(\"exp\")\n\tmac := hmac.New(sha256.New, key)\n\tmac.Write([]byte(next))\n\tmac.Write([]byte(exp))\n",
+        ),
+        // `next` is assigned between the write and the check.
+        format!(
+            "\tmac := hmac.New(sha256.New, key)\n\tmac.Write([]byte(next))\n\tnext = r.URL.Query().Get(\"other\")\n\twant := hex.EncodeToString(mac.Sum(nil))\n{rejected}{redirect}"
+        ),
+        // The value reaching the sink is decoded or extended after the check.
+        format!(
+            "{GO_MAC_WANT}{rejected}\tdest, _ := url.QueryUnescape(next)\n\thttp.Redirect(w, r, dest, http.StatusFound)\n"
+        ),
+        format!("{GO_MAC_WANT}{rejected}\thttp.Get(next + \"/@evil.example\")\n"),
+        // A closure rewrites `next` where SSA cannot see it.
+        format!(
+            "{GO_MAC_WANT}{rejected}\trewrite := func() {{ next = next + \".evil.example\" }}\n\trewrite()\n{redirect}"
+        ),
+        // Keys a client can know: from the request, empty, from an
+        // environment variable nothing checks.
+        with_mac(
+            "\tmac := hmac.New(sha256.New, []byte(r.URL.Query().Get(\"k\")))\n\tmac.Write([]byte(next))\n",
+        ),
+        with_mac("\tmac := hmac.New(sha256.New, []byte(\"\"))\n\tmac.Write([]byte(next))\n"),
+        with_mac(
+            "\tmac := hmac.New(sha256.New, []byte(os.Getenv(\"LINK_KEY\")))\n\tmac.Write([]byte(next))\n",
+        ),
+        // A hash without a key is no MAC.
+        format!(
+            "\tsum := sha256.Sum256([]byte(next))\n\twant := hex.EncodeToString(sum[:])\n{rejected}{redirect}"
+        ),
+        // Ordinary equality leaks the code byte by byte through timing.
+        format!("{GO_MAC_WANT}\tif sig != want {{\n\t\treturn\n\t}}\n{redirect}"),
+        // The MAC is compared with itself, a literal, or a fixed local.
+        format!(
+            "{GO_MAC_WANT}\tif !hmac.Equal([]byte(want), []byte(want)) {{\n\t\treturn\n\t}}\n{redirect}"
+        ),
+        format!(
+            "{GO_MAC_WANT}\tif !hmac.Equal([]byte(\"0f\"), []byte(want)) {{\n\t\treturn\n\t}}\n{redirect}"
+        ),
+        format!(
+            "{GO_MAC_WANT}\tfixed := \"0f\"\n\tif !hmac.Equal([]byte(fixed), []byte(want)) {{\n\t\treturn\n\t}}\n{redirect}"
+        ),
+        // The check runs on one path only.
+        format!("\tif r.Method == http.MethodPost {{\n{GO_MAC_WANT}{rejected}\t}}\n{redirect}"),
+        // An inner block checks another variable of the same name.
+        format!(
+            "\t{{\n\t\tnext := r.URL.Query().Get(\"other\")\n{GO_MAC_WANT}{rejected}\t\tprintln(next)\n\t}}\n{redirect}"
+        ),
+        // The failing branch does not leave the handler.
+        format!(
+            "{GO_MAC_WANT}\tif !hmac.Equal([]byte(sig), []byte(want)) {{\n\t\tprintln(\"bad signature\")\n\t}}\n{redirect}"
+        ),
+        // The matching branch returns.
+        format!(
+            "{GO_MAC_WANT}\tif hmac.Equal([]byte(sig), []byte(want)) {{\n\t\treturn\n\t}}\n{redirect}"
+        ),
+    ] {
+        assert_taint_fires("go", &go_mac_fixture("", &body));
+    }
+}
+
+#[test]
+fn go_mac_verified_value_keeps_other_sink_classes() {
+    let body = format!(
+        "{GO_MAC_WANT}\tif !hmac.Equal([]byte(sig), []byte(want)) {{\n\t\treturn\n\t}}\n\tio.WriteString(w, next)\n"
+    );
+    assert_taint_fires("go", &go_mac_fixture("", &body));
+}
+
+#[test]
+fn go_package_level_mac_key_needs_the_package_view() {
+    // A single-file analysis cannot see the rest of the package, so a
+    // package-level key is not proven fixed there; the scan's project pass
+    // proves it (see the real-world fixture `safe_mac_verified_destination.go`).
+    let before = "var linkKey = []byte(\"link-signing-key\")\n\n";
+    let body = "\tmac := hmac.New(sha256.New, linkKey)\n\tmac.Write([]byte(next))\n\twant := hex.EncodeToString(mac.Sum(nil))\n\tif !hmac.Equal([]byte(sig), []byte(want)) {\n\t\treturn\n\t}\n\thttp.Redirect(w, r, next, http.StatusFound)\n";
+    assert_taint_fires("go", &go_mac_fixture(before, body));
+}
