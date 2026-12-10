@@ -591,3 +591,113 @@ func FieldRestored() *http.Client {
 "#,
     );
 }
+
+#[test]
+fn skipped_restores_and_in_place_values_keep_the_finding() {
+    assert_tls_lines(
+        r#"package client
+
+import (
+	"crypto/tls"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+)
+
+func Trust(cfg *tls.Config, path string) error {
+	cfg.InsecureSkipVerify = true // want: skip
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	cfg.InsecureSkipVerify = false
+	return nil
+}
+
+func PerHost(cfg *tls.Config, hosts []string) {
+	for _, h := range hosts {
+		cfg.MinVersion = tls.VersionTLS10 // want: version
+		if h == "" {
+			continue
+		}
+		cfg.MinVersion = tls.VersionTLS12
+	}
+}
+
+func Floor(tr *http.Transport, legacy bool) {
+	tr.TLSClientConfig.MinVersion = tls.VersionTLS10 // want: version
+	if legacy {
+		return
+	}
+	tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+}
+
+func Handoff(url string, ready chan<- struct{}) {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	client := &http.Client{Transport: tr}
+	go func() { _, _ = client.Get(url) }()
+	tr.TLSClientConfig.InsecureSkipVerify = true // want: skip
+	ready <- struct{}{}
+	tr.TLSClientConfig.InsecureSkipVerify = false
+}
+
+func ServeValue(h http.Handler) error {
+	var cfg tls.Config
+	srv := &http.Server{Handler: h, TLSConfig: &cfg}
+	cfg = tls.Config{InsecureSkipVerify: true} // want: skip
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func Cloner() func() *tls.Config {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS11} // want: version
+	clone := cfg.Clone
+	return clone
+}
+
+func Logged(cfg *tls.Config) {
+	cfg.InsecureSkipVerify = true
+	log.Printf("probing %s", "inventory.internal")
+	cfg.InsecureSkipVerify = false
+}
+
+func Checked(cfg *tls.Config, name string) (func() error, error) {
+	if name == "" {
+		return nil, errors.New("no server name")
+	}
+	cfg.MinVersion = tls.VersionTLS10
+	check := func() error { return nil }
+	cfg.MinVersion = tls.VersionTLS12
+	return check, nil
+}
+
+func Sized(tr *http.Transport, mode string) {
+	n := 2
+	tr.TLSClientConfig.InsecureSkipVerify = true
+	switch mode {
+	case "wide":
+		n = 8
+		break
+	}
+	tr.TLSClientConfig.InsecureSkipVerify = false
+	tr.MaxIdleConnsPerHost = n
+}
+
+func ServeRestored(h http.Handler) error {
+	var cfg tls.Config
+	srv := &http.Server{Handler: h, TLSConfig: &cfg}
+	cfg.MinVersion = tls.VersionTLS10
+	cfg = tls.Config{MinVersion: tls.VersionTLS12}
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+
+func Rebound(h http.Handler) error {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	srv := &http.Server{Handler: h, TLSConfig: cfg}
+	cfg = &tls.Config{InsecureSkipVerify: true}
+	cfg = nil
+	_ = cfg
+	return srv.ListenAndServeTLS("server.crt", "server.key")
+}
+"#,
+    );
+}

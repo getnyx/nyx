@@ -24,7 +24,8 @@
 //! `return &tls.Config{..}`) or stored outside the function is reported.
 //! A write through a `*tls.Config` parameter or a `TLSClientConfig` or
 //! `TLSConfig` field reaches the caller's config, so only a later write of
-//! the same field silences it.
+//! the same field that no `return` or jump in between can skip silences
+//! it.
 //!
 //! The literal `InsecureSkipVerify: true` keeps its older reach: it is
 //! reported in any struct literal, under a condition too, unless the
@@ -38,8 +39,8 @@ use tree_sitter::Node;
 
 use super::go_cookie::{
     MAX_SCOPE_BYTES, assigned_value, binding, const_initializer, declared_value, descendants,
-    is_assignment_target, is_field_read, is_function, list_items, literal_field, outermost, same,
-    unparen, uses_of,
+    is_assignment_target, is_field_read, is_function, is_unary, list_items, literal_field,
+    outermost, same, unparen, uses_of,
 };
 
 pub(crate) const SKIP_VERIFY: &str = "go.transport.insecure_skip_verify";
@@ -202,14 +203,56 @@ fn inside(n: Node, outer: Node) -> bool {
     outer.start_byte() <= n.start_byte() && n.end_byte() <= outer.end_byte()
 }
 
-/// Whether evaluating `n` calls code or waits on a channel.
+/// Whether evaluating `n` calls code or sends to or waits on a channel,
+/// where another goroutine may run.
 fn may_run_code(n: Node) -> bool {
     descendants(n, n.start_byte()).any(|d| {
         d.kind() == "call_expression"
+            || d.kind() == "send_statement"
             || (d.kind() == "unary_expression"
                 && d.child_by_field_name("operator")
                     .is_some_and(|o| o.kind() == "<-"))
     })
+}
+
+/// Whether running the statement `s` may skip the statements after it: a
+/// `return` or `goto`, or a `break` or `continue` whose loop, `switch` or
+/// `select` is outside `s`.  Jumps inside function literals do not count.
+fn may_leave(s: Node) -> bool {
+    descendants(s, s.start_byte()).any(|d| {
+        let targets: &[&str] = match d.kind() {
+            "return_statement" | "goto_statement" => &[],
+            "break_statement" if d.named_child(0).is_none() => &[
+                "for_statement",
+                "expression_switch_statement",
+                "type_switch_statement",
+                "select_statement",
+            ],
+            "continue_statement" if d.named_child(0).is_none() => &["for_statement"],
+            // A labelled `break` or `continue` may name a statement
+            // around `s`.
+            "break_statement" | "continue_statement" => &[],
+            _ => return false,
+        };
+        if same(d, s) {
+            return true;
+        }
+        for p in std::iter::successors(d.parent(), |p| p.parent()) {
+            if p.kind() == "func_literal" || targets.contains(&p.kind()) {
+                return false;
+            }
+            if same(p, s) {
+                break;
+            }
+        }
+        true
+    })
+}
+
+/// The statements strictly between `from` and `to` in one statement list.
+fn between<'t>(from: Node<'t>, to: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    std::iter::successors(from.next_named_sibling(), |s| s.next_named_sibling())
+        .take_while(move |s| !same(*s, to))
 }
 
 /// `n` or its ancestor that is a statement of a statement list.
@@ -298,16 +341,11 @@ impl<'t> Ctx<'_, 't> {
                 .child_by_field_name("type")
                 .is_some_and(|t| self.is_config_type(t)),
             "call_expression" => {
-                let function = e.child_by_field_name("function");
                 let args = e
                     .child_by_field_name("arguments")
                     .map(list_items)
                     .unwrap_or_default();
-                function.is_some_and(|f| {
-                    f.kind() == "identifier"
-                        && self.text(f) == "new"
-                        && binding(f, self.code).is_none()
-                }) && matches!(args.as_slice(), [t] if self.is_config_type(*t))
+                self.is_new_call(e) && matches!(args.as_slice(), [t] if self.is_config_type(*t))
             }
             _ => false,
         }
@@ -461,7 +499,18 @@ impl<'t> Ctx<'_, 't> {
                 let Some(stmt) = statement_of(lit) else {
                     return true;
                 };
-                self.local_reaches_use(decl, stmt, outermost(lit).end_byte(), field, false)
+                // Assigning a `tls.Config` value, not a pointer, rewrites
+                // the variable in place, which every `&cfg` taken before
+                // sees, as with a field write.
+                let in_place = !is_unary(unparen(outermost(lit)), "&");
+                self.local_reaches_use(
+                    decl,
+                    stmt,
+                    outermost(lit).end_byte(),
+                    field,
+                    in_place,
+                    in_place,
+                )
             }
             _ => true,
         }
@@ -502,7 +551,14 @@ impl<'t> Ctx<'_, 't> {
         }
         let stmt = statement_of(stmt)?;
         Some(match holder {
-            Holder::Local(decl) => self.local_reaches_use(decl, stmt, stmt.end_byte(), field, true),
+            Holder::Local(decl) => self.local_reaches_use(
+                decl,
+                stmt,
+                stmt.end_byte(),
+                field,
+                true,
+                self.holds_value(decl),
+            ),
             Holder::Param(decl) => self.param_reaches_caller(decl, stmt, field),
             Holder::Field(receiver) => self.field_reaches_owner(receiver, target, stmt),
             Holder::Unused | Holder::Used => true,
@@ -536,6 +592,29 @@ impl<'t> Ctx<'_, 't> {
         .then_some(Holder::Local(decl))
     }
 
+    /// Whether the local declared by `decl`, which [`Self::declared_holder`]
+    /// accepted, holds a `tls.Config` value rather than a pointer to one.
+    fn holds_value(&self, decl: Node<'t>) -> bool {
+        let Some(parent) = decl.parent() else {
+            return false;
+        };
+        if matches!(parent.kind(), "parameter_declaration" | "var_spec")
+            && let Some(ty) = parent.child_by_field_name("type")
+        {
+            return self.is_config_type(ty);
+        }
+        declared_value(decl).is_some_and(|v| !is_unary(unparen(v), "&") && !self.is_new_call(v))
+    }
+
+    /// Whether `e` is `new(..)` of the builtin.
+    fn is_new_call(&self, e: Node<'t>) -> bool {
+        let e = unparen(e);
+        e.kind() == "call_expression"
+            && e.child_by_field_name("function").is_some_and(|f| {
+                f.kind() == "identifier" && self.text(f) == "new" && binding(f, self.code).is_none()
+            })
+    }
+
     fn classify(&self, r: Node<'t>) -> Ref<'t> {
         let Some(parent) = r.parent() else {
             return Ref::Use;
@@ -554,7 +633,8 @@ impl<'t> Ctx<'_, 't> {
                     None => Ref::Use,
                 };
             }
-            return if is_field_read(r) {
+            // The method value `cfg.Clone` carries the config with it.
+            return if is_field_read(r) && field != "Clone" {
                 Ref::Read
             } else {
                 Ref::Use
@@ -666,8 +746,10 @@ impl<'t> Ctx<'_, 't> {
 
     /// Whether the local declared by `decl` is used after the weak setting
     /// in `stmt` (which ends at `after`) before a later write replaces
-    /// `field`.  `write` is set when the setting is a field write, whose
-    /// effect earlier uses of a pointer may also see.
+    /// `field`.  `write` is set when the setting changes the config in
+    /// place, so that earlier uses of a pointer to it also see it.
+    /// `holds_value` is set when the local holds a `tls.Config` value, so
+    /// that assigning it is such a change too.
     fn local_reaches_use(
         &self,
         decl: Node<'t>,
@@ -675,6 +757,7 @@ impl<'t> Ctx<'_, 't> {
         after: usize,
         field: &str,
         write: bool,
+        holds_value: bool,
     ) -> bool {
         let Some(refs) = uses_of(decl, self.code) else {
             return true;
@@ -693,10 +776,11 @@ impl<'t> Ctx<'_, 't> {
         let before_kill = |at: usize| kill.is_none_or(|k| at < k.end_byte());
         // Closures from before the setting cannot run, and holders from
         // before it cannot look, while the next statements only write the
-        // config until the replacing write.  A rebinding replaces what
-        // closures see but not the config earlier holders keep.
+        // config until the replacing write.  Rebinding a pointer replaces
+        // what closures see but not the config earlier holders keep;
+        // assigning a value rewrites that config.
         let quiet = kill.is_some_and(|k| self.quiet_until(&refs, stmt, k));
-        let restored = quiet && kill.is_some_and(|k| !self.rebinds(&refs, k));
+        let restored = quiet && kill.is_some_and(|k| holds_value || !self.rebinds(&refs, k));
         refs.iter().any(|r| {
             if !matches!(self.classify(*r), Ref::Use) {
                 return false;
@@ -717,7 +801,8 @@ impl<'t> Ctx<'_, 't> {
     /// Whether a write through the `*tls.Config` parameter declared by
     /// `decl` reaches the caller: true unless a later write in the same
     /// statement list replaces `field` of the caller's config before the
-    /// parameter is used.  Rebinding the parameter replaces nothing.
+    /// parameter is used and no statement in between may return or jump
+    /// past it.  Rebinding the parameter replaces nothing.
     fn param_reaches_caller(&self, decl: Node<'t>, stmt: Node<'t>, field: &str) -> bool {
         let Some(refs) = uses_of(decl, self.code) else {
             return true;
@@ -728,6 +813,11 @@ impl<'t> Ctx<'_, 't> {
         else {
             return true;
         };
+        // A return or jump before the later write leaves the caller's
+        // config weak.
+        if between(stmt, kill).any(may_leave) {
+            return true;
+        }
         let earlier_see = !self.quiet_until(&refs, stmt, kill);
         refs.iter().any(|r| {
             matches!(self.classify(*r), Ref::Use)
@@ -739,7 +829,8 @@ impl<'t> Ctx<'_, 't> {
     /// Whether a write to `target` (`tr.TLSClientConfig.F`) reaches the
     /// owner of `receiver`: true unless a later statement of the same
     /// statement list writes the same target and no statement in between
-    /// names the owner or calls code that may hold it.
+    /// names the owner, calls code that may hold it, or may return or jump
+    /// past the later write.
     fn field_reaches_owner(&self, receiver: Node<'t>, target: Node<'t>, stmt: Node<'t>) -> bool {
         let Some(root) =
             std::iter::successors(Some(receiver), |n| n.child_by_field_name("operand"))
@@ -767,7 +858,7 @@ impl<'t> Ctx<'_, 't> {
             {
                 return may_run_code(k) || k.child_by_field_name("right").is_none_or(names_owner);
             }
-            if names_owner(k) || may_run_code(k) {
+            if names_owner(k) || may_run_code(k) || may_leave(k) {
                 return true;
             }
             next = k.next_named_sibling();
