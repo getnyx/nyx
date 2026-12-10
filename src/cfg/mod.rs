@@ -137,6 +137,7 @@ pub(crate) mod rust_format_dirs;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_format_input;
 mod rust_fs;
+pub(crate) mod rust_html_flow;
 mod rust_meta_refresh;
 mod rust_receivers;
 mod rust_redirect_origin;

@@ -248,6 +248,21 @@ pub(super) fn formal_accessor(
             _ => return None,
         }
     }
+    formal_type_accessor(func, name, method, code)
+}
+
+/// The declared type of the formal `name` of the module-level function
+/// `func`, as the receiver of `method`.
+pub(super) fn formal_type_accessor(
+    func: Node,
+    name: &str,
+    method: &str,
+    code: &[u8],
+) -> Option<StringAccessor> {
+    if func.kind() != "function_item" || func.parent().is_none_or(|p| p.kind() != "source_file") {
+        return None;
+    }
+    let spelling = |n: Node| node_str(n, code).map(|s| s.trim_start_matches("r#"));
     let params = func.child_by_field_name("parameters")?;
     let mut cursor = params.walk();
     let param = params

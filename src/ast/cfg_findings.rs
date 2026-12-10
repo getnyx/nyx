@@ -284,7 +284,7 @@ impl ParsedFile<'_> {
             }
             self.file_cfg.body(id)
         };
-        let taint_results = crate::taint::analyse_file_with_lowered(
+        let mut taint_results = crate::taint::analyse_file_with_lowered(
             &self.file_cfg,
             #[cfg(not(feature = "dynamic"))]
             Some(&refined),
@@ -301,6 +301,14 @@ impl ParsedFile<'_> {
         if caller_lang == Lang::Rust {
             let inherited_format = std::cell::LazyCell::new(|| {
                 super::rust_format_scope::inherits_format(self.source.path, scan_root)
+            });
+            // A response constructor's body is judged as a `format!` template,
+            // which a macro inherited from a parent module can replace.
+            taint_results.retain(|finding| {
+                body_for_finding(finding.body_id).graph[finding.sink]
+                    .rust_html_response_ctor
+                    .is_none()
+                    || !*inherited_format
             });
             let consumed = std::cell::LazyCell::new(|| {
                 let mut sites = std::collections::HashSet::new();

@@ -1918,7 +1918,10 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "rust" && !labels.iter().any(|l| matches!(l, DataLabel::Sanitizer(_))) {
         if let Some(cn) = call_ast {
             if cn.fkind() == "call_expression" || cn.fkind() == "method_call_expression" {
-                if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code) {
+                if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code)
+                    .or_else(|| crate::cfg::rust_html_flow::entity_escape_cap(cn, code))
+                    .or_else(|| crate::cfg::rust_html_flow::loop_escape_push_cap(cn, code))
+                {
                     labels.push(DataLabel::Sanitizer(caps));
                 }
             }
@@ -3581,9 +3584,16 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        rust_html_template: None,
+        rust_escape_chain: None,
+        rust_html_response_ctor: None,
+        rust_source_accessor: None,
+        rust_text_mutated: false,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
+        rust_returns_constant: false,
+        rust_html_escaper_param: None,
         rust_credential_role: None,
         rust_client_role: None,
         path_leaf_value: false,
@@ -3757,9 +3767,16 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        rust_html_template: None,
+        rust_escape_chain: None,
+        rust_html_response_ctor: None,
+        rust_source_accessor: None,
+        rust_text_mutated: false,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
+        rust_returns_constant: false,
+        rust_html_escaper_param: None,
         rust_credential_role: None,
         rust_client_role: None,
         path_leaf_value: false,
