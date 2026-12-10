@@ -281,6 +281,59 @@ fn adding_an_unrelated_javascript_file_keeps_existing_units() {
 }
 
 #[test]
+fn adding_an_unrelated_rust_file_keeps_existing_units() {
+    let _g = lock();
+    let p = Project::empty();
+    std::fs::create_dir(p.root.join("src")).expect("mkdir");
+    p.write(
+        "Cargo.toml",
+        "[package]\nname='catalog'\nversion='0.0.0'\nedition='2021'\n",
+    );
+    p.write(
+        "src/lib.rs",
+        "pub mod model;\npub mod route;\npub mod tally;\n",
+    );
+    p.write(
+        "src/model.rs",
+        "pub struct PageRequest { pub label: String }\npub struct PageResponse;\n\
+         impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() } }\n",
+    );
+    p.write(
+        "src/route.rs",
+        "pub fn catalog(view: &super::model::PageRequest) -> super::model::PageResponse {\n    \
+         let label = format!(\"items/{}\", view.param(\"key\"));\n    \
+         let _entry = std::fs::read_to_string(&label);\n    \
+         super::model::PageResponse\n}\n",
+    );
+    p.write(
+        "src/tally.rs",
+        "pub fn next(value: u32) -> u32 {\n    value.wrapping_add(1)\n}\n",
+    );
+    // The route's result reads sibling files, so it is analysed on every
+    // scan. That must not reopen the other files.
+    let check = |what: &str| {
+        let (diags, stats) = p.indexed(false);
+        assert_same(&p.full(), &diags, &p.root, what);
+        let (verified, vstats) = p.indexed(true);
+        assert_eq!(vstats.verify_mismatches, 0, "{what}");
+        assert_same(&diags, &verified, &p.root, what);
+        (diags, stats)
+    };
+    let (cold, _) = check("cold");
+    assert_eq!(
+        cold.iter()
+            .any(|d| d.path.ends_with("route.rs") && d.id.starts_with("taint-unsanitised-flow")),
+        !cfg!(feature = "dynamic")
+    );
+    p.write("src/notes.rs", "pub const NOTE: u32 = 7;\n");
+    let (_, stats) = check("added unrelated Rust file");
+    assert!(
+        stats.units_reused >= 2 && stats.units_analysed <= 2,
+        "an undeclared file must not drop the cached results: {stats:?}"
+    );
+}
+
+#[test]
 fn changing_a_callee_updates_its_caller() {
     let _g = lock();
     let p = Project::from_fixture("cross_file_ssa_sanitizer");
