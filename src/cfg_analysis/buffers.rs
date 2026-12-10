@@ -23,6 +23,13 @@
 //! `strcat` the length already in `dst`, is proven on every path to fit the
 //! smallest object `dst` can point to, the copy fits ([`string_copy_fits`]).
 //!
+//! The opposite end is checked too: a pointer moved below the start of a
+//! local array or a fresh allocation by a constant (`p = buf - 8`) and then
+//! written through by a counted loop, a store or a copy that starts at its
+//! destination is reported as an underwrite ([`offsets`]), when the offset
+//! is negative on every path to the write.  Branches whose conditions are
+//! constant are pruned first, as for the string copy proof.
+//!
 //! The pointer is followed through SSA definitions only while nothing can
 //! change it behind the SSA form: its address is never taken, no C++
 //! reference binds it, and it is not handed to a C++ call that could take it
@@ -1998,7 +2005,11 @@ struct BufferOperations<'t> {
     calls: Vec<Node<'t>>,
     loops: Vec<Node<'t>>,
     stores: Vec<constant_index::IndexedWrite<'t>>,
+    /// `*p = ..`: the statement and the pointer.
+    derefs: Vec<(Node<'t>, Node<'t>)>,
     subtracts_literal: bool,
+    /// Some name is defined as a name minus a literal (`p = buf - 8`).
+    offsets_down: bool,
 }
 
 /// Collect candidate operations in one body, without entering lambdas.
@@ -2010,7 +2021,7 @@ fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> BufferOperations<'t> 
             "lambda_expression" => continue,
             "call_expression" => {
                 if callee_name(n, code).is_some_and(|name| {
-                    copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat")
+                    copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat" | "strcpy")
                 }) && evaluated_copy(n, code, lang)
                 {
                     ops.calls.push(n);
@@ -2020,7 +2031,28 @@ fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> BufferOperations<'t> 
             "expression_statement" => {
                 if let Some(store) = constant_index::indexed_assignment(n) {
                     ops.stores.push(store);
+                } else if let Some(pointer) = dereferenced_store(n) {
+                    ops.derefs.push((n, pointer));
                 }
+            }
+            "init_declarator" | "assignment_expression" if !ops.offsets_down => {
+                let value = if n.kind() == "init_declarator" {
+                    n.child_by_field_name("value")
+                } else {
+                    n.child_by_field_name("right").filter(|_| {
+                        n.child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "=")
+                    })
+                };
+                ops.offsets_down = value.map(strip).is_some_and(|v| {
+                    v.kind() == "binary_expression"
+                        && v.child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "-")
+                        && v.child_by_field_name("right")
+                            .is_some_and(|r| strip_parens(r).kind() == "number_literal")
+                        && v.child_by_field_name("left")
+                            .is_some_and(|l| strip(l).kind() == "identifier")
+                });
             }
             "binary_expression" if !ops.subtracts_literal => {
                 ops.subtracts_literal = n
@@ -2037,6 +2069,21 @@ fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> BufferOperations<'t> 
     ops.calls.sort_by_key(|n| n.start_byte());
     ops.loops.sort_by_key(|n| n.start_byte());
     ops
+}
+
+/// The pointer of `*p = ..` or `*p += ..`.
+fn dereferenced_store(statement: Node) -> Option<Node> {
+    let expr = strip_parens(statement.named_child(0)?);
+    let dest = strip_parens(match expr.kind() {
+        "assignment_expression" => expr.child_by_field_name("left")?,
+        "update_expression" => expr.child_by_field_name("argument")?,
+        _ => return None,
+    });
+    if dest.kind() != "pointer_expression" || dest.child_by_field_name("operator")?.kind() != "*" {
+        return None;
+    }
+    let pointer = strip_parens(dest.child_by_field_name("argument")?);
+    (pointer.kind() == "identifier").then_some(pointer)
 }
 
 /// Type inquiries do not call a copy appearing in their operand. A C
@@ -2140,7 +2187,9 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
         calls,
         loops,
         stores,
+        derefs,
         subtracts_literal,
+        offsets_down,
     } = collect(fn_body, code, lang);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
@@ -2149,6 +2198,50 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
         code,
         literal_paths: false,
     };
+    // A write before its object needs a pointer moved down by a literal.
+    let pointer = |e: Node| {
+        let e = strip(e);
+        e.kind() == "identifier"
+            && syn
+                .lookup(syn.text(e), e)
+                .is_some_and(|d| matches!(syn.shape(d), LocalShape::Pointer { .. }))
+    };
+    let mut writes = Vec::new();
+    if offsets_down {
+        for &call in &calls {
+            let args = call_args(call);
+            if let Some(name) = callee_name(call, code)
+                && let Some(bound) = offsets::writes_from_start(name)
+                && let Some(&dest) = args.first()
+                && pointer(dest)
+                && bound.is_none_or(|i| i < args.len())
+            {
+                writes.push(offsets::Write::Call {
+                    call,
+                    dest,
+                    bound: bound.map(|i| args[i]),
+                });
+            }
+        }
+        for store in &stores {
+            if pointer(store.array) {
+                writes.push(offsets::Write::Store {
+                    store: store.statement,
+                    dest: store.array,
+                    index: Some(store.index),
+                });
+            }
+        }
+        for &(store, dest) in &derefs {
+            if pointer(dest) {
+                writes.push(offsets::Write::Store {
+                    store,
+                    dest,
+                    index: None,
+                });
+            }
+        }
+    }
     // A bound read from `strlen` or `wcslen` folds only with the string
     // length facts, which need the SSA form too.
     let names = length_names(fn_body, code);
@@ -2214,7 +2307,7 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
             Some((store, literal, size))
         })
         .collect();
-    if (calls.is_empty() && loops.is_empty() && stores.is_empty())
+    if (calls.is_empty() && loops.is_empty() && stores.is_empty() && writes.is_empty())
         || !gotos_are_trivial(fn_body, code)
     {
         return Vec::new();
@@ -2224,6 +2317,14 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
     };
     let mut facts = BodyFacts::new(body, &ssa, fn_body, file, HashSet::new());
     let mut out = Vec::new();
+    let mut below = Vec::new();
+    let mut pending = Vec::new();
+    for write in writes {
+        match offsets::underwrite(&facts, &write) {
+            Some(f) => below.push(f),
+            None => pending.push(write),
+        }
+    }
     if !stores.is_empty() {
         let reachable = constant_index::reachable_writes(&facts);
         for (store, literal, size) in stores {
@@ -2241,9 +2342,65 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
         }
     }
     for (l, cl, capacity_bound) in loops {
-        out.extend(check_loop(&mut facts, l, cl, capacity_bound));
+        out.extend(check_loop(
+            &mut facts,
+            l,
+            cl,
+            capacity_bound,
+            &mut below,
+            &mut pending,
+        ));
     }
+    if offsets_down && !(below.is_empty() && pending.is_empty()) {
+        below = constant_paths_underwrites(body, file, &facts, below, pending);
+    }
+    out.extend(below);
     out
+}
+
+/// Recheck writes before their object on the paths constant conditions
+/// leave.  A write those conditions never reach is not reported, and one
+/// whose pointer is moved down only inside a branch they always take is.
+fn constant_paths_underwrites<'t>(
+    body: &BodyCfg,
+    file: &BufferFile<'t, '_>,
+    facts: &BodyFacts<'_, 't, '_>,
+    mut found: Vec<CfgFinding>,
+    pending: Vec<offsets::Write<'t>>,
+) -> Vec<CfgFinding> {
+    let mut first_trip = |l: Node<'t>| {
+        counted_loop_header(&facts.syn, l)
+            .is_some_and(|cl| offsets::first_index(facts, &cl).is_some())
+    };
+    let Some((pruned, inactive)) = literal_copy_branches(body, &facts.syn, file, &mut first_trip)
+    else {
+        return found;
+    };
+    let reachable = |node: NodeIndex| {
+        petgraph::algo::has_path_connecting(&pruned.graph, pruned.entry, node, None)
+    };
+    found.retain(|f| f.evidence.first().is_some_and(|n| reachable(*n)));
+    if pending.is_empty() {
+        return found;
+    }
+    let Ok(ssa) = crate::ssa::lower_to_ssa_with_params(
+        &pruned.graph,
+        pruned.entry,
+        pruned.meta.name.as_deref(),
+        pruned.meta.parent_body_id.is_none(),
+        &pruned.meta.params,
+    ) else {
+        return found;
+    };
+    let paths = BodyFacts::new(&pruned, &ssa, facts.syn.body, file, inactive);
+    for write in pending {
+        if paths.node_covering(write.site()).is_some_and(&reachable)
+            && let Some(f) = offsets::underwrite(&paths, &write)
+        {
+            found.push(f);
+        }
+    }
+    found
 }
 
 /// Names the function assigns from an expression that calls `strlen` or
@@ -2673,6 +2830,8 @@ fn check_loop<'t>(
     l: Node<'t>,
     cl: CountedLoop<'t>,
     capacity_bound: bool,
+    below: &mut Vec<CfgFinding>,
+    pending: &mut Vec<offsets::Write<'t>>,
 ) -> Vec<CfgFinding> {
     let mut out = Vec::new();
     // The capacity check reads its bound at the loop header.
@@ -2684,7 +2843,6 @@ fn check_loop<'t>(
     } else {
         None
     };
-    let first_index = std::cell::OnceCell::new();
     let (body, var) = (cl.body, &cl.var);
     if facts.hidden.aliased.contains(var) {
         return out;
@@ -2737,28 +2895,16 @@ fn check_loop<'t>(
         // An offset is measured in the destination element type. Prove that
         // the first indexed store is before the object even on the path
         // with the largest pointer offset.
-        if let Some(offset) = offsets::upper_offset(facts, node, base, &elem)
-            && offset < 0
-            && let Some(start) = *first_index.get_or_init(|| offsets::first_index(facts, &cl))
-            && let Some(first) = offset.checked_add(start)
-            && first < 0
-            && !facts
-                .lengths
-                .macro_can_precede(facts.root, facts.syn.body, assign)
-        {
-            let distance = first.unsigned_abs();
-            let unit = if distance == 1 { "element" } else { "elements" };
-            out.push(CfgFinding {
-                rule_id: "cfg-buffer-underwrite".into(),
-                ..finding(
-                    (assign.start_byte(), assign.end_byte()),
-                    node,
-                    Confidence::High,
-                    format!("The first indexed write through `{dest}` is at least {distance} {unit} before its array"),
-                )
-            });
+        let write = offsets::Write::Loop {
+            l,
+            store: assign,
+            dest: base,
+        };
+        if let Some(f) = offsets::underwrite(facts, &write) {
+            below.push(f);
             continue;
         }
+        pending.push(write);
         let Some(max) = &max else { continue };
         let Some(need) = Size::new(elem, max.add(&IntervalFact::exact(1))) else {
             continue;
