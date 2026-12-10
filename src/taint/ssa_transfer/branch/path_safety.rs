@@ -1,4 +1,4 @@
-use crate::taint::ssa_transfer::branch::validation::clear_cap_alias_aware;
+use crate::taint::ssa_transfer::branch::validation::{clear_cap_alias_aware, clear_value_cap};
 use crate::taint::ssa_transfer::flow::abstract_values::has_source_label_on_node;
 use crate::taint::ssa_transfer::*;
 
@@ -103,6 +103,270 @@ pub(in crate::taint::ssa_transfer) fn apply_url_host_compare_narrowing(
             }
         }
     }
+}
+
+/// Go host allowlist on a parsed URL: `u, err := url.Parse(raw); if
+/// !allowed[u.Hostname()] { return }` (see [`crate::cfg::GoHostAllowlist`]
+/// for the literal-set proof the condition node carries).
+///
+/// On the edge where the host is listed, `u` and the string `raw` it was
+/// parsed from can only reach one of the listed hosts, so `Cap::SSRF` and
+/// `Cap::OPEN_REDIRECT` are cleared from both; every other capability keeps
+/// its taint.  The subject must be bound by SSA to a `Parse` /
+/// `ParseRequestURI` call at the branch (the CFG pass has checked that every
+/// assignment to it is one), and every later use must keep the host as
+/// checked (see [`go_host_pinned_uses_stay_on_host`]).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint::ssa_transfer) fn apply_go_host_allowlist_narrowing(
+    true_state: &mut SsaTaintState,
+    false_state: &mut SsaTaintState,
+    fact: &crate::cfg::GoHostAllowlist,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    block: BlockId,
+) {
+    const CAPS: Cap = Cap::OPEN_REDIRECT.union(Cap::SSRF);
+    let Some(subject_val) = reaching_def_at_block_end(&fact.subject, ssa, block) else {
+        return;
+    };
+    let Some(def_inst) = find_inst_for_value(subject_val, ssa) else {
+        return;
+    };
+    let SsaOp::Call { callee, args, .. } = &def_inst.op else {
+        return;
+    };
+    if !matches!(
+        crate::labels::bare_method_name(callee),
+        "Parse" | "ParseRequestURI"
+    ) {
+        return;
+    }
+    let mut targets: SmallVec<[SsaValue; 2]> = smallvec::smallvec![subject_val];
+    if let Some(parsed) = bare_name_arg(&cfg[def_inst.cfg_node], callee, args, 0) {
+        targets.push(parsed);
+    }
+    if !go_host_pinned_uses_stay_on_host(&targets, subject_val, def_inst.cfg_node, ssa, cfg) {
+        return;
+    }
+    let state = if fact.holds_on_true {
+        true_state
+    } else {
+        false_state
+    };
+    for val in targets {
+        clear_value_cap(state, val, CAPS);
+    }
+}
+
+/// Go request and redirect sinks that only act on `http` and `https` URLs
+/// and parse them with `net/url`, so the host they use is the host checked.
+fn go_http_url_sink(info: &NodeInfo, callee: &str) -> bool {
+    info.taint.labels.iter().any(
+        |l| matches!(l, DataLabel::Sink(c) if c.intersects(Cap::OPEN_REDIRECT.union(Cap::SSRF))),
+    ) && matches!(
+        crate::labels::bare_method_name(callee),
+        "Get"
+            | "Head"
+            | "Post"
+            | "PostForm"
+            | "Do"
+            | "NewRequest"
+            | "NewRequestWithContext"
+            | "Redirect"
+            | "NewSingleHostReverseProxy"
+    )
+}
+
+/// Whether the parsed URL `name` occurs in a node only as the receiver of
+/// a method that hands out its host (`Hostname`) or, unless `hostname_only`,
+/// its whole text as an entire argument of the node's own call
+/// (`http.Get(u.String())`).  A field path (`u.Path`) or a bare `u` fails.
+fn go_url_only_via_methods(info: &NodeInfo, name: &str, hostname_only: bool) -> bool {
+    let Some(tree) = info.call.nested_calls.as_deref() else {
+        return false;
+    };
+    let mut any = false;
+    let dotted = |t: &str| t.strip_prefix(name).is_some_and(|r| r.starts_with('.'));
+    tree.uses
+        .iter()
+        .filter(|u| u.text == name || dotted(&u.text))
+        .all(|u| {
+            any = true;
+            u.text == name
+                && u.slot == crate::cfg::CallSlot::Receiver
+                && u.call
+                    .and_then(|c| tree.calls.get(c as usize))
+                    .is_some_and(|call| match crate::labels::bare_method_name(&call.callee) {
+                        "Hostname" => true,
+                        "String" => {
+                            !hostname_only
+                                && call.exact_arg
+                                && tree.anchor.is_some()
+                                && call.parent == tree.anchor
+                        }
+                        _ => false,
+                    })
+        })
+        && any
+}
+
+/// Whether the values the Go host check pins keep their host wherever they
+/// are used.
+///
+/// `targets` are the parsed URL (`url_value`) and the string it was parsed
+/// from; uses on `parse_node` (the parse itself and its `err` result) are
+/// skipped.  Every other use of a target, or of another SSA value of the same
+/// variable, must be one of:
+/// * a phi;
+/// * a read of `Host`, or of another field whose value reaches no request or
+///   redirect sink;
+/// * `Hostname()` on the parsed URL; `String()` whose result is only passed to
+///   `net/http` request or redirect sinks (see [`go_http_url_sink`]); any
+///   other method whose result reaches no request or redirect sink
+///   (`UnmarshalBinary` rewrites the URL and never counts);
+/// * an argument of a `net/http` request or redirect sink: the string as a
+///   bare name spelled as its own variable, or `u.String()` as a whole
+///   argument;
+/// * an argument of any other request or redirect sink only through
+///   `u.Hostname()`;
+/// * an argument of a call that is no sink, whose result reaches no request
+///   or redirect sink, with the parsed URL only as the receiver of
+///   `Hostname()` or `String()` there: a pointer to it handed to another
+///   function may be written through.
+///
+/// Concatenation, copies into other variables and helper calls feeding a
+/// sink keep the taint: `raw + "@evil.com"` names another host.
+fn go_host_pinned_uses_stay_on_host(
+    targets: &[SsaValue],
+    url_value: SsaValue,
+    parse_node: NodeIndex,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> bool {
+    const CAPS: Cap = Cap::OPEN_REDIRECT.union(Cap::SSRF);
+    let name_of = |v: SsaValue| {
+        ssa.value_defs
+            .get(v.0 as usize)
+            .and_then(|d| d.var_name.as_deref())
+    };
+    let mut names: SmallVec<[&str; 2]> = SmallVec::new();
+    for t in targets {
+        if let Some(n) = name_of(*t)
+            && !names.contains(&n)
+        {
+            names.push(n);
+        }
+    }
+    let Some(url_name) = name_of(url_value) else {
+        return false;
+    };
+    let is_checked =
+        |v: SsaValue| targets.contains(&v) || name_of(v).is_some_and(|n| names.contains(&n));
+    let is_url = |v: SsaValue| v == url_value || name_of(v) == Some(url_name);
+    let is_caps_sink = |info: &NodeInfo| {
+        info.taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.intersects(CAPS)))
+    };
+    // Every use of a `String()` result is an argument of a `net/http` sink,
+    // or computes nothing a request or redirect sink reads.
+    let string_result_ok = |res: SsaValue| {
+        ssa.blocks.iter().all(|b| {
+            b.phis.iter().chain(b.body.iter()).all(|i| {
+                if !i.uses_iter().contains(&res) {
+                    return true;
+                }
+                let info = &cfg[i.cfg_node];
+                match &i.op {
+                    SsaOp::Call {
+                        callee, receiver, ..
+                    } if *receiver != Some(res) && is_caps_sink(info) => {
+                        go_http_url_sink(info, callee)
+                    }
+                    _ => !value_reaches_sink(i.value, ssa, cfg, CAPS),
+                }
+            })
+        })
+    };
+    for b in &ssa.blocks {
+        for inst in b.phis.iter().chain(b.body.iter()) {
+            if inst.cfg_node == parse_node || !inst.uses_iter().iter().any(|v| is_checked(*v)) {
+                continue;
+            }
+            match &inst.op {
+                SsaOp::Phi(_) => {}
+                SsaOp::FieldProj {
+                    receiver, field, ..
+                } if is_url(*receiver) => {
+                    if ssa.field_name(*field) != "Host"
+                        && value_reaches_sink(inst.value, ssa, cfg, CAPS)
+                    {
+                        return false;
+                    }
+                }
+                SsaOp::Call {
+                    callee,
+                    args,
+                    receiver,
+                    ..
+                } => {
+                    let info = &cfg[inst.cfg_node];
+                    if receiver.is_some_and(is_url) {
+                        let ok = match crate::labels::bare_method_name(callee) {
+                            "Hostname" => true,
+                            "String" => string_result_ok(inst.value),
+                            "UnmarshalBinary" => false,
+                            _ => !value_reaches_sink(inst.value, ssa, cfg, CAPS),
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    } else if receiver.is_some_and(&is_checked)
+                        && value_reaches_sink(inst.value, ssa, cfg, CAPS)
+                    {
+                        return false;
+                    }
+                    let http_sink = go_http_url_sink(info, callee);
+                    let caps_sink = is_caps_sink(info);
+                    let mut via_string = false;
+                    for (i, group) in args.iter().enumerate() {
+                        if !group.iter().any(|v| is_checked(*v)) {
+                            continue;
+                        }
+                        let has_url = group.iter().any(|v| is_url(*v));
+                        let has_text = group.iter().any(|v| is_checked(*v) && !is_url(*v));
+                        let bare_text = !has_url
+                            && i < 64
+                            && info.call.arg_bare_names & (1u64 << i) != 0
+                            && node_describes_call(info, callee)
+                            && info.call.arg_uses.get(i).is_some_and(|u| {
+                                u.first()
+                                    .is_some_and(|first| names.contains(&first.as_str()))
+                            });
+                        let ok = if http_sink {
+                            bare_text || !has_text && go_url_only_via_methods(info, url_name, false)
+                        } else if caps_sink {
+                            !has_text && go_url_only_via_methods(info, url_name, true)
+                        } else {
+                            let url_ok = !has_url || go_url_only_via_methods(info, url_name, false);
+                            via_string |= has_text
+                                || has_url && !go_url_only_via_methods(info, url_name, true);
+                            url_ok
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    if !caps_sink && via_string && value_reaches_sink(inst.value, ssa, cfg, CAPS) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Whether `seed`, or any value computed from it, is an argument or receiver
