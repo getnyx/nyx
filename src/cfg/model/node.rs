@@ -258,6 +258,12 @@ pub struct NodeInfo {
     /// for an explicit Return node.  The node keeps its own `StmtKind`.
     #[serde(default)]
     pub implicit_return: bool,
+    /// True for a sink node the builder adds for an effect no call in the
+    /// source performs, such as a web framework sending a handler's return
+    /// value as the response body.  Rules about the code as written (dead
+    /// code) skip it; taint analysis treats it like any other sink.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_sink: bool,
     /// True when this node's assignment stores into storage the body does
     /// not own as a plain local: through a pointer (`*out = v`), into a
     /// container element (`a[k] = v`, `$a[] = v`), or (C / C++ / Go / Java,

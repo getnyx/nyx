@@ -495,6 +495,19 @@ pub fn run_all(ctx: &AnalysisContext) -> Vec<CfgFinding> {
     findings
         .retain(|f| !(f.rule_id == "cfg-unguarded-sink" && unreachable_spans.contains(&f.span)));
 
+    // A sink the builder synthesized (no written call) is not reported as
+    // unreachable, so drop an unguarded-sink finding on one in dead code too.
+    let synthetic_sink = |f: &CfgFinding| {
+        f.rule_id == "cfg-unguarded-sink"
+            && f.evidence
+                .first()
+                .is_some_and(|&n| ctx.cfg[n].synthetic_sink)
+    };
+    if findings.iter().any(synthetic_sink) {
+        let reachable = dominators::reachable_set(ctx.cfg, ctx.entry);
+        findings.retain(|f| !(synthetic_sink(f) && !reachable.contains(&f.evidence[0])));
+    }
+
     scoring::score_findings(&mut findings, ctx);
     findings.sort_by(|a, b| {
         b.score
