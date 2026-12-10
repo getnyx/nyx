@@ -2181,6 +2181,12 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.retain(|label| !matches!(label, DataLabel::Sink(caps) if caps.is_empty()));
     }
 
+    if lang == "python"
+        && let Some(call) = call_ast
+    {
+        python_xml_entities::adjust_xxe_sink(call, code, &mut labels);
+    }
+
     // Shape-based sanitizer synthesis for Ruby ActiveRecord query methods.
     // The static label table marks `where` / `order` / `pluck` / `group` /
     // `having` / `joins` as `Sink(SQL_QUERY)` because their string-interpolation
@@ -3495,6 +3501,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_idents: return_escapes.idents,
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
+        synthetic_sink: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
@@ -3668,6 +3675,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_idents: return_escapes.idents,
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
+        synthetic_sink: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
