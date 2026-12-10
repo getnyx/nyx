@@ -652,20 +652,15 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
         } else {
             None
         };
-    // `v.clear()` on a declared standard container empties it, so what was
-    // stored before reaches no later read.  The container's own value is
-    // cleared; cells of a heap object it points to only grow and keep theirs.
-    if lang == Lang::Cpp && crate::ssa::pointsto::is_cpp_std_container_clear(callee, info) {
-        let name = callee.split_once('.').map(|(recv, _)| recv);
-        if let Some(container) = args
-            .iter()
-            .flatten()
-            .copied()
-            .find(|v| ssa.def_of(*v).var_name.as_deref() == name)
-            && lookup_pts(transfer, container).is_none()
-        {
-            state.remove(container);
-        }
+    // `v.clear();` on a declared standard container defines a new value of
+    // `v` (see `cfg::cpp_containers`), which holds nothing.  The value
+    // before the call is left alone: a copy or an element read from it
+    // keeps what it held.
+    if lang == Lang::Cpp
+        && crate::ssa::pointsto::is_cpp_std_container_clear(callee, info)
+        && inst.var_name.as_deref() == callee.split_once('.').map(|(recv, _)| recv)
+    {
+        state.remove(inst.value);
         return true;
     }
     let by_callee = classify_container_op_at(callee, lang, info);

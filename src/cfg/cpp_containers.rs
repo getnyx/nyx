@@ -251,6 +251,8 @@ struct Site<'t> {
     callee: &'t str,
     family: Option<CppContainer>,
     arity: usize,
+    /// The call is the whole expression statement (`v.clear();`).
+    statement: bool,
 }
 
 /// Names in scope while the file is walked, innermost last.  Only the
@@ -424,12 +426,16 @@ fn sites<'t>(
                         .lookup(recv)
                         .flatten()
                         .and_then(|ty| types.family(ty, code, 4));
+                    let statement = n
+                        .parent()
+                        .is_some_and(|p| p.fkind() == "expression_statement");
                     out.insert(
                         n.start_byte(),
                         Site {
                             callee,
                             family,
                             arity,
+                            statement,
                         },
                     );
                 }
@@ -488,16 +494,28 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 if site.callee != callee {
                     continue;
                 }
+                let key = (site.family, site.arity, site.statement);
                 match found {
-                    None => found = Some((site.family, site.arity)),
-                    Some(seen) if seen != (site.family, site.arity) => ambiguous = true,
+                    None => found = Some(key),
+                    Some(seen) if seen != key => ambiguous = true,
                     Some(_) => {}
                 }
             }
-            if let Some((Some(family), arity)) = found
+            if let Some((Some(family), arity, statement)) = found
                 && !ambiguous
                 && arity == info.call.arg_uses.len()
             {
+                // `v.clear();` leaves `v` a new, empty container: the node
+                // defines `v` again, so later reads of `v` see the empty
+                // value while a copy or an element read before the call
+                // keeps what it held.  A clear inside a larger expression
+                // may not run, so it keeps the plain call model.
+                if let Some((recv, "clear")) = callee.split_once('.') {
+                    if !statement || info.taint.defines.is_some() {
+                        continue;
+                    }
+                    info.taint.defines = Some(recv.to_string());
+                }
                 info.call.cpp_container = Some(family);
             }
         }

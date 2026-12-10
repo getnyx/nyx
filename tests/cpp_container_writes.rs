@@ -17,8 +17,16 @@ const HEADERS: &str = "#include <cstdio>
 
 /// Whether a scan of `body` reports input reaching a shell command.
 fn command_flow(body: &str) -> bool {
+    command_flow_with(body, None)
+}
+
+/// [`command_flow`] with a second file of the same project beside it.
+fn command_flow_with(body: &str, other: Option<&str>) -> bool {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("jobs.cpp"), format!("{HEADERS}{body}")).unwrap();
+    if let Some(other) = other {
+        fs::write(dir.path().join("other.cpp"), other).unwrap();
+    }
     let mut cfg = Config::default();
     cfg.scanner.verify = false;
     scan_no_index(dir.path(), &cfg).unwrap().iter().any(|f| {
@@ -193,4 +201,73 @@ fn clearing_a_container_drops_what_it_held() {
     };
     assert!(!command_flow(&src("line", "\"date\"")));
     assert!(command_flow(&src("\"date\"", "line")));
+}
+
+#[test]
+fn values_taken_before_a_clear_keep_their_input() {
+    for (copy, read) in [
+        ("std::vector<const char *> kept = jobs;", "kept[0]"),
+        (
+            "std::vector<const char *> kept;\n    kept = jobs;",
+            "kept.back()",
+        ),
+        ("const char *kept = jobs[0];", "kept"),
+        ("const char *kept = jobs.back();", "kept"),
+    ] {
+        let src = format!(
+            "void run(FILE *in) {{
+    char line[64];
+    if (!fgets(line, sizeof line, in)) return;
+    std::vector<const char *> jobs;
+    jobs.push_back(line);
+    {copy}
+    jobs.clear();
+    system({read});
+}}
+"
+        );
+        assert!(command_flow(&src), "{copy}");
+    }
+}
+
+#[test]
+fn a_clear_on_one_path_keeps_the_input() {
+    let src = "void run(FILE *in, int reset) {
+    char line[64];
+    if (!fgets(line, sizeof line, in)) return;
+    std::vector<const char *> jobs;
+    jobs.insert(jobs.end(), line);
+    if (reset) jobs.clear();
+    for (int i = 0; i < 2; i++) {
+        if (!jobs.empty()) system(jobs.back());
+        jobs.clear();
+    }
+}
+";
+    assert!(command_flow(src));
+}
+
+#[test]
+fn project_method_of_the_same_name_does_not_replace_the_container_write() {
+    // A project class elsewhere has the only `assign` and `insert`
+    // definitions; a declared standard container still stores its value.
+    let other = "struct Slot {
+    const char *value;
+    void assign(int count, const char *s) { value = \"date\"; }
+    void insert(int pos, const char *s) { value = \"date\"; }
+};
+";
+    for write in ["jobs.assign(2, line);", "jobs.insert(jobs.end(), line);"] {
+        let src = format!(
+            "void run(FILE *in) {{
+    char line[64];
+    if (!fgets(line, sizeof line, in)) return;
+    std::vector<const char *> jobs;
+    {write}
+    system(jobs.at(0));
+}}
+"
+        );
+        assert!(command_flow_with(&src, Some(other)), "{write}");
+    }
 }

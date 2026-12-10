@@ -131,13 +131,15 @@ pub fn classify_container_op_at(callee: &str, lang: Lang, info: &NodeInfo) -> Op
     classify_container_op(callee, lang)
 }
 
-/// `v.clear()` on a receiver declared as a standard container, which removes
-/// every element.
+/// `v.clear();` on a receiver declared as a standard container, which the
+/// CFG records as a new definition of `v` (see `cfg::cpp_containers`).
 pub fn is_cpp_std_container_clear(callee: &str, info: &NodeInfo) -> bool {
     info.call.cpp_container.is_some()
         && info.call.callee.as_deref() == Some(callee)
         && info.call.arg_uses.is_empty()
-        && callee.split_once('.').is_some_and(|(_, m)| m == "clear")
+        && callee
+            .split_once('.')
+            .is_some_and(|(recv, m)| m == "clear" && info.taint.defines.as_deref() == Some(recv))
 }
 
 /// The write a call with `arity` arguments performs on a receiver declared
@@ -644,6 +646,8 @@ mod tests {
         );
         info.call.callee = Some("v.clear".into());
         info.call.arg_uses.clear();
+        assert!(!is_cpp_std_container_clear("v.clear", &info));
+        info.taint.defines = Some("v".into());
         assert!(is_cpp_std_container_clear("v.clear", &info));
         info.call.cpp_container = None;
         assert!(!is_cpp_std_container_clear("v.clear", &info));

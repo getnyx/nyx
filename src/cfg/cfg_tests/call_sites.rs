@@ -859,3 +859,42 @@ void run(std::deque<int> &d, const char *s) {
         ]
     );
 }
+
+#[test]
+fn cpp_container_clear_statement_defines_the_receiver() {
+    let src = br#"#include <vector>
+void run(int c) {
+    std::vector<int> v;
+    std::vector<int> w;
+    v.clear();
+    c ? v.clear() : w.clear();
+}
+"#;
+    let cfg = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
+    let clears: Vec<(String, Option<String>, Option<CppContainer>)> = cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter_map(|n| {
+            let callee = n.call.callee.clone()?;
+            callee
+                .ends_with(".clear")
+                .then(|| (callee, n.taint.defines.clone(), n.call.cpp_container))
+        })
+        .collect();
+    // Only the statement `v.clear();` is a new, empty `v`; a clear inside a
+    // conditional expression may not run.
+    assert!(clears.contains(&(
+        "v.clear".to_string(),
+        Some("v".to_string()),
+        Some(CppContainer::Sequence)
+    )));
+    assert!(
+        clears
+            .iter()
+            .filter(|(_, defines, _)| defines.is_some())
+            .count()
+            == 1,
+        "{clears:?}"
+    );
+}
