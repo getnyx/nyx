@@ -3418,16 +3418,15 @@ pub(super) fn summarise_return_predicates(state: &SsaTaintState) -> (u64, u8, u8
 
     use crate::taint::domain::INTERPROC_PREDICATE_BITS;
 
-    // URL-shape bits stay inside the body (see `INTERPROC_PREDICATE_BITS`);
-    // a variable that only carries those is not tracked here.
-    let interproc = |kt: u8, kf: u8| {
+    // URL-shape bits and rejected shell characters stay inside the body
+    // (see `INTERPROC_PREDICATE_BITS`); a variable that only carries those
+    // is not tracked here.
+    let interproc = |s: &crate::taint::domain::PredicateSummary| {
+        let (kt, kf) = (s.known_true, s.known_false);
         let (mkt, mkf) = (kt & INTERPROC_PREDICATE_BITS, kf & INTERPROC_PREDICATE_BITS);
-        ((mkt | mkf) != 0 || (kt | kf) == 0).then_some((mkt, mkf))
+        ((mkt | mkf) != 0 || ((kt | kf) == 0 && s.shell_rejected == 0)).then_some((mkt, mkf))
     };
-    if state
-        .predicates
-        .iter()
-        .all(|(_, s)| interproc(s.known_true, s.known_false).is_none())
+    if state.predicates.iter().all(|(_, s)| interproc(s).is_none())
         && state.validated_must.is_empty()
     {
         return (0, 0, 0);
@@ -3441,7 +3440,7 @@ pub(super) fn summarise_return_predicates(state: &SsaTaintState) -> (u64, u8, u8
     let mut sorted: smallvec::SmallVec<[(u32, u8, u8); 4]> = state
         .predicates
         .iter()
-        .filter_map(|(id, s)| interproc(s.known_true, s.known_false).map(|(kt, kf)| (id.0, kt, kf)))
+        .filter_map(|(id, s)| interproc(s).map(|(kt, kf)| (id.0, kt, kf)))
         .collect();
     sorted.sort_by_key(|(id, _, _)| *id);
     for (id, kt, kf) in &sorted {
@@ -4018,6 +4017,7 @@ mod tests {
             PredicateSummary {
                 known_true: 0b0000_0011,
                 known_false: 0b0000_0100,
+                shell_rejected: 0,
             },
         ));
         state.predicates.push((
@@ -4025,6 +4025,7 @@ mod tests {
             PredicateSummary {
                 known_true: 0b0000_0001,
                 known_false: 0b0000_1100,
+                shell_rejected: 0,
             },
         ));
         let (_hash, kt, kf) = summarise_return_predicates(&state);
@@ -4041,6 +4042,7 @@ mod tests {
         let url_only = PredicateSummary {
             known_true: 1 << crate::taint::domain::PRED_BIT_LEADING_SLASH,
             known_false: 1 << crate::taint::domain::PRED_BIT_PROTOCOL_RELATIVE,
+            shell_rejected: 0,
         };
         let mut state = SsaTaintState::initial();
         state.predicates.push((SymbolId(1), url_only));
@@ -4052,6 +4054,7 @@ mod tests {
             PredicateSummary {
                 known_true: 0b0000_0001,
                 known_false: 0,
+                shell_rejected: 0,
             },
         ));
         let baseline = summarise_return_predicates(&mixed);

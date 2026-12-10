@@ -36,7 +36,10 @@ pub enum PredicateKind {
     ///
     /// The **true branch is the REJECT path** (early return / panic / throw)
     /// and the **false branch is the validated path**.  Use inverted polarity
-    /// when applying branch predicates.
+    /// when applying branch predicates.  A shell sink counts the value as
+    /// guarded only once the rejected characters along the path cover
+    /// [`SHELL_GUARD_CHARS`] (see [`shell_metachars_rejected`]), or for the
+    /// dash-prefix argv check.
     ShellMetaValidated,
     /// Inline relative-URL validation held in one undecomposed condition:
     /// `x.startsWith("/") && !x.startsWith("//")`.  The TRUE branch
@@ -150,7 +153,10 @@ pub enum PredicateKind {
     ///
     /// The **true branch is the REJECT path** (early return / panic / throw)
     /// and the **false branch is the validated path**.  Use inverted polarity
-    /// when applying branch predicates.
+    /// when applying branch predicates.  A shell sink counts the value as
+    /// guarded only once the rejected characters along the path cover
+    /// [`SHELL_GUARD_CHARS`] (see [`shell_metachars_rejected`]), or for the
+    /// dash-prefix argv check.
     ShellMetaValidated,
     /// Inline relative-URL validation held in one undecomposed condition:
     /// `x.startsWith("/") && !x.startsWith("//")`.  The TRUE branch
@@ -285,7 +291,7 @@ fn is_shell_metachar_rejection(text: &str) -> bool {
     }
     // Python membership form: `"<METACHAR>" in x` (but not `x in ALLOWED`)
     if let Some(needle) = extract_python_in_needle(text) {
-        if SHELL_METACHARS.contains(&needle.as_str()) {
+        if SHELL_METACHARS.contains(&unescape_control(&needle)) {
             return true;
         }
     }
@@ -293,11 +299,171 @@ fn is_shell_metachar_rejection(text: &str) -> bool {
     is_metachar_regex_class(text)
 }
 
+/// The shell metacharacters a rejection has to cover before it guards a
+/// shell-interpreted command, as bits of [`SHELL_METACHARS`]: the command
+/// separators `;`, `|`, `&` and newline, the substitutions `` ` `` and `$`,
+/// and the redirections `>` and `<`.  A value free of all of them can only
+/// add words to a command whose program the code fixes.
+pub(crate) const SHELL_GUARD_CHARS: u16 = 0b1111_1111;
+
+/// The bit of `needle` in [`SHELL_METACHARS`], or 0.
+fn shell_metachar_bit(needle: &str) -> u16 {
+    SHELL_METACHARS
+        .iter()
+        .position(|m| *m == needle)
+        .map_or(0, |i| 1 << i)
+}
+
+/// The shell metacharacters that a rejection condition (see
+/// [`is_shell_metachar_rejection`]) proves absent from its subject on the
+/// edge where it is false, as bits of [`SHELL_METACHARS`].  A disjunction
+/// held in one text contributes every operand when all of them test the
+/// same subject; a conjunction contributes nothing, since its false edge
+/// only says that one operand failed.  Conditions are usually split per
+/// operand, so the taint state unions the sets along a path.  A regular
+/// expression contributes its character class only when the match is
+/// unanchored.  The dash-prefix argv check is not a character set and
+/// yields 0.
+pub(crate) fn shell_metachars_rejected(text: &str) -> u16 {
+    let Some(atoms) = split_disjuncts(text) else {
+        return 0;
+    };
+    if atoms.len() == 1 {
+        return atom_rejected_metachars(atoms[0])
+            .map_or_else(|| unanchored_class_metachars(atoms[0]), |(_, set)| set);
+    }
+    let mut subject: Option<&str> = None;
+    let mut set = 0;
+    for atom in atoms {
+        let Some((s, bits)) = atom_rejected_metachars(atom) else {
+            return 0;
+        };
+        if subject.is_some_and(|prev| prev != s) {
+            return 0;
+        }
+        subject = Some(s);
+        set |= bits;
+    }
+    set
+}
+
+/// Split `text` at top-level `||` / ` or `.  `None` when it also holds a
+/// conjunction (`&&` / ` and `).  Quoted text is skipped.
+fn split_disjuncts(text: &str) -> Option<smallvec::SmallVec<[&str; 4]>> {
+    let bytes = text.as_bytes();
+    let mut atoms = smallvec::SmallVec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'&' if bytes.get(i + 1) == Some(&b'&') => return None,
+            b' ' if text[i..].starts_with(" and ") => return None,
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                atoms.push(&text[start..i]);
+                start = i + 2;
+                i += 2;
+                continue;
+            }
+            b' ' if text[i..].starts_with(" or ") => {
+                atoms.push(&text[start..i]);
+                start = i + 4;
+                i += 4;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    atoms.push(&text[start..]);
+    Some(atoms)
+}
+
+/// The subject and the rejected metacharacter of one `x.contains("<c>")` /
+/// `x.includes("<c>")` / `x.include?("<c>")` / `"<c>" in x` operand.
+fn atom_rejected_metachars(atom: &str) -> Option<(&str, u16)> {
+    fn trim_subject(s: &str) -> &str {
+        s.trim()
+            .trim_start_matches(['(', '!', ' '])
+            .trim_start_matches("not ")
+            .trim_end_matches([')', ' '])
+    }
+    for method in [".contains(", ".includes(", ".include?("] {
+        if let Some(idx) = atom.find(method) {
+            let needle = extract_first_string_arg(&atom[idx + method.len()..])?;
+            let subject = trim_subject(&atom[..idx]);
+            return (!subject.is_empty()).then(|| (subject, shell_metachar_bit(&needle)));
+        }
+    }
+    let needle = extract_python_in_needle(atom)?;
+    let pos = atom.find(" in ")?;
+    let subject = trim_subject(&atom[pos + 4..]);
+    (!subject.is_empty()).then(|| (subject, shell_metachar_bit(unescape_control(&needle))))
+}
+
+/// The control character a quoted `\n`, `\r` or `\0` escape stands for, as
+/// [`extract_python_in_needle`] returns the needle's source text.
+fn unescape_control(needle: &str) -> &str {
+    match needle {
+        "\\n" => "\n",
+        "\\r" => "\r",
+        "\\0" => "\0",
+        other => other,
+    }
+}
+
+/// Metacharacters of a character class made only of metacharacters
+/// (see [`is_metachar_regex_class`]), when the match can hit any position of
+/// the subject.  Python `re.match` / `fullmatch`, Java `matches` and a class
+/// anchored with `^` or `$` only test part of the subject, so they give 0.
+fn unanchored_class_metachars(text: &str) -> u16 {
+    if text.contains("re.match(") || text.contains("fullmatch(") || text.contains(".matches(") {
+        return 0;
+    }
+    let mut set = 0;
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            break;
+        };
+        let inner = &after[..close];
+        if !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| SHELL_METACHARS.iter().any(|m| m.starts_with(c)))
+        {
+            let tail = after[close + 1..].trim_start_matches(['+', '*']);
+            if rest[..open].ends_with('^') || tail.starts_with('$') {
+                return 0;
+            }
+            for c in inner.chars() {
+                set |= shell_metachar_bit(c.encode_utf8(&mut [0; 4]));
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    set
+}
+
 /// Detect the C/C++ argv-injection guard used before exec-family calls:
 /// `host[0] == '-'` means the true branch rejects an argv element that would
 /// be interpreted as an option by ssh/git/etc., while the false branch is
 /// safe for shell/argv execution.
-fn is_dash_prefix_rejection(text: &str) -> bool {
+pub(crate) fn is_dash_prefix_rejection(text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("[0]=='-'")
         || compact.contains("[0]==\"-\"")
@@ -3853,6 +4019,10 @@ mod tests {
             classify_condition("'|' in cmd"),
             PredicateKind::ShellMetaValidated
         );
+        assert_eq!(
+            classify_condition("\"\\n\" in cmd"),
+            PredicateKind::ShellMetaValidated
+        );
     }
 
     #[test]
@@ -3998,6 +4168,48 @@ mod tests {
     #[test]
     fn shell_metachar_rejection_handles_escapes() {
         assert!(is_shell_metachar_rejection("x.contains(\"\\n\")"));
+    }
+
+    #[test]
+    fn rejected_shell_metachars_collects_one_subject() {
+        let all = SHELL_GUARD_CHARS;
+        assert_eq!(shell_metachars_rejected("x.contains(';')"), 1);
+        assert_eq!(
+            shell_metachars_rejected("x.contains(';') || x.contains('&') || x.contains('|')"),
+            0b111
+        );
+        let chain = "x.contains(';') || x.contains('|') || x.contains('&') || x.contains('`') \
+                     || x.contains('$') || x.contains('>') || x.contains('<') || x.contains('\\n')";
+        assert_eq!(shell_metachars_rejected(chain), all);
+        let python = r#"";" in x or "|" in x or "&" in x or "`" in x or "$" in x or ">" in x or "<" in x or "\n" in x"#;
+        assert_eq!(shell_metachars_rejected(python), all);
+        // A second subject or a conjunction proves nothing about `x`.
+        assert_eq!(
+            shell_metachars_rejected("x.contains(';') || y.contains('|')"),
+            0
+        );
+        assert_eq!(
+            shell_metachars_rejected("x.contains(';') && x.contains('|')"),
+            0
+        );
+        // Only characters of the shell set count.
+        assert_eq!(shell_metachars_rejected("x.contains(\"..\")"), 0);
+        // The dash-prefix argv check is not a character set.
+        assert_eq!(shell_metachars_rejected("host[0] == '-'"), 0);
+    }
+
+    #[test]
+    fn rejected_shell_metachars_reads_unanchored_classes_only() {
+        assert_eq!(shell_metachars_rejected("cmd.match(/[;|&]/)"), 0b111);
+        assert_eq!(
+            shell_metachars_rejected("preg_match('/[;&|`$<>]/', $cmd)"),
+            0b111_1111
+        );
+        // Anchored or whole-string matches test part of the value only.
+        assert_eq!(shell_metachars_rejected("cmd.match(/^[;|&]/)"), 0);
+        assert_eq!(shell_metachars_rejected("cmd.match(/[;|&]$/)"), 0);
+        assert_eq!(shell_metachars_rejected("re.match(\"[;|&]\", cmd)"), 0);
+        assert_eq!(shell_metachars_rejected("cmd.matches(\"[;|&]\")"), 0);
     }
 
     #[test]

@@ -326,15 +326,7 @@ pub(in crate::taint) fn transfer_inst(
             super::super::branch::validation::clear_value_cap(
                 state,
                 inst.value,
-                Cap::SQL_QUERY
-                    | Cap::SHELL_ESCAPE
-                    | Cap::CODE_EXEC
-                    | Cap::HTML_ESCAPE
-                    | Cap::FMT_STRING
-                    | Cap::LDAP_INJECTION
-                    | Cap::XPATH_INJECTION
-                    | Cap::HEADER_INJECTION
-                    | Cap::SSTI,
+                crate::cfg::LiteralArmValue::SPELLING_CAPS,
             );
         }
     }

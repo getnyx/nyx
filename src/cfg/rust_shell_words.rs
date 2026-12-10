@@ -62,9 +62,43 @@ fn returns_quoted_word(func: Node, code: &[u8]) -> bool {
     rust_single_quote_shell_word(body, code, |s| s == name)
 }
 
+/// Whether a tuple pattern can bind `name`. `None` when a part of the pattern
+/// is not a plain name, a wildcard or a nested tuple, so its names are unknown.
+pub(super) fn tuple_may_bind(pattern: Node, name: &str, code: &[u8]) -> Option<bool> {
+    fn bare(s: &str) -> &str {
+        s.strip_prefix("r#").unwrap_or(s)
+    }
+    let name = bare(name);
+    let mut pending = vec![pattern];
+    let mut binds = false;
+    while let Some(p) = pending.pop() {
+        let mut c = p.walk();
+        for part in p.named_children(&mut c).filter(|n| !n.is_extra()) {
+            match part.fkind() {
+                "identifier" => binds |= bare(node_str(part, code)?) == name,
+                "tuple_pattern" => pending.push(part),
+                _ if node_str(part, code)? == "_" => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(binds)
+}
+
 /// Find the nearest binding in the same statement block. A binding with a
-/// pattern other than a single name ends the search conservatively.
+/// pattern other than a single name ends the search conservatively, except a
+/// tuple of plain names that does not include the name.
 pub(super) fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+    let declaration = immutable_declaration(at, name, code)?;
+    if declaration.child_by_field_name("pattern")?.fkind() != "identifier" {
+        return None;
+    }
+    declaration.child_by_field_name("value")
+}
+
+/// The immutable `let` in the same statement block whose pattern is the name
+/// or a tuple of plain names that includes it.
+pub(super) fn immutable_declaration<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
     let mut stmt = at;
     for _ in 0..16 {
         let parent = stmt.parent()?;
@@ -81,13 +115,17 @@ pub(super) fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Opti
                 }
                 if n.fkind() == "let_declaration" {
                     let pattern = n.child_by_field_name("pattern")?;
-                    if pattern.fkind() != "identifier" {
-                        return None;
-                    }
-                    let binder = node_str(pattern, code)?;
-                    if binder.strip_prefix("r#").unwrap_or(binder)
-                        == name.strip_prefix("r#").unwrap_or(name)
-                    {
+                    let binds = match pattern.fkind() {
+                        "identifier" => {
+                            let binder = node_str(pattern, code)?;
+                            binder.strip_prefix("r#").unwrap_or(binder)
+                                == name.strip_prefix("r#").unwrap_or(name)
+                        }
+                        // A tuple of plain names that leaves this name out cannot rebind it.
+                        "tuple_pattern" => tuple_may_bind(pattern, name, code)?,
+                        _ => return None,
+                    };
+                    if binds {
                         // An attributed declaration may be absent after cfg expansion.
                         if std::iter::successors(n.prev_named_sibling(), |s| s.prev_named_sibling())
                             .find(|s| !s.is_extra())
@@ -99,7 +137,7 @@ pub(super) fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Opti
                         if n.children(&mut c).any(|x| x.fkind() == "mutable_specifier") {
                             return None;
                         }
-                        return n.child_by_field_name("value");
+                        return Some(n);
                     }
                 }
                 prev = n.prev_named_sibling();
@@ -312,4 +350,51 @@ pub(super) fn safe_shell_spawn(n: Node, code: &[u8]) -> bool {
         _ => None,
     };
     value.is_some_and(|v| quoted_script(v, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The value `immutable_local` finds for `name` where it is read in the
+    /// last statement of `fn f() { <body> }`.
+    fn value_of(body: &str, name: &str) -> Option<String> {
+        let src = format!("fn f() {{\n    {body}\n}}\n");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_rust::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let block = tree
+            .root_node()
+            .named_child(0)
+            .and_then(|f| f.child_by_field_name("body"))
+            .unwrap();
+        let last = block.named_children(&mut block.walk()).last().unwrap();
+        immutable_local(last, name, src.as_bytes())
+            .and_then(|v| v.utf8_text(src.as_bytes()).ok())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn tuple_bindings_end_the_search_only_for_the_names_they_bind() {
+        let found = |body: &str| value_of(body, "base");
+        assert_eq!(
+            found("let base = \"/srv\"; let (a, b) = pair(); use_it(base);").as_deref(),
+            Some("\"/srv\"")
+        );
+        assert_eq!(
+            found("let base = \"/srv\"; let (a, (b, _)) = pair(); use_it(base);").as_deref(),
+            Some("\"/srv\"")
+        );
+        for body in [
+            "let base = \"/srv\"; let (a, base) = pair(); use_it(base);",
+            "let base = \"/srv\"; let (a, (r#base, c)) = pair(); use_it(base);",
+            "let base = \"/srv\"; let (a, mut b) = pair(); use_it(base);",
+            "let base = \"/srv\"; let (a, ref b) = pair(); use_it(base);",
+            "let base = \"/srv\"; let Pair { a, base } = pair(); use_it(base);",
+        ] {
+            assert_eq!(found(body), None, "{body}");
+        }
+    }
 }

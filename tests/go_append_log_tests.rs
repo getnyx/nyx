@@ -67,9 +67,9 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
         (
             "other_destination",
             "printer.Fprintln(files.Stderr, value)",
-            false,
+            true,
         ),
-        ("default_logger", "log.Printf(\"label=%s\", value)", false),
+        ("default_logger", "log.Printf(\"label=%s\", value)", true),
         (
             "validated",
             "if value != \"fixed\" { return }\n printer.Fprintln(out, value)",

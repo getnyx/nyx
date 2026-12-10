@@ -255,7 +255,7 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "python"
         && labels.is_empty()
         && let Some(HeaderExpr::Iterable(iterable)) = header
-        && let Some(source) = python_shapes::flask_request_key_source(iterable, code)
+        && let Some(source) = python_shapes::request_key_source(iterable, code)
         && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
     {
         labels.push(label);
@@ -1134,8 +1134,18 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
+    // Go plain-text log records: appends to a named log file, the standard
+    // logger and its writer. A definition or return whose whole value cannot
+    // carry a line break clears the capability.
     let go_log_positions = if lang == "go" {
-        call_ast.and_then(super::super::imports::go_log_payload)
+        if crate::cfg::go_log::clean_definition(ast, code) {
+            labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
+        }
+        call_ast.and_then(|call| {
+            super::super::imports::go_log_payload(call).or_else(|| {
+                crate::cfg::go_log::payload(call, code).filter(|positions| !positions.is_empty())
+            })
+        })
     } else {
         None
     };
@@ -1935,6 +1945,7 @@ pub(in crate::cfg) fn push_node<'a>(
             crate::ssa::type_facts::is_go_writer_sink_callee(&text)
                 && go_writer_arg_is_non_response(cn, code)
                 || go_writes_to_fresh_digest(cn, code)
+                || crate::cfg::go_log::writes_log_stream(cn, code)
         })
     {
         for label in labels.iter_mut() {
@@ -2465,6 +2476,22 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    // Go `x := m[k]` from a fresh local map whose reachable stores are all
+    // literals. A literal key reads no input. Go keeps `x := "lit"`
+    // non-constant, so no literal text is recorded either.
+    let go_map_read = if lang == "go"
+        && labels.is_empty()
+        && let Some(name) = defines.as_deref()
+        && extra_defines.is_empty()
+        && rmw.is_none()
+    {
+        crate::cfg::go_fixed_map_slots::binding_read(ast, name, code)
+    } else {
+        None
+    };
+    if go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Slot) {
+        uses.clear();
+    }
     // Preserve literal text for constant assignments and returns. The SSA
     // constant operation also exposes the literal to collection analysis.
     let const_text = if let Some(literal) = collection_literal {
@@ -3425,6 +3452,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3476,7 +3504,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3497,6 +3527,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3511,6 +3542,8 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_stores_response_body: false,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3533,6 +3566,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        go_host_allowlist: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
@@ -3589,6 +3623,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3643,7 +3678,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3665,6 +3702,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3679,6 +3717,8 @@ pub(in crate::cfg) fn push_node<'a>(
         rust_stores_response_body: false,
         #[cfg(not(feature = "dynamic"))]
         rust_credential_role: None,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3701,6 +3741,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        go_host_allowlist: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
