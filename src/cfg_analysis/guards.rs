@@ -4223,6 +4223,15 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
                         result.push((succ, Cap::OPEN_REDIRECT));
                     }
+                } else if let Some(fact) = info.go_host_allowlist.as_deref() {
+                    // Go `u, _ := url.Parse(x); if !allowed[u.Hostname()]`
+                    // over a fixed literal set: on the edge where the host is
+                    // listed, requests and redirects stay on listed hosts.
+                    // Mirrors the taint layer's
+                    // `apply_go_host_allowlist_narrowing`.
+                    if let Some(succ) = sole_successor_on_edge(idx, fact.holds_on_true, ctx) {
+                        result.push((succ, Cap::OPEN_REDIRECT | Cap::SSRF));
+                    }
                 } else if let Some(passes_on_true) = cond_url_host_guard(info, ctx) {
                     // `const u = new URL(x, base); if (u.host === TRUSTED)`:
                     // on the passing edge the parsed URL, and the string it
@@ -4510,9 +4519,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
 ///
-/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
-/// when the callee is a call on the outer callee's receiver chain, the node
-/// records that call's arguments, so its positions line up.
+/// Go `db.QueryRow(q, v).Scan(&x)` and Rust `builder.insert_header(p).finish()`
+/// are rebound together with their arguments: when the callee is a call on
+/// the outer callee's receiver chain, the node records that call's arguments,
+/// so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -4522,7 +4532,7 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
-                || (lang == Lang::Go
+                || (matches!(lang, Lang::Go | Lang::Rust)
                     && info.call.callee.as_deref().is_some_and(|callee| {
                         let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
                         outer

@@ -380,6 +380,18 @@ impl ParsedFile<'_> {
                     }
                 }
             }
+            #[cfg(not(feature = "dynamic"))]
+            for finding in &self.file_cfg.rust_unverified_auth {
+                let (id, message) = finding.diagnostic();
+                emit(
+                    finding.source,
+                    finding.sink,
+                    "decision",
+                    id,
+                    message,
+                    crate::patterns::Severity::Medium,
+                );
+            }
             for (body, candidate) in self
                 .file_cfg
                 .bodies
