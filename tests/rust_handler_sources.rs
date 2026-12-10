@@ -2078,6 +2078,196 @@ impl RouteReply {
     assert_eq!(paths, expected);
 }
 
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn direct_format_argument_requires_its_crate_and_string_getter() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let manifest = "[package]\nname='catalog'\nversion='0.0.0'\nedition='2021'\n";
+    let lib = "pub mod model; pub mod route;\n";
+    let getter = r#"pub struct PageRequest { pub label: String }
+pub struct PageResponse;
+impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() } }"#;
+    let route = r#"pub fn catalog(view: &super::model::PageRequest) -> super::model::PageResponse {
+    let label = format!(
+        "items/{}",
+        view.param("key")
+    );
+    let _entry = std::fs::read_to_string(&label);
+    super::model::PageResponse
+}
+"#;
+    let scan = |root: &std::path::Path| {
+        let mut found = Vec::new();
+        for diag in scan_fixture_dir(root, AnalysisMode::Full) {
+            if diag.path.ends_with("route.rs") && diag.id.starts_with("taint-unsanitised-flow") {
+                let evidence = diag.evidence.unwrap();
+                let source = evidence.source.unwrap();
+                let sink = evidence.sink.unwrap();
+                assert_eq!(source.path, diag.path);
+                assert_eq!(sink.path, diag.path);
+                found.push((source.line, source.col, sink.line, sink.col));
+            }
+        }
+        found
+    };
+    std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    std::fs::write(src.join("model.rs"), getter).unwrap();
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    assert!(scan(&src).is_empty());
+    let replacement = r#"macro_rules! format { ($($ignored:tt)*) => { String::from("index") }; }"#;
+    std::fs::write(src.join("lib.rs"), format!("{replacement}\n{lib}")).unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#![macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("# /* gap */ ! [macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#\u{200e}! [macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    // Vertical tab is Rust whitespace.
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#\u{b}![macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), format!("{lib}\nmod macros;")).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
+    std::fs::write(src.join("macros.rs"), "// Example: #![macro_use]\n").unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(
+        src.join("route.rs"),
+        route.replace("    let label", "    let _index = 1;\n    let label"),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(5, 9, 7, 18)]);
+    std::fs::write(src.join("macros.rs"), "#![allow(unused)]\n").unwrap();
+    assert_eq!(scan(dir.path()), [(5, 9, 7, 18)]);
+    // The macro expansion could replace this module and its textual exports.
+    std::fs::write(src.join("macros.rs"), "#![custom::rewrite_module]\n").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("macros.rs"), "").unwrap();
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    std::fs::create_dir(src.join("route")).unwrap();
+    std::fs::write(src.join("route/mod.rs"), "").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::remove_file(src.join("route/mod.rs")).unwrap();
+    std::fs::write(src.join("lib.rs"), format!("pub mod sibling;\n{lib}")).unwrap();
+    std::fs::write(
+        src.join("sibling.rs"),
+        getter.replace("self.label.clone()", r#""fixed".to_owned()"#),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(src.join("macros.rs"), "").unwrap();
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
+    std::fs::write(
+        src.join("model.rs"),
+        getter.replace("self.label.clone()", r#""index".to_owned()"#),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("model.rs"), getter).unwrap();
+    std::fs::write(
+        src.join("route.rs"),
+        route.replace(
+            r#"view.param("key")"#,
+            r#"{ let _observed = view.param("key"); "index" }"#,
+        ),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    // A macro import from another crate covers the whole crate, wherever the
+    // item stands in the crate root.
+    let shim = dir.path().join("page_macros");
+    std::fs::create_dir_all(shim.join("src")).unwrap();
+    std::fs::write(
+        shim.join("Cargo.toml"),
+        "[package]\nname='page_macros'\nversion='0.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shim.join("src/lib.rs"),
+        format!("#[macro_export]\n{replacement}"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[dependencies]\npage_macros = {{ path = 'page_macros' }}\n"),
+    )
+    .unwrap();
+    for import in [
+        "#[macro_use]\nextern crate page_macros;",
+        "#[cfg_attr(all(), macro_use)] // shim\nextern crate page_macros;",
+    ] {
+        std::fs::write(src.join("lib.rs"), format!("{lib}{import}\n")).unwrap();
+        assert!(scan(dir.path()).is_empty(), "{import}");
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("{lib}extern crate page_macros;\n"),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    // A crate root that is not UTF-8 does not compile.
+    std::fs::write(
+        src.join("lib.rs"),
+        [
+            b"// \xff\n".as_slice(),
+            lib.as_bytes(),
+            b"extern crate page_macros;\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[lib]\npath='src/other.rs'\n"),
+    )
+    .unwrap();
+    std::fs::write(src.join("other.rs"), "").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    // The literal head of the template still fixes the request's origin.
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[dependencies]\nreqwest = '0.12'\n"),
+    )
+    .unwrap();
+    let fetch = |head: &str| {
+        route
+            .replace(r#""items/{}""#, &format!("\"{head}{{}}\""))
+            .replace("std::fs::read_to_string", "reqwest::get")
+    };
+    std::fs::write(
+        src.join("route.rs"),
+        fetch("https://catalog.example.test/items/"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("route.rs"), fetch("")).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+}
+
 /// Request and response types of a project's own handler layer. `attribute`
 /// reads a map the server fills, the other getters read client data.
 const FRONT_DESK: &str = r#"
