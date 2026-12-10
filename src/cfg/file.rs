@@ -194,6 +194,13 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             packages,
             std::path::Path::new(file_path),
         );
+        let response_bodies = go_mongo::response_body::reads(
+            tree.root_node(),
+            code,
+            &imports,
+            packages,
+            std::path::Path::new(file_path),
+        );
         let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
         let predeclared = packages.map_or(0, |p| {
             p.unshadowed_predeclared(std::path::Path::new(file_path))
@@ -204,6 +211,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
                 package,
                 websocket_destinations,
                 logs,
+                response_bodies,
                 build_top_level,
             )
         })

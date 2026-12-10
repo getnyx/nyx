@@ -233,7 +233,7 @@ fn xpath_value_has_native_replacement(
     .is_some()
 }
 
-fn plain_string_body<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn plain_string_body<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let node = unparen(node);
     if node.fkind() != "string" || node.has_error() {
         return None;
