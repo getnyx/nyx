@@ -373,6 +373,8 @@ pub(super) const SCHEMA: &str = r#"
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
 /// * `25` (`12` in dynamic builds), mark Go response writes that follow a
 ///   literal non-HTML `Content-Type`.
+/// * `13` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
+///   an object property selected by query input, as static-only builds have since `20`.
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
 /// * `13` (dynamic builds), record the credential and client roles of Rust
 ///   request and response methods, as static builds do.

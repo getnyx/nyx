@@ -370,7 +370,6 @@ pub(in crate::cfg) fn pre_emit_sink_assignment_sources(
     ) else {
         return (effective_preds, names);
     };
-    #[cfg(not(feature = "dynamic"))]
     if crate::pointer::is_enabled()
         && let Some(key) =
             crate::cfg::language::js_properties::selected_record::selection_key(assign, code)
