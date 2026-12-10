@@ -11,12 +11,32 @@ fn parse_and_analyse<A: CfgAnalysis>(
     lang_str: &str,
     ts_lang: Language,
 ) -> Vec<CfgFinding> {
+    parse_and_analyse_body(analysis, src, lang_str, ts_lang, None)
+}
+
+/// [`parse_and_analyse`] on the body of the function named `body`, or on
+/// the first body when `None`.
+fn parse_and_analyse_body<A: CfgAnalysis>(
+    analysis: &A,
+    src: &[u8],
+    lang_str: &str,
+    ts_lang: Language,
+    body: Option<&str>,
+) -> Vec<CfgFinding> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&ts_lang).unwrap();
     let tree = parser.parse(src, None).unwrap();
     let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
-    let cfg = &file_cfg.first_body().graph;
-    let entry = file_cfg.first_body().entry;
+    let body = match body {
+        Some(name) => file_cfg
+            .bodies
+            .iter()
+            .find(|b| b.meta.name.as_deref() == Some(name))
+            .unwrap(),
+        None => file_cfg.first_body(),
+    };
+    let cfg = &body.graph;
+    let entry = body.entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug(lang_str).unwrap();
     #[cfg(feature = "dynamic")]
@@ -36,7 +56,7 @@ fn parse_and_analyse<A: CfgAnalysis>(
         auth_decorators: &[],
         closure_released_var_names: None,
         class_constant_scalars: None,
-        body_params: &file_cfg.first_body().meta.params,
+        body_params: &body.meta.params,
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
@@ -60,7 +80,7 @@ fn parse_and_analyse<A: CfgAnalysis>(
         auth_decorators: &[],
         closure_released_var_names: None,
         class_constant_scalars: None,
-        body_params: &file_cfg.first_body().meta.params,
+        body_params: &body.meta.params,
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
@@ -3672,6 +3692,76 @@ int main() {
 }
 
 // ─── Unreachable + unguarded dedup test ─────────────────────────────
+
+/// A Flask view's dead `return` after another `return` carries the HTML
+/// response sink the builder adds for the returned body.  No written call
+/// is dead there, so the unreachable-sink rule stays silent; a real sink
+/// call in the same dead code is still reported.
+#[test]
+fn unreachable_synthetic_response_sink_is_not_reported() {
+    let src = br#"from flask import Flask, redirect, request
+app = Flask(__name__)
+@app.route('/go')
+def go():
+    body = request.args.get('next', '')
+    return redirect('/home')
+    return body
+"#;
+    let ts = || Language::from(tree_sitter_python::LANGUAGE);
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&ts()).unwrap();
+    let tree = parser.parse(src.as_slice(), None).unwrap();
+    let file_cfg = build_cfg(&tree, src, "python", "test.py", None);
+    let view = file_cfg
+        .bodies
+        .iter()
+        .find(|b| b.meta.name.as_deref() == Some("go"))
+        .unwrap();
+    let reachable = dominators::reachable_set(&view.graph, view.entry);
+    assert!(
+        view.graph
+            .node_indices()
+            .any(|n| view.graph[n].synthetic_sink && !reachable.contains(&n)),
+        "the dead return carries the synthetic response sink"
+    );
+    let findings = parse_and_analyse_body(
+        &unreachable::UnreachableCode,
+        src,
+        "python",
+        ts(),
+        Some("go"),
+    );
+    assert!(
+        findings.iter().all(|f| f.rule_id != "cfg-unreachable-sink"),
+        "dead return of a view body is not a dead sink call: {findings:?}"
+    );
+
+    let src = br#"import os
+from flask import Flask, redirect, request
+app = Flask(__name__)
+@app.route('/go')
+def go():
+    body = request.args.get('next', '')
+    return redirect('/home')
+    os.system(body)
+    return body
+"#;
+    let findings = parse_and_analyse_body(
+        &unreachable::UnreachableCode,
+        src,
+        "python",
+        ts(),
+        Some("go"),
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "cfg-unreachable-sink")
+            .count(),
+        1,
+        "the dead os.system call is reported once: {findings:?}"
+    );
+}
 
 #[test]
 fn unreachable_sink_suppresses_unguarded() {
