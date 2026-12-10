@@ -293,3 +293,51 @@ void run() {
 }
 "#));
 }
+
+#[test]
+fn branch_check_through_reference_matches_check_on_referent() {
+    let direct = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+int run() {
+    std::string cmd;
+    std::getline(std::cin, cmd);
+    if (cmd != "ls" && cmd != "date") {
+        return 1;
+    }
+    return system(cmd.c_str());
+}
+"#;
+    let checked_through_reference = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+int run() {
+    std::string cmd;
+    std::getline(std::cin, cmd);
+    std::string &view = cmd;
+    if (view != "ls" && view != "date") {
+        return 1;
+    }
+    return system(cmd.c_str());
+}
+"#;
+    let used_through_reference = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+int run() {
+    std::string cmd;
+    std::getline(std::cin, cmd);
+    std::string &view = cmd;
+    if (cmd != "ls" && cmd != "date") {
+        return 1;
+    }
+    return system(view.c_str());
+}
+"#;
+    // Only the static build proves the allow-list; the default build
+    // reports all three alike.
+    #[cfg(not(feature = "dynamic"))]
+    assert!(!one(direct));
+    assert_eq!(one(checked_through_reference), one(direct));
+    assert_eq!(one(used_through_reference), one(direct));
+}

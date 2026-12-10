@@ -340,6 +340,56 @@ fn rename_in(value: &mut String, renames: &[Rename], pos: usize) {
     }
 }
 
+/// Apply [`rename_in`] to each variable named in the C++ expression `text`
+/// (a branch condition), so the text and the node's name lists agree.
+/// Member names (`.x`, `->x`), qualified names (`a::b`) and literals are
+/// left as they are.
+fn rename_text(text: &mut String, renames: &[Rename], pos: usize) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != c {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(bytes.len());
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        let ident_start = c.is_ascii_alphabetic() || c == b'_';
+        if !(ident_start || c.is_ascii_digit()) {
+            let end = i + text[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let token = &text[start..i];
+        let before = text[..start].trim_end();
+        let member = before.ends_with('.') || before.ends_with("->") || before.ends_with("::");
+        let qualifier = text[i..].trim_start().starts_with("::");
+        if ident_start && !member && !qualifier {
+            let mut name = token.to_owned();
+            rename_in(&mut name, renames, pos);
+            changed |= name != token;
+            out.push_str(&name);
+        } else {
+            out.push_str(token);
+        }
+    }
+    if changed {
+        *text = out;
+    }
+}
+
 fn rename_arith(a: &mut CondArith, f: &mut impl FnMut(&mut String)) {
     match a {
         CondArith::Lit(_) => {}
@@ -374,6 +424,9 @@ fn for_each_name(info: &mut NodeInfo, mut f: impl FnMut(&mut String)) {
         .for_each(&mut f);
     // A method called on the reference (`r.append`) is called on the object.
     c.callee.iter_mut().for_each(&mut f);
+    if let Some(tree) = &mut c.nested_calls {
+        tree.uses.iter_mut().for_each(|u| f(&mut u.text));
+    }
     info.condition_vars.iter_mut().for_each(&mut f);
     #[cfg(not(feature = "dynamic"))]
     info.condition_tested_vars
@@ -496,6 +549,9 @@ pub(super) fn resolve_local_aliases(g: &mut Cfg, func: Node<'_>, code: &[u8]) {
             info.taint.defines = None;
         }
         for_each_name(info, |v| rename_in(v, &renames, pos));
+        if let Some(text) = &mut info.condition_text {
+            rename_text(text, &renames, pos);
+        }
     }
 }
 
@@ -528,4 +584,30 @@ pub(super) fn out_reference_params(func: Node<'_>, code: &[u8], params: &[String
     }
     out.sort_unstable();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rename, rename_text};
+
+    #[test]
+    fn condition_text_renames_variables_only() {
+        let renames = [Rename {
+            name: "view".into(),
+            start: 0,
+            end: 100,
+            key: "cmd".into(),
+        }];
+        let mut text =
+            r#"view != "view" && s.view == view->n && ns::view(view) && 'v' < view[0]"#.to_owned();
+        rename_text(&mut text, &renames, 10);
+        assert_eq!(
+            text,
+            r#"cmd != "view" && s.view == cmd->n && ns::view(cmd) && 'v' < cmd[0]"#
+        );
+        // Outside the reference's scope nothing changes.
+        let mut outside = "view != 0".to_owned();
+        rename_text(&mut outside, &renames, 200);
+        assert_eq!(outside, "view != 0");
+    }
 }
