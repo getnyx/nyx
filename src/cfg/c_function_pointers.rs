@@ -473,15 +473,17 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             stack.push(c);
         }
     }
-    // Whether `func` declares `name` as a parameter, a local or a nested
-    // function, which would make a designator spelled `name` something other
-    // than the file's function.
-    let declared_here = |name: &str| {
-        nested.contains(name)
-            || by_name
-                .get(name)
-                .is_some_and(|uses| uses.iter().any(|u| declaration_of(*u, &parents).is_some()))
-    };
+    // Names `func` declares as a parameter, a local or a nested function,
+    // which make a designator spelled that way something other than the
+    // file's function.  Collected once, so a function whose many pointers
+    // share one target stays linear.
+    let mut declared: BTreeSet<&str> = nested.iter().map(String::as_str).collect();
+    declared.extend(by_name.iter().filter_map(|(name, uses)| {
+        uses.iter()
+            .any(|u| declaration_of(*u, &parents).is_some())
+            .then_some(*name)
+    }));
+    let declared_here = |name: &str| declared.contains(name);
     by_name
         .iter()
         .filter_map(|(name, uses)| {
