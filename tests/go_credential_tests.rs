@@ -441,3 +441,131 @@ func handler(w http.ResponseWriter, r *http.Request, want string) {
     assert_eq!(reported("internal/web/auth.go", code), vec![6]);
     assert!(reported("internal/web/auth_test.go", code).is_empty());
 }
+
+/// Request data reaches the expected side through writes that are not a
+/// plain local binding: a struct literal, a field or element store, a
+/// compound assignment, a channel, a range, a type switch or a closure.
+/// Each such value is the request's, so the comparison stays silent; the
+/// same shapes filled from server values still report.
+#[test]
+fn request_data_through_stores_and_iteration() {
+    assert_lines(
+        r#"package web
+
+import (
+	"net/http"
+	"os"
+)
+
+type clientForm struct{ ID, Secret string }
+
+type gate struct {
+	upstream string
+	expected string
+	agent    string
+	clients  map[string]string
+}
+
+func (g *gate) Literal(w http.ResponseWriter, r *http.Request) {
+	form := clientForm{ID: r.FormValue("client_id"), Secret: r.FormValue("client_secret")}
+	_, pass, _ := r.BasicAuth()
+	if form.Secret != pass {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	var stored clientForm
+	stored.Secret = r.PostFormValue("client_secret")
+	if stored.Secret != pass {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	g.upstream = r.Header.Get("X-Upstream-Token")
+	if r.Header.Get("X-Token") != g.upstream {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	seen := map[string]string{}
+	seen["copy"] = r.Header.Get("X-Copy-Token")
+	if r.Header.Get("X-Token") != seen["copy"] {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	joined := ""
+	joined += r.Header.Get("X-Copy-Token")
+	if r.Header.Get("X-Token") != joined {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+}
+
+func (g *gate) Iterate(w http.ResponseWriter, r *http.Request) {
+	token := r.Header.Get("X-Session-Token")
+	for _, c := range r.Cookies() {
+		if c.Value != token {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	ch := make(chan string, 1)
+	ch <- r.Header.Get("X-Copy-Token")
+	relayed := <-ch
+	if token != relayed {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var boxed interface{} = r.Header.Get("X-Copy-Token")
+	switch v := boxed.(type) {
+	case string:
+		if token != v {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	read := func() string { return r.Header.Get("X-Copy-Token") }
+	if token != read() {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var unset string
+	if token == unset {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var blank []byte
+	if string(blank) == token {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+}
+
+func (g *gate) Server(secret string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		g.expected = secret
+		g.agent = r.UserAgent()
+		if r.Header.Get("X-Api-Token") != g.expected { // want
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		want := clientForm{Secret: secret}
+		if r.FormValue("client_secret") != want.Secret { // want
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		for id, s := range g.clients {
+			if id == r.FormValue("client_id") && s != r.FormValue("client_secret") { // want
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
+		var admin string
+		load := func() { admin = os.Getenv("ADMIN_TOKEN") }
+		load()
+		if r.Header.Get("X-Admin-Token") != admin { // want
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+}
+"#,
+    );
+}

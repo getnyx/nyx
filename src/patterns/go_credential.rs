@@ -36,7 +36,7 @@
 
 use crate::evidence::Confidence;
 use crate::patterns::crypto_purpose::segments;
-use crate::patterns::go_jwt::{Binding, descendants, node_bindings, unparen};
+use crate::patterns::go_jwt::{Binding, descendants, list_items, node_bindings, unparen};
 use crate::patterns::go_secrets::names_credential;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 use smallvec::SmallVec;
@@ -271,7 +271,47 @@ struct Scope<'a, 't> {
     address_taken: BTreeSet<&'t str>,
     /// Calls that receive the local, or its address, as an argument.
     passed: BTreeMap<&'t str, SmallVec<[Node<'t>; 2]>>,
+    /// Values written into a place that is not a plain local, by its path
+    /// (`form.Secret`, `s.m` for `s.m[k]`, `ch` for `ch <- v`), and the
+    /// values a compound assignment, a range, a receive or a type switch
+    /// gives a local.
+    stores: BTreeMap<String, SmallVec<[Node<'t>; 2]>>,
+    /// Locals used as the operand of a selector, index or slice, which a
+    /// method or a slice copy can write.
+    reached: BTreeSet<&'t str>,
     budget: std::cell::Cell<u32>,
+}
+
+/// The place `e` names: a local and a field chain, an indexed or
+/// dereferenced place by its container.
+fn place(e: Node<'_>, code: &[u8]) -> Option<String> {
+    let mut fields: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut e = unparen(e);
+    loop {
+        e = match e.kind() {
+            "identifier" => break,
+            "selector_expression" => {
+                let (operand, field) = selector(e)?;
+                fields.push(field.utf8_text(code).ok()?);
+                operand
+            }
+            "index_expression" => e.child_by_field_name("operand")?,
+            "unary_expression"
+                if e.child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "*") =>
+            {
+                e.child_by_field_name("operand")?
+            }
+            _ => return None,
+        };
+        e = unparen(e);
+    }
+    let mut out = e.utf8_text(code).ok()?.to_owned();
+    for field in fields.iter().rev() {
+        out.push('.');
+        out.push_str(field);
+    }
+    Some(out)
 }
 
 impl<'a, 't> Scope<'a, 't> {
@@ -289,6 +329,8 @@ impl<'a, 't> Scope<'a, 't> {
             bindings: BTreeMap::new(),
             address_taken: BTreeSet::new(),
             passed: BTreeMap::new(),
+            stores: BTreeMap::new(),
+            reached: BTreeSet::new(),
             budget: std::cell::Cell::new(0),
         };
         let mut candidates = Vec::new();
@@ -296,6 +338,7 @@ impl<'a, 't> Scope<'a, 't> {
             node_bindings(n, code, |name, binding| {
                 scope.bindings.entry(name).or_default().push(binding);
             });
+            scope.record_stores(n);
             match n.kind() {
                 "binary_expression" => {
                     if n.child_by_field_name("operator")
@@ -314,6 +357,14 @@ impl<'a, 't> Scope<'a, 't> {
                     }
                 }
                 "identifier" => {
+                    if n.parent().is_some_and(|p| {
+                        matches!(
+                            p.kind(),
+                            "selector_expression" | "index_expression" | "slice_expression"
+                        ) && p.child_by_field_name("operand").map(|o| o.id()) == Some(n.id())
+                    }) {
+                        scope.reached.insert(scope.text(n));
+                    }
                     let mut arg = n;
                     if let Some(p) = n.parent().filter(|p| is_address_of(*p)) {
                         scope.address_taken.insert(scope.text(n));
@@ -335,6 +386,137 @@ impl<'a, 't> Scope<'a, 't> {
 
     fn text(&self, n: Node<'t>) -> &'t str {
         n.utf8_text(self.code).unwrap_or("")
+    }
+
+    fn store(&mut self, target: Node<'t>, value: Node<'t>) {
+        if let Some(place) = place(target, self.code).filter(|p| p != "_") {
+            self.stores.entry(place).or_default().push(value);
+        }
+    }
+
+    /// The writes `n` makes that are not a plain local binding: a field,
+    /// element or pointee assignment, a compound assignment, a channel
+    /// send, and the locals a range, a receive or a type switch fills.
+    fn record_stores(&mut self, n: Node<'t>) {
+        match n.kind() {
+            "assignment_statement" => {
+                let (Some(left), Some(right)) = (
+                    n.child_by_field_name("left"),
+                    n.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                let compound = n
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| self.text(op) != "=");
+                let targets = list_items(left);
+                let values = list_items(right);
+                for (i, t) in targets.iter().enumerate() {
+                    if unparen(*t).kind() == "identifier" && !compound {
+                        continue;
+                    }
+                    let value = match values.as_slice() {
+                        _ if values.len() == targets.len() => values[i],
+                        [one] => *one,
+                        _ => continue,
+                    };
+                    self.store(*t, value);
+                }
+            }
+            "send_statement" => {
+                if let (Some(channel), Some(value)) = (
+                    n.child_by_field_name("channel"),
+                    n.child_by_field_name("value"),
+                ) {
+                    self.store(channel, value);
+                }
+            }
+            "range_clause" | "receive_statement" => {
+                if let (Some(left), Some(right)) = (
+                    n.child_by_field_name("left"),
+                    n.child_by_field_name("right"),
+                ) {
+                    for t in list_items(left) {
+                        self.store(t, right);
+                    }
+                }
+            }
+            "type_switch_statement" => {
+                if let Some(value) = n.child_by_field_name("value") {
+                    let mut w = n.walk();
+                    let aliases: SmallVec<[Node<'t>; 2]> = n
+                        .children_by_field_name("alias", &mut w)
+                        .flat_map(list_items)
+                        .collect();
+                    for t in aliases {
+                        self.store(t, value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The values stored into `place`: into the place itself, into a
+    /// container it lies in and, with `fields`, into a field inside it.
+    fn stored(&self, place: &str, fields: bool) -> SmallVec<[Node<'t>; 4]> {
+        let mut out: SmallVec<[Node<'t>; 4]> = SmallVec::new();
+        if let Some(values) = self.stores.get(place) {
+            out.extend(values.iter().copied());
+        }
+        for (i, _) in place.match_indices('.') {
+            if let Some(values) = self.stores.get(&place[..i]) {
+                out.extend(values.iter().copied());
+            }
+        }
+        if fields {
+            let prefix = format!("{place}.");
+            for (_, values) in self
+                .stores
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                out.extend(values.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// `base` joined with the values stored into the place: a place that
+    /// holds request data anywhere is request data.
+    fn with_stores(
+        &self,
+        base: Option<Origin>,
+        stored: SmallVec<[Node<'t>; 4]>,
+        depth: u8,
+    ) -> Option<Origin> {
+        if stored.iter().any(|v| self.origin(*v, depth).is_some()) {
+            return Some(base.unwrap_or(Origin::Plain).max(Origin::Plain));
+        }
+        base
+    }
+
+    /// A local declared without a value that nothing can write: it holds
+    /// the zero value.  Passing it by value writes nothing.
+    fn zero_value(&self, name: &str) -> bool {
+        matches!(
+            self.bindings.get(name).map(|b| b.as_slice()),
+            Some([Binding::Declared(_)])
+        ) && !self.address_taken.contains(name)
+            && !self.reached.contains(name)
+            && self.stored(name, true).is_empty()
+    }
+
+    /// A function literal, or a local bound to one.
+    fn local_function(&self, callee: Node<'t>) -> bool {
+        let callee = unparen(callee);
+        callee.kind() == "func_literal"
+            || callee.kind() == "identifier"
+                && self.bindings.get(self.text(callee)).is_some_and(|bs| {
+                    bs.iter().any(
+                        |b| matches!(b, Binding::Value(v) if unparen(*v).kind() == "func_literal"),
+                    )
+                })
     }
 
     fn has_request_param(&self) -> bool {
@@ -528,6 +710,19 @@ impl<'a, 't> Scope<'a, 't> {
         }
         self.budget.set(self.budget.get() - 1);
         let depth = depth - 1;
+        let own = self.own_origin(e, depth);
+        match e.kind() {
+            "identifier" => self.with_stores(own, self.stored(self.text(e), false), depth),
+            "selector_expression" => match place(e, self.code) {
+                Some(place) => self.with_stores(own, self.stored(&place, true), depth),
+                None => own,
+            },
+            _ => own,
+        }
+    }
+
+    /// [`Self::origin`] of `e` itself, before the stores into its place.
+    fn own_origin(&self, e: Node<'t>, depth: u8) -> Option<Origin> {
         match e.kind() {
             "identifier" => {
                 let name = self.text(e);
@@ -601,6 +796,35 @@ impl<'a, 't> Scope<'a, 't> {
             }
             // `auth[len("Bearer "):]` drops a scheme prefix.
             "slice_expression" => self.origin(e.child_by_field_name("operand")?, depth),
+            // `*p`, `<-ch`, `&v`.
+            "unary_expression" => self.origin(e.child_by_field_name("operand")?, depth),
+            // A struct, slice or map literal holds request data when one of
+            // its elements does.
+            "composite_literal" => {
+                let mut elements: SmallVec<[Node<'t>; 8]> = SmallVec::new();
+                let mut pending: SmallVec<[Node<'t>; 4]> = SmallVec::new();
+                pending.extend(e.child_by_field_name("body"));
+                while let Some(body) = pending.pop() {
+                    let mut cursor = body.walk();
+                    for element in body.named_children(&mut cursor) {
+                        let value = if element.kind() == "keyed_element" {
+                            element.child_by_field_name("value")
+                        } else {
+                            Some(element)
+                        };
+                        match value.and_then(|v| v.named_child(0)) {
+                            Some(v) if v.kind() == "literal_value" => pending.push(v),
+                            Some(v) => elements.push(v),
+                            None => {}
+                        }
+                    }
+                }
+                elements
+                    .iter()
+                    .filter_map(|v| self.origin(*v, depth))
+                    .max()
+                    .map(Origin::part)
+            }
             "binary_expression" => {
                 let left = self.origin(e.child_by_field_name("left")?, depth);
                 let right = self.origin(e.child_by_field_name("right")?, depth);
@@ -712,11 +936,15 @@ impl<'a, 't> Scope<'a, 't> {
             .filter(|o| {
                 self.qualified(unparen(*o)).is_none() && self.package(unparen(*o)).is_none()
             });
-        receiver
+        if receiver
             .into_iter()
             .chain(arguments(call))
             .any(|a| self.request_part(a) || self.origin(a, depth) >= Some(Origin::Unkeyed))
-            .then_some(Origin::Unkeyed)
+        {
+            return Some(Origin::Unkeyed);
+        }
+        // A closure of this function can read the request itself.
+        self.local_function(callee).then_some(Origin::Plain)
     }
 
     fn result_origin(&self, call: Node<'t>, i: usize, depth: u8) -> Option<Origin> {
@@ -866,6 +1094,7 @@ impl<'a, 't> Scope<'a, 't> {
             {
                 return false;
             }
+            "identifier" if self.zero_value(self.text(e)) => return false,
             _ => {}
         }
         self.traced(e).is_none()

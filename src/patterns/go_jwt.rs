@@ -271,7 +271,7 @@ pub(crate) fn unparen(mut n: Node) -> Node {
     n
 }
 
-fn list_items(list: Node) -> SmallVec<[Node; 4]> {
+pub(crate) fn list_items(list: Node) -> SmallVec<[Node; 4]> {
     if list.kind() == "expression_list" {
         list.named_children(&mut list.walk()).collect()
     } else {
