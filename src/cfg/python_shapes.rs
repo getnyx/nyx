@@ -1063,6 +1063,30 @@ pub(super) fn slug_path_component(call: Node, code: &[u8]) -> bool {
     })
 }
 
+/// True when `call` is all of the value `statement` computes: the statement itself, or the
+/// right side of a plain assignment or a returned value, through parentheses. A call that is
+/// one operand of a larger expression is not.
+pub(super) fn call_is_whole_value(call: Node, statement: Node) -> bool {
+    let mut node = call;
+    while node != statement {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let whole = match parent.kind() {
+            "parenthesized_expression" | "expression_statement" | "return_statement" => {
+                parent.named_child_count() == 1
+            }
+            "assignment" => parent.child_by_field_name("right") == Some(node),
+            _ => false,
+        };
+        if !whole {
+            return false;
+        }
+        node = parent;
+    }
+    true
+}
+
 /// A string literal without escapes or interpolation made only of characters a slug keeps.
 fn plain_slug_separator(value: Node, code: &[u8]) -> bool {
     let value = unparen(value);

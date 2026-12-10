@@ -138,7 +138,8 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(label);
         text = format!("{source}.get");
     }
-    // A slug call names one directory entry; the check reads the call `text` came from.
+    // A slug call names one directory entry; the check reads the call `text` came from. The
+    // label covers the whole node, so the call must be its whole value.
     if lang == "python"
         && labels.is_empty()
         && match inner_text_span {
@@ -147,7 +148,10 @@ pub(in crate::cfg) fn push_node<'a>(
                 .filter(|c| c.start_byte() == start && c.end_byte() == end && c.fkind() == "call"),
             None => scope.and_then(|node| find_call_node(node, lang)),
         }
-        .is_some_and(|call| python_shapes::slug_path_component(call, code))
+        .is_some_and(|call| {
+            python_shapes::call_is_whole_value(call, ast)
+                && python_shapes::slug_path_component(call, code)
+        })
     {
         labels.push(DataLabel::Sanitizer(Cap::FILE_IO));
     }

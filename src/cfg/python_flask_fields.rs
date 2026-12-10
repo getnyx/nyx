@@ -605,8 +605,8 @@ fn builds_response(name: &str) -> bool {
 }
 
 /// Whether a returned value may be a werkzeug `Response`. Values of unknown origin may be;
-/// a call may be one when its callee is named like a response builder, is a class of this
-/// module with such a base, or is a function of this module that may return one.
+/// a call may be one unless its callee is a builtin, a library function not named like a
+/// response builder, or a class or function whose definition shows it builds none.
 fn may_be_response(value: Node, code: &[u8], bindings: &PythonBindings, depth: u8) -> bool {
     if depth == 0 {
         return true;
@@ -677,47 +677,150 @@ fn callee_may_build_response(
     let Ok(written) = written.utf8_text(code) else {
         return true;
     };
-    if builds_response(written)
-        || bindings
-            .qualify_imported_alias(callee, code)
-            .is_some_and(|path| builds_response(path.rsplit('.').next().unwrap_or(&path)))
-    {
+    if builds_response(written) {
         return true;
     }
+    if let Some(path) = bindings.qualify_imported_alias(callee, code) {
+        // A project helper or class is judged by its definition, a library one by name.
+        return builds_response(path.rsplit('.').next().unwrap_or(&path))
+            || project::imported_may_build_response(&path);
+    }
     if let Some(class) = bindings.module_class(callee, code) {
-        // A subclass of a response class is a response.
-        return class
-            .child_by_field_name("superclasses")
-            .is_some_and(|bases| {
-                named(bases).any(|base| {
-                    base.kind() == "keyword_argument"
-                        || callee_may_build_response(base, code, bindings, depth - 1)
-                })
-            });
+        return class_may_be_response(class, code, bindings, depth - 1);
     }
     if let Some(function) = bindings.module_function(callee, code) {
-        let Some(body) = function.child_by_field_name("body") else {
-            return true;
-        };
-        let mut work = vec![body];
-        while let Some(node) = work.pop() {
-            match node.kind() {
-                "function_definition" | "class_definition" | "lambda" => continue,
-                "return_statement" => {
-                    if node
-                        .named_child(0)
-                        .is_some_and(|value| may_be_response(value, code, bindings, depth - 1))
-                    {
-                        return true;
-                    }
+        return function_may_return_response(function, code, bindings, depth - 1);
+    }
+    match callee.kind() {
+        // Builtins such as `dict` or `sorted` build no response. Any other name can hold a
+        // lambda, a `functools.partial`, a nested function or an argument.
+        "identifier" => !bindings.unshadowed_builtin(callee, written, code),
+        _ => method_may_build_response(callee, written, code, bindings, depth - 1),
+    }
+}
+
+/// A class builds a response when a base may be a response class. Bases are judged by
+/// name unless they are classes of the same module.
+pub(super) fn class_may_be_response(
+    class: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    class
+        .child_by_field_name("superclasses")
+        .is_some_and(|bases| {
+            named(bases).any(|base| {
+                let base = super::unwrap_parens(base);
+                if base.kind() == "keyword_argument" {
+                    return true;
                 }
-                _ => {}
+                let written = match base.kind() {
+                    "identifier" => Some(base),
+                    "attribute" => base.child_by_field_name("attribute"),
+                    _ => return true,
+                };
+                if written
+                    .and_then(|name| name.utf8_text(code).ok())
+                    .is_none_or(builds_response)
+                    || bindings
+                        .qualify_imported_alias(base, code)
+                        .is_some_and(|path| {
+                            builds_response(path.rsplit('.').next().unwrap_or(&path))
+                        })
+                {
+                    return true;
+                }
+                bindings
+                    .module_class(base, code)
+                    .is_some_and(|class| class_may_be_response(class, code, bindings, depth - 1))
+            })
+        })
+}
+
+/// Whether some return of a function may be a response.
+pub(super) fn function_may_return_response(
+    function: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let Some(body) = function.child_by_field_name("body") else {
+        return true;
+    };
+    let mut work = vec![body];
+    while let Some(node) = work.pop() {
+        match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => continue,
+            "return_statement" => {
+                if node
+                    .named_child(0)
+                    .is_some_and(|value| may_be_response(value, code, bindings, depth))
+                {
+                    return true;
+                }
             }
-            work.extend(named(node));
+            _ => {}
         }
-        return false;
+        work.extend(named(node));
     }
     false
+}
+
+/// The method of a class of this module, called on the class or on an instance the
+/// receiver name is bound to, is judged by its returns. A method on any other receiver is
+/// judged by its name.
+fn method_may_build_response(
+    callee: Node,
+    method: &str,
+    code: &[u8],
+    bindings: &PythonBindings,
+    depth: u8,
+) -> bool {
+    let Some(receiver) = callee
+        .child_by_field_name("object")
+        .map(super::unwrap_parens)
+        .filter(|receiver| receiver.kind() == "identifier")
+    else {
+        return false;
+    };
+    let class = bindings.module_class(receiver, code).or_else(|| {
+        let value = super::unwrap_parens(bindings.assigned_value(receiver, code)?);
+        (value.kind() == "call")
+            .then(|| value.child_by_field_name("function"))
+            .flatten()
+            .and_then(|class| bindings.module_class(class, code))
+    });
+    let Some(class) = class else {
+        return false;
+    };
+    class_method(class, method, code)
+        .is_none_or(|function| function_may_return_response(function, code, bindings, depth))
+}
+
+/// A method defined in the body of a class.
+pub(super) fn class_method<'t>(class: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
+    let body = class.child_by_field_name("body")?;
+    named(body)
+        .map(|item| {
+            if item.kind() == "decorated_definition" {
+                item.child_by_field_name("definition").unwrap_or(item)
+            } else {
+                item
+            }
+        })
+        .find(|item| {
+            item.kind() == "function_definition"
+                && item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.utf8_text(code) == Ok(name))
+        })
 }
 
 /// A return of a view whose flask-apispec wrapper JSON-encodes it: a value that cannot be a

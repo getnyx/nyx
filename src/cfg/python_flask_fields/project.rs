@@ -21,6 +21,10 @@ struct RouteFile {
     schemas: BTreeMap<String, Fields>,
     /// Some project module mentions `APISPEC_FORMAT_RESPONSE`.
     formatter_named: bool,
+    /// Whether each project callable this file calls may build a response, by imported path.
+    callables: BTreeMap<String, bool>,
+    /// Top-level names of the project's own modules and packages.
+    project_tops: Arc<BTreeSet<String>>,
 }
 
 impl FlaskRegistrations {
@@ -120,15 +124,19 @@ impl FlaskRegistrations {
         let mut changed = BTreeMap::new();
         let locals = local_frameworks(&python);
         let mut schemas = imported_schemas(root, &python, &locals);
+        let project_tops = Arc::new(project_tops(&python));
+        let mut callables = view_callables(root, &python, &project_tops);
         for &file in &python {
             let mut registered = registrations.remove(file).unwrap_or_default();
             registered.retain(|_, setting| *setting != AppSettings::default());
             let shadowed_packages = shadowed(root, file, &python, &locals);
             let schemas = schemas.remove(file).unwrap_or_default();
+            let view_callables = callables.remove(file);
             if !registered.is_empty()
                 || !shadowed_packages.is_empty()
                 || !schemas.is_empty()
                 || formatter_named
+                || view_callables.is_some()
             {
                 changed.insert(
                     file.to_path_buf(),
@@ -137,6 +145,8 @@ impl FlaskRegistrations {
                         shadowed_packages,
                         schemas,
                         formatter_named,
+                        callables: view_callables.unwrap_or_default(),
+                        project_tops: project_tops.clone(),
                     }),
                 );
             }
@@ -393,6 +403,160 @@ pub(super) fn settings(name: &str) -> AppSettings {
 /// Whether some module of the project mentions flask-apispec's formatter setting.
 pub(super) fn formatter_named() -> bool {
     REGISTRATIONS.with_borrow(|file| file.as_ref().is_some_and(|file| file.formatter_named))
+}
+
+/// Top-level names under which project modules can be imported.
+fn project_tops(files: &HashSet<&Path>) -> BTreeSet<String> {
+    let mut tops = BTreeSet::new();
+    for &file in files {
+        let Some(base) = import_root(file, files) else {
+            continue;
+        };
+        let Ok(relative) = file.strip_prefix(base) else {
+            continue;
+        };
+        let mut parts = relative.components();
+        let first = parts.next();
+        let top = if parts.next().is_some() {
+            first.and_then(|part| part.as_os_str().to_str())
+        } else {
+            file.file_stem().and_then(|stem| stem.to_str())
+        };
+        if let Some(top) = top {
+            tops.insert(top.to_owned());
+        }
+    }
+    tops
+}
+
+type ParsedModule = Option<(Vec<u8>, tree_sitter::Tree, PythonBindings)>;
+
+thread_local! {
+    /// Project names while callables of other modules are being judged.
+    static COLLECTING: RefCell<Option<Arc<BTreeSet<String>>>> = const { RefCell::new(None) };
+}
+
+fn project_path(path: &str, tops: &BTreeSet<String>) -> bool {
+    path.starts_with('.') || tops.contains(path.split('.').next().unwrap_or(path))
+}
+
+/// For each module that uses flask-apispec, whether each project callable it calls may build
+/// a response. A callable that does not resolve to one definition may.
+fn view_callables(
+    root: &Path,
+    files: &HashSet<&Path>,
+    tops: &Arc<BTreeSet<String>>,
+) -> BTreeMap<PathBuf, BTreeMap<String, bool>> {
+    struct Collecting;
+    impl Drop for Collecting {
+        fn drop(&mut self) {
+            COLLECTING.with(|tops| tops.replace(None));
+        }
+    }
+    COLLECTING.with(|active| active.replace(Some(tops.clone())));
+    let _collecting = Collecting;
+    let mut modules: BTreeMap<PathBuf, ParsedModule> = BTreeMap::new();
+    let mut found = BTreeMap::new();
+    for &file in files {
+        let Ok(code) = std::fs::read(file) else {
+            continue;
+        };
+        if !std::str::from_utf8(&code).is_ok_and(|s| s.contains("flask_apispec")) {
+            continue;
+        }
+        let Some(tree) = crate::ast::python_registration_tree(&code, file, root) else {
+            continue;
+        };
+        let bindings = PythonBindings::build(tree.root_node(), &code);
+        let mut callables = BTreeMap::new();
+        let mut work = vec![tree.root_node()];
+        while let Some(node) = work.pop() {
+            work.extend(named(node));
+            if node.kind() != "call" {
+                continue;
+            }
+            let Some(path) = node
+                .child_by_field_name("function")
+                .and_then(|callee| bindings.qualify_imported_alias(callee, &code))
+                .filter(|path| !callables.contains_key(path) && project_path(path, tops))
+            else {
+                continue;
+            };
+            let verdict = resolve_callable(root, file, &path, files, &mut modules);
+            callables.insert(path, verdict);
+        }
+        found.insert(file.to_path_buf(), callables);
+    }
+    found
+}
+
+/// Whether the project definition an imported path names may build a response.
+fn resolve_callable(
+    root: &Path,
+    file: &Path,
+    path: &str,
+    files: &HashSet<&Path>,
+    modules: &mut BTreeMap<PathBuf, ParsedModule>,
+) -> bool {
+    let parts = path.trim_start_matches('.');
+    let dots = &path[..path.len() - parts.len()];
+    let segments: Vec<&str> = parts.split('.').collect();
+    for named_at in (0..segments.len()).rev() {
+        let prefix = format!("{dots}{}", segments[..=named_at].join("."));
+        let Some((target, name)) = imported_blueprint(root, file, &prefix, files) else {
+            continue;
+        };
+        let Some((code, tree, bindings)) = modules
+            .entry(target.clone())
+            .or_insert_with(|| {
+                let code = std::fs::read(&target).ok()?;
+                let tree = crate::ast::python_registration_tree(&code, &target, root)?;
+                let bindings = PythonBindings::build(tree.root_node(), &code);
+                Some((code, tree, bindings))
+            })
+            .as_ref()
+        else {
+            return true;
+        };
+        let module = tree.root_node();
+        let rest = &segments[named_at + 1..];
+        if let Some(function) = bindings.exported_function(module, &name) {
+            return !rest.is_empty()
+                || super::function_may_return_response(function, code, bindings, 6);
+        }
+        let Some(class) = bindings
+            .module_binding(module, &name)
+            .filter(|binding| binding.kind() == "class_definition")
+        else {
+            // A value such as a lambda, a partial or a re-export can be any callable.
+            return true;
+        };
+        return match rest {
+            [] => super::class_may_be_response(class, code, bindings, 6),
+            [method] => super::class_method(class, method, code).is_none_or(|function| {
+                super::function_may_return_response(function, code, bindings, 6)
+            }),
+            // An attribute of a class attribute is judged by its name, as any method is.
+            _ => false,
+        };
+    }
+    true
+}
+
+/// Whether a callable imported from the project may build a response. Library paths are
+/// judged by their names elsewhere.
+pub(super) fn imported_may_build_response(path: &str) -> bool {
+    if let Some(tops) = COLLECTING.with_borrow(|tops| tops.clone()) {
+        return project_path(path, &tops);
+    }
+    REGISTRATIONS.with_borrow(|file| match file {
+        Some(file) => file
+            .callables
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| project_path(path, &file.project_tops)),
+        None => path.starts_with('.'),
+    })
 }
 
 /// Fields of a schema the current file imports from a project module.

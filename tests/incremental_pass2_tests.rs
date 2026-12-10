@@ -1724,3 +1724,93 @@ fn flask_apispec_wrapper_encodes_returned_objects_as_json() {
     project.write("pages/settings.py", "APISPEC_FORMAT_RESPONSE = None\n");
     assert!(reported("@marshal_with(page_schema)", model));
 }
+
+const RENDER_VIEWS: &str = r#"import functools
+
+from flask import Blueprint, Response
+from flask_apispec import marshal_with
+from marshmallow import Schema, fields
+
+from . import render
+from .render import Card, html_page, summary
+
+bp = Blueprint('cards', __name__)
+
+
+class CardSchema(Schema):
+    name = fields.Str()
+
+
+wrap = lambda text: Response(text, mimetype='text/html')
+partial_page = functools.partial(Response, mimetype='text/html')
+
+
+class Renderer:
+    def page(self, text):
+        return Response(text, mimetype='text/html')
+
+
+renderer = Renderer()
+
+
+@bp.route('/cards/<name>')
+@marshal_with(CardSchema())
+def show(name):
+    BODY
+"#;
+
+#[test]
+fn flask_apispec_view_keeps_responses_built_by_other_callables() {
+    let _guard = lock();
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("cards")).unwrap();
+    project.write("cards/__init__.py", "");
+    project.write(
+        "cards/render.py",
+        "from flask import Response\n\n\nclass Card:\n    def __init__(self, name):\n        self.name = name\n\n\ndef html_page(text):\n    return Response(text, mimetype='text/html')\n\n\ndef summary(text):\n    return {'name': text}\n\n\nrelay = html_page\n",
+    );
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let reported = |body: &str| {
+        project.write("cards/views.py", &RENDER_VIEWS.replace("BODY", body));
+        flow_files(&project, &config).contains(&"views.py".to_owned())
+    };
+    for (body, expected) in [
+        // Values the wrapper dumps as JSON.
+        ("card = Card(name)\n    return card", false),
+        ("card = summary(name)\n    return card", false),
+        // A Response from a helper of another module, a lambda, a partial, a nested
+        // function or a method is sent unchanged.
+        (
+            "card = html_page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "card = render.html_page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "card = render.relay('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        ("card = wrap('<b>' + name + '</b>')\n    return card", true),
+        (
+            "card = partial_page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "def build(text):\n        return Response(text, mimetype='text/html')\n\n    card = build('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "card = renderer.page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            reported(body),
+            expected || cfg!(feature = "dynamic"),
+            "{body}"
+        );
+    }
+}

@@ -58,6 +58,25 @@ fn slug_of_request_text_is_one_directory_entry() {
             false,
         ),
         ("raw", library, "name = heading", true),
+        // Request text beside the slug in the same expression keeps its path characters.
+        (
+            "suffix",
+            library,
+            "name = slugify(heading) + request.form['ext']",
+            true,
+        ),
+        (
+            "fallback",
+            library,
+            "name = slugify(heading) or request.form['fallback']",
+            true,
+        ),
+        (
+            "template",
+            library,
+            "name = f\"{slugify(heading)}/{request.form['sub']}\"",
+            true,
+        ),
         (
             "pattern",
             library,
