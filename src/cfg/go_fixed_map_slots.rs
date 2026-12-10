@@ -35,11 +35,11 @@ struct Reads<'t> {
 const MAX_STATEMENTS: usize = 64;
 const MAX_WINDOW: usize = 16 * 1024;
 
-fn named(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+pub(super) fn named(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     std::iter::successors(node.named_child(0), |c| c.next_named_sibling()).filter(|n| !n.is_extra())
 }
 
-fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+pub(super) fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     while node.fkind() == "parenthesized_expression" {
         match named(node).next() {
             Some(inner) => node = inner,
@@ -61,7 +61,7 @@ fn single(node: Node<'_>) -> Option<Node<'_>> {
 
 /// The value of a string literal whose text is its value, or `None` for
 /// any other key, which may then equal every key.
-fn key_text<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn key_text<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let node = unwrap_parens(node);
     let text = node_str(node, code)?;
     match node.fkind() {
@@ -187,7 +187,7 @@ fn element_value(n: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The entries of a map literal body as (key, value) pairs.
-fn entries(body: Node<'_>) -> Option<Vec<(Node<'_>, Node<'_>)>> {
+pub(super) fn entries(body: Node<'_>) -> Option<Vec<(Node<'_>, Node<'_>)>> {
     let mut out = Vec::new();
     for element in named(body) {
         if element.fkind() != "keyed_element" {
