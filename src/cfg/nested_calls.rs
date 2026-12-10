@@ -523,6 +523,11 @@ impl Builder<'_> {
                 }
             }
 
+            if self.lang == "python" && super::python_shapes::slug_path_component(call, self.code) {
+                label_strip |= Cap::FILE_IO;
+                labelled = true;
+            }
+
             label_sink |= !crate::labels::classify_gated_sink(
                 self.lang,
                 &callee,
