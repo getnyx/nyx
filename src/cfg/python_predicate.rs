@@ -300,6 +300,93 @@ impl Signature {
     }
 }
 
+/// The variable that carries a request field read in a helper call's argument. The condition
+/// lowering defines it with a source node before the call ([`emit_field_sources`]).
+fn field_name(read: Node) -> String {
+    format!("__nyx_request_field_{}", read.start_byte())
+}
+
+/// Source nodes for the request field reads among a lowered predicate's arguments, chained in
+/// argument order. Returns the first and last node.
+pub(in crate::cfg) fn emit_field_sources(
+    g: &mut super::Cfg,
+    predicate: petgraph::graph::NodeIndex,
+    condition: Node,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+) -> Option<(petgraph::graph::NodeIndex, petgraph::graph::NodeIndex)> {
+    use super::{AstMeta, CallMeta, DataLabel, EdgeKind, NodeInfo, StmtKind, TaintMeta};
+    let info = &g[predicate];
+    if !matches!(info.python_value, Some(super::PythonValue::Predicate(_)))
+        || !info
+            .call
+            .arg_uses
+            .iter()
+            .flatten()
+            .any(|name| name.starts_with("__nyx_request_field_"))
+    {
+        return None;
+    }
+    let mut call = unparen(condition);
+    while call.kind() == "not_operator" {
+        call = unparen(call.child_by_field_name("argument")?);
+    }
+    if call.kind() == "await" {
+        call = unparen(call.named_child(0)?);
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut ends: Option<(petgraph::graph::NodeIndex, petgraph::graph::NodeIndex)> = None;
+    let mut names = Vec::new();
+    for arg in arguments
+        .named_children(&mut arguments.walk())
+        .filter(|n| !n.is_extra())
+    {
+        let value = unparen(if arg.kind() == "keyword_argument" {
+            arg.child_by_field_name("value")?
+        } else {
+            arg
+        });
+        if !matches!(value.kind(), "subscript" | "call")
+            || !super::python_flask_fields::request_field_read(value, code)
+        {
+            continue;
+        }
+        let name = field_name(value);
+        let source = g.add_node(NodeInfo {
+            kind: StmtKind::Seq,
+            call: CallMeta {
+                callee: value.utf8_text(code).ok().map(str::to_owned),
+                ..Default::default()
+            },
+            taint: TaintMeta {
+                labels: smallvec::smallvec![DataLabel::Source(crate::labels::Cap::all())],
+                defines: Some(name.clone()),
+                ..Default::default()
+            },
+            ast: AstMeta {
+                span: (value.start_byte(), value.end_byte()),
+                enclosing_func: enclosing_func.map(str::to_owned),
+            },
+            ..Default::default()
+        });
+        ends = Some(match ends {
+            Some((first, last)) => {
+                g.add_edge(last, source, EdgeKind::Seq);
+                (first, source)
+            }
+            None => (source, source),
+        });
+        names.push(name);
+    }
+    let uses = &mut g[predicate].taint.uses;
+    for name in names {
+        if !uses.contains(&name) {
+            uses.push(name);
+        }
+    }
+    ends
+}
+
 pub(super) struct Bound<'tree> {
     pub node: Node<'tree>,
     pub call: Call,
@@ -348,6 +435,9 @@ pub(super) fn bound<'tree>(node: Node<'tree>, code: &[u8]) -> Option<Bound<'tree
         let value = unparen(value);
         let names = match value.kind() {
             "identifier" => vec![value.utf8_text(code).ok()?.to_owned()],
+            "subscript" | "call" if super::python_flask_fields::request_field_read(value, code) => {
+                vec![field_name(value)]
+            }
             "string"
                 if !value
                     .named_children(&mut value.walk())
