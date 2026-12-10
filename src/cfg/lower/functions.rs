@@ -228,6 +228,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     let returned_request_text = (lang == "rust")
         .then(|| crate::cfg::rust_returned_text::returned_text(ast, code))
         .flatten();
+    let format_input = (lang == "rust")
+        .then(|| rust_format_input::candidate(body_ast, &fn_graph, code))
+        .flatten();
     drop(receiver_aliases);
 
     // An expression body (`() => fs.createReadStream(p)`,
@@ -498,6 +501,7 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     bodies.push(BodyCfg {
         meta: BodyMeta {
             returned_request_text,
+            format_input,
             id: fn_body_id,
             kind: if is_anon {
                 BodyKind::AnonymousFunction

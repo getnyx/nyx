@@ -269,8 +269,25 @@ impl ParsedFile<'_> {
         } else {
             Some(&cross_package_imports)
         };
+        #[cfg(not(feature = "dynamic"))]
+        let refined = super::rust_format_input::refined_bodies(
+            self,
+            cfg,
+            global_summaries,
+            &namespace,
+            scan_root,
+        );
+        let body_for_finding = |id| {
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(body) = refined.get(&id) {
+                return body;
+            }
+            self.file_cfg.body(id)
+        };
         let taint_results = crate::taint::analyse_file_with_lowered(
             &self.file_cfg,
+            #[cfg(not(feature = "dynamic"))]
+            Some(&refined),
             self.local_summaries(),
             global_summaries,
             caller_lang,
@@ -291,7 +308,7 @@ impl ParsedFile<'_> {
                     for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE, Cap::OPEN_REDIRECT] {
                         if finding.effective_sink_caps.contains(cap) {
                             let source = finding.source_span.unwrap_or_else(|| {
-                                self.file_cfg.body(finding.body_id).graph[finding.source]
+                                body_for_finding(finding.body_id).graph[finding.source]
                                     .classification_span()
                                     .0
                             });
@@ -445,7 +462,7 @@ impl ParsedFile<'_> {
 
         #[cfg(feature = "dynamic")]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &body_for_finding(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open
@@ -500,7 +517,7 @@ impl ParsedFile<'_> {
 
         #[cfg(not(feature = "dynamic"))]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &body_for_finding(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open
