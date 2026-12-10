@@ -60,26 +60,7 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         return true;
     }
     let sink_info = &ctx.cfg[sink];
-    let callee_desc = sink_info.call.callee.as_deref().unwrap_or("");
-    // Split callee description into parts and strip parenthesized arg portions.
-    // e.g. `exec.Command("echo", "health-ok").Run` → ["exec", "Command", "Run"]
-    let callee_parts: Vec<&str> = callee_desc
-        .split(['.', ':'])
-        .map(|p| p.split('(').next().unwrap_or(p))
-        .collect();
-    // When the callee was overridden by an inner call (e.g. `db.query` inside
-    // `Promise.all([db.query(...)])`), the outer callee's parts (e.g. "Promise",
-    // "all") also belong to the callee machinery, not to arguments.
-    let outer_parts: Vec<&str> = sink_info
-        .call
-        .outer_callee
-        .as_deref()
-        .map(|oc| {
-            oc.split(['.', ':'])
-                .map(|p| p.split('(').next().unwrap_or(p))
-                .collect()
-        })
-        .unwrap_or_default();
+    let (callee_desc, callee_parts, outer_parts) = callee_name_parts(sink_info);
     let sink_func = sink_info.ast.enclosing_func.as_deref();
 
     // Rust path and method pseudo-uses (`rust_name_is_path_or_method`) are
@@ -131,6 +112,32 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         // parameter (`const CMD = 'ls'` at module level).
         ident_bound_to_constant(ctx, sink_func, u)
     }) || ssa_all_sink_operands_constant(ctx, sink, callee_desc, &callee_parts, &outer_parts)
+}
+
+/// The sink's callee text and its name parts, which a call records among
+/// its uses but which are no arguments.
+fn callee_name_parts(info: &crate::cfg::NodeInfo) -> (&str, Vec<&str>, Vec<&str>) {
+    let callee_desc = info.call.callee.as_deref().unwrap_or("");
+    // Split callee description into parts and strip parenthesized arg portions.
+    // e.g. `exec.Command("echo", "health-ok").Run` → ["exec", "Command", "Run"]
+    let callee_parts: Vec<&str> = callee_desc
+        .split(['.', ':'])
+        .map(|p| p.split('(').next().unwrap_or(p))
+        .collect();
+    // When the callee was overridden by an inner call (e.g. `db.query` inside
+    // `Promise.all([db.query(...)])`), the outer callee's parts (e.g. "Promise",
+    // "all") also belong to the callee machinery, not to arguments.
+    let outer_parts: Vec<&str> = info
+        .call
+        .outer_callee
+        .as_deref()
+        .map(|oc| {
+            oc.split(['.', ':'])
+                .map(|p| p.split('(').next().unwrap_or(p))
+                .collect()
+        })
+        .unwrap_or_default();
+    (callee_desc, callee_parts, outer_parts)
 }
 
 /// SSA-backed fallback for `is_all_args_constant`.  Looks up the sink CFG
@@ -294,10 +301,11 @@ fn sink_payload_args_const(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
     // argument list can end with an implicit-uses group, so the positional
     // arity comes from the CFG node.
     let arity = ctx.cfg[sink].call.arg_uses.len();
-    payload_positions.iter().all(|&pos| match args.get(pos) {
+    let mut computed: Vec<SsaValue> = Vec::new();
+    let literal = payload_positions.iter().all(|&pos| match args.get(pos) {
         _ if payload_position_absent(ctx.lang, pos, arity) => true,
         Some(group) => group.iter().all(|v| {
-            matches!(
+            let known = matches!(
                 facts.const_values.get(v),
                 Some(
                     ConstLattice::Str(_)
@@ -305,10 +313,42 @@ fn sink_payload_args_const(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
                         | ConstLattice::Bool(_)
                         | ConstLattice::Null
                 )
-            )
+            );
+            // Go text computed from constants (`strings.Replace(LIT, LIT,
+            // table, 1)`) is checked below.
+            if !known && ctx.lang == Lang::Go {
+                computed.push(*v);
+            }
+            known || ctx.lang == Lang::Go
         }),
         None => false,
-    })
+    });
+    literal && (computed.is_empty() || go_operands_constant(ctx, sink, facts, &computed))
+}
+
+/// Whether the Go operands `values` of `sink` are constant by
+/// [`ssa_operand_constant`], which follows the standard pure string calls
+/// over constants, and none rests on a variable written where SSA does not
+/// see it ([`go_values_rest_on_aliased_def`]).
+fn go_operands_constant(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    facts: &BodyConstFacts,
+    values: &[SsaValue],
+) -> bool {
+    let (callee_desc, callee_parts, outer_parts) = callee_name_parts(&ctx.cfg[sink]);
+    let mut trace = GoPureCallTrace::default();
+    values.iter().all(|v| {
+        ssa_operand_constant(
+            ctx,
+            *v,
+            sink,
+            callee_desc,
+            &callee_parts,
+            &outer_parts,
+            &mut trace,
+        )
+    }) && !go_values_rest_on_aliased_def(ctx.cfg, &facts.ssa, trace.values.into_iter())
 }
 
 /// True when a gated sink's payload position lies past the end of the call's
@@ -1175,31 +1215,10 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
     src.get(start..end).unwrap_or(&[])
 }
 
-/// Go standard library calls, by package, whose result is spelled only by
-/// their arguments.
-const GO_PURE_STRING_CALLS: &[(&str, &[&str])] = &[
-    ("fmt", &["Sprintf", "Sprint", "Sprintln"]),
-    (
-        "strings",
-        &[
-            "ToUpper",
-            "ToLower",
-            "TrimSpace",
-            "Trim",
-            "TrimLeft",
-            "TrimRight",
-            "TrimPrefix",
-            "TrimSuffix",
-            "Replace",
-            "ReplaceAll",
-            "Repeat",
-        ],
-    ),
-];
-
 /// True when `v` is a free name that node `n` reads only as part of calls in
-/// [`GO_PURE_STRING_CALLS`]: the package (`fmt`), the function (`Sprintf`) or
-/// the whole callee of `fmt.Sprintf(..)`. None of them is a value, and those
+/// [`crate::labels::GO_PURE_STRING_CALLS`]: the package (`fmt`), the
+/// function (`Sprintf`) or the whole callee of `fmt.Sprintf(..)`. None of
+/// them is a value, and those
 /// calls build their result from their own arguments, which are operands of
 /// their own. The name and the package must be bound nowhere in the file and
 /// be no parameter in scope, so a local that shadows the package keeps its
@@ -1229,7 +1248,7 @@ fn go_pure_string_call_name(
             })
     };
     let pure = |pkg: &[u8], func: &[u8]| {
-        GO_PURE_STRING_CALLS
+        crate::labels::GO_PURE_STRING_CALLS
             .iter()
             .any(|(p, fs)| p.as_bytes() == pkg && fs.iter().any(|f| f.as_bytes() == func))
             && !bound(std::str::from_utf8(pkg).unwrap_or(""))
@@ -1241,7 +1260,7 @@ fn go_pure_string_call_name(
             return false;
         }
     } else if bound(name)
-        || !GO_PURE_STRING_CALLS
+        || !crate::labels::GO_PURE_STRING_CALLS
             .iter()
             .any(|(p, fs)| *p == name || fs.contains(&name))
     {

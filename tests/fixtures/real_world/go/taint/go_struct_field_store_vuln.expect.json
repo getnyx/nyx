@@ -1,0 +1,90 @@
+{
+  "description": "A field store the read does not always see last: no store, a pointer, a closure, a method, one path, a later loop iteration, a promoted field",
+  "tags": [
+    "go",
+    "constant",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        24,
+        24
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        34,
+        34
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        44,
+        44
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        53,
+        53
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        63,
+        63
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        72,
+        72
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        84,
+        84
+      ],
+      "evidence_contains": [],
+      "notes": "request text can be in the field at the read",
+      "must_match": true
+    }
+  ]
+}

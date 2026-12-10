@@ -1,0 +1,46 @@
+{
+  "description": "fmt and strings calls over constants build constant text",
+  "tags": [
+    "go",
+    "constant",
+    "negative"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the text is formatted or replaced from literals only",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "the query text is built from literals; the request id is a bind value",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        33,
+        33
+      ],
+      "evidence_contains": [],
+      "notes": "the text is formatted or replaced from literals only",
+      "must_not_match": true
+    }
+  ]
+}
