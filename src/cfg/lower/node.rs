@@ -2185,6 +2185,16 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         labels.push(san);
     }
+    // `session.setdefault(k, v)` and `session.update(..)` write their
+    // arguments into a server-side session; the call reads nothing back
+    // worth a Source label.
+    if lang == "python"
+        && let Some(cn) = call_ast
+        && python_session::is_write_call((cn.start_byte(), cn.end_byte()))
+    {
+        labels.retain(|label| !matches!(label, DataLabel::Source(_)));
+        labels.push(DataLabel::Sink(Cap::TRUST_BOUNDARY));
+    }
 
     if lang == "python" && python_flask_html::assignment_reads_constant_element(ast, code) {
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
