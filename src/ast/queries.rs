@@ -7,7 +7,7 @@ mod javascript;
 mod literals;
 mod php;
 mod python;
-mod python_code;
+pub(super) mod python_code;
 mod ruby;
 
 use super::paths::{is_test_file, is_test_support_path, is_test_suppressible_pattern};
@@ -185,8 +185,18 @@ impl ParsedSource<'_> {
         // string literals (`MessageDigest.getInstance("MD5")`,
         // `hashlib.md5(b"…")`) are weak regardless of caller-side
         // data flow.
-        if matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec") {
-            if python_code::arguments_are_constant(layer_a_node, self.bytes, self.python_bindings())
+        if python_code::is_payload_rule(meta.id) {
+            // The code, command or serialized data is proven constant.  The
+            // all-literal check below also covers module-level scalars;
+            // `eval` and `exec` keep their environment arguments in the proof.
+            if python_code::payload_is_constant(
+                meta.id,
+                layer_a_node,
+                self.bytes,
+                self.python_bindings(),
+                None,
+            ) || (!matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec")
+                && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug))
             {
                 return None;
             }
