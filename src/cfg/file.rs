@@ -298,6 +298,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             id: BodyId(0),
             kind: BodyKind::TopLevel,
             returned_request_text: None,
+            format_input: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),
