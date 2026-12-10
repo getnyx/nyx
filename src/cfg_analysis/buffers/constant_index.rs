@@ -2,9 +2,9 @@
 use super::*;
 
 pub(super) struct IndexedWrite<'t> {
-    statement: Node<'t>,
+    pub(super) statement: Node<'t>,
     pub(super) array: Node<'t>,
-    index: Node<'t>,
+    pub(super) index: Node<'t>,
 }
 
 impl IndexedWrite<'_> {
