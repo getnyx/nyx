@@ -621,10 +621,12 @@ pub static RULES: &[LabelRule] = &[
     },
     // ─── XXE sinks ───
     //
-    // Python's stock `xml.sax.parseString` / `xml.sax.parse` parsers are
-    // XXE-vulnerable by default; `xml.dom.minidom.parseString` /
-    // `xml.dom.minidom.parse` likewise resolve external entities through
-    // the underlying expat parser unless the entity-loader is hardened.
+    // Standard library parse entry points. Since Python 3.7.1 their SAX
+    // parsers leave external general entities off unless the program
+    // calls `setFeature(feature_external_ges, True)`, and minidom without a
+    // parser never expands them. The CFG builder (`python_xml_entities`)
+    // drops this label where the parser is proven to leave them off and
+    // keeps it where the parser's state is not known.
     // Each entry is the dotted-module suffix; bare `parseString` / `parse`
     // are intentionally avoided to prevent collisions with JSON parsers
     // (`json.loads`), `lxml.etree.fromstring` is excluded — modern lxml

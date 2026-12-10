@@ -3790,6 +3790,22 @@ pub(super) fn suffix_matches_at_leaf_boundary(callee_lower: &str, suffix: &str) 
     matches!(prev, b'.' | b'_' | b':')
 }
 
+/// Go keyed-MAC checks (see [`crate::cfg::GoMacVerified`]): the first node
+/// on the edge where the codes match, when only that edge enters it, with
+/// the authenticated variable.  Like [`find_value_pinning_guards`] these only
+/// guard a sink that reads the variable, and only request and redirect
+/// sinks.  Mirrors the taint layer's `apply_go_mac_verified_narrowing`.
+fn find_mac_verified_guards<'a>(ctx: &AnalysisContext<'a>) -> Vec<(NodeIndex, &'a str)> {
+    ctx.cfg
+        .node_indices()
+        .filter_map(|idx| {
+            let fact = ctx.cfg[idx].go_mac_verified.as_deref()?;
+            let succ = sole_successor_on_edge(idx, fact.holds_on_true, ctx)?;
+            Some((succ, fact.value.as_str()))
+        })
+        .collect()
+}
+
 /// Branch conditions that pin one variable to a fixed set of values, with
 /// the variables they pin:
 ///
@@ -5499,6 +5515,7 @@ impl CfgAnalysis for UnguardedSink {
         let sink_nodes = dominators::find_sink_nodes(ctx.cfg);
         let guard_nodes = find_guard_nodes(ctx);
         let pinning_guards = find_value_pinning_guards(ctx);
+        let mac_guards = find_mac_verified_guards(ctx);
         let shell_denylists = shell_denylist_guards(ctx);
 
         let mut findings = Vec::new();
@@ -5539,8 +5556,16 @@ impl CfgAnalysis for UnguardedSink {
                             || elem_read_pinned(ctx.cfg, sink_info, v)
                     })
                     && dominates(&doms, *guard_idx, *sink)
-            }) || (sink_caps.contains(Cap::SHELL_ESCAPE)
-                && shell_denylist_covers(&shell_denylists, ctx, &doms, *sink));
+            }) || (sink_caps
+                .difference(Cap::OPEN_REDIRECT | Cap::SSRF)
+                .is_empty()
+                && mac_guards.iter().any(|(guard_idx, var)| {
+                    ctx.cfg[*guard_idx].ast.enclosing_func.as_deref() == sink_func
+                        && sink_info.taint.uses.iter().any(|u| u == var)
+                        && dominates(&doms, *guard_idx, *sink)
+                }))
+                || (sink_caps.contains(Cap::SHELL_ESCAPE)
+                    && shell_denylist_covers(&shell_denylists, ctx, &doms, *sink));
 
             // Also check if an inline sanitizer dominates this sink (same function).
             let has_sanitizer = ctx.cfg.node_indices().any(|idx| {
