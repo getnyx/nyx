@@ -19,7 +19,8 @@ struct RouteFile {
     shadowed_packages: BTreeSet<String>,
     /// Fields of schemas this file imports from project modules, by imported path.
     schemas: BTreeMap<String, Fields>,
-    /// Some project module mentions `APISPEC_FORMAT_RESPONSE`.
+    /// Some project module mentions `APISPEC_FORMAT_RESPONSE` or loads settings from a file
+    /// or the environment.
     formatter_named: bool,
     /// Whether each project callable this file calls may build a response, by imported path.
     callables: BTreeMap<String, bool>,
@@ -39,7 +40,8 @@ impl FlaskRegistrations {
         }
         let mut registrations: BTreeMap<PathBuf, Blueprints> = BTreeMap::new();
         // A formatter set through a config object, file or mapping the app reads is not
-        // traced; any mention of the setting counts as a replacement.
+        // traced; any mention of the setting counts as a replacement. Settings loaded from
+        // a file or the environment are not read, so loading them counts too.
         let mut formatter_named = false;
         for &file in &python {
             let Ok(code) = std::fs::read(file) else {
@@ -48,7 +50,15 @@ impl FlaskRegistrations {
             let Ok(text) = std::str::from_utf8(&code) else {
                 continue;
             };
-            formatter_named |= text.contains("APISPEC_FORMAT_RESPONSE");
+            formatter_named |= [
+                "APISPEC_FORMAT_RESPONSE",
+                "from_pyfile",
+                "from_envvar",
+                "from_file",
+                "from_prefixed_env",
+            ]
+            .iter()
+            .any(|setting| text.contains(setting));
             if !text.contains("register_blueprint") {
                 continue;
             }
@@ -400,7 +410,8 @@ pub(super) fn settings(name: &str) -> AppSettings {
     })
 }
 
-/// Whether some module of the project mentions flask-apispec's formatter setting.
+/// Whether some module of the project mentions flask-apispec's formatter setting or loads
+/// settings this scan does not read.
 pub(super) fn formatter_named() -> bool {
     REGISTRATIONS.with_borrow(|file| file.as_ref().is_some_and(|file| file.formatter_named))
 }

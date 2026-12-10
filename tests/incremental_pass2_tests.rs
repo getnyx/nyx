@@ -1866,4 +1866,10 @@ fn flask_apispec_view_keeps_responses_built_by_other_callables() {
             "{body}"
         );
     }
+    // Settings read from a file can disable the JSON formatter.
+    project.write(
+        "cards/app.py",
+        "from flask import Flask\n\napp = Flask(__name__)\napp.config.from_pyfile('cards.cfg')\n",
+    );
+    assert!(reported("card = Card(name)\n    return card"));
 }
