@@ -91,6 +91,9 @@ pub(in crate::cfg) fn split_rmw_call(
                 next = node;
             }
             if let Some((mut write, arg)) = rust_string_mutation::writeback(ast) {
+                if let Some(cap) = crate::cfg::rust_html_flow::loop_escape_push_cap(ast, code) {
+                    write.taint.labels.push(DataLabel::Sanitizer(cap));
+                }
                 let destination = g[call_node].taint.defines.take();
                 if let Some(arg) = arg {
                     let function = g[call_node].ast.enclosing_func.clone();

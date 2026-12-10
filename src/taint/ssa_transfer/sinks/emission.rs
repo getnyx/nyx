@@ -857,6 +857,7 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         // HTML template with a substitution unsafe where it lands, or whose
         // constructor is not shown to store the text as the body.
         if transfer.lang == Lang::Rust && sink_caps.contains(Cap::HTML_ESCAPE) {
+            use crate::taint::ssa_transfer::flow::rust_html;
             let keep = if info.non_html_response_write {
                 false
             } else if let Some(ctor) = info.rust_html_response_ctor.as_deref() {
@@ -865,17 +866,20 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                     transfer.global_summaries,
                     transfer.namespace,
                 ) && match &inst.op {
-                    SsaOp::Call { args, .. } => args.first().is_some_and(|group| {
-                        group.iter().any(|v| {
-                            crate::taint::ssa_transfer::flow::rust_html::payload_verdict(
-                                *v, cfg, ssa, transfer, &state,
-                            ) == Some(crate::taint::ssa_transfer::flow::rust_html::Verdict::Unsafe)
-                        })
-                    }),
+                    SsaOp::Call { args, .. } => {
+                        args.first().is_some_and(|group| {
+                            group.iter().any(|v| {
+                                rust_html::payload_verdict(*v, cfg, ssa, transfer, &state)
+                                    == Some(rust_html::Verdict::Unsafe)
+                            })
+                        }) || rust_html::inline_verdict(inst, cfg, ssa, transfer, &state)
+                            == Some(rust_html::Verdict::Unsafe)
+                    }
                     _ => false,
                 }
             } else {
-                true
+                rust_html::inline_verdict(inst, cfg, ssa, transfer, &state)
+                    != Some(rust_html::Verdict::Safe)
             };
             if !keep {
                 sink_caps &= !Cap::HTML_ESCAPE;

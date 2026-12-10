@@ -158,7 +158,13 @@ impl EscapeFact {
                             }
                         } else {
                             self.backslashed &= !introduced;
-                            if c == '\\' || trailing_backslash(new) {
+                            // Rewriting a character that only occurred after
+                            // a backslash leaves that backslash to escape
+                            // whatever follows, the closing quote included.
+                            if c == '\\'
+                                || trailing_backslash(new)
+                                || self.backslashed & bit(c) != 0
+                            {
                                 self.backslashes_paired = false;
                                 self.backslashed = 0;
                             }
@@ -275,6 +281,7 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             if !template && !chain && !ctor && !body_sink {
                 continue;
             }
+            let callee = callee.to_owned();
             let (start, end) = info.ast.span;
             let Some(node) = root.descendant_for_byte_range(start, end) else {
                 continue;
@@ -289,15 +296,53 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             } else if chain {
                 info.rust_escape_chain = escape_chain(value, code, false).map(Box::new);
             }
-            if ctor && let Some(accessor) = response_constructor(value, code) {
+            let sink = if ctor && let Some(accessor) = response_constructor(value, code) {
                 info.taint.labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
                 info.call.sink_payload_args = Some(vec![0]);
                 info.rust_html_response_ctor = Some(Box::new(accessor));
+                true
             } else if body_sink && non_html_body(value, code) {
                 info.non_html_response_write = true;
+                false
+            } else {
+                body_sink
+            };
+            // A template written inline as the body is judged at the sink.
+            if sink && let Some(mac) = inline_template(value, &callee, code) {
+                let static_macros =
+                    *static_macros.get_or_insert_with(|| only_static_macros(root, code));
+                info.rust_html_template = html_template(mac, code, static_macros).map(Box::new);
             }
         }
     }
+}
+
+/// The `format!` that is the single argument of the sink call `call`, whose
+/// method or function is the last segment of `callee`.
+fn inline_template<'t>(call: Node<'t>, callee: &str, code: &[u8]) -> Option<Node<'t>> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let func = call.child_by_field_name("function")?;
+    let name = match func.kind() {
+        "field_expression" => func.child_by_field_name("field")?,
+        "scoped_identifier" => func.child_by_field_name("name")?,
+        "identifier" => func,
+        _ => return None,
+    };
+    let last = callee.rsplit(['.', ':']).next().unwrap_or(callee);
+    if super::helpers::node_str(name, code) != Some(last) {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let mut arg = args.named_child(0)?;
+    while arg.kind() == "reference_expression" {
+        arg = arg.child_by_field_name("value")?;
+    }
+    (arg.kind() == "macro_invocation").then_some(arg)
 }
 
 /// Whether the file's standard names are unknown only because of item
@@ -482,13 +527,183 @@ fn base(mut hops: Vec<Hop>, input: &str) -> Option<EscapeChain> {
 
 /// Whether a chain applied to arbitrary text leaves no `<`, `>`, `"` or `'`
 /// in it, which makes it an escaper for element text and quoted attributes.
+///
+/// Only a chain a function returns is credited, which makes the function an
+/// escape helper. A chain bound to a local is judged by its characters where
+/// a template substitution reads it; a capability would also clear it for a
+/// sink whose markup context is not judged, such as a URL attribute of a
+/// template written inline in the sink's arguments.
 pub(in crate::cfg) fn entity_escape_cap(call: Node, code: &[u8]) -> Option<Cap> {
+    returned_from(call)?;
     let chain = escape_chain(call, code, true)?;
     let fact = chain
         .hops
         .iter()
         .fold(EscapeFact::RAW, |fact, hop| fact.apply(hop));
     fact.has_no("<>\"'").then_some(Cap::HTML_ESCAPE)
+}
+
+/// The statement `out.push(c)` in the catch-all arm of
+/// `for c in s.chars() { match c { .. } }` whose other arms each write
+/// literal text with `out.push_str`, and which together rewrite `&`, `<`,
+/// `>`, `"` and `'` without writing any of the last four, where `out` starts
+/// empty just before the loop. The character pushed there is none of them,
+/// so the string the loop builds is escaped for element text and quoted
+/// attributes.
+pub(in crate::cfg) fn loop_escape_push_cap(stmt: Node, code: &[u8]) -> Option<Cap> {
+    let call = statement_value(stmt)?;
+    let text = |n: Node| super::helpers::node_str(n, code);
+    let out = rust_method_receiver(call, "push", code)?;
+    let args = call.child_by_field_name("arguments")?;
+    let pushed = text(
+        args.named_child(0)
+            .filter(|_| args.named_child_count() == 1)?,
+    )?;
+    if out.kind() != "identifier" {
+        return None;
+    }
+    let out = text(out)?;
+    // The catch-all arm, its match and the loop around it.
+    let mut arm = call.parent()?;
+    if arm.kind() == "expression_statement" || arm.kind() == "block" {
+        if arm.named_child_count() != 1 {
+            return None;
+        }
+        arm = arm.parent()?;
+        if arm.kind() == "block" {
+            if arm.named_child_count() != 1 {
+                return None;
+            }
+            arm = arm.parent()?;
+        }
+    }
+    if arm.kind() != "match_arm" {
+        return None;
+    }
+    let pattern = arm.child_by_field_name("pattern")?;
+    if pattern.child_by_field_name("condition").is_some() || pattern.named_child_count() != 1 {
+        return None;
+    }
+    let binding = pattern.named_child(0)?;
+    let arms = arm.parent().filter(|b| b.kind() == "match_block")?;
+    let matched = arms.parent().filter(|m| m.kind() == "match_expression")?;
+    let subject = matched.child_by_field_name("value")?;
+    if subject.kind() != "identifier" {
+        return None;
+    }
+    let var = text(subject)?;
+    if binding.kind() != "identifier" || text(binding)? != pushed {
+        return None;
+    }
+    let mut lp = matched.parent()?;
+    if lp.kind() == "expression_statement" {
+        lp = lp.parent()?;
+    }
+    if lp.kind() != "block" || lp.named_child_count() != 1 {
+        return None;
+    }
+    let lp = lp.parent().filter(|l| l.kind() == "for_expression")?;
+    if lp.child_by_field_name("pattern").and_then(&text) != Some(var) {
+        return None;
+    }
+    let iter = lp.child_by_field_name("value")?;
+    rust_method_receiver(iter, "chars", code)?;
+    if !starts_empty(lp, out, code) {
+        return None;
+    }
+    // Every earlier arm writes a literal; the catch-all must come last.
+    let mut rewritten: u128 = 0;
+    let mut cursor = arms.walk();
+    let all: Vec<Node> = arms.named_children(&mut cursor).collect();
+    if all.last() != Some(&arm) {
+        return None;
+    }
+    for other in &all[..all.len() - 1] {
+        if other.kind() != "match_arm" {
+            return None;
+        }
+        let pat = other.child_by_field_name("pattern")?;
+        if pat.child_by_field_name("condition").is_some() {
+            return None;
+        }
+        let mut stack = vec![pat.named_child(0)?];
+        while let Some(p) = stack.pop() {
+            match p.kind() {
+                "or_pattern" => {
+                    let mut c = p.walk();
+                    stack.extend(p.named_children(&mut c));
+                }
+                "char_literal" => {
+                    let c = literal_text(p, code)?;
+                    rewritten |= bits(&c);
+                }
+                _ => return None,
+            }
+        }
+        let mut value = other.child_by_field_name("value")?;
+        while matches!(value.kind(), "block" | "expression_statement") {
+            if value.named_child_count() != 1 {
+                return None;
+            }
+            value = value.named_child(0)?;
+        }
+        let written = rust_method_receiver(value, "push_str", code)?;
+        if written.kind() != "identifier" || text(written)? != out {
+            return None;
+        }
+        let lit = value
+            .child_by_field_name("arguments")
+            .filter(|a| a.named_child_count() == 1)
+            .and_then(|a| a.named_child(0))
+            .and_then(|a| literal_text(a, code))?;
+        if lit.contains(['<', '>', '"', '\'']) {
+            return None;
+        }
+    }
+    let needed = bits("&<>\"'");
+    (rewritten & needed == needed).then_some(Cap::HTML_ESCAPE)
+}
+
+/// Whether `name` is declared `String::new()` or `String::with_capacity(..)`
+/// in the block holding `stmt`, with no statement between that reads it.
+fn starts_empty(stmt: Node, name: &str, code: &[u8]) -> bool {
+    let text = |n: Node| super::helpers::node_str(n, code);
+    let mut at = stmt;
+    if at
+        .parent()
+        .is_some_and(|p| p.kind() == "expression_statement")
+    {
+        at = at.parent().unwrap_or(at);
+    }
+    let mends = |n: Node| {
+        let mut stack = vec![n];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "identifier" && text(n) == Some(name) {
+                return true;
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        false
+    };
+    let mut prev = at.prev_named_sibling();
+    while let Some(p) = prev {
+        if p.kind() == "let_declaration"
+            && p.child_by_field_name("pattern").and_then(&text) == Some(name)
+        {
+            return p.child_by_field_name("value").is_some_and(|v| {
+                v.kind() == "call_expression"
+                    && v.child_by_field_name("function")
+                        .and_then(&text)
+                        .is_some_and(|f| matches!(f, "String::new" | "String::with_capacity"))
+            });
+        }
+        if mends(p) {
+            return false;
+        }
+        prev = p.prev_named_sibling();
+    }
+    false
 }
 
 /// A `format!` whose template is HTML.
@@ -712,15 +927,21 @@ fn need_at(text: &str, offset: usize) -> Option<Need> {
                 return Some(Need::Alphabet);
             };
             let name = name.to_ascii_lowercase();
-            if name.starts_with("on") || name == "style" {
+            // `srcdoc` holds a document whose markup is read after entities
+            // are decoded.
+            if name.starts_with("on") || name == "style" || name == "srcdoc" {
                 Need::Alphabet
             } else if URL_ATTRIBUTES.contains(&name.as_str()) {
                 let open = text[..offset].rfind(q as char)?;
                 let prefix = &text[open + 1..offset];
-                if prefix
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | HOLE))
-                {
+                // URL parsing drops leading spaces and control characters,
+                // and tabs and newlines anywhere, before it reads the scheme.
+                if prefix.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || c.is_ascii_whitespace()
+                        || c.is_ascii_control()
+                        || matches!(c, '+' | '-' | '.' | HOLE)
+                }) {
                     Need::Url(q)
                 } else {
                     Need::Quote(q)
@@ -954,46 +1175,49 @@ fn non_html_body(call: Node, code: &[u8]) -> bool {
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
     };
-    if args.named_child_count() == 1
-        && args
-            .named_child(0)
-            .and_then(|a| statement_value(a))
-            .is_some_and(|a| serde_json_text(a, code))
-    {
-        return true;
-    }
-    // Walk the builder chain below the body call.
+    // Walk the builder chain below the body call. The last media type set
+    // before the body decides; a header written on the way may replace it.
     let mut node = call
         .child_by_field_name("function")
         .filter(|f| f.kind() == "field_expression")
         .and_then(|f| f.child_by_field_name("value"));
+    let mut rooted = false;
     for _ in 0..16 {
-        let Some(n) = node else {
+        // A builder held in a variable may have had its type set earlier.
+        let Some(n) = node.filter(|n| n.kind() == "call_expression") else {
             return false;
         };
-        if n.kind() != "call_expression" {
-            return false;
-        }
         let Some(func) = n.child_by_field_name("function") else {
             return false;
         };
-        if func.kind() == "field_expression"
-            && let Some(name) = func
-                .child_by_field_name("field")
-                .and_then(|f| super::helpers::node_str(f, code))
-            && name == "content_type"
-            && let Some(arg) = n
+        if func.kind() != "field_expression" {
+            rooted = true;
+            break;
+        }
+        let name = func
+            .child_by_field_name("field")
+            .and_then(|f| super::helpers::node_str(f, code));
+        if name.is_some_and(|name| name.contains("header")) {
+            return false;
+        }
+        if name == Some("content_type") {
+            return n
                 .child_by_field_name("arguments")
                 .filter(|a| a.named_child_count() == 1)
                 .and_then(|a| a.named_child(0))
-        {
-            return literal_text(arg, code).is_some_and(|t| non_html_media(&t));
+                .and_then(|arg| literal_text(arg, code))
+                .is_some_and(|t| non_html_media(&t));
         }
-        node = (func.kind() == "field_expression")
-            .then(|| func.child_by_field_name("value"))
-            .flatten();
+        node = func.child_by_field_name("value");
     }
-    false
+    // Without a media type on the builder, JSON text does not start with
+    // markup a browser would sniff as HTML.
+    rooted
+        && args.named_child_count() == 1
+        && args
+            .named_child(0)
+            .and_then(|a| statement_value(a))
+            .is_some_and(|a| serde_json_text(a, code))
 }
 
 fn non_html_media(media: &str) -> bool {
@@ -1093,6 +1317,11 @@ mod tests {
         );
         assert_eq!(need("<head><title>\u{FFFF}</title></head>"), Some(Need::Lt));
         assert_eq!(need("<p>a</p><!-- \u{FFFF} -->"), Some(Need::Gt));
+        assert_eq!(need("<a href=\" \u{FFFF}\">x</a>"), Some(Need::Url(b'"')));
+        assert_eq!(
+            need("<iframe srcdoc=\"\u{FFFF}\"></iframe>"),
+            Some(Need::Alphabet)
+        );
         assert_eq!(need("{\"name\": \"\u{FFFF}\"}"), None);
         assert_eq!(need("Hello, \u{FFFF}!"), None);
     }
@@ -1150,6 +1379,61 @@ mod tests {
         .iter()
         .fold(EscapeFact::RAW, |f, h| f.apply(h));
         assert!(!late.meets(Need::ScriptString(b'"')));
+    }
+
+    fn loop_push_cap(src: &str) -> Option<Cap> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let at = src.find("out.push(c)").unwrap();
+        let mut node = tree
+            .root_node()
+            .descendant_for_byte_range(at, at + "out.push(c)".len())
+            .unwrap();
+        while node.kind() != "call_expression" {
+            node = node.parent().unwrap();
+        }
+        loop_escape_push_cap(node, src.as_bytes())
+    }
+
+    #[test]
+    fn character_loop_escaper_needs_every_markup_character_and_an_empty_start() {
+        let escaper = |start: &str, arms: &str| {
+            format!(
+                "fn f(s: &str) -> String {{\n    let mut out = {start};\n    for ch in s.chars() {{\n        match ch {{\n{arms}            c => out.push(c),\n        }}\n    }}\n    out\n}}\n"
+            )
+        };
+        let all = "            '<' => out.push_str(\"&lt;\"),\n            '>' => out.push_str(\"&gt;\"),\n            '&' => out.push_str(\"&amp;\"),\n            '\"' | '\\'' => out.push_str(\"&#34;\"),\n";
+        assert_eq!(
+            loop_push_cap(&escaper("String::new()", all)),
+            Some(Cap::HTML_ESCAPE)
+        );
+        assert_eq!(
+            loop_push_cap(&escaper("String::with_capacity(s.len())", all)),
+            Some(Cap::HTML_ESCAPE)
+        );
+        assert_eq!(loop_push_cap(&escaper("s.to_string()", all)), None);
+        let no_quote = "            '<' => out.push_str(\"&lt;\"),\n            '>' => out.push_str(\"&gt;\"),\n            '&' => out.push_str(\"&amp;\"),\n";
+        assert_eq!(loop_push_cap(&escaper("String::new()", no_quote)), None);
+        let writes_markup = all.replace("&#34;", "\\\"");
+        assert_eq!(
+            loop_push_cap(&escaper("String::new()", &writes_markup)),
+            None
+        );
+    }
+
+    #[test]
+    fn removing_a_backslash_escaped_quote_unpairs_the_backslash() {
+        let fact = [
+            replace("\\", "\\\\"),
+            replace("\"", "\\\""),
+            replace("\"", ""),
+        ]
+        .iter()
+        .fold(EscapeFact::RAW, |f, h| f.apply(h));
+        assert!(!fact.meets(Need::ScriptString(b'"')));
     }
 
     #[test]

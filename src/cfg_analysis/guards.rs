@@ -5642,6 +5642,15 @@ impl CfgAnalysis for UnguardedSink {
                 continue;
             }
 
+            // A Rust HTML body written inline as a template: the taint
+            // engine judges each substitution where it lands.
+            if !has_taint
+                && sink_caps == Cap::HTML_ESCAPE
+                && ctx.cfg[*sink].rust_html_template.is_some()
+            {
+                continue;
+            }
+
             // A response-write sink (`println` / `write`) on a receiver whose
             // declared type is not an HTTP response (a `PrintStream` field):
             // the taint engine strips the cap for the same receiver.

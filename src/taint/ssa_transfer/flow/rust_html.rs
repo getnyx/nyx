@@ -83,10 +83,21 @@ impl Walk<'_> {
                         !chain.input.is_empty()
                             && self.ssa.def_of(*u).var_name.as_deref() == Some(&chain.input)
                     });
-                    match input.map(|u| self.value(u)) {
-                        Some(Fact::Opaque) => Fact::Opaque,
-                        Some(Fact::Known(f)) => {
+                    match input.map(|u| (u, self.value(u))) {
+                        Some((_, Fact::Opaque)) => Fact::Opaque,
+                        Some((_, Fact::Known(f))) => {
                             Fact::Known(chain.hops.iter().fold(f, |f, h| f.apply(h)))
+                        }
+                        // Input an earlier call already escaped for HTML: the
+                        // characters the chain writes are markup of its own
+                        // (`<br>` for a newline), so the capability decides.
+                        Some((u, Fact::Unknown))
+                            if self
+                                .state
+                                .get(u)
+                                .is_some_and(|t| !t.caps.contains(Cap::HTML_ESCAPE)) =>
+                        {
+                            Fact::Unknown
                         }
                         _ => {
                             Fact::Known(chain.hops.iter().fold(EscapeFact::RAW, |f, h| f.apply(h)))
@@ -235,7 +246,13 @@ pub(in crate::taint::ssa_transfer) fn transfer_template(
     transfer: &SsaTaintTransfer,
     state: &mut SsaTaintState,
 ) {
-    let Some(template) = info.rust_html_template.as_deref() else {
+    // A sink can carry the template written inline as its argument; that
+    // is judged where the sink is checked.
+    let Some(template) = info
+        .rust_html_template
+        .as_deref()
+        .filter(|_| info.call.callee.as_deref() == Some("format"))
+    else {
         return;
     };
     let Some(mut taint) = state.get(inst.value).cloned() else {
@@ -256,6 +273,47 @@ pub(in crate::taint::ssa_transfer) fn transfer_template(
         }
         _ => {}
     }
+}
+
+/// The verdict on the template written inline as the argument of the sink
+/// `inst`. `Safe` only when every tainted value the sink reads is a
+/// substitution of that template.
+pub(in crate::taint::ssa_transfer) fn inline_verdict(
+    inst: &SsaInst,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> Option<Verdict> {
+    let template = cfg[inst.cfg_node].rust_html_template.as_deref()?;
+    let verdict = template_verdict(inst, template, cfg, ssa, transfer, state);
+    if verdict != Verdict::Safe {
+        return Some(verdict);
+    }
+    let roots: SmallVec<[&str; 4]> = template
+        .holes
+        .iter()
+        .filter_map(|h| match &h.operand {
+            HoleOperand::Value { root, .. } => Some(root.as_str()),
+            _ => None,
+        })
+        .collect();
+    let accounted = inst.uses_iter().into_iter().all(|u| {
+        state.get(u).is_none_or(|t| t.caps.is_empty())
+            || ssa.def_of(u).var_name.as_deref().is_some_and(|name| {
+                roots.iter().any(|root| {
+                    name == *root
+                        || name
+                            .strip_prefix(root)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+            })
+    });
+    Some(if accounted {
+        Verdict::Safe
+    } else {
+        Verdict::Opaque
+    })
 }
 
 /// The verdict on the HTML template a response constructor receives as

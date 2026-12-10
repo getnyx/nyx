@@ -2180,6 +2180,26 @@ impl PageResponse {
             true,
         ),
         (
+            "escaped_then_line_breaks",
+            format!("let escaped = escape_markup(&value);\nlet kept = escaped.replace('\\n', \"<br>\");\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "entities_in_srcdoc",
+            format!("let kept = value{entities};\nlet page = format!(\"<iframe srcdoc=\\\"{{}}\\\"></iframe>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_url_after_space",
+            format!("let kept = value{entities};\nlet page = format!(\"<a href=\\\" {{}}\\\">open</a>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "script_string_escaped_quote_removed",
+            format!("let kept = value.replace('\\\\', \"\\\\\\\\\").replace('\"', \"\\\\\\\"\").replace('<', \"\").replace('\"', \"\");\nlet page = format!(\"<script>let a = \\\"{{}}\\\"; let b = \\\"{{}}\\\";</script>\", kept, kept);\n{reply}"),
+            true,
+        ),
+        (
             "rebuilt_in_loop",
             format!("let mut kept = String::new();\nfor c in value.chars() {{ if c != '<' {{ kept.push(c); }} }}\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
             false,
@@ -2274,6 +2294,79 @@ pub async fn escaped_link(req: HttpRequest) -> HttpResponse {
     let body = format!("<a href=\"{}\">open</a>", note);
     HttpResponse::Ok().content_type("text/html").body(body)
 }
+
+pub async fn serialized_as_markup(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().content_type("text/html").body(serde_json::to_string(&note).unwrap())
+}
+
+pub async fn header_after_type(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().content_type("text/plain").insert_header(("content-type", "text/html")).body(note)
+}
+
+pub async fn escaped_inline_link(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let kept = note.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    HttpResponse::Ok().body(format!("<a href=\"{}\">open</a>", kept))
+}
+
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn drop_angles(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '<' | '>' => out.push_str(""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub async fn loop_escaped(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let mut out = String::new();
+    for ch in note.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' | '\'' => out.push_str("&#34;"),
+            c => out.push(c),
+        }
+    }
+    let page = format!("<p title=\"{}\">{}</p>", out, out);
+    HttpResponse::Ok().body(page)
+}
+
+pub async fn loop_dropped_in_attribute(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let page = format!("<p title=\"{}\">x</p>", drop_angles(&note));
+    HttpResponse::Ok().body(page)
+}
+
+pub async fn loop_after_raw_prefix(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let mut out = note.clone();
+    for ch in note.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' | '\'' => out.push_str("&#34;"),
+            c => out.push(c),
+        }
+    }
+    HttpResponse::Ok().body(format!("<p>{}</p>", out))
+}
+
+pub async fn helper_inline_text(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().body(format!("<p>{}</p>", escape_markup(&note)))
+}
 "#,
     )
     .unwrap();
@@ -2286,6 +2379,10 @@ pub async fn escaped_link(req: HttpRequest) -> HttpResponse {
         .map(|d| d.line)
         .collect();
     lines.sort_unstable();
-    // `as_markup` and the entity-escaped value that starts a link.
-    assert_eq!(lines, [12, 28]);
+    // `as_markup`, the entity-escaped value that starts a link (bound and
+    // inline), JSON text served as HTML, and a header that replaces the
+    // plain media type, and a value whose angle brackets a loop drops in a
+    // quoted attribute or are pushed after raw text.
+    assert_eq!(lines, [12, 28, 33, 38, 44, 81, 96]);
+    assert!(!diagnostics.iter().any(|d| d.id == "cfg-unguarded-sink"));
 }

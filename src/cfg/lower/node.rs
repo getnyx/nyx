@@ -1894,6 +1894,7 @@ pub(in crate::cfg) fn push_node<'a>(
             if cn.fkind() == "call_expression" || cn.fkind() == "method_call_expression" {
                 if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code)
                     .or_else(|| crate::cfg::rust_html_flow::entity_escape_cap(cn, code))
+                    .or_else(|| crate::cfg::rust_html_flow::loop_escape_push_cap(cn, code))
                 {
                     labels.push(DataLabel::Sanitizer(caps));
                 }
