@@ -100,3 +100,14 @@ func shortKey(w http.ResponseWriter, r *http.Request) {
 	data, _ := os.ReadFile("/srv/templates/" + name)
 	w.Write(data)
 }
+
+// 1 << 63 is a positive constant in Go, so the replacement never runs.
+func shiftedBound(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("template")
+	const limit = 1 << 63
+	if limit < 0 {
+		name = "default.tmpl"
+	}
+	data, _ := os.ReadFile("/srv/templates/" + name)
+	w.Write(data)
+}

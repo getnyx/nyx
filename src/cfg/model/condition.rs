@@ -176,10 +176,12 @@ impl CondArith {
                     BinOp::BitAnd => arith(Some(lhs & rhs)),
                     BinOp::BitOr => arith(Some(lhs | rhs)),
                     BinOp::BitXor => arith(Some(lhs ^ rhs)),
-                    BinOp::LeftShift => u32::try_from(rhs)
-                        .ok()
-                        .and_then(|s| lhs.checked_shl(s))
-                        .map(CondVal::Int),
+                    // `checked_shl` only rejects a shift past the width; a
+                    // bit shifted out or into the sign is overflow as well.
+                    BinOp::LeftShift => u32::try_from(rhs).ok().and_then(|s| {
+                        let v = lhs.checked_shl(s)?;
+                        (v >> s == lhs).then_some(CondVal::Int(v))
+                    }),
                     BinOp::RightShift => u32::try_from(rhs)
                         .ok()
                         .and_then(|s| lhs.checked_shr(s))

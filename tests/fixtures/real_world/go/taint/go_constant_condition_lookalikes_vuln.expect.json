@@ -1,5 +1,5 @@
 {
-  "description": "Conditions that look constant but are not: false, shadowed true and len, a bound written by assignment, address or closure, an octal literal and a short key",
+  "description": "Conditions that look constant but are not: false, shadowed true and len, a bound written by assignment, address or closure, an octal literal, a short key and a shift past the sign bit",
   "tags": [
     "go",
     "constant",
@@ -92,6 +92,17 @@
       "line_range": [
         100,
         100
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        111,
+        111
       ],
       "evidence_contains": [],
       "notes": "the request value reaches the sink on some path",
