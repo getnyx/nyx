@@ -194,12 +194,20 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             packages,
             std::path::Path::new(file_path),
         );
+        let response_bodies = go_mongo::response_body::reads(
+            tree.root_node(),
+            code,
+            &imports,
+            packages,
+            std::path::Path::new(file_path),
+        );
         let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
         super::imports::with_go_file_imports(
             imports,
             package,
             websocket_destinations,
             logs,
+            response_bodies,
             build_top_level,
         )
     } else if is_js_ts_lang(lang) {
@@ -453,6 +461,13 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         );
         mark_shared_map_lookups(&mut bodies);
         go_host_allowlist::mark(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            std::path::Path::new(file_path),
+            packages,
+        );
+        go_mac_verified::mark(
             &mut bodies,
             tree.root_node(),
             code,
