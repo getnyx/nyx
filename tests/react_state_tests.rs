@@ -421,6 +421,61 @@ fn registered_effects_publish_the_last_reachable_write() {
             )),
             false,
         ),
+        (
+            "second_source_unchecked",
+            effect(
+                "const text = window.location.hash; const other = window.location.search; if (ALLOWED.has(other)) write(other + text);",
+            ),
+            true,
+        ),
+        (
+            "both_sources_checked",
+            effect(
+                "const text = window.location.hash; const other = window.location.search; if (ALLOWED.has(text) && ALLOWED.has(other)) write(`${text}${other}`);",
+            ),
+            false,
+        ),
+        (
+            "value_not_first_argument",
+            effect(
+                "const text = window.location.hash; if (isAuthorized(flag.user, text)) write(text);",
+            ),
+            true,
+        ),
+        (
+            "value_inside_callback",
+            effect(
+                "const text = window.location.hash; if (flag.items.some((item) => ALLOWED.has(item) && text)) write(text);",
+            ),
+            true,
+        ),
+        (
+            "derived_value_validated",
+            effect(
+                "const text = window.location.hash; if (isValidAnchor(text.toLowerCase())) write(text);",
+            ),
+            false,
+        ),
+        (
+            "allowlisted_arm",
+            effect("const text = window.location.hash; write(ALLOWED.has(text) ? text : '#top');"),
+            false,
+        ),
+        (
+            "rejected_arm",
+            effect("const text = window.location.hash; write(ALLOWED.has(text) ? '#top' : text);"),
+            true,
+        ),
+        (
+            "fallback_update",
+            effect(&format!("{RAW} write(previous => previous || '#top');")),
+            true,
+        ),
+        (
+            "trimmed_update",
+            effect(&format!("{RAW} write(previous => previous.trim());")),
+            true,
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let mut expected = BTreeSet::new();

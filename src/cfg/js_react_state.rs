@@ -189,52 +189,109 @@ impl<'a> Hooks<'a, '_> {
         .flatten()
     }
 
-    // Follow operands that contribute characters to the setter value. A source
-    // mentioned elsewhere in the same expression need not supply its result.
-    fn text_origin(&self, value: Node<'a>, depth: u8) -> Option<(Node<'a>, DataLabel)> {
-        let depth = depth.checked_sub(1)?;
+    // Every source read among the operands that contribute characters to the
+    // setter value, in source order. A source mentioned elsewhere in the same
+    // expression need not supply its result.
+    fn text_origins(&self, value: Node<'a>) -> Vec<(Node<'a>, DataLabel)> {
+        let mut found = Vec::new();
+        self.collect_origins(value, 16, &mut HashMap::new(), &mut found);
+        let mut unique = HashSet::new();
+        found.retain(|(origin, _)| unique.insert((origin.start_byte(), origin.end_byte())));
+        found
+    }
+
+    fn collect_origins(
+        &self,
+        value: Node<'a>,
+        depth: u8,
+        memo: &mut HashMap<usize, Vec<(Node<'a>, DataLabel)>>,
+        found: &mut Vec<(Node<'a>, DataLabel)>,
+    ) {
+        let Some(depth) = depth.checked_sub(1) else {
+            return;
+        };
         let read = unwrap_ts_expression_wrappers(value);
-        let origin = |n| self.text_origin(n, depth);
+        let field = |name| read.child_by_field_name(name);
         match read.kind() {
-            "identifier" => origin(self.initializer(read)?),
+            "identifier" => {
+                let Some(init) = self.initializer(read) else {
+                    return;
+                };
+                // A const initializer yields the same origins wherever it is read.
+                if !memo.contains_key(&init.start_byte()) {
+                    memo.insert(init.start_byte(), Vec::new());
+                    let mut origins = Vec::new();
+                    self.collect_origins(init, depth, memo, &mut origins);
+                    memo.insert(init.start_byte(), origins);
+                }
+                found.extend(memo[&init.start_byte()].iter().cloned());
+            }
             "member_expression" | "subscript_expression"
                 if self.location(read)
                     || super::literals::js_known_string_receiver(read, self.code) =>
             {
-                let (label, node) = super::helpers::first_member_label_with_node(
+                if let Some((label, node)) = super::helpers::first_member_label_with_node(
                     read, self.lang, self.code, self.extra,
-                )?;
-                (node == read && matches!(label, DataLabel::Source(_))).then_some((read, label))
+                ) && node == read
+                    && matches!(label, DataLabel::Source(_))
+                {
+                    found.push((read, label));
+                }
             }
             "call_expression"
-                if read.child_by_field_name("function").is_some_and(|callee| {
+                if field("function").is_some_and(|callee| {
                     node_str(callee, self.code) == Some("String")
                         && self.binding(callee).is_none()
                         && super::literals::is_unshadowed_string(callee, self.code)
                 }) =>
             {
-                origin(sole_argument(read)?)
-            }
-            "template_string" => read
-                .named_children(&mut read.walk())
-                .filter(|n| n.kind() == "template_substitution")
-                .filter_map(|n| n.named_children(&mut n.walk()).find(|v| !v.is_extra()))
-                .find_map(origin),
-            "binary_expression" if read.child_by_field_name("operator")?.kind() == "+" => {
-                origin(read.child_by_field_name("left")?)
-                    .or_else(|| origin(read.child_by_field_name("right")?))
-            }
-            "ternary_expression" => {
-                let test = read.child_by_field_name("condition")?;
-                let yes = read.child_by_field_name("consequence")?;
-                let no = read.child_by_field_name("alternative")?;
-                match super::js_template_compilers::literal_truth(test, self.code) {
-                    Some(true) => origin(yes),
-                    Some(false) => origin(no),
-                    None => origin(yes).or_else(|| origin(no)),
+                if let Some(argument) = sole_argument(read) {
+                    self.collect_origins(argument, depth, memo, found);
                 }
             }
-            _ => None,
+            "template_string" => {
+                for n in read
+                    .named_children(&mut read.walk())
+                    .filter(|n| n.kind() == "template_substitution")
+                {
+                    if let Some(v) = n.named_children(&mut n.walk()).find(|v| !v.is_extra()) {
+                        self.collect_origins(v, depth, memo, found);
+                    }
+                }
+            }
+            "binary_expression" if field("operator").is_some_and(|op| op.kind() == "+") => {
+                for side in [field("left"), field("right")].into_iter().flatten() {
+                    self.collect_origins(side, depth, memo, found);
+                }
+            }
+            "ternary_expression" => {
+                let (Some(test), Some(yes), Some(no)) = (
+                    field("condition"),
+                    field("consequence"),
+                    field("alternative"),
+                ) else {
+                    return;
+                };
+                let arms = match super::js_template_compilers::literal_truth(test, self.code) {
+                    Some(true) => vec![(yes, None)],
+                    Some(false) => vec![(no, None)],
+                    None => vec![
+                        (yes, Some(super::EdgeKind::True)),
+                        (no, Some(super::EdgeKind::False)),
+                    ],
+                };
+                for (arm, edge) in arms {
+                    let mut origins = Vec::new();
+                    self.collect_origins(arm, depth, memo, &mut origins);
+                    // An arm chosen only when an allowlist or validation call
+                    // accepts its own value cannot carry the raw text.
+                    found.extend(origins.into_iter().filter(|&(origin, _)| {
+                        edge.is_none()
+                            || accepting_edge(test, self, &carriers(arm, origin, self)) != edge
+                    }));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -587,9 +644,12 @@ fn last_writes<'a>(
         } else {
             Some(arg)
         };
+        // Each source in the value needs its own accepting check; the first
+        // source that reaches the write unchecked is published.
         let store = hooks
-            .text_origin(arg, 16)
-            .filter(|&(origin, _)| {
+            .text_origins(arg)
+            .into_iter()
+            .find(|&(origin, _)| {
                 !guarded(body, at, root, hooks, &carriers(arg, origin, hooks), &dead)
             })
             .map(|(origin, label)| {
@@ -766,15 +826,40 @@ fn accepting_edge(test: Node, hooks: &Hooks, value: &Carriers) -> Option<super::
     if inner.kind() != "call_expression" {
         return None;
     }
-    let checked = arguments(inner)?.into_iter().any(|arg| {
-        descendants(arg).any(|n| match n.kind() {
-            "identifier" => hooks
-                .binding(n)
-                .is_some_and(|b| value.bindings.contains(&b.start_byte())),
-            "member_expression" => value.read.is_some() && node_str(n, hooks.code) == value.read,
-            _ => false,
-        })
-    });
+    // The call checks its first argument (`ALLOWED.has(v)`, `isValid(v, rules)`,
+    // `PATTERN.test(v)`). That argument must be a carrier or a value read from
+    // one through members, subscripts and method calls; a carrier passed in a
+    // later position or inside a callback is not what the call accepts.
+    let mut subject = unwrap_ts_expression_wrappers(*arguments(inner)?.first()?);
+    let checked = loop {
+        subject = match subject.kind() {
+            "identifier" => {
+                break hooks
+                    .binding(subject)
+                    .is_some_and(|b| value.bindings.contains(&b.start_byte()));
+            }
+            "member_expression"
+                if value.read.is_some() && node_str(subject, hooks.code) == value.read =>
+            {
+                break true;
+            }
+            "member_expression" | "subscript_expression" => {
+                match subject.child_by_field_name("object") {
+                    Some(object) => unwrap_ts_expression_wrappers(object),
+                    None => break false,
+                }
+            }
+            "call_expression" => match subject
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "member_expression")
+                .and_then(|f| f.child_by_field_name("object"))
+            {
+                Some(receiver) => unwrap_ts_expression_wrappers(receiver),
+                None => break false,
+            },
+            _ => break false,
+        };
+    };
     let text = node_str(inner, hooks.code)?;
     use crate::taint::path_state::{PredicateKind, classify_condition};
     if !checked
@@ -795,8 +880,9 @@ fn accepting_edge(test: Node, hooks: &Hooks, value: &Carriers) -> Option<super::
     })
 }
 
-// `previous => previous`, `previous => previous + suffix` and the same as a
-// function: the result still holds the characters of the earlier state.
+// `previous => previous`, `previous => previous + suffix`,
+// `previous => previous || fallback`, `previous => previous.trim()` and the same
+// as a function: the result still holds the characters of the earlier state.
 fn keeps_previous_text(value: Node, hooks: &Hooks) -> bool {
     fn sole_named(node: Node) -> Option<Node> {
         let mut named = node
@@ -816,21 +902,45 @@ fn keeps_previous_text(value: Node, hooks: &Hooks) -> bool {
         let carried = |n: Option<Node>| n.is_some_and(|n| carries(n, name, hooks, depth));
         match result.kind() {
             "identifier" => node_str(result, hooks.code) == Some(name),
-            "binary_expression" => {
-                field("operator").is_some_and(|op| op.kind() == "+")
-                    && (carried(field("left")) || carried(field("right")))
-            }
+            "binary_expression" => match field("operator").map(|op| op.kind()) {
+                Some("+" | "||" | "??") => carried(field("left")) || carried(field("right")),
+                // `a && b` is `a` only when `a` is falsy, which an empty or
+                // absent text is.
+                Some("&&") => carried(field("right")),
+                _ => false,
+            },
             "template_string" => result
                 .named_children(&mut result.walk())
                 .filter(|n| n.kind() == "template_substitution")
                 .any(|n| carried(n.named_children(&mut n.walk()).find(|v| !v.is_extra()))),
             "ternary_expression" => carried(field("consequence")) || carried(field("alternative")),
             "call_expression" => {
-                field("function").is_some_and(|callee| {
+                let callee = field("function");
+                if callee.is_some_and(|callee| {
                     node_str(callee, hooks.code) == Some("String")
                         && hooks.binding(callee).is_none()
                         && super::literals::is_unshadowed_string(callee, hooks.code)
-                }) && carried(sole_argument(result))
+                }) {
+                    return carried(sole_argument(result));
+                }
+                // String methods that keep the characters they do not cut off.
+                callee
+                    .and_then(|callee| member(callee, hooks.code))
+                    .is_some_and(|(receiver, method)| {
+                        matches!(
+                            method,
+                            "trim"
+                                | "trimStart"
+                                | "trimEnd"
+                                | "slice"
+                                | "substring"
+                                | "toLowerCase"
+                                | "toUpperCase"
+                                | "concat"
+                                | "padStart"
+                                | "padEnd"
+                        ) && carries(receiver, name, hooks, depth)
+                    })
             }
             _ => false,
         }
