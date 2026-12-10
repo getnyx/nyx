@@ -267,6 +267,9 @@ pub struct AnalysisContext<'a> {
     /// [`error_handling::noreturn_function_names`]).  `None` on call sites
     /// that have not threaded the facts through.
     pub noreturn_functions: Option<&'a error_handling::LocalFunctionFacts>,
+    /// Syntax tree of the file.  Lets structural passes read the shape of a
+    /// statement.  `None` when the caller has no tree.
+    pub tree: Option<&'a tree_sitter::Tree>,
 }
 #[cfg(not(feature = "dynamic"))]
 pub struct AnalysisContext<'a> {

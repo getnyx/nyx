@@ -1,0 +1,23 @@
+{
+  "description": "A method cleans its argument but returns a request value held in its receiver, which its summary does not describe.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_match": true,
+      "line_range": [
+        20,
+        20
+      ],
+      "notes": "method call with a request value in the receiver"
+    }
+  ]
+}

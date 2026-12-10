@@ -657,6 +657,7 @@ impl ParsedFile<'_> {
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
                 noreturn_functions: Some(&noreturn_functions),
+                tree: Some(&self.source.tree),
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.

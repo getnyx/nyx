@@ -1,0 +1,23 @@
+{
+  "description": "`path.Ext` is not a path sanitizer: on Windows its result can hold `\\` and name a root once the dot is cut off.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "file-extension"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        15,
+        15
+      ],
+      "notes": "path.Ext result without its dot is the whole path"
+    }
+  ]
+}

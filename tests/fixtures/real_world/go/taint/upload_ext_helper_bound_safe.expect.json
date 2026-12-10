@@ -1,0 +1,32 @@
+{
+  "description": "A helper that returns `filepath.Ext` of its argument, called on a request value, gives a name part that cannot carry a traversal.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "file-extension"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [
+        26,
+        26
+      ],
+      "notes": "helper result bound to a variable"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_not_match": true,
+      "line_range": [
+        26,
+        26
+      ],
+      "notes": "helper result bound to a variable"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "description": "A function literal writes the raw request value into a variable bound from a sanitizing helper, so the helper's summary does not describe what reaches the file sink.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_match": true,
+      "line_range": [
+        19,
+        19
+      ],
+      "notes": "closure write after the helper binding"
+    }
+  ]
+}
