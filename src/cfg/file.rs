@@ -478,7 +478,6 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
-    #[cfg(not(feature = "dynamic"))]
     let rust_credential_comparisons = if lang == "rust" {
         rust_credential::collect(tree.root_node(), code)
     } else {
@@ -490,7 +489,6 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     } else {
         Vec::new()
     };
-    #[cfg(not(feature = "dynamic"))]
     let rust_client_decisions = if lang == "rust" {
         rust_client_auth::collect(tree.root_node(), code)
     } else {
@@ -581,11 +579,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     };
 
     FileCfg {
-        #[cfg(not(feature = "dynamic"))]
         rust_credential_comparisons,
         #[cfg(not(feature = "dynamic"))]
         rust_unverified_auth,
-        #[cfg(not(feature = "dynamic"))]
         rust_client_decisions,
         bodies,
         summaries,

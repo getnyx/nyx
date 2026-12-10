@@ -178,11 +178,9 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 /// All CFGs for a file.
 #[derive(Debug)]
 pub struct FileCfg {
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
     #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_unverified_auth: Vec<crate::cfg::rust_unverified_auth::Finding>,
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_client_decisions: Vec<crate::cfg::rust_client_auth::Decision>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,

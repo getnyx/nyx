@@ -127,10 +127,8 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod python_xml_entities;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_client_auth;
 mod rust_collections;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_credential;
 mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
