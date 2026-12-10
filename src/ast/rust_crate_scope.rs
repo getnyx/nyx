@@ -29,6 +29,17 @@ impl Prelude {
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
+    // Every reader marks its pass-2 result opaque, so this list stays out of
+    // the cache key and adding a file keeps the other files' cached results.
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
+    plain_format_modules: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
+    format_sources: ScanMemo<PathBuf, super::rust_format_scope::Source>,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(skip)]
+    format_scopes: ScanMemo<(PathBuf, PathBuf, usize), super::rust_format_scope::ScopeFacts>,
     #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
     #[cfg(not(feature = "dynamic"))]
@@ -38,6 +49,39 @@ pub struct RustCrateScopes {
     explicit_targets: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
     map_root_scopes: BTreeMap<PathBuf, bool>,
+}
+
+/// Values computed once per scan and shared by the files that need them.
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug)]
+struct ScanMemo<K, V>(std::sync::Mutex<BTreeMap<K, std::sync::Arc<V>>>);
+
+#[cfg(not(feature = "dynamic"))]
+impl<K, V> Default for ScanMemo<K, V> {
+    fn default() -> Self {
+        ScanMemo(std::sync::Mutex::new(BTreeMap::new()))
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl<K: Ord + Clone, V> ScanMemo<K, V> {
+    fn get<Q>(&self, key: &Q, compute: impl FnOnce() -> V) -> std::sync::Arc<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        let lock = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(value) = lock().get(key) {
+            return std::sync::Arc::clone(value);
+        }
+        // Computed outside the lock; a concurrent duplicate is discarded.
+        let value = std::sync::Arc::new(compute());
+        std::sync::Arc::clone(lock().entry(key.to_owned()).or_insert(value))
+    }
 }
 
 pub(super) fn partial_rust_tree(root: &Path) -> bool {
@@ -287,6 +331,53 @@ impl RustCrateScopes {
         crate::summary::deps::fp_value(self)
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn collect_format_modules(
+        &mut self,
+        files: &[PathBuf],
+        possible_exports: &[&PathBuf],
+    ) {
+        self.plain_format_modules.extend(
+            files
+                .iter()
+                .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
+                .cloned(),
+        );
+        for file in possible_exports {
+            if super::rust_format_scope::may_export_macros(file) {
+                self.plain_format_modules.remove(file.as_path());
+            }
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn crate_source(
+        &self,
+        path: &Path,
+        load: impl FnOnce() -> super::rust_format_scope::Source,
+    ) -> std::sync::Arc<super::rust_format_scope::Source> {
+        self.format_sources.get(path, load)
+    }
+
+    /// Facts of a scope node in a tree that [`Self::crate_source`] keeps
+    /// alive for the scan, keyed by its file, directory and node.
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn scope_facts(
+        &self,
+        key: (PathBuf, PathBuf, usize),
+        compute: impl FnOnce() -> super::rust_format_scope::ScopeFacts,
+    ) -> std::sync::Arc<super::rust_format_scope::ScopeFacts> {
+        self.format_scopes.get(&key, compute)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn plain_format_module(&self, dir: &Path, name: &str) -> bool {
+        let module = dir.join(name);
+        self.plain_format_modules
+            .contains(&module.with_extension("rs"))
+            || self.plain_format_modules.contains(&module.join("mod.rs"))
+    }
+
     pub(crate) fn standard_vector_scope(&self, file: &Path) -> bool {
         !file
             .ancestors()
@@ -337,7 +428,7 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 // A dependency's local name is the name Cargo enters in the external prelude.
-fn cargo_manifest(path: &Path) -> Option<toml::Table> {
+pub(super) fn cargo_manifest(path: &Path) -> Option<toml::Table> {
     let bytes = read_bounded(path, 1024 * 1024)?;
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
