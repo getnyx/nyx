@@ -292,7 +292,7 @@ fn writer_parameter<'t>(mut name: Node<'t>, parameters: Node, code: &'t [u8]) ->
     None
 }
 
-fn is_writer_type<'t>(mut ty: Node<'t>, code: &'t [u8]) -> Option<()> {
+pub(super) fn is_writer_type<'t>(mut ty: Node<'t>, code: &'t [u8]) -> Option<()> {
     for _ in 0..MAX_DEPTH {
         match ty.fkind() {
             "qualified_type" => {

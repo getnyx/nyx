@@ -15,6 +15,10 @@
 //! reference, `Arc`, `Rc`, `Mutex`, `RwLock`, `RefCell`, `Box` or `Option`
 //! wrappers, qualifies.  Pools, `PooledConnection` and other `*Connection`
 //! types stay untyped.  A struct defined in another file is not seen.
+//!
+//! A UDP socket receiver is typed the same way, from a `UdpSocket::bind(..)`
+//! initialiser or a declared `UdpSocket` type, so its `connect` and `send_to`
+//! calls can be gated on their destination argument.
 
 use super::params::rust_peel_wrappers;
 use super::text_of;
@@ -307,10 +311,20 @@ fn pattern_binds(pattern: Node, name: &str, code: &[u8]) -> bool {
         .any(|ch| pattern_binds(ch, name, code))
 }
 
-/// Resolve the local, formal or binding `name` visible at `from`: its
-/// annotation, else the initialiser it was bound to.  Any other binding of the
-/// name (closure formal, `for` / `match` / `if let` pattern) shadows it.
-fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, depth: u32) -> bool {
+/// The declaration of a name visible at a use: a `let` with its annotation
+/// and initialiser, or a function formal with its type.
+enum Declared<'t> {
+    Let {
+        ty: Option<Node<'t>>,
+        value: Option<Node<'t>>,
+    },
+    Formal(Option<Node<'t>>),
+}
+
+/// Resolve the local or formal `name` visible at `from`.  `None` when the
+/// name is bound by a pattern other than a single identifier, or by a closure
+/// formal or a `for` / `match` / `if let` pattern, which shadow it.
+fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option<Declared<'t>> {
     let mut child = from;
     let mut cur = from.parent();
     while let Some(p) = cur {
@@ -321,12 +335,10 @@ fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, dep
                     .named_children(&mut c)
                     .take_while(|s| s.start_byte() < child.start_byte())
                     .collect();
-                for stmt in earlier.into_iter().rev() {
-                    let decl = if stmt.fkind() == "let_declaration" {
-                        stmt
-                    } else {
+                for decl in earlier.into_iter().rev() {
+                    if decl.fkind() != "let_declaration" {
                         continue;
-                    };
+                    }
                     let Some(pattern) = decl.child_by_field_name("pattern") else {
                         continue;
                     };
@@ -334,37 +346,30 @@ fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, dep
                         continue;
                     }
                     if pattern.fkind() != "identifier" {
-                        return false;
+                        return None;
                     }
-                    if let Some(ty) = decl
-                        .child_by_field_name("type")
-                        .and_then(|t| text_of(t, code))
-                    {
-                        return type_is_db_connection(&ty, info.rusqlite);
-                    }
-                    return decl
-                        .child_by_field_name("value")
-                        .is_some_and(|v| is_db_connection(v, code, info, depth + 1));
+                    return Some(Declared::Let {
+                        ty: decl.child_by_field_name("type"),
+                        value: decl.child_by_field_name("value"),
+                    });
                 }
             }
             "closure_expression" => {
                 if p.child_by_field_name("parameters")
                     .is_some_and(|ps| pattern_binds(ps, name, code))
                 {
-                    return false;
+                    return None;
                 }
             }
             "for_expression" | "match_arm" | "let_condition" => {
                 if p.child_by_field_name("pattern")
                     .is_some_and(|pat| pattern_binds(pat, name, code))
                 {
-                    return false;
+                    return None;
                 }
             }
             "function_item" => {
-                let Some(params) = p.child_by_field_name("parameters") else {
-                    return false;
-                };
+                let params = p.child_by_field_name("parameters")?;
                 let mut c = params.walk();
                 for param in params.named_children(&mut c) {
                     if param.fkind() != "parameter" {
@@ -374,19 +379,100 @@ fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, dep
                         continue;
                     };
                     if pattern_binds(pattern, name, code) {
-                        return pattern.fkind() == "identifier"
-                            && param
-                                .child_by_field_name("type")
-                                .and_then(|t| text_of(t, code))
-                                .is_some_and(|ty| type_is_db_connection(&ty, info.rusqlite));
+                        return (pattern.fkind() == "identifier")
+                            .then(|| Declared::Formal(param.child_by_field_name("type")));
                     }
                 }
-                return false;
+                return None;
             }
             _ => {}
         }
         child = p;
         cur = p.parent();
     }
-    false
+    None
+}
+
+/// Resolve the local, formal or binding `name` visible at `from`: its
+/// annotation, else the initialiser it was bound to.
+fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, depth: u32) -> bool {
+    match declaration(from, name, code) {
+        Some(Declared::Let { ty, value }) => match ty.and_then(|t| text_of(t, code)) {
+            Some(ty) => type_is_db_connection(&ty, info.rusqlite),
+            None => value.is_some_and(|v| is_db_connection(v, code, info, depth + 1)),
+        },
+        Some(Declared::Formal(ty)) => ty
+            .and_then(|t| text_of(t, code))
+            .is_some_and(|ty| type_is_db_connection(&ty, info.rusqlite)),
+        None => false,
+    }
+}
+
+/// A `std`, `tokio` or `async-std` UDP socket type, under the wrappers
+/// [`rust_peel_wrappers`] removes.
+fn type_is_udp_socket(type_text: &str) -> bool {
+    matches!(
+        rust_peel_wrappers(type_text),
+        "UdpSocket" | "std::net::UdpSocket" | "tokio::net::UdpSocket" | "async_std::net::UdpSocket"
+    )
+}
+
+/// Whether the receiver of the method call `call` is a UDP socket: bound by
+/// `UdpSocket::bind(..)`, or declared with a UDP socket type.
+pub(super) fn udp_socket_receiver(call: Node, code: &[u8]) -> bool {
+    call.fkind() == "call_expression"
+        && call
+            .child_by_field_name("function")
+            .filter(|f| f.fkind() == "field_expression")
+            .and_then(|f| f.child_by_field_name("value"))
+            .is_some_and(|recv| is_udp_socket(recv, code, 0))
+}
+
+fn is_udp_socket(expr: Node, code: &[u8], depth: u32) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let expr = peel_wrappers(expr);
+    match expr.fkind() {
+        "reference_expression" | "unary_expression" => expr
+            .child_by_field_name("value")
+            .or_else(|| expr.child_by_field_name("argument"))
+            .or_else(|| expr.named_child(expr.named_child_count().saturating_sub(1) as u32))
+            .is_some_and(|c| is_udp_socket(c, code, depth)),
+        "call_expression" => {
+            let Some(func) = expr.child_by_field_name("function") else {
+                return false;
+            };
+            match func.fkind() {
+                "field_expression" => {
+                    func.child_by_field_name("field")
+                        .and_then(|f| text_of(f, code))
+                        .is_some_and(|m| is_guard_adapter(&m))
+                        && func
+                            .child_by_field_name("value")
+                            .is_some_and(|v| is_udp_socket(v, code, depth + 1))
+                }
+                "scoped_identifier" => text_of(func, code).is_some_and(|path| {
+                    path.strip_suffix("::bind")
+                        .is_some_and(|ty| type_is_udp_socket(ty.trim_start_matches("::")))
+                }),
+                _ => false,
+            }
+        }
+        "identifier" => {
+            let Some(name) = text_of(expr, code) else {
+                return false;
+            };
+            match declaration(expr, &name, code) {
+                Some(Declared::Let { ty: Some(ty), .. }) | Some(Declared::Formal(Some(ty))) => {
+                    text_of(ty, code).is_some_and(|t| type_is_udp_socket(&t))
+                }
+                Some(Declared::Let { ty: None, value }) => {
+                    value.is_some_and(|v| is_udp_socket(v, code, depth + 1))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }

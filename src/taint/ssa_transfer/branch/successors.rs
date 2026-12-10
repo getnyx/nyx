@@ -112,6 +112,29 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     transfer.base_aliases,
                 );
 
+                // Shell metacharacter rejection: inverted polarity, the edge
+                // where the condition is false is the validated one.
+                if kind == PredicateKind::ShellMetaValidated {
+                    let passing = if true_polarity {
+                        &mut false_state
+                    } else {
+                        &mut true_state
+                    };
+                    apply_shell_rejection(
+                        passing,
+                        &effective_vars,
+                        class.shell_rejected,
+                        class.shell_dash_prefix,
+                        transfer.interner,
+                        ssa,
+                        transfer.base_aliases,
+                        |names| {
+                            cfg.node_weights()
+                                .any(|n| names.iter().any(|name| n.runs_shell_text_whole(name)))
+                        },
+                    );
+                }
+
                 // Rust per-character allow-list: on the edge where every
                 // character passed, clear the caps the admitted set makes
                 // safe from the value the condition tested.  The value, not
@@ -548,6 +571,66 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
     }
 }
 
+/// Shell metacharacter rejection on its validated edge.
+///
+/// Rejecting characters proves nothing for a shell sink until the rejected
+/// set covers [`crate::taint::path_state::SHELL_GUARD_CHARS`].  Conditions
+/// are split per `||` operand, so the characters accumulate on the
+/// variable's predicate summary along the path and meet by intersection at
+/// joins.  Once the set is complete, clear `Cap::SHELL_ESCAPE` only: a
+/// metacharacter-free value is still dangerous for SQL, path or code sinks.
+/// A value that a shell or spawn in the body runs as the whole command,
+/// program or `-c` script (`runs_whole`) keeps its taint, since any single
+/// command is free of metacharacters.  The dash-prefix argv check
+/// (`host[0] == '-'`) keeps its own credit.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint::ssa_transfer) fn apply_shell_rejection(
+    state: &mut SsaTaintState,
+    condition_vars: &[String],
+    rejected: u16,
+    dash_prefix: bool,
+    interner: &SymbolInterner,
+    ssa: &SsaBody,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+    runs_whole: impl Fn(&[&str]) -> bool,
+) {
+    use crate::taint::path_state::SHELL_GUARD_CHARS;
+    for var in condition_vars {
+        if dash_prefix {
+            clear_cap_alias_aware(state, var, Cap::SHELL_ESCAPE, ssa, base_aliases);
+            continue;
+        }
+        if rejected == 0 {
+            continue;
+        }
+        let Some(sym) = interner.get(var) else {
+            continue;
+        };
+        let covered = match state.predicates.binary_search_by_key(&sym, |(id, _)| *id) {
+            Ok(idx) => {
+                state.predicates[idx].1.shell_rejected |= rejected;
+                state.predicates[idx].1.shell_rejected
+            }
+            Err(idx) => {
+                let mut summary = PredicateSummary::empty();
+                summary.shell_rejected = rejected;
+                state.predicates.insert(idx, (sym, summary));
+                rejected
+            }
+        };
+        if covered & SHELL_GUARD_CHARS != SHELL_GUARD_CHARS {
+            continue;
+        }
+        let mut names: SmallVec<[&str; 4]> = smallvec::smallvec![var.as_str()];
+        if let Some(aliases) = base_aliases.and_then(|a| a.aliases_of(var)) {
+            names.extend(aliases.iter().map(String::as_str));
+        }
+        if !runs_whole(&names) {
+            clear_cap_alias_aware(state, var, Cap::SHELL_ESCAPE, ssa, base_aliases);
+        }
+    }
+}
+
 /// Apply validation and predicate bits for a branch edge.
 ///
 /// `bit_negated` says whether a null / empty / error check is written in its
@@ -621,20 +704,8 @@ pub(in crate::taint::ssa_transfer) fn apply_branch_predicates(
         }
     }
 
-    // ShellMetaValidated: inverted polarity, the FALSE branch (no metachar
-    // found) is the validated path; the TRUE branch is the rejection path.
-    //
-    // Cap-aware: shell-metachar rejection only proves the value is safe for
-    // shell-family sinks (it strips `;|&` etc.), not for SQL, path, code-exec,
-    // SSRF, or other sink classes.  Clear `Cap::SHELL_ESCAPE` from the var's
-    // taint on the validated branch instead of marking it generically
-    // validated, so non-shell sinks downstream still fire on the residual
-    // taint caps.
-    if kind == PredicateKind::ShellMetaValidated && !polarity {
-        for var in condition_vars {
-            clear_cap_alias_aware(state, var, Cap::SHELL_ESCAPE, ssa, base_aliases);
-        }
-    }
+    // ShellMetaValidated is applied by `apply_shell_rejection`, which needs
+    // the rejected characters and the body's sinks.
 
     // PathPrefixConfined: inverted polarity, the FALSE (starts-with-prefix)
     // branch is the confined path; the TRUE (non-zero strncmp) branch is the

@@ -285,11 +285,13 @@ pub struct NodeInfo {
     /// returns; see [`PointerReads`].  `None` when it has none.
     #[serde(default)]
     pub pointer_reads: Option<Box<PointerReads>>,
-    /// Go: the variable this node defines has its address taken (`&p`) or is
-    /// assigned inside a nested function literal, so it can change without
-    /// an assignment the SSA form sees.  Abstract string facts that rest on
-    /// the exclusion of characters (`Trim`, `ReplaceAll`) are not trusted for
-    /// such a variable.
+    /// Go: the variable this node defines (or declares with `var` and no
+    /// value) has its address taken (`&p`) or is assigned inside a nested
+    /// function literal, so it can change without an assignment the SSA form
+    /// sees.  Abstract string facts that rest on the exclusion of characters
+    /// (`Trim`, `ReplaceAll`) are not trusted for such a variable, and the
+    /// unguarded-sink check does not read it as a constant through a
+    /// formatting call.
     #[serde(default)]
     pub aliased_def: bool,
     /// Rust: this node is the tail expression of an `if` or `match` arm and
@@ -299,7 +301,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
-    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    /// A literal-only Rust match arm yields the matched scalar or its string
+    /// view. A Go read of a fresh local map whose stores are all literals
+    /// yields one of them or the zero value, whatever the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure
@@ -416,6 +420,12 @@ pub struct NodeInfo {
     /// `:name`) AND the call has >= 2 arguments (the params array/tuple).
     /// Both CFG analysis and SSA taint suppress findings on such nodes.
     pub parameterized_query: bool,
+    /// Go only: a write to the handler's own `http.ResponseWriter` that
+    /// follows, on every path, a literal non-HTML `Content-Type` set before
+    /// the response was committed (see `cfg::go_response_media`).  The root
+    /// taint analysis and `cfg-unguarded-sink` drop the HTML sink here.
+    #[serde(default)]
+    pub non_html_response_write: bool,
     /// Same call shape as [`Self::parameterized_query`] (SQL_QUERY sink, query
     /// text plus a params argument, a placeholder in the text), but the query
     /// text is itself interpolated (`f"... {sort} LIMIT ?"`, Ruby
@@ -466,6 +476,10 @@ pub struct NodeInfo {
     #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,
+    /// Keyed header, cookie or query getter, or HTTP success or rejection constructor.
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_client_role: Option<crate::cfg::rust_client_auth::MethodRole>,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by
@@ -703,6 +717,52 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    /// Whether a shell or process sink on this node receives `name` as a
+    /// whole command, program or interpreter script: an argument that is
+    /// exactly that name at a payload position (`os.system(cmd)`,
+    /// `exec.Command("sh", "-c", cmd)`), a payload element of a
+    /// `[<shell>, "-c", ..]` array, or a Rust spawn chain word recorded in
+    /// [`CallMeta::whole_command_names`].  A value with no shell
+    /// metacharacters still chooses the command there.
+    pub(crate) fn runs_shell_text_whole(&self, name: &str) -> bool {
+        let shell_label = self
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
+        let shell_gates = || {
+            self.call
+                .gate_filters
+                .iter()
+                .filter(|g| g.label_caps.contains(Cap::SHELL_ESCAPE))
+        };
+        if !shell_label && shell_gates().next().is_none() {
+            return false;
+        }
+        if self.call.whole_command_names.iter().any(|n| n == name) {
+            return true;
+        }
+        let bare_at = |i: usize| {
+            i < 64
+                && self.call.arg_bare_names & (1u64 << i) != 0
+                && self
+                    .call
+                    .arg_uses
+                    .get(i)
+                    .is_some_and(|uses| uses.len() == 1 && uses[0] == name)
+        };
+        let label_positions = shell_label
+            && match self.call.sink_payload_args.as_deref() {
+                Some(positions) => positions.iter().any(|&i| bare_at(i)),
+                None => (0..self.call.arg_uses.len()).any(bare_at),
+            };
+        label_positions
+            || shell_gates().any(|g| match g.destination_uses.as_deref() {
+                Some(names) => names.iter().any(|n| n == name),
+                None => g.payload_args.iter().any(|&i| bare_at(i)),
+            })
+    }
+
     pub(crate) fn arg_propagation(
         &self,
         lang: &str,

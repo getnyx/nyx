@@ -334,6 +334,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     module_consts::resolve_root_idents(&mut bodies, lang, code);
     if lang == "rust" {
         literals::mark_rust_path_shapes(&mut bodies, tree.root_node(), code);
+        rust_spawn::mark_whole_command_names(&mut bodies, tree.root_node(), code);
     }
 
     // Extract import alias bindings for JS/TS files.
@@ -427,6 +428,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     if lang == "go" {
         language::go::mark_fixed_return_calls(&mut bodies, tree.root_node(), code);
         go_text_template::mark(&mut bodies, tree.root_node(), code);
+        go_response_media::mark(&mut bodies, tree.root_node(), code);
         go_mongo::annotate(
             &mut bodies,
             &mut summaries,
@@ -442,6 +444,12 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     #[cfg(not(feature = "dynamic"))]
     let rust_credential_comparisons = if lang == "rust" {
         rust_credential::collect(tree.root_node(), code)
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "dynamic"))]
+    let rust_client_decisions = if lang == "rust" {
+        rust_client_auth::collect(tree.root_node(), code)
     } else {
         Vec::new()
     };
@@ -532,6 +540,8 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     FileCfg {
         #[cfg(not(feature = "dynamic"))]
         rust_credential_comparisons,
+        #[cfg(not(feature = "dynamic"))]
+        rust_client_decisions,
         bodies,
         summaries,
         import_bindings,

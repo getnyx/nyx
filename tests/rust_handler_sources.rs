@@ -1540,6 +1540,357 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
 }
 
 #[test]
+fn request_secrets_compared_with_ordinary_equality_decide_authentication() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gate.rs"), r#"
+use std::collections::HashMap;
+pub struct GateRequest { pub query: HashMap<String, String>, pub headers: HashMap<String, String>, pub cookies: HashMap<String, String>, pub raw: String }
+impl GateRequest {
+    pub fn query(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn body_text(&self) -> String { self.raw.clone() }
+}
+pub struct GateResponse { pub status: u16, pub body: String }
+impl GateResponse {
+    pub fn granted(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn refused(msg: &str) -> Self { Self { status: 403, body: msg.to_owned() } }
+    pub fn invalid(msg: &str) -> Self { Self { status: 400, body: msg.to_owned() } }
+}
+"#).unwrap();
+    let helpers = r#"
+fn issued_code(_: &str) -> String { "kitchen-door-7731".to_string() }
+fn derive_code(seed: &str, window: u64) -> String { format!("{seed}{window}") }
+fn clock_window() -> u64 { 4242 }
+fn sign(key: &str, text: &str) -> String { format!("{key}:{}", text.len()) }
+fn saved_password(account: &str) -> Option<String> { if account.is_empty() { None } else { Some(account.repeat(2)) } }
+fn known_pair() -> (String, String) { ("operator".to_string(), "lantern-oak".to_string()) }
+fn digest_of(text: &str) -> String { text.chars().rev().collect() }
+fn expected_for(request: &super::gate::GateRequest) -> String { request.body_text() }
+fn finish_reset(account: &str, fresh: &str) -> super::gate::GateResponse { let _ = fresh; super::gate::GateResponse::granted(&format!("reset {}", account)) }
+fn audited_reset(account: &str, fresh: &str) -> super::gate::GateResponse { let _ = audit(fresh); super::gate::GateResponse::granted(account) }
+fn audit(text: &str) -> usize { text.len() }
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
+"#;
+    let handler = |key: &str, setup: &str, branch: &str| {
+        format!(
+            r#"{helpers}
+pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
+    let account = request.query("account");
+    let secret = request.{key};
+    {setup}
+    {branch}
+}}
+"#
+        )
+    };
+    let decide = |cond: &str| {
+        format!(
+            r#"if {cond} {{ super::gate::GateResponse::granted("open") }} else {{ super::gate::GateResponse::refused("closed") }}"#
+        )
+    };
+    let cases: Vec<(&str, String)> = vec![
+        // Reported: an incoming secret decides between success and rejection.
+        (
+            "reset_token",
+            handler(
+                r#"query("reset_token")"#,
+                "let expected = issued_code(&account);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "one_time_code",
+            handler(
+                r#"query("otp_code")"#,
+                "let seed = issued_code(&account); let expected = derive_code(&seed, clock_window());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let payload = request.body_text(); let expected = sign("hook-key", &payload);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "stored_password",
+            handler(
+                r#"query("password")"#,
+                "let stored = saved_password(&account).unwrap_or_default();",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "either_credential",
+            handler(
+                r#"query("password")"#,
+                "let (known_user, known_pass) = known_pair();",
+                r#"if account == known_user || secret == known_pass { return super::gate::GateResponse::granted("open"); }
+    super::gate::GateResponse::refused("closed")"#,
+            ),
+        ),
+        (
+            "mismatch_first",
+            handler(
+                r#"cookie("remember_token")"#,
+                "let stored = issued_code(&account);",
+                r#"if secret != stored { super::gate::GateResponse::refused("closed") } else { super::gate::GateResponse::granted("open") }"#,
+            ),
+        ),
+        (
+            "both_required",
+            handler(
+                r#"query("api_key")"#,
+                "let (known_user, known_key) = known_pair();",
+                &decide("account == known_user && secret == known_key"),
+            ),
+        ),
+        (
+            "wrapped_success",
+            handler(
+                r#"query("reset_token")"#,
+                r#"let fresh = request.query("fresh"); let expected = issued_code(&account);"#,
+                r#"if secret == expected { finish_reset(&account, &fresh) } else { super::gate::GateResponse::refused("closed") }"#,
+            ),
+        ),
+        // Silent: no secret, no server value, or no authentication decision.
+        (
+            "unproven_success",
+            handler(
+                r#"query("reset_token")"#,
+                r#"let fresh = request.query("fresh"); let expected = issued_code(&account);"#,
+                r#"if secret == expected { audited_reset(&account, &fresh) } else { super::gate::GateResponse::refused("closed") }"#,
+            ),
+        ),
+        (
+            "confirmation",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat");"#,
+                &decide("secret == again"),
+            ),
+        ),
+        (
+            "copied_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.trim().to_string();"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "later_shadow",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.clone(); let again = issued_code(&account);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "inline_read",
+            handler(
+                r#"query("password")"#,
+                "",
+                &decide(r#"secret == request.query("password_repeat")"#),
+            ),
+        ),
+        (
+            "whole_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(request);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "self_derived",
+            handler(
+                r#"query("password")"#,
+                "let expected = digest_of(&secret);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "hashed_input",
+            handler(
+                r#"query("password")"#,
+                "let digest = digest_of(&secret); let stored = issued_code(&account);",
+                &decide("digest == stored"),
+            ),
+        ),
+        (
+            "identifier",
+            handler(
+                r#"query("account_id")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "hardware_address",
+            handler(
+                r#"query("mac")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "working_directory",
+            handler(
+                r#"query("pwd")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "forgery_token",
+            handler(
+                r#"header("X-CSRF-Token")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "page_token",
+            handler(
+                r#"query("next_page_token")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "length_check",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret.len() == stored.len()"),
+            ),
+        ),
+        (
+            "empty_check",
+            handler(r#"query("password")"#, "", &decide(r#"secret == """#)),
+        ),
+        (
+            "constant_time",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("constant_time_eq(secret.as_bytes(), stored.as_bytes())"),
+            ),
+        ),
+        (
+            "malformed_input",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                r#"if secret == stored { super::gate::GateResponse::granted("open") } else { super::gate::GateResponse::invalid("closed") }"#,
+            ),
+        ),
+        (
+            "rebound_by_tuple",
+            handler(
+                r#"query("password")"#,
+                "let (secret, stored) = known_pair();",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "unread_body",
+            handler(
+                "body_text()",
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "inline_body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let expected = sign("hook-key", &request.body_text());"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "reworked_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.replace(' ', "");"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "converted_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = String::from(again);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "copied_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(&request.clone());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "constant_operand",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored || true"),
+            ),
+        ),
+    ];
+    for (name, source) in &cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let files = |id: &str| -> BTreeSet<String> {
+        findings
+            .iter()
+            .filter(|d| d.id == id)
+            .map(|d| {
+                std::path::Path::new(&d.path)
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let actual = files("rs.authn.timing_unsafe_compare");
+    if cfg!(feature = "dynamic") {
+        assert!(actual.is_empty());
+    } else {
+        assert_eq!(
+            actual,
+            BTreeSet::from(
+                [
+                    "reset_token",
+                    "one_time_code",
+                    "body_signature",
+                    "inline_body_signature",
+                    "stored_password",
+                    "either_credential",
+                    "mismatch_first",
+                    "both_required",
+                    "wrapped_success",
+                ]
+                .map(String::from)
+            )
+        );
+        // A constant operand decides the branch, which the denial check reports.
+        assert!(files("rs.auth.unreachable_denial").contains("constant_operand"));
+    }
+}
+
+#[test]
 fn constant_operand_cannot_select_a_denial_response() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1725,4 +2076,313 @@ impl RouteReply {
         ])
     };
     assert_eq!(paths, expected);
+}
+
+/// Request and response types of a project's own handler layer. `attribute`
+/// reads a map the server fills, the other getters read client data.
+const FRONT_DESK: &str = r#"
+use std::collections::HashMap;
+pub struct DeskRequest {
+    pub headers: HashMap<String, String>,
+    pub cookies: HashMap<String, String>,
+    pub query: HashMap<String, String>,
+    pub attributes: HashMap<String, String>,
+}
+impl DeskRequest {
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn arg(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
+    pub fn attribute(&self, name: &str) -> String { self.attributes.get(name).cloned().unwrap_or_default() }
+    pub fn set_header(&mut self, name: &str, value: &str) { self.headers.insert(name.to_owned(), value.to_owned()); }
+}
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn done(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn close(msg: &str) -> Self { Self { status: 403, body: msg.to_owned() } }
+    pub fn fail(msg: &str) -> Self { Self { status: 500, body: msg.to_owned() } }
+}
+"#;
+
+fn desk_findings(cases: &[(&str, String)], rule: &str) -> BTreeSet<String> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("desk.rs"), FRONT_DESK).unwrap();
+    for (name, source) in cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == rule)
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn client_asserted_role_must_select_between_success_and_denial() {
+    let handler = |body: &str| {
+        format!(
+            r#"
+fn report() -> String {{ "quarterly".to_string() }}
+fn lookup_role(id: &str) -> String {{ if id == "7" {{ "admin".to_string() }} else {{ "user".to_string() }} }}
+fn session_admin(token: &str) -> bool {{ token.len() == 40 }}
+fn granted(name: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(name) }}
+pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
+{body}
+}}
+"#
+        )
+    };
+    let early = |test: &str| {
+        handler(&format!(
+            "    if {test} {{\n        let data = report();\n        return super::desk::DeskResponse::done(&data);\n    }}\n    super::desk::DeskResponse::close(\"denied\")"
+        ))
+    };
+    let cases = [
+        ("header_role", early(r#"request.header("X-Role") == "admin""#)),
+        (
+            "query_guard",
+            handler(
+                r#"    let role = request.arg("role");
+    if role != "superuser" {
+        return super::desk::DeskResponse::close("denied");
+    }
+    let data = report();
+    super::desk::DeskResponse::done(&data)"#,
+            ),
+        ),
+        (
+            "cookie_flag",
+            handler(
+                r#"    let is_admin = request.cookie("admin") == "true";
+    if is_admin {
+        let data = report();
+        return super::desk::DeskResponse::done(&data);
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        (
+            "permission_level",
+            handler(
+                r#"    let level = request.header("X-Access-Level").parse::<u32>().unwrap_or(0);
+    if level >= 5 { super::desk::DeskResponse::done("panel") } else { super::desk::DeskResponse::close("denied") }"#,
+            ),
+        ),
+        (
+            "signed_in_cookie",
+            handler(
+                r#"    let name = request.arg("name");
+    if request.cookie("authenticated") == "yes" {
+        return granted(&name);
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        // Both sides answer 200: a role filter, not an access decision.
+        (
+            "both_succeed",
+            handler(
+                r#"    if request.arg("role") == "admin" {
+        return super::desk::DeskResponse::done("all rows");
+    }
+    super::desk::DeskResponse::done("own rows")"#,
+            ),
+        ),
+        (
+            "server_error",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("DeskResponse::close", "DeskResponse::fail"),
+        ),
+        // The server fills this map; the client cannot set it.
+        ("server_attribute", early(r#"request.attribute("role") == "admin""#)),
+        ("server_role", early(r#"lookup_role(&request.arg("id")) == "admin""#)),
+        (
+            "server_role_local",
+            handler(
+                r#"    let role = lookup_role(&request.arg("id"));
+    if role == "admin" { super::desk::DeskResponse::done("panel") } else { super::desk::DeskResponse::close("denied") }"#,
+            ),
+        ),
+        (
+            "server_term",
+            early(r#"request.header("X-Role") == "admin" && session_admin(&request.cookie("session"))"#),
+        ),
+        (
+            "earlier_server_guard",
+            handler(
+                r#"    if !session_admin(&request.cookie("session")) {
+        return super::desk::DeskResponse::close("denied");
+    }
+    if request.header("X-Role") == "admin" {
+        return super::desk::DeskResponse::done("panel");
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        ("feature_flag", early(r#"request.arg("preview") == "true""#)),
+        ("narrowed_role", early(r#"request.arg("role") == "admin-readonly""#)),
+        ("proxy_identity", early(r#"request.header("X-Forwarded-Groups") == "admin""#)),
+        (
+            "log_level",
+            early(r#"request.arg("log-level").parse::<u8>().unwrap_or(0) >= 3"#),
+        ),
+        (
+            "rebound_request",
+            early(r#"request.header("X-Role") == "admin""#).replace(
+                "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {",
+                "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {\n    let _ = request;\n    let request = &super::desk::DeskRequest { headers: Default::default(), cookies: Default::default(), query: Default::default(), attributes: Default::default() };",
+            ),
+        ),
+        // A handler that may mutate the request is reported only when it
+        // reads it through getters; here the server overwrites the header.
+        (
+            "mutable_read",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("request: &super::desk::DeskRequest", "request: &mut super::desk::DeskRequest"),
+        ),
+        (
+            "mutable_overwrite",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("request: &super::desk::DeskRequest", "request: &mut super::desk::DeskRequest")
+                .replace(
+                    "    if request.header",
+                    "    let role = lookup_role(&request.cookie(\"session\"));\n    let _ = request.set_header(\"X-Role\", &role);\n    if request.header",
+                ),
+        ),
+    ];
+    let actual = desk_findings(&cases, "rs.auth.client_controlled_authorization");
+    let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        [
+            "header_role",
+            "query_guard",
+            "cookie_flag",
+            "permission_level",
+            "signed_in_cookie",
+            "mutable_read",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    };
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn request_switch_before_credential_check_must_reach_the_verified_response() {
+    let handler = |early: &str| {
+        format!(
+            r#"
+fn granted(user: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(user) }}
+fn service(user: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(user) }}
+fn login_form(_: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done("login") }}
+fn check_password(user: &str, password: &str) -> bool {{ !user.is_empty() && password.len() > 12 }}
+fn debug_enabled() -> bool {{ false }}
+fn canonical(user: &str) -> String {{ user.to_lowercase() }}
+pub fn sign_in(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
+    let user = request.arg("user");
+    let password = request.header("X-Password");
+{early}
+    if check_password(&user, &password) {{
+        granted(&user)
+    }} else {{
+        super::desk::DeskResponse::close("denied")
+    }}
+}}
+"#
+        )
+    };
+    let cases = [
+        (
+            "debug_header",
+            handler(
+                r#"    if request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "empty_password",
+            handler("    if password.is_empty() {\n        return granted(&user);\n    }"),
+        ),
+        (
+            "fixed_password",
+            handler(
+                "    if password == \"service-override-7\" {\n        return service(&user);\n    }",
+            ),
+        ),
+        // A different page for an empty form, and early returns that refuse.
+        (
+            "login_page",
+            handler("    if password.is_empty() {\n        return login_form(&user);\n    }"),
+        ),
+        (
+            "early_refusal",
+            handler(
+                "    if password.is_empty() {\n        return super::desk::DeskResponse::close(\"missing\");\n    }",
+            ),
+        ),
+        (
+            "constant_switch",
+            handler(
+                r#"    if false && request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "server_switch",
+            handler("    if debug_enabled() {\n        return granted(&user);\n    }"),
+        ),
+        (
+            "identity_literal",
+            handler("    if user == \"guest\" {\n        return service(&user);\n    }"),
+        ),
+        (
+            "rebound_value",
+            handler(
+                "    if request.arg(\"mode\") == \"plain\" {\n        return granted(&user);\n    }\n    let user = canonical(&user);",
+            ),
+        ),
+        // An authenticating proxy's identity header is the deployment's
+        // sign-in, unless another request switch can pass on its own.
+        (
+            "proxy_login",
+            handler(
+                r#"    if !request.header("X-Forwarded-User").is_empty() {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "proxy_or_debug",
+            handler(
+                r#"    if request.header("X-Forwarded-User") != "" || request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+    ];
+    let actual = desk_findings(&cases, "rs.authn.verify_bypass");
+    let expected: BTreeSet<String> = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        [
+            "debug_header",
+            "empty_password",
+            "fixed_password",
+            "proxy_or_debug",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    };
+    assert_eq!(actual, expected);
 }
