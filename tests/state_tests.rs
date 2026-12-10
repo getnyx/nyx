@@ -2477,6 +2477,21 @@ fn c_callee_lifetime_summary_crosses_files() {
 }
 
 #[test]
+fn c_call_through_a_proven_function_pointer_takes_the_callee_lifetime() {
+    // `drop(p)` with `drop` holding one known function behaves like the
+    // direct call: a release after `free(p)` is a double close, a function
+    // that ignores `p` neither reads nor releases it, and a release of the
+    // only allocation is no state leak.
+    let file = "c_lifetime_pointer_callee.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![21]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+    assert_eq!(state_ids_for(file), vec!["state-double-close".to_string()]);
+}
+
+#[test]
 fn cpp_callee_lifetime_summary_covers_namespaces_and_delete() {
     let file = "cpp_lifetime_namespace_delete.cpp";
     assert_eq!(state_lines(file, "state-double-close"), vec![18]);

@@ -3690,25 +3690,46 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether a C / C++ call `name(..)` goes through a variable or parameter
-/// named `name` declared in the enclosing function (a function pointer),
-/// rather than naming a function.
-pub(super) fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8]) -> bool {
+/// The pointer name and the enclosing function when a C / C++ call
+/// `name(..)` or `(*name)(..)`, whose callee text is `callee`, goes through a
+/// variable or parameter named `name` declared in that function (a function
+/// pointer), rather than naming a function.
+pub(super) fn c_callee_local_pointer<'a, 't>(
+    call: Node<'t>,
+    callee: &'a str,
+    code: &'a [u8],
+) -> Option<(&'a str, Node<'t>)> {
     if call.fkind() != "call_expression" {
-        return false;
+        return None;
     }
-    let Some(f) = call.child_by_field_name("function") else {
-        return false;
+    let f = call.child_by_field_name("function")?;
+    let name = match f.fkind() {
+        "identifier" => callee,
+        "parenthesized_expression" if f.utf8_text(code).ok()? == callee => {
+            let deref = f.named_child(0)?;
+            let arg = deref.child_by_field_name("argument")?;
+            if deref.fkind() != "pointer_expression"
+                || !deref
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "*")
+                || arg.fkind() != "identifier"
+            {
+                return None;
+            }
+            arg.utf8_text(code).ok()?
+        }
+        _ => return None,
     };
-    if f.fkind() != "identifier" {
-        return false;
-    }
+    let func = c_local_pointer_function(call, name, code)?;
+    Some((name, func))
+}
+
+/// The enclosing function when a C / C++ call through the identifier `name`
+/// goes through a variable or parameter named `name` declared in it.
+fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
     let mut func = call;
     while func.fkind() != "function_definition" {
-        match func.parent() {
-            Some(p) => func = p,
-            None => return false,
-        }
+        func = func.parent()?;
     }
     let body = code
         .get(func.start_byte()..func.end_byte())
@@ -3748,7 +3769,9 @@ pub(super) fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8])
             }
             *slot = Some((key, names));
         }
-        slot.as_ref().is_some_and(|(_, names)| names.contains(name))
+        slot.as_ref()
+            .is_some_and(|(_, names)| names.contains(name))
+            .then_some(func)
     })
 }
 

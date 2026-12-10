@@ -2642,17 +2642,17 @@ pub(in crate::cfg) fn push_node<'a>(
             || python_imported_method.is_some()
             || python_config_access.is_some()))
     .then(|| text.clone());
-    // C / C++ `cmp(a, b)` where `cmp` is a function-pointer variable or
-    // parameter of the enclosing function.  The name stands for whatever the
-    // pointer holds, so it must not resolve to an unrelated function that
-    // happens to share the name in this or another file.
+    // C / C++ `cmp(a, b)` or `(*cmp)(a, b)` where `cmp` is a function-pointer
+    // variable or parameter of the enclosing function.  The name stands for
+    // whatever the pointer holds, so it must not resolve to an unrelated
+    // function that happens to share the name in this or another file.  It
+    // names the function the pointer holds when that function is proven.
     if labels.is_empty()
         && matches!(lang, "c" | "cpp")
-        && let Some(c) = callee.as_deref()
         && let Some(cn) = call_ast
-        && helpers::c_callee_is_local_pointer(cn, c, code)
     {
-        callee = Some(format!("(*{c})"));
+        callee =
+            callee.map(|c| super::super::c_function_pointers::spelled_callee(cn, c, lang, code));
     }
     // A Go call the label rules know only through an import alias
     // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's

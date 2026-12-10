@@ -62,6 +62,8 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     let _kind_table = fast_kind::install(&tree.language(), lang);
     let _macro_operands = matches!(lang, "c" | "cpp")
         .then(|| c_identifier_macros::FileScope::enter(tree.root_node(), code));
+    let _function_pointers =
+        matches!(lang, "c" | "cpp").then(c_function_pointers::FileScope::enter);
     let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _template_compilers =
         is_js_ts_lang(lang).then(|| js_template_compilers::FileScope::enter(tree, code));

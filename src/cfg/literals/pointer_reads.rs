@@ -250,6 +250,9 @@ fn record_passed(call: Node, lang: &str, code: &[u8], out: &mut PointerReads) {
     let Some(callee) = call_ident_of(call, lang, code) else {
         return;
     };
+    // Spelled like `CallMeta::callee`, so a call through a local function
+    // pointer names the same function the call node does.
+    let callee = crate::cfg::c_function_pointers::spelled_callee(call, callee, lang, code);
     let mut cursor = call.walk();
     let args: Vec<Node> = if call.fkind() == "delete_expression" {
         call.named_children(&mut cursor)
