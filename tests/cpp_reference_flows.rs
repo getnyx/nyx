@@ -341,3 +341,244 @@ int run() {
     assert_eq!(one(checked_through_reference), one(direct));
     assert_eq!(one(used_through_reference), one(direct));
 }
+
+const LOAD: &str = r#"#include <iostream>
+#include <string>
+void load_line(std::string &dst) {
+    std::getline(std::cin, dst);
+}
+"#;
+
+const LOAD_CALLER: &str = r#"#include <stdlib.h>
+#include <string>
+void load_line(std::string &dst);
+int run() {
+    std::string line = "uptime";
+    std::string kept = line;
+    load_line(line);
+    return system(SINK_ARG.c_str());
+}
+"#;
+
+#[test]
+fn copy_taken_before_reference_write_keeps_its_value() {
+    // A copy of a string is another object: the call writes only `line`.
+    assert!(!one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void load_line(std::string &dst) {
+    std::getline(std::cin, dst);
+}
+int run() {
+    std::string line = "uptime";
+    std::string kept = line;
+    load_line(line);
+    return system(kept.c_str());
+}
+"#));
+    assert!(one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void load_line(std::string &dst) {
+    std::getline(std::cin, dst);
+}
+int run() {
+    std::string line = "uptime";
+    std::string kept = line;
+    load_line(line);
+    return system(line.c_str());
+}
+"#));
+    // The same through a member function and through a parameter flow.
+    assert!(!one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+class Reader {
+public:
+    void next(std::string &dst) { std::getline(std::cin, dst); }
+};
+int run(Reader &reader) {
+    std::string line = "uptime";
+    std::string kept = line;
+    reader.next(line);
+    return system(kept.c_str());
+}
+"#));
+    assert!(one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+class Reader {
+public:
+    void next(std::string &dst) { std::getline(std::cin, dst); }
+};
+int run(Reader &reader) {
+    std::string line = "uptime";
+    std::string kept = line;
+    reader.next(line);
+    return system(line.c_str());
+}
+"#));
+    assert!(!one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void assign(const std::string &src, std::string &dst) {
+    dst = src;
+}
+int run() {
+    std::string input;
+    std::getline(std::cin, input);
+    std::string line = "uptime";
+    std::string kept = line;
+    assign(input, line);
+    return system(kept.c_str());
+}
+"#));
+    assert!(one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void assign(const std::string &src, std::string &dst) {
+    dst = src;
+}
+int run() {
+    std::string input;
+    std::getline(std::cin, input);
+    std::string line = "uptime";
+    std::string kept = line;
+    assign(input, line);
+    return system(line.c_str());
+}
+"#));
+    // Defined in another file and declared here.
+    assert!(!command_flow(&[
+        ("load.cpp", LOAD),
+        ("main.cpp", &LOAD_CALLER.replace("SINK_ARG", "kept"))
+    ]));
+    assert!(command_flow(&[
+        ("load.cpp", LOAD),
+        ("main.cpp", &LOAD_CALLER.replace("SINK_ARG", "line"))
+    ]));
+}
+
+#[test]
+fn reference_write_reaches_later_readers_and_aliases() {
+    // A reference bound before the call names the written object.
+    assert!(one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void load_line(std::string &dst) {
+    std::getline(std::cin, dst);
+}
+int run() {
+    std::string line = "uptime";
+    std::string &other = line;
+    load_line(line);
+    return system(other.c_str());
+}
+"#));
+    // A copy taken after the call.
+    assert!(one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void load_line(std::string &dst) {
+    std::getline(std::cin, dst);
+}
+int run() {
+    std::string line = "uptime";
+    load_line(line);
+    std::string later = line;
+    return system(later.c_str());
+}
+"#));
+    // A copy taken in the next iteration, after the previous call.
+    assert!(one(r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void load_line(std::string &dst) {
+    std::getline(std::cin, dst);
+}
+int run(int rounds) {
+    std::string line = "uptime";
+    int rc = 0;
+    for (int i = 0; i < rounds; i++) {
+        std::string kept = line;
+        rc += system(kept.c_str());
+        load_line(line);
+    }
+    return rc;
+}
+"#));
+}
+
+#[test]
+fn pointer_copy_follows_the_buffer_not_the_rebound_pointer() {
+    // The callee points the caller's pointer at a new buffer: an earlier
+    // copy still points at the old one.
+    let rebind = r#"#include <stdio.h>
+#include <stdlib.h>
+static void take_line(char *&slot) {
+    slot = (char *)malloc(64);
+    if (slot == NULL) exit(1);
+    if (fgets(slot, 64, stdin) == NULL) slot[0] = '\0';
+}
+int run() {
+    char fixed[] = "uptime";
+    char *cur = fixed;
+    char *old = cur;
+    take_line(cur);
+    int rc = system(SINK_ARG);
+    free(cur);
+    return rc;
+}
+"#;
+    assert!(!one(&rebind.replace("SINK_ARG", "old")));
+    assert!(one(&rebind.replace("SINK_ARG", "cur")));
+    // The callee writes into the buffer the pointer addresses, which every
+    // copy of the pointer and the array itself share.
+    let through = r#"#include <stdio.h>
+#include <stdlib.h>
+static void fill_line(char *&slot) {
+    if (fgets(slot, 64, stdin) == NULL) slot[0] = '\0';
+}
+int run() {
+    char area[64] = "uptime";
+    char *cur = area;
+    char *old = cur;
+    fill_line(cur);
+    return system(SINK_ARG);
+}
+"#;
+    assert!(one(&through.replace("SINK_ARG", "old")));
+    assert!(one(&through.replace("SINK_ARG", "cur")));
+    assert!(one(&through.replace("SINK_ARG", "area")));
+}
+
+#[test]
+fn copy_taken_before_getline_keeps_its_value() {
+    let text = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+int run() {
+    std::string line = "uptime";
+    std::string kept = line;
+    std::getline(std::cin, line);
+    return system(SINK_ARG.c_str());
+}
+"#;
+    assert!(!one(&text.replace("SINK_ARG", "kept")));
+    assert!(one(&text.replace("SINK_ARG", "line")));
+    // Through a reference bound before the copy.
+    let alias = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+int run() {
+    std::string line = "uptime";
+    std::string &view = line;
+    std::string kept = line;
+    std::getline(std::cin, view);
+    return system(SINK_ARG.c_str());
+}
+"#;
+    assert!(!one(&alias.replace("SINK_ARG", "kept")));
+    assert!(one(&alias.replace("SINK_ARG", "line")));
+    assert!(one(&alias.replace("SINK_ARG", "view")));
+}

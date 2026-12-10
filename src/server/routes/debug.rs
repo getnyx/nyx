@@ -592,6 +592,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             false,
             false,
@@ -617,6 +618,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             true,
             true,
@@ -642,6 +644,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             true,
             false,

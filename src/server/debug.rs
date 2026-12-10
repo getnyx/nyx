@@ -2187,6 +2187,7 @@ async function recentAuditLogs() {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let facts = analyse_body(&body, BodyId(0));

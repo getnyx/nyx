@@ -360,6 +360,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let witness = state.get_sink_witness(&finding, &ssa);
@@ -406,6 +407,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         assert_eq!(state.get_sink_witness(&finding, &ssa), None);
@@ -446,6 +448,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         assert_eq!(state.get_sink_witness(&finding, &ssa), None);
@@ -489,6 +492,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         state.widen_at_loop_head(BlockId(0), &ssa);
@@ -535,6 +539,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         state.widen_at_loop_head(BlockId(0), &ssa);
@@ -581,6 +586,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         state.widen_at_loop_head(BlockId(0), &ssa);

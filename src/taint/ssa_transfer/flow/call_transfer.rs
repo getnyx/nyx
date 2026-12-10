@@ -676,7 +676,8 @@ pub(super) fn transfer_call(
                 // The by-value size after each `%s` buffer of
                 // `scanf_s("%s", buf, n)` receives no input.  The
                 // literals are the node's own call's.
-                let size_args = if node_describes_call(info, callee) {
+                let own_call = node_describes_call(info, callee);
+                let size_args = if own_call {
                     crate::labels::output_param_size_args(
                         transfer.lang.as_str(),
                         callee,
@@ -687,6 +688,20 @@ pub(super) fn transfer_call(
                 };
                 for &pos in positions {
                     if size_args.contains(&pos) {
+                        continue;
+                    }
+                    // A C++ object the call fills through a reference
+                    // (`std::getline(in, line)`) gets the input on its new
+                    // definition; a copy taken before the call keeps its
+                    // value.
+                    let mut redefined = false;
+                    for (wb_pos, def) in ssa.call_writebacks_of(inst.value) {
+                        if own_call && wb_pos == pos {
+                            merge_taint_into(state, def, return_bits, &return_origins);
+                            redefined = true;
+                        }
+                    }
+                    if redefined {
                         continue;
                     }
                     if let Some(arg_group) = args.get(pos) {
@@ -1994,7 +2009,8 @@ pub(super) fn transfer_call(
             &resolved_reference_writes,
             args,
             info,
-            inst.cfg_node,
+            inst,
+            ssa,
             callee,
             state,
         );
@@ -2454,13 +2470,19 @@ pub(super) fn transfer_call(
 /// [`crate::summary::ssa_summary::ReferenceWrites`]), applied to the caller's
 /// arguments, which are the objects written.  Taint is only added: what the
 /// argument held before the call may survive a callee that writes it on
-/// some paths only.  An argument of more than one name (`buf[i]`) is not an
-/// object the summary can name and is left alone.
+/// some paths only.  When lowering gave the argument's variable a new
+/// definition after the call ([`SsaBody::call_writebacks`]), the write goes
+/// there, so a copy of the variable taken before the call keeps its value;
+/// the old value is written as well only when the callee wrote through a
+/// pointer into storage that copies of it share.  An argument of more than
+/// one name (`buf[i]`) is not an object the summary can name and is left
+/// alone.
 fn apply_reference_writes(
     writes: &crate::summary::ssa_summary::ReferenceWrites,
     args: &[SmallVec<[SsaValue; 2]>],
     info: &NodeInfo,
-    node: NodeIndex,
+    inst: &SsaInst,
+    ssa: &SsaBody,
     callee: &str,
     state: &mut SsaTaintState,
 ) {
@@ -2493,7 +2515,7 @@ fn apply_reference_writes(
     }
     for &(to, caps) in &writes.sources {
         let origin = TaintOrigin {
-            node,
+            node: inst.cfg_node,
             source_kind: crate::labels::infer_source_kind(caps, callee),
             source_span: None,
         };
@@ -2507,6 +2529,16 @@ fn apply_reference_writes(
         ));
     }
     for (to, written) in flows {
+        let mut redefined = false;
+        for (pos, def) in ssa.call_writebacks_of(inst.value) {
+            if pos == to {
+                merge_taint_into(state, def, written.caps, &written.origins);
+                redefined = true;
+            }
+        }
+        if redefined && !writes.shared.contains(&to) {
+            continue;
+        }
         for &v in target(to).map(|a| a.as_slice()).unwrap_or_default() {
             merge_taint_into(state, v, written.caps, &written.origins);
             forget_abstract_value(state, v);

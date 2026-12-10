@@ -537,9 +537,33 @@ pub struct SsaBody {
     /// destructure lowering populates this set.
     #[serde(default, serialize_with = "crate::summary::deps::sorted_set")]
     pub slot_scoped_assigns: FxHashSet<SsaValue>,
+    /// C++: the definitions `x' = x` lowering adds after a call that may
+    /// write variable `x` through a reference parameter, each with the
+    /// position of the argument that names `x` (see
+    /// [`crate::cfg::CallMeta::reference_out_args`]).  The call's node is
+    /// the definition's `cfg_node`.  Copy propagation keeps them, and the
+    /// taint transfer gives them what the callee writes through that
+    /// parameter.  Empty for other languages.
+    #[serde(default)]
+    pub call_writebacks: std::collections::BTreeMap<SsaValue, usize>,
 }
 
 impl SsaBody {
+    /// The definitions a call at `inst` (a value the call node defines)
+    /// gives the variables it may write through reference parameters, as
+    /// `(argument position, definition)`.  Lowering emits them after every
+    /// other value of the node, so they follow `inst` in value order.
+    pub fn call_writebacks_of(
+        &self,
+        inst: SsaValue,
+    ) -> impl Iterator<Item = (usize, SsaValue)> + '_ {
+        let node = self.value_defs.get(inst.0 as usize).map(|d| d.cfg_node);
+        self.call_writebacks
+            .range(SsaValue(inst.0.saturating_add(1))..)
+            .take_while(move |(v, _)| self.value_defs.get(v.0 as usize).map(|d| d.cfg_node) == node)
+            .map(|(&v, &pos)| (pos, v))
+    }
+
     /// Get a block by its ID.
     pub fn block(&self, id: BlockId) -> &SsaBlock {
         &self.blocks[id.0 as usize]
@@ -746,6 +770,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let fid = body.intern_field("mu");
         body.blocks[0].body.push(SsaInst {
@@ -812,6 +837,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         body.cfg_node_map.insert(NodeIndex::new(0), SsaValue(0));
         body.cfg_node_map.insert(NodeIndex::new(1), SsaValue(1));

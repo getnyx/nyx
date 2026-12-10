@@ -144,6 +144,13 @@ pub struct ReferenceWrites {
     /// with `caps` left after the function's sanitizers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<(usize, usize, Cap)>,
+    /// Written parameters that refer to a pointer or an array (`char *&p`)
+    /// and are written through without being rebound: the taint lands in
+    /// the storage the caller's pointer addresses, which every copy of that
+    /// pointer shares.  Any other write gives the caller's variable a new
+    /// value and leaves earlier copies of it as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<usize>,
 }
 
 impl ReferenceWrites {

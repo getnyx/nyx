@@ -39,6 +39,7 @@ mod c_labels;
 
 mod c_identifier_macros;
 mod cpp_references;
+pub(crate) use cpp_references::reference_writeback_names;
 mod cpp_variadic_defaults;
 pub use cpp_variadic_defaults::CppVariadicDefaults;
 
@@ -282,7 +283,7 @@ pub use model::condition::{BinOp, CondArith, CondCall, CondVal, NullCheck};
 use model::condition::{MAX_COND_VARS, MAX_CONDITION_TEXT_LEN};
 pub use model::file::{
     BodyCfg, BodyId, BodyKind, BodyMeta, Cfg, FileCfg, FuncSummaries, ImportBinding,
-    ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
+    ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases, ReferenceParam,
 };
 pub use model::node::{
     AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, LiteralArmValue, MapStore,

@@ -548,6 +548,11 @@ pub(in crate::taint::ssa_transfer) fn merge_resolved_summaries_fanout(
             acc.reference_writes.params.push(flow);
         }
     }
+    for idx in r.reference_writes.shared {
+        if !acc.reference_writes.shared.contains(&idx) {
+            acc.reference_writes.shared.push(idx);
+        }
+    }
 
     // source_to_callback: union per-parameter caps (mirrors param_to_sink)
     for (idx, caps) in r.source_to_callback {

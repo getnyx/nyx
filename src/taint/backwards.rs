@@ -824,6 +824,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         (ssa, cfg)
@@ -915,6 +916,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let demand = DemandState::new(Cap::all());
         let (step, next) = backward_transfer(&ssa, SsaValue(0), &demand);
@@ -949,6 +951,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let demand = DemandState::new(Cap::all());
         let (step, _next) = backward_transfer(&ssa, SsaValue(0), &demand);
@@ -1038,6 +1041,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let demand = DemandState::new(Cap::all());
@@ -1128,6 +1132,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let ctx = BackwardsCtx::new(&ssa, &cfg, Lang::JavaScript);
@@ -1289,6 +1294,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let opt = crate::ssa::optimize_ssa(&mut ssa, &cfg, Some(Lang::JavaScript));
         CalleeSsaBody {
@@ -1355,6 +1361,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let mut bodies: HashMap<FuncKey, CalleeSsaBody> = HashMap::new();
@@ -1409,6 +1416,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let ctx = BackwardsCtx {
             ssa: &dummy_ssa,

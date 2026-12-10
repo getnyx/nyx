@@ -37,6 +37,7 @@ pub(super) fn rename_variables(
     FxHashMap<SsaValue, (SsaValue, crate::ssa::ir::FieldId)>,
     FxHashSet<SsaValue>,
     FxHashSet<SsaValue>,
+    BTreeMap<SsaValue, usize>,
 ) {
     let num_blocks = blocks_nodes.len();
     let mut next_value: u32 = 0;
@@ -62,6 +63,9 @@ pub(super) fn rename_variables(
     // slot-scoped kill arm; the taint engine consults this set to skip
     // outer-node Source label pickup while still unioning operand taint.
     let mut slot_scoped_assigns: FxHashSet<SsaValue> = FxHashSet::default();
+    // Definitions a C++ call gives the variables it may write through
+    // reference parameters, see `emit_reference_writebacks`.
+    let mut call_writebacks: BTreeMap<SsaValue, usize> = BTreeMap::new();
 
     // Per-variable rename stacks
     // `FxHashMap` (rustc_hash) over stdlib SipHash: `var_stacks` is the
@@ -138,6 +142,7 @@ pub(super) fn rename_variables(
         field_interner: &mut crate::ssa::ir::FieldInterner,
         field_writes: &mut FxHashMap<SsaValue, (SsaValue, crate::ssa::ir::FieldId)>,
         slot_scoped_assigns: &mut FxHashSet<SsaValue>,
+        call_writebacks: &mut BTreeMap<SsaValue, usize>,
         seeds: &mut HandlerSeeds,
     ) {
         let block_id = BlockId(block_idx as u32);
@@ -999,6 +1004,19 @@ pub(super) fn rename_variables(
                     });
                 }
             }
+
+            if !info.call.reference_out_args.is_empty() && !nop_nodes.contains(&node) {
+                emit_reference_writebacks(
+                    node,
+                    info,
+                    block_id,
+                    var_stacks,
+                    &mut ssa_blocks[block_idx].body,
+                    value_defs,
+                    next_value,
+                    call_writebacks,
+                );
+            }
         }
 
         // 3. Set terminator
@@ -1105,7 +1123,9 @@ pub(super) fn rename_variables(
                     .body
                     .iter()
                     .rev()
-                    .find(|inst| !matches!(inst.op, SsaOp::Nop))
+                    .find(|inst| {
+                        !matches!(inst.op, SsaOp::Nop) && !call_writebacks.contains_key(&inst.value)
+                    })
                     .map(|inst| inst.value);
                 Terminator::Return(ret_val)
             }
@@ -1253,6 +1273,7 @@ pub(super) fn rename_variables(
                 field_interner,
                 field_writes,
                 slot_scoped_assigns,
+                call_writebacks,
                 seeds,
             );
         }
@@ -1372,6 +1393,7 @@ pub(super) fn rename_variables(
         &mut field_interner,
         &mut field_writes,
         &mut slot_scoped_assigns,
+        &mut call_writebacks,
         handler_seeds,
     );
 
@@ -1496,6 +1518,7 @@ pub(super) fn rename_variables(
                 &mut field_interner,
                 &mut field_writes,
                 &mut slot_scoped_assigns,
+                &mut call_writebacks,
                 handler_seeds,
             );
 
@@ -1517,7 +1540,49 @@ pub(super) fn rename_variables(
         field_writes,
         synthetic_externals,
         slot_scoped_assigns,
+        call_writebacks,
     )
+}
+
+/// After a C++ call node, give each variable the call may write through a
+/// reference parameter (see [`crate::cfg::reference_writeback_names`]) a new
+/// definition, `x' = x`, recorded in `call_writebacks` with the argument
+/// position.  Readers after the call see `x'`, which the taint transfer
+/// gives what the callee writes, while a name that copy propagation bound to
+/// the old value of `x` before the call keeps that value.  A variable with
+/// no reaching definition is left alone.
+#[inline(never)]
+fn emit_reference_writebacks(
+    node: NodeIndex,
+    info: &crate::cfg::NodeInfo,
+    block_id: BlockId,
+    var_stacks: &mut FxHashMap<String, Vec<SsaValue>>,
+    body: &mut Vec<SsaInst>,
+    value_defs: &mut Vec<ValueDef>,
+    next_value: &mut u32,
+    call_writebacks: &mut BTreeMap<SsaValue, usize>,
+) {
+    for (pos, name) in crate::cfg::reference_writeback_names(info) {
+        let Some(old) = var_stacks.get(name).and_then(|s| s.last().copied()) else {
+            continue;
+        };
+        let v = SsaValue(*next_value);
+        *next_value += 1;
+        value_defs.push(ValueDef {
+            var_name: Some(name.to_owned()),
+            cfg_node: node,
+            block: block_id,
+        });
+        var_stacks.entry(name.to_owned()).or_default().push(v);
+        body.push(SsaInst {
+            value: v,
+            op: SsaOp::Assign(SmallVec::from_elem(old, 1)),
+            cfg_node: node,
+            var_name: Some(name.to_owned()),
+            span: info.ast.span,
+        });
+        call_writebacks.insert(v, pos);
+    }
 }
 
 /// Right-hand operand of the combine node of a split read-modify-write

@@ -13,7 +13,7 @@
 //! &out)`) names the caller's object.  [`out_reference_params`] lists the ones
 //! the callee may write, which the taint summary reports to callers.
 
-use super::{Cfg, CondArith, FastKind, NodeInfo, node_str};
+use super::{Cfg, CondArith, FastKind, NodeInfo, ReferenceParam, node_str};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
@@ -555,16 +555,67 @@ pub(super) fn resolve_local_aliases(g: &mut Cfg, func: Node<'_>, code: &[u8]) {
     }
 }
 
-/// Positions in `params` (the formal names of the C++ function `func`) of
-/// the parameters declared as references to a modifiable object.  The
-/// callee may write the caller's object through them.
-pub(super) fn out_reference_params(func: Node<'_>, code: &[u8], params: &[String]) -> Vec<usize> {
+/// Whether the C++ parameter `p` (a `parameter_declaration` or
+/// `optional_parameter_declaration`, named or not) is an lvalue reference to
+/// a modifiable object: `Some(indirect)`, where `indirect` says the object is
+/// a pointer or an array (`char *&p`, `char (&b)[8]`).  The declaration's
+/// own `const` applies to the object unless a pointer declarator lies
+/// between it and the reference, as in [`declared_name`].
+fn modifiable_reference_param(p: Node<'_>) -> Option<bool> {
+    let mut d = p.child_by_field_name("declarator")?;
+    let mut outer_pointer: Option<Node<'_>> = None;
+    let mut indirect = false;
+    for _ in 0..16 {
+        match d.fkind() {
+            "pointer_declarator" | "abstract_pointer_declarator" => {
+                outer_pointer = Some(d);
+                indirect = true;
+                d = d.child_by_field_name("declarator")?;
+            }
+            "array_declarator" | "abstract_array_declarator" => {
+                indirect = true;
+                d = d.child_by_field_name("declarator")?;
+            }
+            "parenthesized_declarator"
+            | "abstract_parenthesized_declarator"
+            | "attributed_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| d.named_children(&mut d.walk()).find(|c| !c.is_extra()))?;
+            }
+            "reference_declarator" | "abstract_reference_declarator" => {
+                if d.child(0).is_none_or(|t| t.kind() != "&") {
+                    return None;
+                }
+                let qualified = outer_pointer.unwrap_or(p);
+                if qualified
+                    .children(&mut qualified.walk())
+                    .any(is_const_qualifier)
+                {
+                    return None;
+                }
+                return Some(indirect);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The formals of the C++ function `func` (named `params`) declared as
+/// references to a modifiable object.  The callee may write the caller's
+/// object through them.
+pub(super) fn out_reference_params(
+    func: Node<'_>,
+    code: &[u8],
+    params: &[String],
+) -> Vec<ReferenceParam> {
     let Some(list) = super::params::c_function_declarator(func)
         .and_then(|d| d.child_by_field_name("parameters"))
     else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<ReferenceParam> = Vec::new();
     for p in list.named_children(&mut list.walk()) {
         if !matches!(
             p.fkind(),
@@ -575,15 +626,201 @@ pub(super) fn out_reference_params(func: Node<'_>, code: &[u8], params: &[String
         if let Some((ident, Declared::Reference)) = p
             .child_by_field_name("declarator")
             .and_then(|d| declared_name(p, d))
+            && let Some(indirect) = modifiable_reference_param(p)
             && let Some(name) = node_str(ident, code)
-            && let Some(i) = params.iter().position(|q| q == name)
-            && !out.contains(&i)
+            && let Some(index) = params.iter().position(|q| q == name)
+            && !out.iter().any(|r| r.index == index)
         {
-            out.push(i);
+            out.push(ReferenceParam { index, indirect });
         }
     }
-    out.sort_unstable();
+    out.sort_unstable_by_key(|r| r.index);
     out
+}
+
+/// A function the file declares with at least one reference parameter to a
+/// modifiable object.
+struct Signature {
+    /// Arguments a call must pass (parameters without a default).
+    required: usize,
+    /// Declared parameters, `...` not counted.
+    total: usize,
+    variadic: bool,
+    references: Vec<usize>,
+}
+
+impl Signature {
+    fn accepts(&self, args: usize) -> bool {
+        args >= self.required && (self.variadic || args <= self.total)
+    }
+}
+
+/// The simple name a function declarator declares (`fill`, `Reader::next`
+/// gives `next`), or `None` for operators, destructors and declarators that
+/// declare a pointer to a function.
+fn declared_function_name<'a>(declarator: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
+    let mut d = declarator;
+    for _ in 0..8 {
+        match d.fkind() {
+            "identifier" | "field_identifier" => return node_str(d, code),
+            "qualified_identifier" | "template_function" | "template_method" => {
+                d = d.child_by_field_name("name")?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Every function declarator of the file (definitions, prototypes and member
+/// declarations) that takes a reference to a modifiable object, by name.
+fn reference_signatures(root: Node<'_>, code: &[u8]) -> BTreeMap<String, Vec<Signature>> {
+    let mut out: BTreeMap<String, Vec<Signature>> = BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.named_children(&mut n.walk()));
+        if n.fkind() != "function_declarator" {
+            continue;
+        }
+        let (Some(name), Some(list)) = (
+            n.child_by_field_name("declarator")
+                .and_then(|d| declared_function_name(d, code)),
+            n.child_by_field_name("parameters"),
+        ) else {
+            continue;
+        };
+        let mut sig = Signature {
+            required: 0,
+            total: 0,
+            variadic: false,
+            references: Vec::new(),
+        };
+        for p in list.named_children(&mut list.walk()) {
+            match p.fkind() {
+                "parameter_declaration" | "optional_parameter_declaration" => {
+                    // `f(void)` declares no parameter.
+                    if p.child_by_field_name("declarator").is_none()
+                        && p.child_by_field_name("type")
+                            .and_then(|t| node_str(t, code))
+                            == Some("void")
+                    {
+                        continue;
+                    }
+                    if modifiable_reference_param(p).is_some() {
+                        sig.references.push(sig.total);
+                    }
+                    if p.fkind() == "parameter_declaration" {
+                        sig.required = sig.total + 1;
+                    }
+                    sig.total += 1;
+                }
+                "variadic_parameter_declaration" => sig.variadic = true,
+                _ => {}
+            }
+        }
+        if list.children(&mut list.walk()).any(|c| c.kind() == "...") {
+            sig.variadic = true;
+        }
+        if !sig.references.is_empty() {
+            out.entry(name.to_owned()).or_default().push(sig);
+        }
+    }
+    out
+}
+
+/// The variable a call argument names when it is a plain name, the only
+/// argument shape whose object the callee's reference can be.
+fn plain_argument(info: &NodeInfo, pos: usize) -> Option<&str> {
+    if pos >= 64 || info.call.arg_bare_names & (1 << pos) == 0 {
+        return None;
+    }
+    match info.call.arg_uses.get(pos).map(Vec::as_slice) {
+        Some([name]) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Arguments of standard library calls that bind a reference to a class
+/// object the call replaces: the string of `std::getline(stream, str)`.  A
+/// bare `getline` with two arguments is that function too (the POSIX one
+/// takes three pointers).
+fn library_reference_args(callee: &str, args: usize) -> &'static [usize] {
+    match (callee, args) {
+        ("std::getline", 2 | 3) | ("getline", 2) => &[1],
+        _ => &[],
+    }
+}
+
+/// Record on each call node of a C++ file the plain-name arguments that may
+/// bind a reference parameter to a modifiable object of the called function,
+/// matching the file's own declarations by name and arity
+/// ([`crate::cfg::CallMeta::reference_out_args`]).  A call with a name the
+/// file declares more than once takes the union.
+pub(super) fn mark_reference_arguments(bodies: &mut [super::BodyCfg], root: Node<'_>, code: &[u8]) {
+    let signatures = if code.contains(&b'&') {
+        reference_signatures(root, code)
+    } else {
+        BTreeMap::new()
+    };
+    for body in bodies.iter_mut() {
+        for idx in body.graph.node_indices() {
+            let info = &mut body.graph[idx];
+            if info.call.outer_callee.is_some() {
+                continue;
+            }
+            let Some(callee) = info.call.callee.as_deref() else {
+                continue;
+            };
+            let args = info.call.arg_uses.len();
+            let leaf = callee.rsplit(['.', ':', '>']).next().unwrap_or(callee);
+            let mut positions: Vec<usize> = signatures
+                .get(leaf)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.accepts(args))
+                .flat_map(|s| s.references.iter().copied())
+                .chain(library_reference_args(callee, args).iter().copied())
+                .filter(|&pos| plain_argument(info, pos).is_some())
+                .collect();
+            if positions.is_empty() {
+                continue;
+            }
+            positions.sort_unstable();
+            positions.dedup();
+            info.call.reference_out_args = positions;
+        }
+    }
+}
+
+/// The variables a call writes through reference parameters
+/// ([`crate::cfg::CallMeta::reference_out_args`]) that SSA lowering gives a
+/// new definition after the call: plain names the node does not itself
+/// assign, each once, with the argument position that names it first.
+pub(crate) fn reference_writeback_names(info: &NodeInfo) -> impl Iterator<Item = (usize, &str)> {
+    let assigned = |name: &str| {
+        info.taint
+            .defines
+            .iter()
+            .chain(info.taint.extra_defines.iter())
+            .any(|d| {
+                d == name
+                    || d.strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+    };
+    info.call
+        .reference_out_args
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, &pos)| {
+            let name = plain_argument(info, pos)?;
+            let first = !info.call.reference_out_args[..i]
+                .iter()
+                .any(|&earlier| plain_argument(info, earlier) == Some(name));
+            (first && !assigned(name)).then_some((pos, name))
+        })
 }
 
 #[cfg(test)]

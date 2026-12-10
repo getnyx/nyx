@@ -185,6 +185,7 @@ fn lower_to_ssa_inner(
         field_writes,
         synthetic_externals,
         slot_scoped_assigns,
+        call_writebacks,
     ) = rename_variables(
         cfg,
         &blocks_nodes,
@@ -256,6 +257,7 @@ fn lower_to_ssa_inner(
         field_writes,
         synthetic_externals,
         slot_scoped_assigns,
+        call_writebacks,
     };
 
     // 9. Catch-block reachability invariant.
