@@ -208,19 +208,76 @@ impl RustCrateScopes {
     }
 
     /// Manifest identity is independent of whether Rust includes can be resolved.
-    pub(crate) fn collect_auth_dependencies(scan_root: &Path, files: &[PathBuf]) -> Option<Self> {
+    pub(crate) fn collect_auth_dependencies(files: &[PathBuf]) -> Option<Self> {
         let mut scopes = Self::default();
+        scopes.record_auth_ancestors(files);
+        scopes.has_auth_dependency_names().then_some(scopes)
+    }
+
+    /// Cargo's package and workspace manifests can sit above the selected source
+    /// directory. Read only manifests here so other Rust scope proofs still use
+    /// the original scan boundary.
+    pub(crate) fn record_auth_ancestors(&mut self, files: &[PathBuf]) {
         let mut checked = BTreeSet::new();
+        let mut workspace_checked = BTreeSet::new();
         for file in files {
-            if crate::ast::lang_slug_for_path(file) == Some("rust")
-                && let Some(dir) = file.parent()
+            if crate::ast::lang_slug_for_path(file) != Some("rust") {
+                continue;
+            }
+            let Some(package) = file.ancestors().skip(1).find(|dir| {
+                self.auth_manifests.contains_key(*dir)
+                    || checked.insert(dir.to_path_buf()) && self.record_auth_manifest(dir)
+            }) else {
+                continue;
+            };
+            let manifest = &self.auth_manifests[package];
+            if manifest.deps.is_empty()
+                || manifest.workspace_deps.is_some()
+                || !workspace_checked.insert(package.to_owned())
             {
-                scopes.record_manifests(scan_root, dir, &mut checked);
+                continue;
+            }
+            if let Some(workspace) = &manifest.workspace {
+                if let Ok(workspace) = package.join(workspace).canonicalize()
+                    && package
+                        .canonicalize()
+                        .is_ok_and(|package| package.starts_with(&workspace))
+                    && !self.auth_manifests.contains_key(&workspace)
+                    && checked.insert(workspace.clone())
+                {
+                    self.record_auth_manifest(&workspace);
+                }
+                continue;
+            }
+            for parent in package.ancestors().skip(1) {
+                if !self.auth_manifests.contains_key(parent) && checked.insert(parent.to_owned()) {
+                    self.record_auth_manifest(parent);
+                }
+                if self
+                    .auth_manifests
+                    .get(parent)
+                    .is_some_and(|manifest| manifest.workspace_deps.is_some())
+                {
+                    break;
+                }
             }
         }
-        scopes
-            .has_auth_dependency_names()
-            .then(|| scopes.retain_only_auth_dependencies())
+    }
+
+    fn record_auth_manifest(&mut self, dir: &Path) -> bool {
+        let path = dir.join("Cargo.toml");
+        let Ok(metadata) = path.symlink_metadata() else {
+            return false;
+        };
+        let manifest = metadata.is_file().then(|| cargo_manifest(&path)).flatten();
+        self.auth_manifests.insert(
+            dir.to_owned(),
+            manifest
+                .as_ref()
+                .map(AuthCargoManifest::new)
+                .unwrap_or_default(),
+        );
+        true
     }
 
     pub(crate) fn record(

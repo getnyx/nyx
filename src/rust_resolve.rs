@@ -208,6 +208,7 @@ pub(crate) fn rust_source_scopes(
     if !any_rust {
         return None;
     }
+    crate_scopes.record_auth_ancestors(files);
     if uses_crate_scopes {
         crate_scopes.check_borrow_root(root, files, &borrow_redirects);
     }

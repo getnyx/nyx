@@ -594,7 +594,7 @@ pub(crate) fn with_source_contracts(
             || {
                 (
                     None,
-                    crate::ast::RustCrateScopes::collect_auth_dependencies(root, files),
+                    crate::ast::RustCrateScopes::collect_auth_dependencies(files),
                 )
             },
             |(includes, crates)| (Some(includes), crates),

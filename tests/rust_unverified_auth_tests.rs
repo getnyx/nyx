@@ -847,13 +847,19 @@ pub fn panel(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
             )
             .unwrap();
         }
-        let diagnostics = scan_fixture_dir(dir.path(), AnalysisMode::Full);
-        assert!(
-            diagnostics
-                .iter()
-                .all(|diag| !RULES.contains(&diag.id.as_str())),
-            "unresolved include: {unresolved_include}
-{diagnostics:#?}"
-        );
+        for root in [
+            dir.path().to_owned(),
+            src.clone(),
+            src.join("lib.rs"),
+            src.join("routes.rs"),
+        ] {
+            let diagnostics = scan_fixture_dir(&root, AnalysisMode::Full);
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diag| !RULES.contains(&diag.id.as_str())),
+                "scan root: {root:?}, unresolved include: {unresolved_include}\n{diagnostics:#?}"
+            );
+        }
     }
 }
