@@ -286,6 +286,12 @@ pub(super) fn known_match_import(path: &str) -> bool {
                         | "alloc::string::String"
                         | "std::format"
                         | "alloc::format"
+                        | "actix_web::HttpResponse"
+                        | "axum::http::HeaderMap"
+                        | "axum::response::IntoResponse"
+                        | "axum::response::Json"
+                        | "sxd_xpath::Factory"
+                        | "sxd_xpath::evaluate_xpath"
                 ))
     })
 }

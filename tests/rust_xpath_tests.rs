@@ -44,6 +44,26 @@ fn rust_xpath_uses_only_the_expression_slot_of_recognized_apis() {
             false,
         ),
         (
+            "quoted_boolean",
+            r#"let flag = matches!(input.as_str(), "active"); let text = flag.to_string(); let _ = sxd_xpath::evaluate_xpath(&doc, &format!("/record[@active='{}']", text));"#,
+            false,
+        ),
+        (
+            "quoted_number",
+            r#"let raw: String = input; let amount = raw.parse::<f64>().unwrap_or(0.0); let text = amount.to_string(); let _ = sxd_xpath::evaluate_xpath(&doc, &format!("/record[@amount='{}']", text));"#,
+            false,
+        ),
+        (
+            "outside_quotes",
+            r#"let flag = matches!(input.as_str(), "active"); let text = flag.to_string(); let _ = sxd_xpath::evaluate_xpath(&doc, &format!("/record[@other='fixed']/{}", text));"#,
+            true,
+        ),
+        (
+            "mutated_scalar_text",
+            r#"let flag = matches!(input.as_str(), "active"); let mut text = flag.to_string(); text.push_str(&input); let _ = sxd_xpath::evaluate_xpath(&doc, &format!("/record[@active='{}']", text));"#,
+            true,
+        ),
+        (
             "shadowed_package",
             "mod sxd_xpath { pub struct Factory; } let _ = sxd_xpath::evaluate_xpath(&doc, &input);",
             false,

@@ -116,6 +116,7 @@ fn payload_slot(call: Node, code: &[u8]) -> Option<(Cap, usize)> {
     let enabled = ENABLED.get();
     if enabled.xpath
         && let Some(slot) = rust_xpath::payload_slot(call, code)
+        && !super::rust_xpath_literals::scalar_in_quoted_value(call, slot, code)
     {
         return Some((Cap::XPATH_INJECTION, slot));
     }

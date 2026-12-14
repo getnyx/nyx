@@ -327,6 +327,7 @@ pub(super) enum Declared<'t> {
         binding: Node<'t>,
         pattern: Node<'t>,
     },
+    Opaque,
 }
 
 /// Resolve a visible name to a declaration, including destructuring in a
@@ -368,14 +369,14 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
                 if p.child_by_field_name("parameters")
                     .is_some_and(|ps| pattern_binds(ps, name, code))
                 {
-                    return None;
+                    return Some(Declared::Opaque);
                 }
             }
             "for_expression" | "match_arm" | "let_condition" => {
                 if p.child_by_field_name("pattern")
                     .is_some_and(|pat| pattern_binds(pat, name, code))
                 {
-                    return None;
+                    return Some(Declared::Opaque);
                 }
             }
             "let_chain"
@@ -412,8 +413,11 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
                         continue;
                     };
                     if pattern_binds(pattern, name, code) {
-                        return (pattern.fkind() == "identifier")
-                            .then(|| Declared::Formal(param.child_by_field_name("type")));
+                        return Some(if pattern.fkind() == "identifier" {
+                            Declared::Formal(param.child_by_field_name("type"))
+                        } else {
+                            Declared::Opaque
+                        });
                     }
                 }
                 return None;
@@ -456,7 +460,7 @@ fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, dep
             .and_then(|t| text_of(t, code))
             .is_some_and(|ty| type_is_db_connection(&ty, info.rusqlite)),
         Some(Declared::Pattern { binding, pattern }) => sqlite_result(binding, pattern, name, code),
-        None => false,
+        Some(Declared::Opaque) | None => false,
     }
 }
 

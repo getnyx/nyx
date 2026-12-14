@@ -166,6 +166,7 @@ mod rust_std_names;
 mod rust_string_mutation;
 pub(crate) mod rust_unverified_auth;
 mod rust_xpath;
+mod rust_xpath_literals;
 pub mod safe_fields;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod ts_repository;
