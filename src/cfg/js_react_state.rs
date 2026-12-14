@@ -18,6 +18,7 @@ struct Hooks<'a, 'r> {
     extra: Option<&'r [crate::labels::RuntimeLabelRule]>,
     bindings: Declarations<'a>,
     namespaces: HashSet<(usize, usize)>,
+    sanitizer_calls: HashSet<(usize, usize)>,
 }
 
 impl<'a> Hooks<'a, '_> {
@@ -212,12 +213,14 @@ impl<'a> Hooks<'a, '_> {
             && super::literals::is_unshadowed_string(callee, self.code)
     }
 
-    fn html_sanitizer(&self, callee: Node<'a>) -> bool {
-        member(callee, self.code).is_some_and(|(object, method)| {
-            method == "sanitize"
-                && node_str(object, self.code) == Some("DOMPurify")
-                && self.binding(object).is_none()
-        })
+    fn html_sanitizer(&self, call: Node<'a>, callee: Node<'a>) -> bool {
+        self.sanitizer_calls
+            .contains(&(call.start_byte(), call.end_byte()))
+            || member(callee, self.code).is_some_and(|(object, method)| {
+                method == "sanitize"
+                    && node_str(object, self.code) == Some("DOMPurify")
+                    && self.binding(object).is_none()
+            })
     }
 
     fn direct_replacement(&self, value: Node<'a>) -> bool {
@@ -267,7 +270,7 @@ impl<'a> Hooks<'a, '_> {
                 }
             },
             "call_expression" => field("function").is_some_and(|callee| {
-                self.html_sanitizer(callee)
+                self.html_sanitizer(value, callee)
                     || self.string_conversion(callee)
                         && sole_argument(value).is_some_and(independent)
             }),
@@ -418,6 +421,14 @@ pub(super) fn mark<'a>(
             "react",
             &["useState", "useEffect"],
             false,
+        )
+        .unwrap_or_default(),
+        sanitizer_calls: super::js_package_calls::namespace_calls(
+            tree,
+            code,
+            "dompurify",
+            &["sanitize"],
+            true,
         )
         .unwrap_or_default(),
     };
@@ -804,11 +815,11 @@ fn last_writes<'a, 'b>(
     result
 }
 
-// Only a captured immutable binding identifies the same read in a check.
-fn carriers<'a>(value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> HashSet<usize> {
-    // Whether `node` contains the origin directly or through const bindings,
-    // recording every binding on the way.
-    fn carries<'a>(
+// A guard can check the full value being written or an immutable alias of
+// the exact source read. A value that only sometimes contains that read does
+// not guard a separate occurrence of it in the write.
+fn carriers<'a>(mut value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> HashSet<usize> {
+    fn exact_aliases<'a>(
         node: Node<'a>,
         origin: Node<'a>,
         hooks: &Hooks<'a, '_>,
@@ -816,35 +827,53 @@ fn carriers<'a>(value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> Has
         seen: &mut HashMap<usize, bool>,
         found: &mut HashSet<usize>,
     ) -> bool {
-        let mut hit =
-            node.start_byte() <= origin.start_byte() && origin.end_byte() <= node.end_byte();
-        for n in descendants(node).filter(|n| n.kind() == "identifier") {
-            let Some(binding) = hooks.binding(n) else {
-                continue;
-            };
-            let key = binding.start_byte();
-            let carried = match seen.get(&key) {
-                Some(&carried) => carried,
-                None => {
-                    seen.insert(key, false);
-                    let carried = depth.checked_sub(1).is_some_and(|depth| {
-                        hooks
-                            .initializer(n)
-                            .is_some_and(|init| carries(init, origin, hooks, depth, seen, found))
-                    });
-                    seen.insert(key, carried);
-                    if carried {
-                        found.insert(key);
-                    }
-                    carried
-                }
-            };
-            hit |= carried;
+        let node = unwrap_ts_expression_wrappers(node);
+        if node == origin {
+            return true;
         }
-        hit
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        if node.kind() != "identifier" {
+            for read in descendants(node).filter(|n| n.kind() == "identifier") {
+                exact_aliases(read, origin, hooks, depth, seen, found);
+            }
+            return false;
+        }
+        let Some(binding) = hooks.binding(node) else {
+            return false;
+        };
+        let key = binding.start_byte();
+        if let Some(&exact) = seen.get(&key) {
+            return exact;
+        }
+        let Some(init) = hooks.initializer(node) else {
+            return false;
+        };
+        seen.insert(key, false);
+        let exact = exact_aliases(init, origin, hooks, depth, seen, found);
+        seen.insert(key, exact);
+        if exact {
+            found.insert(key);
+        }
+        exact
     }
     let mut found = HashSet::new();
-    carries(value, origin, hooks, 16, &mut HashMap::new(), &mut found);
+    exact_aliases(value, origin, hooks, 16, &mut HashMap::new(), &mut found);
+
+    // The whole setter expression can itself be a captured snapshot, even
+    // when the initializer is more than an alias of the origin.
+    for _ in 0..16 {
+        value = unwrap_ts_expression_wrappers(value);
+        if value.kind() != "identifier" {
+            break;
+        }
+        let Some((binding, init)) = hooks.binding(value).zip(hooks.initializer(value)) else {
+            break;
+        };
+        found.insert(binding.start_byte());
+        value = init;
+    }
     found
 }
 
@@ -1000,10 +1029,18 @@ fn updater_results<'a>(
             });
             continue;
         }
+        // A source in the original return can survive cleanup. The tail only
+        // continues that return and has no corresponding expression.
+        if info.finally_return || info.finally_tail {
+            all_replace = false;
+        }
+        if info.finally_tail {
+            continue;
+        }
         let (start, end) = info.ast.span;
         let Some(statement) = root
             .descendant_for_byte_range(start, end)
-            .filter(|node| node.kind() == "return_statement" && !info.finally_return)
+            .filter(|node| node.kind() == "return_statement")
         else {
             all_replace = false;
             continue;
@@ -1028,9 +1065,14 @@ mod tests {
     use crate::cfg::CrossBodyOperand;
 
     fn assert_exports(update: &str, expected: &[&str]) {
+        assert_exports_with_imports("", update, expected);
+    }
+
+    fn assert_exports_with_imports(imports: &str, update: &str, expected: &[&str]) {
         let code = format!(
             "import {{ useState, useEffect }} from 'react';
              import {{ externalUpdate }} from './updates';
+             {imports}
              export function Preview(flag) {{
                  const [value, write] = useState('');
                  useEffect(() => {{ {update} }}, []);
@@ -1074,6 +1116,28 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_on_a_conditional_alias_only_covers_that_value() {
+        assert_exports(
+            "const raw = window.location.hash;
+             const optional = flag ? raw : 'fixed';
+             if (isValidAnchor(optional)) write(optional + raw);",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "const raw = window.location.hash;
+             const optional = flag ? raw : 'fixed';
+             if (isValidAnchor(optional)) write(optional);",
+            &[],
+        );
+        assert_exports(
+            "const raw = window.location.hash;
+             const alias = raw;
+             if (isValidAnchor(alias)) write(alias + raw);",
+            &[],
+        );
+    }
+
+    #[test]
     fn synchronous_updaters_publish_their_reachable_results() {
         assert_exports(
             "write(previous => previous + window.location.search);",
@@ -1095,6 +1159,38 @@ mod tests {
                  return 'fixed';
              });",
             &[],
+        );
+    }
+
+    #[test]
+    fn a_return_routed_through_finally_can_publish_its_source() {
+        assert_exports(
+            "write(window.location.hash);
+             write(() => {
+                 try { return window.location.search; }
+                 finally { observe('cleanup'); }
+             });",
+            &["window.location.hash", "window.location.search"],
+        );
+    }
+
+    #[test]
+    fn default_imported_dompurify_is_a_proven_replacement() {
+        assert_exports_with_imports(
+            "import Clean from 'dompurify';",
+            "write(window.location.hash); write(previous => Clean.sanitize(previous));",
+            &[],
+        );
+        assert_exports_with_imports(
+            "import Clean from 'dompurify';",
+            "const Clean = flag;
+             write(window.location.hash); write(previous => Clean.sanitize(previous));",
+            &["window.location.hash"],
+        );
+        assert_exports_with_imports(
+            "import Clean from './unrelated';",
+            "write(window.location.hash); write(previous => Clean.sanitize(previous));",
+            &["window.location.hash"],
         );
     }
 
