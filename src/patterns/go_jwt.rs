@@ -832,15 +832,16 @@ where
 
     /// The JWT library imported under this qualifier at its point of use.
     fn package(&self, n: Node<'t>) -> Option<Library> {
+        if !matches!(n.kind(), "identifier" | "package_identifier") {
+            return None;
+        }
         let name = self.text(n);
         let lib = self
             .imports
             .iter()
             .find(|(local, _)| local == name)
             .map(|(_, lib)| *lib)?;
-        crate::cfg::go_import_at(n, self.code)
-            .and_then(|import| library_for_path(&import.path))
-            .filter(|actual| *actual == lib)
+        (!crate::labels::go_name_bound_locally(n, name, self.code)).then_some(lib)
     }
 
     /// A type `<jwt>.<name>`, pointer or not.  `new(jwt.Parser)` parses its

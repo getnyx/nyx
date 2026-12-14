@@ -433,11 +433,11 @@ fn private_package_key(ctx: &Ctx, root: Node, key: Node) -> bool {
             && call_args(other_call)
                 .get(i)
                 .is_some_and(|arg| arg.id() == callback.id())
-            && (jwt_package_at(recv, ctx.code)
+            && (ctx.package(recv) == Some(Library::JwtGo)
                 || (recv.kind() == "call_expression"
-                    && ctx
-                        .method(recv)
-                        .is_some_and(|(pkg, m)| m == "NewParser" && jwt_package_at(pkg, ctx.code))))
+                    && ctx.method(recv).is_some_and(|(pkg, m)| {
+                        m == "NewParser" && ctx.package(pkg) == Some(Library::JwtGo)
+                    })))
         {
             continue;
         }
@@ -455,13 +455,6 @@ fn private_package_key(ctx: &Ctx, root: Node, key: Node) -> bool {
     init.is_some()
 }
 
-// The other callback can be in a different function, with different import shadows.
-fn jwt_package_at(recv: Node, code: &[u8]) -> bool {
-    recv.kind() == "identifier"
-        && crate::cfg::go_import_at(recv, code)
-            .is_some_and(|import| library_for_path(&import.path) == Some(Library::JwtGo))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,10 +463,12 @@ mod tests {
     fn checked_parse_requires_sdk_receiver_and_no_implicit_token_return() {
         let code = br#"package fixture
 import (
-    "github.com/golang-jwt/jwt/v5"
+    "example.invalid/jwt" // This package declares package telemetry.
+    jwt "github.com/golang-jwt/jwt/v5"
     "os"
 )
 
+var _ = telemetry.Counter
 type FixtureToken = jwt.Token
 type adapter struct{}
 func (adapter) Parse(func(*FixtureToken) (interface{}, error)) (*FixtureToken, error) {

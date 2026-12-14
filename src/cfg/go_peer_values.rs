@@ -31,7 +31,7 @@
 use super::text_of;
 use crate::cfg::fast_kind::FastKind;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,6 +51,13 @@ enum PeerType {
 }
 
 impl PeerType {
+    fn is_session(self) -> bool {
+        matches!(
+            self,
+            Self::GorillaStore | Self::GorillaSession | Self::GinSession | Self::ScsManager
+        )
+    }
+
     fn prefix(self) -> Option<&'static str> {
         match self {
             PeerType::ZipEntry => Some("ZipEntry"),
@@ -161,6 +168,8 @@ enum Binding<'a> {
     Unknown,
 }
 
+type Bindings<'a> = HashMap<String, Vec<(Node<'a>, Binding<'a>)>>;
+
 /// `(name, prefix)` for every name in `func_node` bound only to a modelled
 /// archive entry, tar header, SSH request or web session.  Empty when the
 /// file imports none of the modelled packages and the function stores into
@@ -175,7 +184,7 @@ pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(Stri
         }
         None => return Vec::new(),
     };
-    let mut bindings: HashMap<String, Vec<Binding<'_>>> = HashMap::new();
+    let mut bindings: Bindings<'_> = HashMap::new();
     for list in func_node
         .child_by_field_name("receiver")
         .into_iter()
@@ -210,7 +219,7 @@ pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(Stri
             }
             let mut ty = None;
             let mut agree = true;
-            for b in binds {
+            for (_, b) in binds {
                 let t = binding_type(b, &env, &bindings, &pk, code);
                 match (t, ty) {
                     (None, _) => {
@@ -235,8 +244,10 @@ pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(Stri
         env.extend(resolved);
     }
 
+    let ambiguous_sessions = ambiguous_session_receivers(func_node, &env, &bindings, code);
     let mut out: Vec<(String, &'static str)> = env
         .iter()
+        .filter(|(name, _)| !ambiguous_sessions.contains(**name))
         .filter_map(|(n, t)| t.prefix().map(|p| (n.to_string(), p)))
         .collect();
     out.sort();
@@ -250,11 +261,7 @@ fn may_store_session_values(func_node: Node<'_>, code: &[u8]) -> bool {
         .is_some_and(|src| src.windows(6).any(|w| w == b"Values"))
 }
 
-fn collect_formals<'a>(
-    list: Node<'a>,
-    code: &[u8],
-    bindings: &mut HashMap<String, Vec<Binding<'a>>>,
-) {
+fn collect_formals<'a>(list: Node<'a>, code: &[u8], bindings: &mut Bindings<'a>) {
     let mut cursor = list.walk();
     for param in list.named_children(&mut cursor) {
         let kind = param.fkind();
@@ -280,7 +287,7 @@ fn collect_formals<'a>(
                     Some(t) => Binding::Declared(t.clone()),
                     None => Binding::Unknown,
                 };
-                bindings.entry(n).or_default().push(b);
+                bindings.entry(n).or_default().push((name, b));
             }
         }
     }
@@ -289,11 +296,7 @@ fn collect_formals<'a>(
 /// Every name binding under `n`.  A nested function literal's formals
 /// shadow inside it only, but they still count as bindings of the name here,
 /// which keeps an outer name of the same spelling unproven.
-fn collect_bindings<'a>(
-    n: Node<'a>,
-    code: &[u8],
-    bindings: &mut HashMap<String, Vec<Binding<'a>>>,
-) {
+fn collect_bindings<'a>(n: Node<'a>, code: &[u8], bindings: &mut Bindings<'a>) {
     match n.fkind() {
         "short_var_declaration" | "assignment_statement" => {
             let plain = n.fkind() == "short_var_declaration"
@@ -325,7 +328,7 @@ fn collect_bindings<'a>(
                 } else {
                     value_binding(&value_exprs, names.len(), i)
                 };
-                bindings.entry(text).or_default().push(b);
+                bindings.entry(text).or_default().push((*name, b));
             }
         }
         "range_clause" => {
@@ -334,7 +337,10 @@ fn collect_bindings<'a>(
                     if id.fkind() == "identifier"
                         && let Some(text) = text_of(id, code)
                     {
-                        bindings.entry(text).or_default().push(Binding::Range(n, i));
+                        bindings
+                            .entry(text)
+                            .or_default()
+                            .push((id, Binding::Range(n, i)));
                     }
                 }
             }
@@ -355,7 +361,10 @@ fn collect_bindings<'a>(
             for t in targets {
                 for id in identifiers_of(t) {
                     if let Some(text) = text_of(id, code) {
-                        bindings.entry(text).or_default().push(Binding::Unknown);
+                        bindings
+                            .entry(text)
+                            .or_default()
+                            .push((id, Binding::Unknown));
                     }
                 }
             }
@@ -367,8 +376,12 @@ fn collect_bindings<'a>(
             ) {
                 let mut shadow = HashMap::new();
                 collect_formals(params, code, &mut shadow);
-                for name in shadow.into_keys() {
-                    bindings.entry(name).or_default().push(Binding::Unknown);
+                for (name, formals) in shadow {
+                    bindings.entry(name).or_default().extend(
+                        formals
+                            .into_iter()
+                            .map(|(formal, _)| (formal, Binding::Unknown)),
+                    );
                 }
             }
         }
@@ -384,7 +397,7 @@ fn bind_list<'a>(
     left: Node<'a>,
     right: Option<Node<'a>>,
     code: &[u8],
-    bindings: &mut HashMap<String, Vec<Binding<'a>>>,
+    bindings: &mut Bindings<'a>,
 ) {
     let targets = named_children(left);
     let values = right.map(named_children).unwrap_or_default();
@@ -404,7 +417,7 @@ fn bind_list<'a>(
         } else {
             Binding::Unknown
         };
-        bindings.entry(text).or_default().push(b);
+        bindings.entry(text).or_default().push((*t, b));
     }
 }
 
@@ -449,14 +462,14 @@ fn identifiers_of(n: Node<'_>) -> Vec<Node<'_>> {
 fn binding_type(
     b: &Binding<'_>,
     env: &HashMap<&str, PeerType>,
-    bindings: &HashMap<String, Vec<Binding<'_>>>,
+    bindings: &Bindings<'_>,
     pk: &Packages,
     code: &[u8],
 ) -> Option<PeerType> {
     match b {
         Binding::Declared(t) => declared_type(t, pk),
         Binding::CallResult(call, idx) => call_result(*call, *idx, env, bindings, pk, code),
-        Binding::Expr(e) => expr_type(*e, env, code),
+        Binding::Expr(e) => expr_type(*e, env, bindings, code),
         Binding::Range(rc, idx) => range_type(*rc, *idx, env, code),
         Binding::Unknown => None,
     }
@@ -522,7 +535,7 @@ fn call_result(
     call: Node<'_>,
     idx: usize,
     env: &HashMap<&str, PeerType>,
-    bindings: &HashMap<String, Vec<Binding<'_>>>,
+    bindings: &Bindings<'_>,
     pk: &Packages,
     code: &[u8],
 ) -> Option<PeerType> {
@@ -533,7 +546,7 @@ fn call_result(
     let operand = func.child_by_field_name("operand")?;
     let method = text_of(func.child_by_field_name("field")?, code)?;
     if idx == 0
-        && let Some(ty) = session_result(operand, &method, env, pk, code)
+        && let Some(ty) = session_result(operand, &method, env, bindings, pk, code)
     {
         return Some(ty);
     }
@@ -585,6 +598,7 @@ fn session_result(
     operand: Node<'_>,
     method: &str,
     env: &HashMap<&str, PeerType>,
+    bindings: &Bindings<'_>,
     pk: &Packages,
     code: &[u8],
 ) -> Option<PeerType> {
@@ -593,7 +607,8 @@ fn session_result(
         let recv = text_of(operand, code)?;
         if store_method
             && (is_package_store(operand, &recv, code)
-                || env.get(recv.as_str()) == Some(&PeerType::GorillaStore))
+                || (env.get(recv.as_str()) == Some(&PeerType::GorillaStore)
+                    && has_peer_declaration(operand, &recv, bindings, code)))
         {
             return Some(PeerType::GorillaSession);
         }
@@ -633,20 +648,68 @@ fn session_result(
     None
 }
 
+fn has_peer_declaration(node: Node, name: &str, bindings: &Bindings<'_>, code: &[u8]) -> bool {
+    crate::labels::go_local_binding(node, name, code).is_some_and(|declaration| {
+        bindings
+            .get(name)
+            .is_some_and(|entries| entries.iter().any(|(target, _)| *target == declaration))
+    })
+}
+
+/// The receiver frame has one entry per spelling. Leave a session receiver
+/// unclassified when a selector uses that spelling for a different binding.
+fn ambiguous_session_receivers<'a>(
+    function: Node,
+    env: &HashMap<&str, PeerType>,
+    bindings: &Bindings<'_>,
+    code: &'a [u8],
+) -> HashSet<&'a str> {
+    let mut ambiguous = HashSet::new();
+    if !env
+        .values()
+        .any(|ty| ty.is_session() && ty.prefix().is_some())
+    {
+        return ambiguous;
+    }
+    let mut pending = Vec::from_iter(function.child_by_field_name("body"));
+    while let Some(node) = pending.pop() {
+        if node.fkind() == "selector_expression"
+            && let Some(receiver) = node
+                .child_by_field_name("operand")
+                .filter(|operand| operand.fkind() == "identifier")
+            && let Ok(name) = receiver.utf8_text(code)
+            && env
+                .get(name)
+                .is_some_and(|ty| ty.is_session() && ty.prefix().is_some())
+            && !has_peer_declaration(receiver, name, bindings, code)
+        {
+            ambiguous.insert(name);
+        }
+        pending.extend(node.named_children(&mut node.walk()));
+    }
+    ambiguous
+}
+
 fn is_package_store(node: Node, name: &str, code: &[u8]) -> bool {
     super::imports::go_package_session_store(name)
         && !crate::labels::go_name_bound_locally(node, name, code)
 }
 
-fn expr_type(e: Node<'_>, env: &HashMap<&str, PeerType>, code: &[u8]) -> Option<PeerType> {
+fn expr_type(
+    e: Node<'_>,
+    env: &HashMap<&str, PeerType>,
+    bindings: &Bindings<'_>,
+    code: &[u8],
+) -> Option<PeerType> {
     match e.fkind() {
         "identifier" => {
             let name = text_of(e, code)?;
             env.get(name.as_str())
                 .copied()
+                .filter(|ty| !ty.is_session() || has_peer_declaration(e, &name, bindings, code))
                 .or_else(|| is_package_store(e, &name, code).then_some(PeerType::GorillaStore))
         }
-        "parenthesized_expression" => expr_type(e.named_child(0)?, env, code),
+        "parenthesized_expression" => expr_type(e.named_child(0)?, env, bindings, code),
         // `r.File[i]`
         "index_expression" => {
             let operand = e.child_by_field_name("operand")?;
@@ -900,6 +963,44 @@ func beforeShadow() {
             prefixes(src, "beforeShadow"),
             vec![("s".into(), "GorillaSession")]
         );
+    }
+
+    #[test]
+    fn local_store_type_does_not_apply_before_its_declaration() {
+        let src = r#"package p
+import "github.com/gorilla/sessions"
+
+type document struct { Values map[string]string }
+type catalog struct{}
+func (catalog) Get(any, string) (*document, error) { return nil, nil }
+var store catalog
+var reused document
+
+func ordered() {
+    early, _ := store.Get(nil, "sample")
+    earlierStore := store
+    earlierAlias, _ := earlierStore.Get(nil, "sample")
+    store := sessions.NewCookieStore(nil)
+    current, _ := store.Get(nil, "sample")
+    localStore := store
+    currentAlias, _ := localStore.Get(nil, "sample")
+    _, _, _, _ = early.Values, earlierAlias.Values, current.Values, currentAlias.Values
+}
+func ambiguousReceiver() {
+    _ = reused.Values
+    store := sessions.NewCookieStore(nil)
+    reused, _ := store.Get(nil, "sample")
+    _ = reused.Values
+}
+"#;
+        assert_eq!(
+            prefixes(src, "ordered"),
+            vec![
+                ("current".into(), "GorillaSession"),
+                ("currentAlias".into(), "GorillaSession"),
+            ]
+        );
+        assert!(prefixes(src, "ambiguousReceiver").is_empty());
     }
 
     #[test]
