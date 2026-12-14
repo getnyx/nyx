@@ -11,13 +11,13 @@ pub(crate) const WEAK_CIPHER: Pattern = Pattern {
     id: "rs.crypto.weak_cipher",
     description: "A legacy block or stream cipher, or ECB mode, is selected for encryption",
     query: r#"(call_expression
-                 function: [(scoped_identifier name: (identifier) @constructor)
+                 function: [(scoped_identifier name: (identifier) @operation)
                             (generic_function function:
-                               (scoped_identifier name: (identifier) @constructor))]
-                 (#match? @constructor "^(r#)?(new|new_from_slice|new_from_slices)$")) @vuln
+                               (scoped_identifier name: (identifier) @operation))]
+                 (#match? @operation "^(r#)?(new|new_from_slice|new_from_slices)$")) @vuln
                (call_expression
-                 function: (field_expression field: (field_identifier) @method)
-                 (#match? @method "^(r#)?encrypt_block$")) @vuln"#,
+                 function: (field_expression field: (field_identifier) @operation)
+                 (#match? @operation "^(r#)?encrypt_block$")) @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
     category: PatternCategory::Crypto,
