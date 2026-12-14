@@ -38,7 +38,7 @@ pub(crate) use constant_values::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
 };
 pub(super) use constant_values::{
-    extract_literal_rhs, has_only_literal_args, is_syntactic_literal,
+    assigned_bool, extract_literal_rhs, has_only_literal_args, is_syntactic_literal,
     literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};

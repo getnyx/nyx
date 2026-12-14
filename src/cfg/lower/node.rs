@@ -2565,6 +2565,12 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
 
+    let assigned_bool = if defines.is_some() && uses.is_empty() && rmw.is_none() {
+        literals::assigned_bool(ast, lang, code)
+    } else {
+        None
+    };
+
     let const_collection = rmw.is_none()
         && defines.is_some()
         && uses.is_empty()
@@ -3647,6 +3653,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        assigned_bool,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
@@ -3831,6 +3838,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        assigned_bool,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {

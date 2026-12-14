@@ -34,7 +34,8 @@ pub(crate) fn extract(
         returned: [0; 64],
     };
     proof.signature(function)?;
-    let remaining = proof.walk(function.child_by_field_name("body")?, u8::MAX, 32)?;
+    let tail = matches!(lang, Lang::Rust | Lang::Ruby);
+    let remaining = proof.walk(function.child_by_field_name("body")?, u8::MAX, 32, tail)?;
     if remaining != 0 || proof.guards.is_empty() {
         return None;
     }
@@ -66,6 +67,16 @@ fn only_child(node: Node<'_>) -> Option<Node<'_>> {
     (node.named_child_count() == 1)
         .then(|| node.named_child(0))
         .flatten()
+}
+
+fn unparen(mut node: Node<'_>) -> Option<Node<'_>> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression" | "parenthesized_statements"
+    ) {
+        node = only_child(node)?;
+    }
+    Some(node)
 }
 
 fn direct_child(node: Node<'_>, kind: &str) -> bool {
@@ -260,12 +271,10 @@ impl Proof<'_> {
     }
 
     fn branch_mask(&mut self, mut condition: Node<'_>, active: u8) -> Option<u8> {
-        if matches!(
-            condition.kind(),
-            "condition_clause" | "parenthesized_expression"
-        ) {
+        if condition.kind() == "condition_clause" {
             condition = only_child(condition)?;
         }
+        condition = unparen(condition)?;
         let negated = matches!(
             condition.kind(),
             "unary" | "unary_expression" | "unary_op_expression" | "not_operator"
@@ -274,7 +283,7 @@ impl Proof<'_> {
             if !matches!(condition.child(0)?.kind(), "!" | "not") {
                 return None;
             }
-            condition = only_child(condition)?;
+            condition = unparen(only_child(condition)?)?;
         }
         let index = self.formal(condition)?;
         if self.allowed & (1 << index) == 0 {
@@ -296,44 +305,92 @@ impl Proof<'_> {
         Some(if negated { !mask } else { mask })
     }
 
-    /// Return the valuations that fall through the statement. These can
-    /// enter the next statement after a one-armed if or a nested branch.
-    fn walk(&mut self, node: Node<'_>, mut active: u8, depth: u8) -> Option<u8> {
+    fn value(&mut self, node: Node<'_>, active: u8, depth: u8) -> Option<()> {
+        let depth = depth.checked_sub(1)?;
+        let node = unparen(node)?;
+        match node.kind() {
+            "ternary_expression" | "conditional_expression" | "conditional"
+                if node.named_child_count() == 3 =>
+            {
+                // Python puts the selected value before the condition.
+                let (test, yes) = if self.lang == Lang::Python {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                let mask = self.branch_mask(node.named_child(test)?, active)?;
+                self.value(node.named_child(yes)?, active & mask, depth)?;
+                self.value(node.named_child(2)?, active & !mask, depth)?;
+            }
+            "if_expression" | "if" | "unless" => {
+                // An explicit return of an if-expression cannot fall through.
+                if self.walk(node, active, depth, true)? != 0 {
+                    return None;
+                }
+            }
+            _ => self.returned[self.formal(node)?] |= active,
+        }
+        Some(())
+    }
+
+    /// Return the valuations that fall through the statement. Only a final
+    /// expression in a Rust or Ruby return position contributes a value.
+    fn walk(&mut self, node: Node<'_>, mut active: u8, depth: u8, tail: bool) -> Option<u8> {
         let depth = depth.checked_sub(1)?;
         if active == 0 {
             return None;
         }
         match node.kind() {
             "block" | "statement_block" | "compound_statement" | "statement_list"
-            | "body_statement" | "then" | "else" | "else_clause" => {
+            | "body_statement" | "then" | "else" | "else_clause" | "colon_block" => {
                 let mut c = node.walk();
-                for stmt in node.named_children(&mut c) {
-                    if !matches!(stmt.kind(), "comment" | "line_comment" | "block_comment") {
-                        active = self.walk(stmt, active, depth)?;
-                    }
+                let mut statements = node
+                    .named_children(&mut c)
+                    .filter(|n| !matches!(n.kind(), "comment" | "line_comment" | "block_comment"))
+                    .peekable();
+                while let Some(stmt) = statements.next() {
+                    active = self.walk(stmt, active, depth, tail && statements.peek().is_none())?;
                 }
                 Some(active)
             }
-            "expression_statement" if self.lang == Lang::Rust => {
-                self.walk(only_child(node)?, active, depth)
-            }
-            "if_statement" | "if_expression" | "if" | "elsif" => {
-                let cond = node.child_by_field_name("condition")?;
-                let yes = node
-                    .child_by_field_name("consequence")
-                    .or_else(|| node.child_by_field_name("body"))?;
-                let no = node.child_by_field_name("alternative");
-                // Reject initializers and flat chains with extra alternatives.
-                if node.named_child_count() != 2 + usize::from(no.is_some()) {
-                    return None;
+            "expression_statement" if self.lang == Lang::Rust => self.walk(
+                only_child(node)?,
+                active,
+                depth,
+                tail && !direct_child(node, ";"),
+            ),
+            "if_statement" | "if_expression" | "if" | "elsif" | "unless" | "if_modifier"
+            | "unless_modifier" => {
+                // Python elif and PHP elseif are siblings of the final else.
+                // A taken arm falls through to the next statement, never to
+                // the next test in this chain.
+                let mut left = 0;
+                let mut expected = 1;
+                let mut c = node.walk();
+                let alternatives = node.children_by_field_name("alternative", &mut c);
+                for arm in std::iter::once(node).chain(alternatives) {
+                    expected += 1;
+                    if arm != node && !matches!(arm.kind(), "elif_clause" | "else_if_clause") {
+                        left |= self.walk(arm, active, depth, tail)?;
+                        active = 0;
+                        continue;
+                    }
+                    if arm != node && arm.named_child_count() != 2 {
+                        return None;
+                    }
+                    let cond = arm.child_by_field_name("condition")?;
+                    let yes = arm
+                        .child_by_field_name("consequence")
+                        .or_else(|| arm.child_by_field_name("body"))?;
+                    let mut mask = self.branch_mask(cond, active)?;
+                    if matches!(arm.kind(), "unless" | "unless_modifier") {
+                        mask = !mask;
+                    }
+                    left |= self.walk(yes, active & mask, depth, tail)?;
+                    active &= !mask;
                 }
-                let mask = self.branch_mask(cond, active)?;
-                let yes_left = self.walk(yes, active & mask, depth)?;
-                let no_left = match no {
-                    Some(no) => self.walk(no, active & !mask, depth)?,
-                    None => active & !mask,
-                };
-                Some(yes_left | no_left)
+                // Reject unaccounted statements such as Go initializers.
+                (node.named_child_count() == expected).then_some(left | active)
             }
             "return_statement" | "return_expression" | "return" => {
                 let mut value = only_child(node)?;
@@ -346,7 +403,11 @@ impl Proof<'_> {
                 {
                     value = only_child(value)?;
                 }
-                self.returned[self.formal(value)?] |= active;
+                self.value(value, active, depth)?;
+                Some(0)
+            }
+            _ if tail => {
+                self.value(node, active, depth)?;
                 Some(0)
             }
             _ => None,

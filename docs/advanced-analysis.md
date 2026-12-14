@@ -105,8 +105,10 @@ function choose(flag, left, right) {
 const result = choose(false, userInput, fallback);
 ```
 
-Here, only `fallback` can reach `result`. If the flag is unknown, Nyx
-keeps both possible flows.
+Here, only `fallback` can reach `result`. Writing the body as
+`return flag ? left : right;` gives the same result. Nyx also recognizes
+Python conditional expressions and Rust and Ruby implicit returns.
+If the flag is unknown, Nyx keeps both possible flows.
 
 **Limitations.** Nyx must resolve a direct call to a single helper with
 two to eight positional parameters. The helper can test up to three
@@ -116,6 +118,29 @@ Calls or mutations inside the helper prevent this refinement.
 To disable it, run `nyx scan --no-adaptive-summaries` or set
 `adaptive_summaries = false` under `[analysis.engine]`. Library callers
 without installed engine options can set `NYX_ADAPTIVE_SUMMARIES=0`.
+
+---
+
+## Branch relationships
+
+When two branches set a value and a flag together, an immediate test of
+the flag can tell Nyx which value reaches each use.
+
+```javascript
+if (useInput) {
+    color = input;
+    chosen = true;
+} else {
+    color = "grey";
+    chosen = false;
+}
+if (!chosen) display(color);
+```
+
+Only `"grey"` reaches `display`. This is part of the default taint analysis
+in all ten languages. It requires opposite constant flags on the two
+incoming paths. An intervening write to the flag or an indirect test
+such as `if (check(chosen))` leaves the ordinary analysis in place.
 
 ---
 

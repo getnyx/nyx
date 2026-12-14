@@ -250,20 +250,20 @@ fn all_languages(cfg: &Config) {
     let cases = [
         (
             "py",
-            "def choose(a, x, y):\n    if a:\n        return x\n    return y\ndef trial():\n    x = paint()\n    y = 'grey'\n    first = choose(False, x, y)\n    observe(first)\n    second = choose(True, x, y)\n    observe(second)\n",
+            "def choose(a, x, y):\n    BODY\ndef trial():\n    x = paint()\n    y = 'grey'\n    first = choose(False, x, y)\n    observe(first)\n    second = choose(True, x, y)\n    observe(second)\n",
         ),
         (
             "js",
-            "function choose(a, x, y) { if (a) { return x; } return y; }\nfunction trial() {\nconst x = paint();\nconst y = 'grey';\nconst first = choose(false, x, y);\nobserve(first);\nconst second = choose(true, x, y);\nobserve(second);\n}",
+            "function choose(a, x, y) { BODY }\nfunction trial() {\nconst x = paint();\nconst y = 'grey';\nconst first = choose(false, x, y);\nobserve(first);\nconst second = choose(true, x, y);\nobserve(second);\n}",
         ),
         (
             "ts",
-            "function choose(a: boolean, x: string, y: string) { if (a) { return x; } return y; }\nfunction trial() {\nconst x = paint();\nconst y = 'grey';\nconst first = choose(false, x, y);\nobserve(first);\nconst second = choose(true, x, y);\nobserve(second);\n}",
+            "function choose(a: boolean, x: string, y: string) { BODY }\nfunction trial() {\nconst x = paint();\nconst y = 'grey';\nconst first = choose(false, x, y);\nobserve(first);\nconst second = choose(true, x, y);\nobserve(second);\n}",
         ),
         (
             "java",
             r#"class Colors {
-static String choose(boolean a, String x, String y) { if (a) { return x; } return y; }
+static String choose(boolean a, String x, String y) { BODY }
 static void trial() {
 String x = paint();
 String y = "grey";
@@ -276,7 +276,7 @@ observe(second);
         ),
         (
             "rs",
-            r#"fn choose(a: bool, x: String, y: String) -> String { if a { return x; } return y; }
+            r#"fn choose(a: bool, x: String, y: String) -> String { BODY }
 fn trial() {
 let x = paint();
 let y = String::new();
@@ -291,7 +291,7 @@ observe(second);
         (
             "go",
             r#"package colors
-func choose(a bool, x string, y string) string { if a { return x }; return y }
+func choose(a bool, x string, y string) string { BODY }
 func trial() {
 x := paint()
 y := "grey"
@@ -303,7 +303,7 @@ observe(second)
         ),
         (
             "c",
-            r#"const char *choose(int a, const char *x, const char *y) { if (a) { return x; } return y; }
+            r#"const char *choose(int a, const char *x, const char *y) { BODY }
 void trial(void) {
 const char *x = paint();
 const char *y = "grey";
@@ -315,7 +315,7 @@ observe(second);
         ),
         (
             "cpp",
-            r#"const char *choose(bool a, const char *x, const char *y) { if (a) { return x; } return y; }
+            r#"const char *choose(bool a, const char *x, const char *y) { BODY }
 void trial() {
 const char *x = paint();
 const char *y = "grey";
@@ -328,10 +328,7 @@ observe(second);
         (
             "rb",
             r#"def choose(a, x, y)
-  if a
-    return x
-  end
-  return y
+  BODY
 end
 def trial()
   x = paint()
@@ -345,7 +342,7 @@ end"#,
         (
             "php",
             r#"<?php
-function choose($a, $x, $y) { if ($a) { return $x; } return $y; }
+function choose($a, $x, $y) { BODY }
 function trial() {
 $x = paint();
 $y = "grey";
@@ -360,54 +357,75 @@ observe($second);
     for (ext, src) in cases {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(format!("colors.{ext}"));
-        let (test, negated) = match ext {
-            "py" => ("if a", "if not a"),
-            "php" => ("if ($a)", "if (!$a)"),
-            "go" | "rs" | "rb" => ("if a", "if !a"),
-            _ => ("if (a)", "if (!a)"),
+        let forms: &[&str] = match ext {
+            "py" => &[
+                "if A:\n        return X\n    return Y",
+                "return X if A else Y",
+            ],
+            "rb" => &[
+                "if A\n    return X\n  end\n  return Y",
+                "A ? X : Y",
+                "if A\n    X\n  else\n    Y\n  end",
+            ],
+            "rs" => &[
+                "if A { return X; } return Y;",
+                "if A { X } else { Y }",
+                "return if A { X } else { Y };",
+            ],
+            "go" => &[
+                "if A { return X }; return Y",
+                "if A { return X } else { return Y }",
+            ],
+            _ => &["if (A) { return X; } return Y;", "return A ? X : Y;"],
         };
-        let (x, y) = if ext == "php" {
-            ("return $x", "return $y")
-        } else {
-            ("return x", "return y")
+        let (guard, negated, x, y) = match ext {
+            "py" => ("a", "not a", "x", "y"),
+            "php" => ("$a", "!$a", "$x", "$y"),
+            _ => ("a", "!a", "x", "y"),
         };
-        let swapped = src
-            .replace(x, "RETURN_OTHER")
-            .replace(y, x)
-            .replace("RETURN_OTHER", y);
-        let equivalent = swapped.replace(test, negated);
-        let mut reference = None;
-        for (kind, code, wanted) in [
-            ("base", src, "second"),
-            ("equivalent", equivalent.as_str(), "second"),
-            ("neighbor", swapped.as_str(), "first"),
-        ] {
-            fs::write(&path, code).unwrap();
-            let (_, summaries, ..) =
-                extract_all_summaries_from_bytes(code.as_bytes(), &path, cfg, None).unwrap();
-            let selector = summaries
-                .iter()
-                .find(|(k, _)| k.name == "choose")
-                .and_then(|(_, s)| s.selector.clone());
-            let expected = code
-                .lines()
-                .position(|line| line.contains("observe(") && line.contains(wanted))
-                .unwrap()
-                + 1;
-            let observed = observations(scan_no_index(root.path(), cfg).unwrap());
-            let matches = match kind {
-                "base" => {
-                    reference = selector.clone();
-                    true
+
+        // All forms use the same single guard and parameter order.
+        let mut original = None;
+        let mut reversed = None;
+        for form in forms {
+            for (kind, test, yes, no, wanted) in [
+                ("base", guard, x, y, "second"),
+                ("equivalent", negated, y, x, "second"),
+                ("neighbor", guard, y, x, "first"),
+            ] {
+                let body = form.replace('A', test).replace('X', yes).replace('Y', no);
+                let code = src.replace("BODY", &body);
+                fs::write(&path, &code).unwrap();
+                let (_, summaries, ..) =
+                    extract_all_summaries_from_bytes(code.as_bytes(), &path, cfg, None).unwrap();
+                let selector = summaries
+                    .iter()
+                    .find(|(k, _)| k.name == "choose")
+                    .and_then(|(_, s)| s.selector.as_ref());
+                let expected = code
+                    .lines()
+                    .position(|line| line.contains("observe(") && line.contains(wanted))
+                    .unwrap()
+                    + 1;
+                let observed = observations(scan_no_index(root.path(), cfg).unwrap());
+                let reference = if wanted == "second" {
+                    &mut original
+                } else {
+                    &mut reversed
+                };
+                let matches =
+                    selector.is_some_and(|s| reference.get_or_insert_with(|| s.clone()) == s);
+                if !matches || observed != BTreeSet::from([expected]) {
+                    failures.push(format!(
+                        "{ext} {kind} {body:?}: selector {selector:?} expected {expected} observed {observed:?}"
+                    ));
                 }
-                "equivalent" => selector == reference,
-                _ => selector != reference,
-            };
-            if selector.is_none() || !matches || observed != BTreeSet::from([expected]) {
-                failures.push(format!(
-                    "{ext} {kind}: selector {selector:?} expected {expected} observed {observed:?}"
-                ));
             }
+        }
+        if original == reversed {
+            failures.push(format!(
+                "{ext}: swapping leaves did not change {original:?}"
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -2703,7 +2703,26 @@ fn lower_all_functions_from_bodies_inner(
                 summary.param_return_paths.clear();
                 summary.source_caps = crate::labels::Cap::empty();
             }
-            summary.selector = selector;
+            // Lowering a conditional expression can count its guard as
+            // returned data, or omit an implicit return. The selector has
+            // checked every leaf of the original body. Preserve any
+            // non-identity transforms produced by the ordinary analysis.
+            if let Some(selector) = selector {
+                use crate::summary::ssa_summary::TaintTransform;
+                if summary.param_return_paths.is_empty()
+                    && summary
+                        .param_to_return
+                        .iter()
+                        .all(|(_, t)| matches!(t, TaintTransform::Identity))
+                {
+                    summary.param_to_return = selector
+                        .returns
+                        .iter()
+                        .map(|&(pos, _)| (pos, TaintTransform::Identity))
+                        .collect();
+                }
+                summary.selector = Some(selector);
+            }
             summary.entry_kind = file_cfg.entry_kinds.get(&body.meta.span).cloned();
             summary.java_constant_return_owner = file_cfg
                 .java_constant_return_owners

@@ -4,6 +4,81 @@ use crate::cfg::helpers::text_of;
 use crate::labels::Kind;
 use tree_sitter::Node;
 
+/// A literal assigned directly to a name. Keep this separate from constant
+/// folding: a folded value can come from a nontrivial expression or a copy.
+pub(in crate::cfg) fn assigned_bool(mut node: Node, lang: &str, code: &[u8]) -> Option<bool> {
+    if node.kind() == "expression_statement" && node.named_child_count() == 1 {
+        node = node.named_child(0)?;
+    }
+    let mut left = node.child_by_field_name("left")?;
+    let mut right = node.child_by_field_name("right")?;
+    if !node.children(&mut node.walk()).any(|c| c.kind() == "=") {
+        return None;
+    }
+    if lang == "go" {
+        if left.named_child_count() != 1 || right.named_child_count() != 1 {
+            return None;
+        }
+        left = left.named_child(0)?;
+        right = right.named_child(0)?;
+    }
+    if !matches!(left.kind(), "identifier" | "variable_name") {
+        return None;
+    }
+    match (lang, right.kind()) {
+        // Go's predeclared booleans are shadowable. Use the package and
+        // function scope checks that also guard constant conditions.
+        ("go", "true" | "false") => {
+            crate::cfg::go_constants::cond_arith(right, code)?.eval_bool(&|_| None)
+        }
+        ("c", "number_literal") => match right.utf8_text(code).ok()? {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        },
+        ("c" | "go", _) => None,
+        ("cpp", "true" | "false") if !local_cpp_bool(left, code) => None,
+        (_, "true" | "false" | "boolean_literal" | "boolean") => {
+            match right.utf8_text(code).ok()? {
+                "true" | "True" => Some(true),
+                "false" | "False" => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// A C++ class can overload both assignment and conversion to bool. Require
+// a simple bool local declared before the branch in the enclosing block.
+fn local_cpp_bool(left: Node, code: &[u8]) -> bool {
+    let Ok(name) = left.utf8_text(code) else {
+        return false;
+    };
+    let mut current = left;
+    while let Some(parent) = current.parent() {
+        if parent.kind() == "compound_statement" {
+            let mut prev = current.prev_named_sibling();
+            while let Some(stmt) = prev {
+                if stmt.kind() == "declaration"
+                    && let Some(d) = stmt.child_by_field_name("declarator")
+                    && d.utf8_text(code).ok() == Some(name)
+                {
+                    return stmt
+                        .child_by_field_name("type")
+                        .is_some_and(|ty| ty.utf8_text(code).ok() == Some("bool"));
+                }
+                prev = stmt.prev_named_sibling();
+            }
+        }
+        if parent.kind() == "function_definition" {
+            break;
+        }
+        current = parent;
+    }
+    false
+}
+
 pub(in crate::cfg) fn extract_const_string_arg(
     call_node: Node,
     index: usize,
