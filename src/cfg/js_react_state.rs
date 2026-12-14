@@ -189,6 +189,92 @@ impl<'a> Hooks<'a, '_> {
         .flatten()
     }
 
+    fn setter_argument(&self, mut arg: Node<'a>) -> Option<Node<'a>> {
+        for _ in 0..16 {
+            arg = unwrap_ts_expression_wrappers(arg);
+            if arg.kind() != "identifier" {
+                return Some(arg);
+            }
+            if let Some(function) = self.declared_function(arg) {
+                return Some(function);
+            }
+            if node_str(arg, self.code) == Some("undefined") && self.binding(arg).is_none() {
+                return Some(arg);
+            }
+            arg = self.initializer(arg)?;
+        }
+        None
+    }
+
+    fn string_conversion(&self, callee: Node<'a>) -> bool {
+        node_str(callee, self.code) == Some("String")
+            && self.binding(callee).is_none()
+            && super::literals::is_unshadowed_string(callee, self.code)
+    }
+
+    fn html_sanitizer(&self, callee: Node<'a>) -> bool {
+        member(callee, self.code).is_some_and(|(object, method)| {
+            method == "sanitize"
+                && node_str(object, self.code) == Some("DOMPurify")
+                && self.binding(object).is_none()
+        })
+    }
+
+    fn direct_replacement(&self, value: Node<'a>) -> bool {
+        match value.kind() {
+            "member_expression" | "subscript_expression" | "array" | "object" => true,
+            _ => self.independent_result(value, 16),
+        }
+    }
+
+    // A known result replaces the previous text only when it is independent of
+    // the previous value or passes through the modeled HTML sanitizer.
+    fn independent_result(&self, value: Node<'a>, depth: u8) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let value = unwrap_ts_expression_wrappers(value);
+        let field = |name| value.child_by_field_name(name);
+        let independent = |node| self.independent_result(node, depth);
+        match value.kind() {
+            "string" | "number" | "true" | "false" | "null" | "undefined" => true,
+            "identifier" => {
+                node_str(value, self.code) == Some("undefined") && self.binding(value).is_none()
+                    || self.initializer(value).is_some_and(independent)
+            }
+            "member_expression" | "subscript_expression" => self.location(value),
+            "template_string" => value
+                .named_children(&mut value.walk())
+                .filter(|node| node.kind() == "template_substitution")
+                .all(|node| {
+                    node.named_children(&mut node.walk())
+                        .find(|node| !node.is_extra())
+                        .is_some_and(independent)
+                }),
+            "binary_expression" => {
+                field("operator").is_some_and(|op| matches!(op.kind(), "+" | "||" | "??" | "&&"))
+                    && field("left").is_some_and(independent)
+                    && field("right").is_some_and(independent)
+            }
+            "ternary_expression" => match field("condition")
+                .and_then(|test| super::js_template_compilers::literal_truth(test, self.code))
+            {
+                Some(true) => field("consequence").is_some_and(independent),
+                Some(false) => field("alternative").is_some_and(independent),
+                None => {
+                    field("consequence").is_some_and(independent)
+                        && field("alternative").is_some_and(independent)
+                }
+            },
+            "call_expression" => field("function").is_some_and(|callee| {
+                self.html_sanitizer(callee)
+                    || self.string_conversion(callee)
+                        && sole_argument(value).is_some_and(independent)
+            }),
+            _ => false,
+        }
+    }
+
     // Every source read among the operands that contribute characters to the
     // setter value, in source order. A source mentioned elsewhere in the same
     // expression need not supply its result.
@@ -239,11 +325,7 @@ impl<'a> Hooks<'a, '_> {
                 }
             }
             "call_expression"
-                if field("function").is_some_and(|callee| {
-                    node_str(callee, self.code) == Some("String")
-                        && self.binding(callee).is_none()
-                        && super::literals::is_unshadowed_string(callee, self.code)
-                }) =>
+                if field("function").is_some_and(|callee| self.string_conversion(callee)) =>
             {
                 if let Some(argument) = sole_argument(read) {
                     self.collect_origins(argument, depth, memo, found);
@@ -413,7 +495,11 @@ pub(super) fn mark<'a>(
     let mut replacements: HashMap<usize, Vec<(NodeIndex, Schedule)>> = HashMap::new();
     for (call, owner, target, at) in registrations {
         let schedule = schedule(call, &hooks);
-        let writes = last_writes(&bodies[target], root, &hooks, &cells, owner);
+        let writes = last_writes(&bodies[target], root, &hooks, &cells, owner, |updater| {
+            body_by_span
+                .get(&(updater.start_byte(), updater.end_byte()))
+                .map(|&index| &bodies[index])
+        });
         for (setter, (stores, always_replaces)) in writes {
             let cell = cells.get_mut(&setter).unwrap();
             let erased = replacements.get(&setter).is_some_and(|later| {
@@ -597,12 +683,13 @@ struct Write {
 
 type LastWrites = BTreeMap<usize, (Vec<(NodeIndex, NodeInfo)>, bool)>;
 
-fn last_writes<'a>(
+fn last_writes<'a, 'b>(
     body: &BodyCfg,
     root: Node<'a>,
     hooks: &Hooks<'a, '_>,
     cells: &BTreeMap<usize, Cell>,
     owner: usize,
+    body_for_updater: impl Fn(Node<'a>) -> Option<&'b BodyCfg>,
 ) -> LastWrites {
     let mut writes = BTreeMap::<_, HashMap<_, _>>::new();
     let dead = dead_branch_edges(body, root, hooks.code);
@@ -636,21 +723,32 @@ fn last_writes<'a>(
             continue;
         };
         let arg = unwrap_ts_expression_wrappers(arg);
-        let value = if arg.kind() == "identifier" {
-            hooks
-                .initializer(arg)
-                .or_else(|| hooks.declared_function(arg))
-                .map(unwrap_ts_expression_wrappers)
-        } else {
-            Some(arg)
+        let value = hooks.setter_argument(arg);
+        let updater = value.filter(|value| is_updater(*value));
+        let updater_body = updater.and_then(&body_for_updater);
+        let updater_dead = updater_body.map(|body| dead_branch_edges(body, root, hooks.code));
+        let updater_cfg = updater_body.zip(updater_dead.as_ref());
+        let (results, replacement) = match updater {
+            Some(updater) => updater_results(updater, root, hooks, updater_cfg),
+            None => (
+                smallvec::smallvec![(arg, None)],
+                value.is_some_and(|value| hooks.direct_replacement(value)),
+            ),
         };
-        // Each source in the value needs its own accepting check; the first
-        // source that reaches the write unchecked is published.
-        let store = hooks
-            .text_origins(arg)
+        // Publish the first source that reaches the setter without an accepting
+        // check on its captured value or on the path to the updater return.
+        let store = results
             .into_iter()
-            .find(|&(origin, _)| {
-                !guarded(body, at, root, hooks, &carriers(arg, origin, hooks), &dead)
+            .find_map(|(result, return_at)| {
+                hooks.text_origins(result).into_iter().find(|&(origin, _)| {
+                    let carriers = carriers(result, origin, hooks);
+                    !guarded(body, at, root, hooks, &carriers, &dead)
+                        && !updater_cfg.zip(return_at).is_some_and(
+                            |((updater_body, dead), return_at)| {
+                                guarded(updater_body, return_at, root, hooks, &carriers, dead)
+                            },
+                        )
+                })
             })
             .map(|(origin, label)| {
                 let mut store = NodeInfo {
@@ -665,10 +763,7 @@ fn last_writes<'a>(
             at,
             Write {
                 value: store,
-                // Any value other than an updater becomes the next state. An
-                // updater whose result carries the text of its argument keeps
-                // the earlier value; any other updater is a replacement.
-                replacement: !value.is_some_and(|v| keeps_previous_text(v, hooks)),
+                replacement,
             },
         );
     }
@@ -709,14 +804,8 @@ fn last_writes<'a>(
     result
 }
 
-// Declarations and the browser read that carry the source text into a setter value.
-#[derive(Default)]
-struct Carriers<'a> {
-    bindings: HashSet<usize>,
-    read: Option<&'a str>,
-}
-
-fn carriers<'a>(value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> Carriers<'a> {
+// Only a captured immutable binding identifies the same read in a check.
+fn carriers<'a>(value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> HashSet<usize> {
     // Whether `node` contains the origin directly or through const bindings,
     // recording every binding on the way.
     fn carries<'a>(
@@ -754,18 +843,8 @@ fn carriers<'a>(value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) -> Car
         }
         hit
     }
-    let mut found = Carriers {
-        read: node_str(origin, hooks.code),
-        ..Default::default()
-    };
-    carries(
-        value,
-        origin,
-        hooks,
-        16,
-        &mut HashMap::new(),
-        &mut found.bindings,
-    );
+    let mut found = HashSet::new();
+    carries(value, origin, hooks, 16, &mut HashMap::new(), &mut found);
     found
 }
 
@@ -777,7 +856,7 @@ fn guarded<'a>(
     at: NodeIndex,
     root: Node<'a>,
     hooks: &Hooks<'a, '_>,
-    value: &Carriers,
+    value: &HashSet<usize>,
     dead: &HashSet<petgraph::graph::EdgeIndex>,
 ) -> bool {
     body.graph
@@ -811,7 +890,7 @@ fn guarded<'a>(
 
 // The edge on which an allowlist or validation call accepts one of the values
 // that carry the source text, for conditions `[!]*call(...)`.
-fn accepting_edge(test: Node, hooks: &Hooks, value: &Carriers) -> Option<super::EdgeKind> {
+fn accepting_edge(test: Node, hooks: &Hooks, value: &HashSet<usize>) -> Option<super::EdgeKind> {
     let mut inner = unwrap_ts_expression_wrappers(test);
     let mut negated = false;
     while inner.kind() == "unary_expression"
@@ -836,12 +915,7 @@ fn accepting_edge(test: Node, hooks: &Hooks, value: &Carriers) -> Option<super::
             "identifier" => {
                 break hooks
                     .binding(subject)
-                    .is_some_and(|b| value.bindings.contains(&b.start_byte()));
-            }
-            "member_expression"
-                if value.read.is_some() && node_str(subject, hooks.code) == value.read =>
-            {
-                break true;
+                    .is_some_and(|b| value.contains(&b.start_byte()));
             }
             "member_expression" | "subscript_expression" => {
                 match subject.child_by_field_name("object") {
@@ -880,102 +954,169 @@ fn accepting_edge(test: Node, hooks: &Hooks, value: &Carriers) -> Option<super::
     })
 }
 
-// `previous => previous`, `previous => previous + suffix`,
-// `previous => previous || fallback`, `previous => previous.trim()` and the same
-// as a function: the result still holds the characters of the earlier state.
-fn keeps_previous_text(value: Node, hooks: &Hooks) -> bool {
-    fn sole_named(node: Node) -> Option<Node> {
-        let mut named = node
-            .named_children(&mut node.walk())
-            .filter(|n| !n.is_extra())
-            .collect::<Vec<_>>()
-            .into_iter();
-        let first = named.next()?;
-        named.next().is_none().then_some(first)
-    }
-    fn carries(result: Node, name: &str, hooks: &Hooks, depth: u8) -> bool {
-        let Some(depth) = depth.checked_sub(1) else {
-            return false;
-        };
-        let result = unwrap_ts_expression_wrappers(result);
-        let field = |f| result.child_by_field_name(f);
-        let carried = |n: Option<Node>| n.is_some_and(|n| carries(n, name, hooks, depth));
-        match result.kind() {
-            "identifier" => node_str(result, hooks.code) == Some(name),
-            "binary_expression" => match field("operator").map(|op| op.kind()) {
-                Some("+" | "||" | "??") => carried(field("left")) || carried(field("right")),
-                // `a && b` is `a` only when `a` is falsy, which an empty or
-                // absent text is.
-                Some("&&") => carried(field("right")),
-                _ => false,
-            },
-            "template_string" => result
-                .named_children(&mut result.walk())
-                .filter(|n| n.kind() == "template_substitution")
-                .any(|n| carried(n.named_children(&mut n.walk()).find(|v| !v.is_extra()))),
-            "ternary_expression" => carried(field("consequence")) || carried(field("alternative")),
-            "call_expression" => {
-                let callee = field("function");
-                if callee.is_some_and(|callee| {
-                    node_str(callee, hooks.code) == Some("String")
-                        && hooks.binding(callee).is_none()
-                        && super::literals::is_unshadowed_string(callee, hooks.code)
-                }) {
-                    return carried(sole_argument(result));
-                }
-                // String methods that keep the characters they do not cut off.
-                callee
-                    .and_then(|callee| member(callee, hooks.code))
-                    .is_some_and(|(receiver, method)| {
-                        matches!(
-                            method,
-                            "trim"
-                                | "trimStart"
-                                | "trimEnd"
-                                | "slice"
-                                | "substring"
-                                | "toLowerCase"
-                                | "toUpperCase"
-                                | "concat"
-                                | "padStart"
-                                | "padEnd"
-                        ) && carries(receiver, name, hooks, depth)
-                    })
-            }
-            _ => false,
-        }
-    }
-    let parameter = || {
-        if let Some(parameter) = value.child_by_field_name("parameter") {
-            return Some(parameter);
-        }
-        let parameter = sole_named(value.child_by_field_name("parameters")?)?;
-        match parameter.kind() {
-            "identifier" => Some(parameter),
-            "required_parameter" if parameter.child_by_field_name("value").is_none() => {
-                parameter.child_by_field_name("pattern")
-            }
-            _ => None,
-        }
-    };
-    let result = || {
-        let body = value.child_by_field_name("body")?;
-        if body.kind() != "statement_block" {
-            return Some(body);
-        }
-        let statement = sole_named(body)?;
-        (statement.kind() == "return_statement").then(|| sole_named(statement))?
-    };
-    if matches!(
+fn is_updater(value: Node) -> bool {
+    matches!(
         value.kind(),
         "arrow_function" | "function_expression" | "function" | "function_declaration"
-    ) && let Some(parameter) = parameter()
-        && parameter.kind() == "identifier"
-        && let Some(name) = node_str(parameter, hooks.code)
-        && let Some(result) = result()
+    )
+}
+
+type UpdaterResults<'a> = smallvec::SmallVec<[(Node<'a>, Option<NodeIndex>); 4]>;
+type DeadEdges = HashSet<petgraph::graph::EdgeIndex>;
+
+fn updater_results<'a>(
+    updater: Node<'a>,
+    root: Node<'a>,
+    hooks: &Hooks<'a, '_>,
+    cfg: Option<(&BodyCfg, &DeadEdges)>,
+) -> (UpdaterResults<'a>, bool) {
+    let mut results = UpdaterResults::new();
+    if updater
+        .children(&mut updater.walk())
+        .any(|child| child.kind() == "async")
     {
-        carries(result, name, hooks, 16)
-    } else {
-        false
+        return (results, false);
+    }
+    let Some(expression) = updater.child_by_field_name("body") else {
+        return (results, false);
+    };
+    if expression.kind() != "statement_block" {
+        results.push((expression, None));
+        return (results, hooks.independent_result(expression, 16));
+    }
+    let Some((body, dead)) = cfg.filter(|(body, _)| body.graph.node_count() <= 128) else {
+        return (results, false);
+    };
+
+    let graph = petgraph::visit::EdgeFiltered::from_fn(&body.graph, |e| !dead.contains(&e.id()));
+    let mut reachable = petgraph::visit::Dfs::new(&graph, body.entry);
+    let mut all_replace = true;
+    let mut saw_return = false;
+    while let Some(at) = reachable.next(&graph) {
+        let info = &body.graph[at];
+        if info.kind != StmtKind::Return {
+            all_replace &= !body.graph.edges(at).any(|edge| {
+                !dead.contains(&edge.id()) && body.graph[edge.target()].kind == StmtKind::Exit
+            });
+            continue;
+        }
+        let (start, end) = info.ast.span;
+        let Some(statement) = root
+            .descendant_for_byte_range(start, end)
+            .filter(|node| node.kind() == "return_statement" && !info.finally_return)
+        else {
+            all_replace = false;
+            continue;
+        };
+        saw_return = true;
+        if let Some(result) = statement
+            .named_children(&mut statement.walk())
+            .find(|n| !n.is_extra())
+        {
+            all_replace &= hooks.independent_result(result, 16);
+            results.push((result, Some(at)));
+        }
+    }
+    // Use source order when several return values contribute an origin.
+    results.sort_by_key(|(result, _)| result.start_byte());
+    (results, saw_return && all_replace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfg::CrossBodyOperand;
+
+    fn assert_exports(update: &str, expected: &[&str]) {
+        let code = format!(
+            "import {{ useState, useEffect }} from 'react';
+             import {{ externalUpdate }} from './updates';
+             export function Preview(flag) {{
+                 const [value, write] = useState('');
+                 useEffect(() => {{ {update} }}, []);
+                 return value;
+             }}"
+        );
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&code, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let cfg = crate::cfg::build_cfg(&tree, code.as_bytes(), "javascript", "preview.js", None);
+        let mut exported: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|info| info.cross_body_operand == CrossBodyOperand::Export)
+            .map(|info| &code[info.ast.span.0..info.ast.span.1])
+            .collect();
+        exported.sort_unstable();
+        assert_eq!(exported, expected, "{update}");
+    }
+
+    #[test]
+    fn a_guard_checks_the_captured_value() {
+        assert_exports(
+            "const value = window.location.hash; if (isValidAnchor(value)) write(value);",
+            &[],
+        );
+        assert_exports(
+            "const value = window.location.hash;
+             { const window = flag; if (isValidAnchor(window.location.hash)) write(value); }",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "const value = window.location.hash;
+             if (isValidAnchor(window.location.hash)) write(value);",
+            &["window.location.hash"],
+        );
+    }
+
+    #[test]
+    fn synchronous_updaters_publish_their_reachable_results() {
+        assert_exports(
+            "write(previous => previous + window.location.search);",
+            &["window.location.search"],
+        );
+        assert_exports(
+            "const updater = previous => {
+                 if (false) return window.location.hash;
+                 const text = window.location.search;
+                 return previous + text;
+             };
+             write(updater);",
+            &["window.location.search"],
+        );
+        assert_exports(
+            "write(() => {
+                 const text = window.location.search;
+                 if (isValidAnchor(text)) return text;
+                 return 'fixed';
+             });",
+            &[],
+        );
+    }
+
+    #[test]
+    fn only_proven_replacements_erase_the_previous_write() {
+        assert_exports(
+            "write(window.location.hash);
+             write(previous => { const text = previous; return text; });",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "write(window.location.hash); write(externalUpdate);",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "write(window.location.hash); write(previous => externalUpdate(previous));",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "write(window.location.hash);
+             write(() => { const text = 'fixed'; return text; });",
+            &[],
+        );
     }
 }
