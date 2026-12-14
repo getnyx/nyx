@@ -304,53 +304,44 @@ fn checked_evidence(
         return Err("expected evidence schema version 1".into());
     }
 
-    let active: Vec<_> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, finding)| {
-            !finding.suppressed && !super::scan::is_terminal_triage_state(&finding.triage_state)
-        })
-        .map(|(index, finding)| (index, finding.aliases()))
-        .collect();
+    let candidates: Vec<_> = items.iter().map(Finding::aliases).collect();
     let mut aliases = BTreeMap::new();
-    for (index, keys) in &active {
+    for (index, keys) in candidates.iter().enumerate() {
         for alias in keys.iter().flatten() {
             aliases
                 .entry(alias.as_str())
                 .and_modify(|owner| {
-                    if *owner != Some(*index) {
+                    if *owner != Some(index) {
                         *owner = None;
                     }
                 })
-                .or_insert(Some(*index));
+                .or_insert(Some(index));
         }
     }
 
     let mut ids = BTreeMap::new();
     let mut canonical = vec![None; items.len()];
-    for (index, keys) in &active {
+    for (index, (finding, keys)) in items.iter().zip(&candidates).enumerate() {
+        if finding.suppressed || super::scan::is_terminal_triage_state(&finding.triage_state) {
+            continue;
+        }
         let id = keys
             .iter()
             .flatten()
             .map(String::as_str)
-            .find(|alias| aliases.get(alias) == Some(&Some(*index)))
-            .ok_or_else(|| {
-                format!(
-                    "finding at {} has no unique identity",
-                    items[*index].reference()
-                )
-            })?;
-        ids.insert(id.to_owned(), *index);
-        canonical[*index] = Some(id);
+            .find(|alias| aliases.get(alias) == Some(&Some(index)))
+            .ok_or_else(|| format!("finding at {} has no unique identity", finding.reference()))?;
+        ids.insert(id.to_owned(), index);
+        canonical[index] = Some(id);
     }
-    let resolve = |key: &str, source: &str| match aliases.get(key) {
-        Some(Some(index)) => Ok(canonical[*index]
-            .expect("active finding has a canonical ID")
-            .to_owned()),
-        Some(None) => Err(format!("{source} refers to ambiguous finding {key:?}")),
-        None => Err(format!(
-            "{source} refers to unknown or suppressed finding {key:?}"
-        )),
+    let resolve = |key: &str, source: &str| {
+        let id = match aliases.get(key) {
+            Some(Some(index)) => canonical[*index],
+            Some(None) => return Err(format!("{source} refers to ambiguous finding {key:?}")),
+            None => None,
+        };
+        id.map(str::to_owned)
+            .ok_or_else(|| format!("{source} refers to unknown or suppressed finding {key:?}"))
     };
 
     for (key, record) in std::mem::take(&mut evidence.findings) {

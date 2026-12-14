@@ -25,10 +25,12 @@ Adjudicated findings retain the direction recorded in the evidence.
 Bind the evidence file to the exact scan bytes with the digest printed by
 `--digest`. Finding evidence keys and group member IDs may use an unambiguous
 `finding_id` or nonzero `stable_hash` written as `stable-` followed by 16
-lowercase hexadecimal digits. The assessment uses the unique native ID when
-available and falls back to the unique stable hash. Each active finding must
-have an unambiguous ID. Use only one alias per finding in the evidence map or
-within a group. References identify records from the independent evidence review.
+lowercase hexadecimal digits. An ID must identify one row in the frozen scan,
+including rows excluded from the assessment. The assessment uses the unique
+native ID when available and falls back to the unique stable hash. Every
+active finding must have an unambiguous ID. Use only one alias per finding in
+the evidence map or within a group. References identify records from the
+independent evidence review.
 
 ```json
 {

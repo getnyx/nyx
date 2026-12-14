@@ -393,3 +393,52 @@ fn colliding_stable_hashes_require_unique_native_ids() {
             "finding at a.rs:4 has no unique identity",
         ));
 }
+
+#[test]
+fn suppressed_rows_make_shared_ids_ambiguous_without_entering_the_assessment() {
+    let root = TempDir::new().unwrap();
+    let (scan, facts, model) = fixture(&root);
+    let mut document: Value = serde_json::from_slice(&fs::read(&scan).unwrap()).unwrap();
+    let mut evidence: Value = serde_json::from_slice(&fs::read(&facts).unwrap()).unwrap();
+    document["findings"][4]["finding_id"] = json!("raise");
+    document["findings"][4]["stable_hash"] = json!(103);
+    rewrite_scan(&scan, &document, &mut evidence);
+
+    let records = evidence["findings"].as_object_mut().unwrap();
+    let raise = records.remove("raise").unwrap();
+    records.insert(RAISE_ALIAS.to_owned(), raise);
+    evidence["groups"][0]["finding_ids"][0] = json!(RAISE_ALIAS);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+
+    let result = assessment_command(&scan, &facts, &model).assert().success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let ids: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["finding_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["high", "lower", RAISE_ALIAS, "stable-ab54a98ceb1f0ad2"]
+    );
+    assert_eq!(
+        report["critical_groups"][0]["finding_ids"],
+        json!(["lower", RAISE_ALIAS])
+    );
+
+    for (key, message) in [
+        ("raise", "group refers to ambiguous finding"),
+        (
+            "stable-0000000000000067",
+            "group refers to unknown or suppressed finding",
+        ),
+    ] {
+        evidence["groups"][0]["finding_ids"][0] = json!(key);
+        fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+        assessment_command(&scan, &facts, &model)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(message));
+    }
+}
