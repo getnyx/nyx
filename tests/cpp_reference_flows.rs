@@ -654,6 +654,7 @@ fn reference_declared_in_an_included_header_keeps_earlier_copies() {
 fn pointer_copy_shares_buffer_after_no_op_reference_call() {
     let caller = r#"#include <stdio.h>
 #include <stdlib.h>
+namespace unrelated { struct inspect {}; }
 static void inspect(char *&a, char *&b) { INSPECT_BODY }
 int run() {
     char line[64] = "uptime";

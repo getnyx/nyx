@@ -1073,7 +1073,7 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
         if (no_op || returns_read_only_pointer(item, decl, &formals, code))
             && let Some(ident) = decl.child_by_field_name("declarator")
         {
-            candidates.insert(name, (ident.start_byte(), item.end_byte(), formals));
+            candidates.insert(name, (ident.start_byte(), item.end_byte(), formals, !no_op));
         }
     }
     if candidates.is_empty() {
@@ -1101,11 +1101,16 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
         ) {
             continue;
         }
-        let Some((name, (declaration, after, formals))) =
+        let Some((name, (declaration, after, formals, selector))) =
             node_str(n, code).and_then(|name| candidates.get_key_value(name))
         else {
             continue;
         };
+        // Only the new returning selector shape needs the constructor veto.
+        // Preserve the established no-op proof for void helpers.
+        if n.fkind() == "type_identifier" && !selector {
+            continue;
+        }
         if n.start_byte() == *declaration {
             continue;
         }
