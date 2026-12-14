@@ -67,11 +67,12 @@ impl Header {
                     break;
                 }
                 "function_declarator" => {
-                    if let Some(name) = node
-                        .child_by_field_name("declarator")
-                        .and_then(unqualified_name)
-                    {
-                        header.function_names.insert(text(name, source).to_owned());
+                    if let Some(declarator) = node.child_by_field_name("declarator") {
+                        if let Some(name) = unqualified_name(declarator) {
+                            header.function_names.insert(text(name, source).to_owned());
+                        } else {
+                            pending.push(declarator);
+                        }
                     }
                 }
                 "using_declaration" => {
@@ -255,6 +256,16 @@ mod tests {
             })
             .unwrap();
         assert_eq!(names, ["LOCAL"]);
+    }
+
+    #[test]
+    fn records_named_header_overloads_that_return_a_function_pointer() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let header = Header::parse(&mut parser, b"void (*make_handler(int))(void);\n").unwrap();
+        assert!(header.function_names.contains("make_handler"));
     }
 
     #[test]
