@@ -980,6 +980,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub cpp_reference_headers: Option<std::sync::Arc<crate::cfg::CppReferenceHeaders>>,
+    /// Preprocessor declarations in headers selected by the current scan.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub callback_macro_headers: Option<std::sync::Arc<crate::cfg::CallbackMacroHeaders>>,
     /// External crate names visible to Rust AST rules.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1036,6 +1040,7 @@ impl Config {
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
             "cpp_variadic_defaults": self.cpp_variadic_defaults.as_deref().map(|p| p.fingerprint()),
             "cpp_reference_headers": self.cpp_reference_headers.as_deref().map(|p| p.fingerprint()),
+            "callback_macro_headers": self.callback_macro_headers.as_deref().map(|p| p.fingerprint()),
             "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
             "rust_crate_scopes": self.rust_crate_scopes.as_deref().map(|s| s.fingerprint()),

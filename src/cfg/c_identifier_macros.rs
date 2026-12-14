@@ -126,17 +126,29 @@ fn dormant_branches(root: Node<'_>, code: &[u8]) -> Vec<(usize, usize)> {
     merged
 }
 
-fn unsupported_translation(root: Node<'_>, code: &[u8], dormant: &[(usize, usize)]) -> bool {
+/// Whether source spelling can bypass recognition of a preprocessor directive.
+pub(super) fn unsupported_translation(
+    root: Node<'_>,
+    code: &[u8],
+    dormant: &[(usize, usize)],
+    allow_token_paste: bool,
+) -> bool {
     let mut inactive = dormant.iter().peekable();
     for (pos, pair) in code.windows(2).enumerate() {
         // Line splicing and trigraphs can alter token boundaries even in comments.
-        if pair == b"\\\n"
-            || (pair == b"\\\r" && code.get(pos + 2) == Some(&b'\n'))
-            || pair == b"??"
-        {
+        let line_splice = pair[0] == b'\\'
+            && matches!(
+                code[pos + 1..]
+                    .iter()
+                    .copied()
+                    .find(|byte| !matches!(byte, b' ' | b'\t' | 0x0b | 0x0c)),
+                Some(b'\n' | b'\r')
+            );
+        if line_splice || pair == b"??" {
             return true;
         }
-        if !matches!(pair, b"##" | b"%:")
+        if pair != b"%:"
+            && (allow_token_paste || pair != b"##")
             && !(pair[0] == b'#' && {
                 let tail = code[pos + 1..].trim_ascii_start();
                 tail.starts_with(b"/*") || tail.starts_with(b"//")
@@ -256,7 +268,7 @@ fn collect(root: Node<'_>, code: &[u8]) -> Operands {
     }
     // These spellings need translation phases which the grammar does not perform.
     let dormant = dormant_branches(root, code);
-    if unsupported_translation(root, code, &dormant) {
+    if unsupported_translation(root, code, &dormant, false) {
         return operands;
     }
     let mut inactive = dormant.iter().peekable();

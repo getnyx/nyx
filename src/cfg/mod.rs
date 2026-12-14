@@ -37,6 +37,8 @@ mod blocks;
 #[cfg(not(feature = "dynamic"))]
 mod c_labels;
 
+mod c_function_pointers;
+pub use c_function_pointers::CallbackMacroHeaders;
 mod c_identifier_macros;
 mod cpp_containers;
 mod cpp_references;
@@ -249,7 +251,7 @@ use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
 #[cfg(test)]
 pub(crate) use file::build_cfg;
-pub(crate) use file::{RustProjectScope, build_cfg_with_project_scope};
+pub(crate) use file::{CfgProjectScope, RustProjectScope, build_cfg_with_project_scope};
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
