@@ -675,6 +675,34 @@ int run() {
 }
 
 #[test]
+fn pointer_copy_shares_buffer_after_read_only_selector() {
+    let caller = r#"#include <stdio.h>
+#include <stdlib.h>
+static char *choose(bool flag, char *&left, char *&right) {
+    SELECTOR_BODY
+}
+int run() {
+    char line[64] = "uptime";
+    char other[64] = "date";
+    char *current = line;
+    char *fixed = other;
+    char *saved = current;
+    choose(/* selector */ true, current, fixed);
+    fgets(current, 64, stdin);
+    return system(SINK_ARG);
+}
+"#;
+    for (body, saved_flows) in [
+        ("if (flag) { return left; } return right;", true),
+        ("if (flag) { left = right; } return left;", false),
+    ] {
+        let caller = caller.replace("SELECTOR_BODY", body);
+        assert_eq!(one(&caller.replace("SINK_ARG", "saved")), saved_flows);
+        assert!(one(&caller.replace("SINK_ARG", "current")));
+    }
+}
+
+#[test]
 fn indirect_reference_call_preserves_pointer_copies() {
     let includes = "#include <stdio.h>\n#include <stdlib.h>\n";
     let body = r#"static void inspect(char *&p) { (void)p; }

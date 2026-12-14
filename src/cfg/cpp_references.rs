@@ -897,7 +897,85 @@ fn reference_signatures(
     out
 }
 
-/// A stand-alone call to a visible no-op needs no new definition of a
+enum ReadOnlyFormalType<'a> {
+    Pointer(&'a [u8]),
+    Bool,
+}
+
+struct ReadOnlyFormal<'a> {
+    ty: ReadOnlyFormalType<'a>,
+    name: Option<&'a str>,
+}
+
+fn read_only_formal<'a>(param: Node<'_>, code: &'a [u8]) -> Option<ReadOnlyFormal<'a>> {
+    if param.fkind() != "parameter_declaration" {
+        return None;
+    }
+    let decl = param.child_by_field_name("declarator")?;
+    let ty = if modifiable_reference_param(param) == Some(true) {
+        ReadOnlyFormalType::Pointer(code.get(builtin_pointer_type(param, decl)?.byte_range())?)
+    } else if decl.fkind() == "identifier"
+        && param
+            .child_by_field_name("type")
+            .and_then(|ty| node_str(ty, code))
+            == Some("bool")
+        && param
+            .named_children(&mut param.walk())
+            .all(|child| child.fkind() != "type_qualifier")
+    {
+        ReadOnlyFormalType::Bool
+    } else {
+        return None;
+    };
+    let name = declared_name(param, decl).and_then(|(name, _)| node_str(name, code));
+    Some(ReadOnlyFormal { ty, name })
+}
+
+fn returns_read_only_pointer(
+    function: Node<'_>,
+    decl: Node<'_>,
+    formals: &[ReadOnlyFormal<'_>],
+    code: &[u8],
+) -> bool {
+    let Some(outer) = function.child_by_field_name("declarator") else {
+        return false;
+    };
+    let Some(ty) = function
+        .child_by_field_name("type")
+        .filter(|ty| ty.fkind() == "primitive_type")
+        .and_then(|ty| code.get(ty.byte_range()))
+    else {
+        return false;
+    };
+    if outer.fkind() != "pointer_declarator"
+        || outer.child_by_field_name("declarator") != Some(decl)
+        || outer
+            .named_children(&mut outer.walk())
+            .any(|node| node != decl && !node.is_extra())
+        || function
+            .named_children(&mut function.walk())
+            .any(|node| node.fkind() == "type_qualifier")
+        || formals.iter().any(
+            |formal| matches!(formal.ty, ReadOnlyFormalType::Pointer(pointee) if pointee != ty),
+        )
+    {
+        return false;
+    }
+    let Some(names) = formals
+        .iter()
+        .map(|formal| formal.name.map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let pointer_params: Vec<_> = formals
+        .iter()
+        .map(|formal| matches!(formal.ty, ReadOnlyFormalType::Pointer(_)))
+        .collect();
+    crate::summary::selector::reads_cpp_pointer_parameters(function, code, &names, &pointer_params)
+}
+
+/// A stand-alone call to a visible read-only helper needs no new definition of a
 /// pointer it receives by reference. Keeping the reaching definition also
 /// keeps copies of that pointer tied to the buffer they share.
 fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
@@ -944,22 +1022,24 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
         let formals: Option<Vec<_>> = params
             .named_children(&mut params.walk())
             .filter(|p| !p.is_extra())
-            .map(|p| {
-                if p.fkind() != "parameter_declaration"
-                    || modifiable_reference_param(p) != Some(true)
-                {
-                    return None;
-                }
-                let decl = p.child_by_field_name("declarator")?;
-                let ty = builtin_pointer_type(p, decl).and_then(|ty| code.get(ty.byte_range()))?;
-                let name = declared_name(p, decl).and_then(|(name, _)| node_str(name, code));
-                Some((ty, name))
-            })
+            .map(|p| read_only_formal(p, code))
             .collect();
-        if let Some(formals) = formals.filter(|params| !params.is_empty())
-            && params
-                .children(&mut params.walk())
-                .all(|n| n.kind() != "...")
+        let Some(formals) = formals.filter(|params| {
+            params
+                .iter()
+                .any(|formal| matches!(formal.ty, ReadOnlyFormalType::Pointer(_)))
+        }) else {
+            continue;
+        };
+        if params
+            .children(&mut params.walk())
+            .any(|n| n.kind() == "...")
+        {
+            continue;
+        }
+        let no_op = formals
+            .iter()
+            .all(|formal| matches!(formal.ty, ReadOnlyFormalType::Pointer(_)))
             && body
                 .named_children(&mut body.walk())
                 .filter(|n| !n.is_extra())
@@ -987,9 +1067,10 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
                             .filter(|v| v.fkind() == "identifier")
                             .and_then(|v| node_str(v, code))
                             .is_some_and(|name| {
-                                formals.iter().any(|(_, formal)| *formal == Some(name))
+                                formals.iter().any(|formal| formal.name == Some(name))
                             })
-                })
+                });
+        if (no_op || returns_read_only_pointer(item, decl, &formals, code))
             && let Some(ident) = decl.child_by_field_name("declarator")
         {
             candidates.insert(name, (ident.start_byte(), item.end_byte(), formals));
@@ -1014,7 +1095,10 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             _ => caller,
         };
         stack.extend(n.named_children(&mut n.walk()).map(|child| (child, caller)));
-        if !matches!(n.fkind(), "identifier" | "field_identifier") {
+        if !matches!(
+            n.fkind(),
+            "identifier" | "field_identifier" | "type_identifier"
+        ) {
             continue;
         }
         let Some((name, (declaration, after, formals))) =
@@ -1043,7 +1127,13 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
         let Some(arguments) = call.child_by_field_name("arguments") else {
             continue;
         };
-        if call.start_byte() < *after || arguments.named_child_count() != formals.len() {
+        if call.start_byte() < *after
+            || arguments
+                .named_children(&mut arguments.walk())
+                .filter(|argument| !argument.is_extra())
+                .count()
+                != formals.len()
+        {
             continue;
         }
         let scan = caller_names
@@ -1051,13 +1141,17 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             .or_insert_with(|| scan(caller, code));
         if arguments
             .named_children(&mut arguments.walk())
+            .filter(|argument| !argument.is_extra())
             .zip(formals)
-            .all(|(arg, (formal, _))| {
-                arg.fkind() == "identifier"
-                    && node_str(arg, code)
-                        .and_then(|name| scan.builtin_pointer(name, arg.start_byte(), code))
-                        .map(str::as_bytes)
-                        == Some(*formal)
+            .all(|(arg, formal)| match formal.ty {
+                ReadOnlyFormalType::Pointer(pointee) => {
+                    arg.fkind() == "identifier"
+                        && node_str(arg, code)
+                            .and_then(|name| scan.builtin_pointer(name, arg.start_byte(), code))
+                            .map(str::as_bytes)
+                            == Some(pointee)
+                }
+                ReadOnlyFormalType::Bool => matches!(arg.fkind(), "true" | "false"),
             })
         {
             result.push((*name, statement.start_byte()));
