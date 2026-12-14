@@ -1289,6 +1289,39 @@ fn c_call_through_a_proven_local_function_pointer_names_its_target() {
         );
     }
 
+    for lang in ["c", "cpp"] {
+        for (declarations, invocation) in [
+            ("#define LOCAL void (*run)(char *) = other\n", "LOCAL"),
+            (
+                "#define LOCAL(name) void (*name)(char *) = other\n",
+                "LOCAL(run)",
+            ),
+            (
+                "#define LOCAL(name) void (*name)(char *) = other\n#define BIND LOCAL\n",
+                "BIND(run)",
+            ),
+        ] {
+            let src = format!(
+                "{head}{declarations}void f(char *s) {{ {invocation}; void (*h)(char *) = run; h(s); }}"
+            );
+            let callees = callees_of(&src, lang);
+            assert!(
+                callees.iter().any(|c| c == "(*h)"),
+                "{lang} {invocation}: {callees:?}"
+            );
+            assert!(
+                !callees.iter().any(|c| c == "run"),
+                "{lang} {invocation}: {callees:?}"
+            );
+        }
+
+        let src = format!(
+            "{head}#define DISCARD(x) ((void)(x))\nvoid f(char *s) {{ DISCARD(s); void (*h)(char *) = run; h(s); }}"
+        );
+        let callees = callees_of(&src, lang);
+        assert!(callees.iter().any(|c| c == "run"), "{lang}: {callees:?}");
+    }
+
     let refused = [
         // two targets
         (

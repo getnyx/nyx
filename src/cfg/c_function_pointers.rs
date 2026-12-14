@@ -612,9 +612,27 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
     // Local bindings that do not come from ordinary declaration nodes.
     let mut declared = BTreeSet::new();
     let declarator_field = func.language().field_id_for_name("declarator");
-    let mut stack = vec![func];
-    while let Some(n) = stack.pop() {
-        match n.fkind() {
+    let mut stack = vec![(func, false)];
+    while let Some((n, in_macro)) = stack.pop() {
+        let kind = n.fkind();
+        // A macro can substitute an argument into a declaration. Account
+        // for the argument's name even when the unexpanded syntax parses
+        // as a call, a declarator, or a macro-supplied type.
+        let macro_name_field = match kind {
+            "call_expression" => Some("function"),
+            "function_declarator" => Some("declarator"),
+            "macro_type_specifier" => Some("name"),
+            _ => None,
+        };
+        let in_macro = in_macro
+            || macro_name_field
+                .and_then(|field| n.child_by_field_name(field))
+                .and_then(unqualified_name)
+                .is_some_and(|name| file.macro_names.contains(text(name, code)));
+        if in_macro && matches!(kind, "identifier" | "type_identifier" | "field_identifier") {
+            declared.insert(text(n, code));
+        }
+        match kind {
             "gnu_asm_expression" | "asm_statement" => return FunctionTargets::new(),
             "identifier" => by_name.entry(text(n, code)).or_default().push(n),
             "function_definition" if n.id() != func.id() => {
@@ -650,7 +668,7 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
                 parents
                     .links
                     .insert(c.id(), (n, cursor.field_id() == declarator_field));
-                stack.push(c);
+                stack.push((c, in_macro));
                 if !cursor.goto_next_sibling() {
                     break;
                 }
@@ -672,6 +690,7 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             let target = pointer_target(name, uses, lang, code, &parents)?;
             let functions = file.functions.get(&target.0)?;
             if file.macro_names.contains(&target.0)
+                || file.macro_words.contains(&target.0)
                 || declared.contains(target.0.as_str())
                 || (lang == "cpp"
                     && (file.cpp_ambiguous.contains(&target.0)
