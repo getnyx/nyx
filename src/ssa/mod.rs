@@ -99,6 +99,17 @@ pub fn optimize_ssa_with_param_types(
 ) -> OptimizeResult {
     // 1. Constant propagation (SCCP)
     let cp = const_prop::const_propagate(body);
+    optimize_ssa_with_constants(body, cfg, lang, param_types, cp)
+}
+
+/// Consume the propagation result for this exact body, before any rewrites.
+pub(crate) fn optimize_ssa_with_constants(
+    body: &mut SsaBody,
+    cfg: &Cfg,
+    lang: Option<Lang>,
+    param_types: &[Option<TypeKind>],
+    cp: const_prop::ConstPropResult,
+) -> OptimizeResult {
     let mut branches_pruned = const_prop::apply_const_prop(body, &cp);
     // 1b. Fold pure integer-arithmetic comparison branch conditions that SCCP
     //     cannot reach (the comparison is held on the terminator, not an SSA

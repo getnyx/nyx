@@ -389,20 +389,16 @@ impl Finding {
     }
 }
 
-/// Pre-compute module aliases from an unoptimized SSA body for JS/TS.
-///
-/// Runs const propagation (read-only) to get constant values, then detects
-/// `require()` calls to known modules and propagates through phis/copies.
-/// Used to make module aliases available during summary extraction.
+/// Collect JS/TS module aliases using the same constants as the summary probe.
 fn compute_module_aliases_for_summary(
     ssa: &crate::ssa::SsaBody,
+    values: &crate::ssa::const_prop::ConstValues,
     lang: Lang,
 ) -> std::collections::HashMap<crate::ssa::SsaValue, smallvec::SmallVec<[String; 2]>> {
     if !matches!(lang, Lang::JavaScript | Lang::TypeScript) {
         return std::collections::HashMap::new();
     }
-    let cp = crate::ssa::const_prop::const_propagate(ssa);
-    crate::ssa::const_prop::collect_module_aliases(ssa, &cp.values)
+    crate::ssa::const_prop::collect_module_aliases(ssa, values)
 }
 
 /// Build a per-file cross-package import lookup for Phase 09 cross-file IPA.
@@ -2400,7 +2396,7 @@ pub(crate) fn extract_intra_file_ssa_summaries(
         };
         // Match the `_from_bodies` path: prune dead constant branches before
         // the summary probe (see `prefold_dead_branches_for_summary`).
-        prefold_dead_branches_for_summary(&mut func_ssa, cfg);
+        let cp = prefold_dead_branches_for_summary(&mut func_ssa, cfg);
 
         // `formal_params` is authoritative even when it is empty. SSA lowering
         // also emits Param ops for external captures; counting those as arity
@@ -2416,16 +2412,17 @@ pub(crate) fn extract_intra_file_ssa_summaries(
         // everything else falls through the observable-effects filter
         // below.
         //
-        // Pre-compute module aliases for JS/TS (read-only const prop pass)
-        let mod_aliases = compute_module_aliases_for_summary(&func_ssa, lang);
+        // Pre-compute module aliases for JS/TS.
+        let mod_aliases = compute_module_aliases_for_summary(&func_ssa, &cp.values, lang);
         let mod_aliases_ref = if mod_aliases.is_empty() {
             None
         } else {
             Some(&mod_aliases)
         };
 
-        let summary = ssa_transfer::extract_ssa_func_summary(
+        let summary = ssa_transfer::extract_ssa_func_summary_with_constants(
             &func_ssa,
+            &cp,
             cfg,
             local_summaries,
             global_summaries,
@@ -2436,6 +2433,8 @@ pub(crate) fn extract_intra_file_ssa_summaries(
             mod_aliases_ref,
             None,
             Some(&formal_params),
+            None,
+            None,
             None,
             None,
         );
@@ -2496,9 +2495,22 @@ pub(crate) fn extract_intra_file_ssa_summaries(
 /// [`crate::ssa::const_prop::fold_constant_branches`] is applied (no copy-prop /
 /// DCE), so the change is limited to provably-dead arithmetic-comparison
 /// branches; the body's value numbering is otherwise untouched.
-fn prefold_dead_branches_for_summary(func_ssa: &mut crate::ssa::SsaBody, cfg: &crate::cfg::Cfg) {
-    let cp = crate::ssa::const_prop::const_propagate(func_ssa);
-    crate::ssa::const_prop::fold_constant_branches(func_ssa, cfg, &cp.values);
+///
+/// Return facts for the *resulting* body. The probe and optimizer can
+/// share them until the next mutation.
+fn prefold_dead_branches_for_summary(
+    func_ssa: &mut crate::ssa::SsaBody,
+    cfg: &crate::cfg::Cfg,
+) -> crate::ssa::const_prop::ConstPropResult {
+    use crate::ssa::const_prop::{const_propagate, fold_constant_branches};
+
+    let cp = const_propagate(func_ssa);
+    if fold_constant_branches(func_ssa, cfg, &cp.values) == 0 {
+        return cp;
+    }
+    // Removing an edge can narrow phis and change reachability.
+    drop(cp);
+    const_propagate(func_ssa)
 }
 
 pub(crate) fn lower_all_functions_from_bodies(
@@ -2600,7 +2612,7 @@ fn lower_all_functions_from_bodies_inner(
         perf_lower_record(0, _t_lower.elapsed().as_micros());
         // Prune dead constant branches before the summary probe so a helper's
         // dead `else x = param` does not surface as a spurious param→return.
-        prefold_dead_branches_for_summary(&mut func_ssa, &body.graph);
+        let cp = prefold_dead_branches_for_summary(&mut func_ssa, &body.graph);
 
         let param_count = if !formal_params.is_empty() {
             formal_params.len()
@@ -2638,7 +2650,7 @@ fn lower_all_functions_from_bodies_inner(
         // entries.
         {
             let _t_extract = std::time::Instant::now();
-            let mod_aliases = compute_module_aliases_for_summary(&func_ssa, lang);
+            let mod_aliases = compute_module_aliases_for_summary(&func_ssa, &cp.values, lang);
             let mod_aliases_ref = if mod_aliases.is_empty() {
                 None
             } else {
@@ -2654,8 +2666,9 @@ fn lower_all_functions_from_bodies_inner(
             } else {
                 None
             };
-            let summary = ssa_transfer::extract_ssa_func_summary(
+            let summary = ssa_transfer::extract_ssa_func_summary_with_constants(
                 &func_ssa,
+                &cp,
                 &body.graph,
                 local_summaries,
                 global_summaries,
@@ -2666,8 +2679,10 @@ fn lower_all_functions_from_bodies_inner(
                 mod_aliases_ref,
                 locator,
                 Some(formal_params),
+                None,
                 formal_destructured,
                 param_types_ref,
+                None,
             );
 
             // Phase 10 — annotate entry-point summaries.  The pass-2
@@ -2764,11 +2779,12 @@ fn lower_all_functions_from_bodies_inner(
         let param_types_ref = overridden_param_types
             .as_deref()
             .unwrap_or(body.meta.param_types.as_slice());
-        let opt = crate::ssa::optimize_ssa_with_param_types(
+        let opt = crate::ssa::optimize_ssa_with_constants(
             &mut func_ssa,
             &body.graph,
             Some(lang),
             param_types_ref,
+            cp,
         );
         perf_lower_record(2, _t_opt.elapsed().as_micros());
 
@@ -3133,7 +3149,9 @@ fn rerun_extraction_with_augmented_summaries(
         }
 
         let interner = SymbolInterner::from_cfg(parent_cfg);
-        let mod_aliases = compute_module_aliases_for_summary(&callee.ssa, lang);
+        // The optimized body is a different graph from the initial probe.
+        let cp = crate::ssa::const_prop::const_propagate(&callee.ssa);
+        let mod_aliases = compute_module_aliases_for_summary(&callee.ssa, &cp.values, lang);
         let mod_aliases_ref = if mod_aliases.is_empty() {
             None
         } else {
@@ -3150,8 +3168,9 @@ fn rerun_extraction_with_augmented_summaries(
         } else {
             None
         };
-        let new_summary = ssa_transfer::extract_ssa_func_summary_full(
+        let new_summary = ssa_transfer::extract_ssa_func_summary_with_constants(
             &callee.ssa,
+            &cp,
             parent_cfg,
             local_summaries,
             global_summaries,
