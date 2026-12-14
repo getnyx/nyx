@@ -1184,6 +1184,10 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    let reqwest_execute_destination = (lang == "rust")
+        .then(|| call_ast.and_then(|call| rust_reqwest::execute_destination(call, code)))
+        .flatten();
+
     // Gated sinks: argument-sensitive classification (e.g., setAttribute).
     // Runs for any node containing a classifiable call, regardless of StmtKind.
     //
@@ -2819,7 +2823,8 @@ pub(in crate::cfg) fn push_node<'a>(
         || xpath_gate_labelled
         || pathlib_operand.is_some()
         || go_template_inputs.is_some()
-        || axum_html_body.is_some())
+        || axum_html_body.is_some()
+        || reqwest_execute_destination.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
@@ -2836,6 +2841,15 @@ pub(in crate::cfg) fn push_node<'a>(
         && let Some(tree) = nested_calls.as_mut()
     {
         tree.sink_inputs.push((body.start_byte(), body.end_byte()));
+    }
+
+    if let (Some(destination), Some(call), Some(tree)) =
+        (reqwest_execute_destination, call_ast, nested_calls.as_mut())
+        && call.start_byte() <= destination.start_byte()
+        && destination.end_byte() <= call.end_byte()
+    {
+        tree.sink_inputs
+            .push((destination.start_byte(), destination.end_byte()));
     }
 
     let ConditionFacts {
@@ -3038,6 +3052,17 @@ pub(in crate::cfg) fn push_node<'a>(
             uses.push(binding);
         }
     }
+    if let Some(destination) = reqwest_execute_destination {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        collect_idents_with_paths(destination, code, &mut names, &mut paths);
+        paths.extend(names);
+        // The call's request is still argument zero. Only its URL feeds the
+        // separate SSRF payload position, even if a header/body is pre-emitted.
+        uses.extend(paths.iter().cloned());
+        arg_uses.resize_with(2, Vec::new);
+        arg_uses[1] = paths;
+    }
     // String-literal values at each positional argument, parallel to
     // `arg_uses`.  Populated whenever there is a call AST so downstream
     // passes (static-map, symex, sink suppression) can consume literals
@@ -3185,6 +3210,7 @@ pub(in crate::cfg) fn push_node<'a>(
         && pathlib_operand.is_none()
         && go_template_inputs.is_none()
         && axum_html_body.is_none()
+        && reqwest_execute_destination.is_none()
     {
         call_ast
             .map(|cn| has_only_literal_args(cn, code))

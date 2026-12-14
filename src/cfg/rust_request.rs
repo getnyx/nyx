@@ -644,6 +644,24 @@ pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
 /// Resolve a client constructor's owner in the enclosing module. Block
 /// imports of its root and glob imports can shadow the module binding.
 pub(super) fn reqwest_client_type(at: Node, name: &str, code: &[u8]) -> bool {
+    reqwest_type(
+        at,
+        name,
+        code,
+        &["reqwest::Client", "reqwest::blocking::Client"],
+    )
+}
+
+pub(super) fn reqwest_request_type(at: Node, name: &str, code: &[u8]) -> bool {
+    reqwest_type(
+        at,
+        name,
+        code,
+        &["reqwest::Request", "reqwest::blocking::Request"],
+    )
+}
+
+fn reqwest_type(at: Node, name: &str, code: &[u8], types: &[&str]) -> bool {
     let name = name.strip_prefix("::").unwrap_or(name);
     let root = name.split("::").next().unwrap_or(name);
     let mut enclosing = at.parent();
@@ -672,12 +690,7 @@ pub(super) fn reqwest_client_type(at: Node, name: &str, code: &[u8]) -> bool {
     }
     FILE_SCOPE.with_borrow(|scope| {
         !scope.conditional_uses.contains(root)
-            && resolves_to(
-                scope,
-                scope.handler_uses(at),
-                name,
-                &["reqwest::Client", "reqwest::blocking::Client"],
-            )
+            && resolves_to(scope, scope.handler_uses(at), name, types)
     })
 }
 
