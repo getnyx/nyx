@@ -194,6 +194,18 @@ fn stable_binding(root: Node<'_>, bytes: &[u8], name: Node<'_>, lang: Lang) -> O
     {
         return None;
     }
+    // Ruby aliases can use quoted or interpolated symbols, so checking
+    // identifier spellings cannot establish that an alias leaves this name alone.
+    if lang == Lang::Ruby
+        && ["alias", "undef"].into_iter().any(|keyword| {
+            source.match_indices(keyword).any(|(start, _)| {
+                root.named_descendant_for_byte_range(start, start + keyword.len())
+                    .is_some_and(|node| node.kind() == keyword)
+            })
+        })
+    {
+        return None;
+    }
     // PHP function names are case-insensitive, and lowering can discard the
     // namespace context of a bare call.
     if lang == Lang::Php {

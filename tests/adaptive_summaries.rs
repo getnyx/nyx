@@ -571,6 +571,11 @@ outer();
         ),
         ("rb", ruby.to_owned(), ("unused.txt", "")),
         (
+            "rb",
+            ruby.replace("alias choose other", "alias :'choose' :other"),
+            ("unused.txt", ""),
+        ),
+        (
             "js",
             js.to_owned(),
             (
@@ -584,7 +589,8 @@ outer();
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let db = temp.path().join("index.sqlite");
-        fs::write(root.join(format!("main.{ext}")), &code).unwrap();
+        let main = root.join(format!("main.{ext}"));
+        fs::write(&main, &code).unwrap();
         fs::write(root.join(support.0), support.1).unwrap();
         let line = code
             .lines()
@@ -597,16 +603,24 @@ outer();
             expected,
             "{code}"
         );
-        for _ in 0..2 {
-            let findings = scan_with_index_parallel(
-                "adaptive",
-                Indexer::init(&db).unwrap(),
-                cfg,
-                false,
-                &root,
+        let indexed = || {
+            observations(
+                scan_with_index_parallel(
+                    "adaptive",
+                    Indexer::init(&db).unwrap(),
+                    cfg,
+                    false,
+                    &root,
+                )
+                .unwrap(),
             )
-            .unwrap();
-            assert_eq!(observations(findings), expected, "{code}");
+        };
+        assert_eq!(indexed(), expected, "{code}");
+        assert_eq!(indexed(), expected, "{code}");
+        if ext == "js" {
+            fs::write(&main, code.replace("    const choose = other;\n", "")).unwrap();
+            assert!(observations(scan_no_index(&root, cfg).unwrap()).is_empty());
+            assert!(indexed().is_empty());
         }
     }
 }
