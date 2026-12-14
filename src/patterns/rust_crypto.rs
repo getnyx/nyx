@@ -522,13 +522,12 @@ fn local_value_shadows(mut here: Node<'_>, name: &str, code: &[u8]) -> bool {
                     return true;
                 }
             }
-            "let_chain" => {
+            "let_chain"
                 if children(scope)
                     .take_while(|part| *part != here)
-                    .any(|condition| condition_binds(condition, name, code))
-                {
-                    return true;
-                }
+                    .any(|condition| condition_binds(condition, name, code)) =>
+            {
+                return true;
             }
             _ => {}
         }
