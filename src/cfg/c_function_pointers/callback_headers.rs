@@ -117,8 +117,8 @@ impl CallbackMacroHeaders {
             .iter()
             .filter(|file| {
                 matches!(
-                    crate::utils::ext::lowercase_ext(file),
-                    Some("h" | "hh" | "hpp" | "hxx" | "inc")
+                    file.extension().and_then(std::ffi::OsStr::to_str),
+                    Some("h" | "H" | "hh" | "hpp" | "hxx" | "h++" | "inc")
                 )
             })
             .collect();
