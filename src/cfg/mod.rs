@@ -157,6 +157,7 @@ mod rust_request;
 mod rust_response_sinks;
 pub(crate) mod rust_returned_text;
 mod rust_shell_words;
+pub(crate) use rust_shell_words::immutable_local as rust_immutable_local;
 pub(crate) mod rust_spawn;
 mod rust_std_names;
 mod rust_string_mutation;

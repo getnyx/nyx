@@ -343,6 +343,12 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == crate::patterns::rust_cookie::RULE_ID
+            && !vuln_node
+                .is_some_and(|n| crate::patterns::rust_cookie::has_insecure_cookie(n, self.bytes))
+        {
+            return None;
+        }
         // Go TLS rules: the query finds a config field; `go_tls` resolves the
         // package, the constant value and whether a used config keeps it.
         if crate::patterns::go_tls::is_rule(meta.id)

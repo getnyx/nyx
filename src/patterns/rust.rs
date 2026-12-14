@@ -16,6 +16,7 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 pub const PATTERNS: &[Pattern] = &[
     crypto::WEAK_RANDOM,
     crypto::WEAK_CIPHER,
+    super::rust_cookie::PATTERN,
     // ── Tier A: Memory Safety (unsafe) ─────────────────────────────────
     Pattern {
         id: "rs.memory.transmute",

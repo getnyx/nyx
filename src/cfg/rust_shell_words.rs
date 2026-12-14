@@ -88,7 +88,7 @@ pub(super) fn tuple_may_bind(pattern: Node, name: &str, code: &[u8]) -> Option<b
 /// Find the nearest binding in the same statement block. A binding with a
 /// pattern other than a single name ends the search conservatively, except a
 /// tuple of plain names that does not include the name.
-pub(super) fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+pub(crate) fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
     let declaration = immutable_declaration(at, name, code)?;
     if declaration.child_by_field_name("pattern")?.fkind() != "identifier" {
         return None;
