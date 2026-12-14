@@ -72,8 +72,8 @@ fn legacy_cipher(path: &str) -> bool {
     )
 }
 
-/// Encrypting each chunk with the same bare AES primitive and no operation
-/// between slicing and encrypting the chunk implements ECB.
+/// Applying bare AES to independent blocks of padded text implements ECB.
+/// Independent encryption of other block streams can generate a keystream.
 fn independent_aes_blocks(call: Node<'_>, function: Node<'_>, code: &[u8]) -> Option<()> {
     let receiver = function.child_by_field_name("value")?;
     let name = spelling(receiver, code)?;
@@ -101,10 +101,12 @@ fn independent_aes_blocks(call: Node<'_>, function: Node<'_>, code: &[u8]) -> Op
     if !matches!(
         name_field(chunk_method, "field", code),
         Some("chunks_exact_mut" | "chunks_mut")
-    ) || one_argument(chunks)?.utf8_text(code).ok()? != "16"
+    ) || !is_aes_block_size(one_argument(chunks)?, code)
     {
         return None;
     }
+    let buffer = chunk_method.child_by_field_name("value")?;
+    padded_text(loop_node, buffer, code)?;
     let chunk = loop_node.child_by_field_name("pattern")?;
     let block_arg = block_argument(one_argument(call)?, code, 0)?;
     if chunk.kind() != "identifier" || spelling(chunk, code)? != spelling(block_arg, code)? {
@@ -125,6 +127,106 @@ fn independent_aes_blocks(call: Node<'_>, function: Node<'_>, code: &[u8]) -> Op
         "aes::Aes128" | "aes::Aes192" | "aes::Aes256"
     )
     .then_some(())
+}
+
+/// Establish that the buffer comes from copying text and applying PKCS#7
+/// padding. Consecutive statements rule out a buffer update between that
+/// copy, padding calculation, resize, and encryption loop.
+fn padded_text(loop_node: Node<'_>, buffer: Node<'_>, code: &[u8]) -> Option<()> {
+    let buffer_name = identifier(buffer, code)?;
+    let resize = prior_statement(containing_statement(loop_node)?)?;
+    let padding = prior_statement(resize)?;
+    let origin = prior_statement(padding)?;
+    if origin.kind() != "let_declaration"
+        || padding.kind() != "let_declaration"
+        || identifier(origin.child_by_field_name("pattern")?, code)? != buffer_name
+    {
+        return None;
+    }
+    let padding_name = identifier(padding.child_by_field_name("pattern")?, code)?;
+    let (text_bytes, to_vec_args) =
+        method_named(origin.child_by_field_name("value")?, "to_vec", code)?;
+    let (_, as_bytes_args) = method_named(text_bytes, "as_bytes", code)?;
+    if children(to_vec_args).next().is_some() || children(as_bytes_args).next().is_some() {
+        return None;
+    }
+
+    let (block, remainder) = binary(padding.child_by_field_name("value")?, "-")?;
+    let (length, modulus) = binary(remainder, "%")?;
+    if !is_aes_block_size(block, code)
+        || !is_aes_block_size(modulus, code)
+        || !buffer_length(length, buffer_name, code)
+    {
+        return None;
+    }
+
+    let (resized_buffer, args) = method_named(resize.named_child(0)?, "resize", code)?;
+    let mut args = children(args);
+    let (length, appended) = binary(args.next()?, "+")?;
+    let byte = peel(args.next()?)?;
+    (identifier(resized_buffer, code)? == buffer_name
+        && args.next().is_none()
+        && buffer_length(length, buffer_name, code)
+        && identifier(appended, code)? == padding_name
+        && byte.kind() == "type_cast_expression"
+        && spelling(byte.child_by_field_name("type")?, code)? == "u8"
+        && identifier(byte.child_by_field_name("value")?, code)? == padding_name)
+        .then_some(())
+}
+
+fn containing_statement(node: Node<'_>) -> Option<Node<'_>> {
+    let parent = node.parent()?;
+    Some(if parent.kind() == "expression_statement" {
+        parent
+    } else {
+        node
+    })
+}
+
+fn prior_statement(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
+        .find(|n| !n.is_extra())
+}
+
+fn identifier<'c>(node: Node<'_>, code: &'c [u8]) -> Option<&'c str> {
+    let node = peel(node)?;
+    (node.kind() == "identifier").then(|| spelling(node, code))?
+}
+
+fn is_aes_block_size(node: Node<'_>, code: &[u8]) -> bool {
+    peel(node)
+        .is_some_and(|node| node.kind() == "integer_literal" && spelling(node, code) == Some("16"))
+}
+
+fn binary<'t>(node: Node<'t>, operator: &str) -> Option<(Node<'t>, Node<'t>)> {
+    let node = peel(node)?;
+    if node.kind() != "binary_expression"
+        || node.child_by_field_name("operator")?.kind() != operator
+    {
+        return None;
+    }
+    Some((
+        node.child_by_field_name("left")?,
+        node.child_by_field_name("right")?,
+    ))
+}
+
+fn method_named<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<(Node<'t>, Node<'t>)> {
+    let call = peel(call)?;
+    let function = callee(call)?;
+    if function.kind() != "field_expression" || name_field(function, "field", code)? != name {
+        return None;
+    }
+    Some((
+        function.child_by_field_name("value")?,
+        call.child_by_field_name("arguments")?,
+    ))
+}
+
+fn buffer_length(call: Node<'_>, buffer: &str, code: &[u8]) -> bool {
+    method_named(call, "len", code).is_some_and(|(receiver, args)| {
+        identifier(receiver, code) == Some(buffer) && children(args).next().is_none()
+    })
 }
 
 fn one_argument(call: Node<'_>) -> Option<Node<'_>> {
@@ -173,12 +275,7 @@ fn unwrap_constructor<'t>(initializer: Node<'t>, code: &[u8]) -> Option<Node<'t>
 
 /// Only the then branch of a direct `if let Ok(..)` binds this cipher.
 fn condition_initializer<'t>(loop_node: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
-    let parent = loop_node.parent()?;
-    let statement = if parent.kind() == "expression_statement" {
-        parent
-    } else {
-        loop_node
-    };
+    let statement = containing_statement(loop_node)?;
     let block = statement.parent()?;
     let guard = block.parent()?;
     if guard.kind() != "if_expression" || guard.child_by_field_name("consequence") != Some(block) {
