@@ -2672,16 +2672,24 @@ pub(in crate::cfg) fn push_node<'a>(
     // function that happens to share the name in this or another file.  It
     // names the function the pointer holds when that function is proven.
     let mut cpp_indirect_call = false;
-    if labels.is_empty()
+    if let Some(cn) = call_ast
         && matches!(lang, "c" | "cpp")
-        && let Some(cn) = call_ast
     {
-        callee = callee.map(|c| {
-            let (target, indirect) =
-                super::super::c_function_pointers::spelled_callee(cn, c, lang, code);
-            cpp_indirect_call = lang == "cpp" && indirect;
-            target
-        });
+        if labels.is_empty() {
+            callee = callee.map(|c| {
+                let (target, indirect) =
+                    super::super::c_function_pointers::spelled_callee(cn, c, lang, code);
+                cpp_indirect_call = lang == "cpp" && indirect;
+                target
+            });
+        } else if lang == "cpp" {
+            cpp_indirect_call = cn
+                .child_by_field_name("function")
+                .and_then(|function| function.utf8_text(code).ok())
+                .is_some_and(|spelling| {
+                    super::super::helpers::c_callee_local_pointer(cn, spelling, code).is_some()
+                });
+        }
     }
     // A Go call the label rules know only through an import alias
     // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's

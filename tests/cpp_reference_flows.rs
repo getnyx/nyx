@@ -702,6 +702,12 @@ int run() {
         .replace("callback)(char *&)", "callback)(char *&, int)")
         .replace("callback(cur);", "(*callback)(cur, 0);");
     assert!(one(&format!("{includes}{extra_argument}")));
+    let labeled = body
+        .replace("(*callback)", "(*popen)")
+        .replace("callback(cur)", "popen(cur)");
+    assert!(one(&format!(
+        "{includes}namespace unrelated {{ void popen(char *&); }}\n{labeled}"
+    )));
 }
 
 #[test]
