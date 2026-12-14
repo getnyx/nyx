@@ -57,7 +57,7 @@ mod nested {
 "#;
     assert_eq!(
         findings(WEAK_RANDOM, source, uses_weak_random),
-        [5, 8, 10, 12, 18]
+        [5, 8, 10, 12, 19]
     );
 }
 
