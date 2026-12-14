@@ -509,6 +509,27 @@ fn local_value_shadows(mut here: Node<'_>, name: &str, code: &[u8]) -> bool {
                     return true;
                 }
             }
+            "if_expression" | "while_expression"
+                if scope
+                    .child_by_field_name("consequence")
+                    .or_else(|| scope.child_by_field_name("body"))
+                    == Some(here) =>
+            {
+                if scope
+                    .child_by_field_name("condition")
+                    .is_some_and(|condition| condition_binds(condition, name, code))
+                {
+                    return true;
+                }
+            }
+            "let_chain" => {
+                if children(scope)
+                    .take_while(|part| *part != here)
+                    .any(|condition| condition_binds(condition, name, code))
+                {
+                    return true;
+                }
+            }
             _ => {}
         }
         here = scope;

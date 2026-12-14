@@ -81,6 +81,40 @@ fn mint() {
 }
 
 #[test]
+fn condition_bindings_shadow_imports_only_where_they_are_visible() {
+    let source = r#"
+use fastrand::u64;
+fn mint(callback: Option<fn(std::ops::RangeFull) -> u64>) {
+    if let Some(u64) = {
+        let nonce = u64(..); // finding
+        callback
+    } {
+        let session_token = u64(..);
+    } else {
+        let session_token = u64(..); // finding
+    }
+    while let Some(u64) = callback {
+        let reset_token = u64(..);
+        break;
+    }
+    if let Some(u64) = callback && {
+        let api_key = u64(..);
+        api_key > 0
+    } {
+        let csrf_token = u64(..);
+    }
+}
+"#;
+    let expected: Vec<_> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with("// finding"))
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(findings(WEAK_RANDOM, source, uses_weak_random), expected);
+}
+
+#[test]
 fn random_generator_assignment_and_shadowing_reset_the_proof() {
     let source = r#"
 use rand::rngs::StdRng;
