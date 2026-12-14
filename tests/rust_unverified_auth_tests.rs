@@ -502,6 +502,19 @@ pub fn login(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
 "#,
         ),
         (
+            "underscore_result_enforced",
+            r#"
+fn check_permission(scope: &str) -> bool { scope == "public" }
+pub fn page(scope: &str) -> Option<&'static str> {
+    let _permitted = check_permission(scope);
+    if !_permitted {
+        return None;
+    }
+    Some("page")
+}
+"#,
+        ),
+        (
             "checked_again_later",
             r#"
 fn has_role(user: &str, role: &str) -> bool { user == role }
@@ -537,6 +550,70 @@ fn check_permission(user: &str, doc: &str) -> Result<(), String> {
 pub fn document(user: &str, doc: &str) -> Result<String, String> {
     check_permission(user, doc)?;
     Ok(doc.to_string())
+}
+"#,
+        ),
+        (
+            "local_verifier_module",
+            r#"
+mod bcrypt {
+    pub fn verify(scope: &str) -> Result<(), &'static str> {
+        if scope == "public" { Ok(()) } else { Err("restricted") }
+    }
+}
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+"#,
+        ),
+        (
+            "local_verifier_import",
+            r#"
+mod checks {
+    pub fn verify(scope: &str) -> Result<(), &'static str> {
+        if scope == "public" { Ok(()) } else { Err("restricted") }
+    }
+}
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    use crate::checks as bcrypt;
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+"#,
+        ),
+        (
+            "macro_declares_local_verifier",
+            r#"
+macro_rules! local_checks {
+    () => {
+        mod bcrypt {
+            pub fn verify(scope: &str) -> Result<(), &'static str> {
+                if scope == "public" { Ok(()) } else { Err("restricted") }
+            }
+        }
+    };
+}
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    local_checks!();
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+"#,
+        ),
+        (
+            "denial_macro",
+            r#"
+macro_rules! warn {
+    ($reason:literal) => { return super::desk::DeskResponse::refuse($reason) };
+}
+fn check_permission(user: &str) -> bool { user == "staff" }
+pub fn panel(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !check_permission(&user) {
+        warn!("restricted");
+    }
+    super::desk::DeskResponse::done("staff panel")
 }
 "#,
         ),

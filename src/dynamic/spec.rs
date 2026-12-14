@@ -692,7 +692,7 @@ pub fn derive_from_rule_namespace_with(
     summaries: Option<&GlobalSummaries>,
 ) -> Option<HarnessSpec> {
     // Path is required to locate the sink and to extension-check the lang.
-    if diag.path.is_empty() {
+    if is_static_only_rule(&diag.id) || diag.path.is_empty() {
         return None;
     }
 
@@ -806,6 +806,9 @@ pub fn derive_from_func_summary(
     evidence: &crate::evidence::Evidence,
     summary: Option<&FuncSummary>,
 ) -> Option<HarnessSpec> {
+    if is_static_only_rule(&diag.id) {
+        return None;
+    }
     let summary = summary?;
     let param_idx = *summary.tainted_sink_params.first()?;
     let lang = Lang::from_slug(&summary.lang)?;
@@ -925,6 +928,9 @@ pub fn derive_from_callgraph_walk_only(
     summaries: &GlobalSummaries,
     callgraph: &CallGraph,
 ) -> Option<HarnessSpec> {
+    if is_static_only_rule(&diag.id) {
+        return None;
+    }
     let lang = lang_from_path(&diag.path)?;
     let expected_cap = Cap::from_bits_truncate(evidence.sink_caps);
     if expected_cap.is_empty() {
@@ -975,6 +981,9 @@ pub fn derive_from_callgraph_entry_full(
     summaries: Option<&GlobalSummaries>,
     callgraph: Option<&CallGraph>,
 ) -> Option<HarnessSpec> {
+    if is_static_only_rule(&diag.id) {
+        return None;
+    }
     let lang = lang_from_path(&diag.path)?;
     let expected_cap = Cap::from_bits_truncate(evidence.sink_caps);
     if expected_cap.is_empty() {
@@ -2805,6 +2814,33 @@ mod tests {
             hierarchy_edges: vec![],
             entry_kind,
             param_lifetimes: None,
+        }
+    }
+
+    #[test]
+    fn static_auth_diagnostics_do_not_derive_specs_from_namespace_or_summary() {
+        use crate::cfg::rust_unverified_auth::{
+            JWT_UNVERIFIED_RULE, UNENFORCED_PERMISSION_RULE, UNENFORCED_VERIFICATION_RULE,
+        };
+        let evidence = Evidence::default();
+        let summary = FuncSummary {
+            lang: "rust".into(),
+            tainted_sink_params: vec![0],
+            sink_caps: Cap::UNAUTHORIZED_ID.bits(),
+            ..Default::default()
+        };
+        for rule in [
+            JWT_UNVERIFIED_RULE,
+            UNENFORCED_PERMISSION_RULE,
+            UNENFORCED_VERIFICATION_RULE,
+        ] {
+            let diag = Diag {
+                id: rule.into(),
+                path: "src/access.rs".into(),
+                ..Default::default()
+            };
+            assert!(derive_from_rule_namespace(&diag, &evidence).is_none());
+            assert!(derive_from_func_summary(&diag, &evidence, Some(&summary)).is_none());
         }
     }
 

@@ -424,7 +424,7 @@ pub(super) fn cargo_manifest(path: &Path) -> Option<toml::Table> {
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
-fn declared_target_paths(table: &toml::Table) -> impl Iterator<Item = &str> {
+pub(super) fn declared_target_paths(table: &toml::Table) -> impl Iterator<Item = &str> {
     ["bin", "example", "test", "bench"]
         .into_iter()
         .filter_map(|kind| table.get(kind).and_then(toml::Value::as_array))

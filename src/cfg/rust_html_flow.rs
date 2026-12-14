@@ -70,6 +70,8 @@ pub struct TemplateHole {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HtmlTemplate {
     pub holes: Vec<TemplateHole>,
+    /// The annotation describes the value returned by a renderer call.
+    pub is_renderer_result: bool,
 }
 
 /// One rewrite of a character escaping chain.
@@ -1369,6 +1371,10 @@ fn parse_html_template(
     static_macros: bool,
     formals: Option<&[Option<&str>]>,
 ) -> Option<HtmlTemplate> {
+    // Projected templates can repeat the same literal many times. Bound
+    // their expanded text and the number of contextual scans and clones.
+    const MAX_RENDERER_BYTES: usize = 64 * 1024;
+    const MAX_RENDERER_HOLES: usize = 64;
     if !super::rust_request::unshadowed_format(mac, code)
         || !(static_macros || super::language::rust_returns::standard_name("format"))
     {
@@ -1384,6 +1390,9 @@ fn parse_html_template(
         return None;
     }
     let template = super::literals::rust_literal_value(*template, code)?;
+    if formals.is_some() && template.len() > MAX_RENDERER_BYTES {
+        return None;
+    }
 
     // Positional and named arguments.
     let mut positional: Vec<&[Node]> = Vec::new();
@@ -1409,7 +1418,7 @@ fn parse_html_template(
         Name(&'a str),
     }
     let mut text = String::with_capacity(template.len());
-    let mut refs: Vec<(usize, Arg)> = Vec::new();
+    let mut holes = Vec::new();
     let mut next = 0usize;
     let mut rest = template.as_str();
     while let Some(c) = rest.chars().next() {
@@ -1439,57 +1448,72 @@ fn parse_html_template(
                 } else {
                     Arg::Name(arg)
                 };
-                refs.push((text.len(), r));
+                let tokens = match r {
+                    Arg::Index(i) => Some(*positional.get(i)?),
+                    Arg::Name(name) => named.iter().find(|(n, _)| *n == name).map(|(_, t)| *t),
+                };
+                let operand = match (tokens, r, formals) {
+                    (Some([id]), _, Some(formals)) if id.kind() == "identifier" => {
+                        let name = id.utf8_text(code).ok()?;
+                        HoleOperand::Argument(formals.iter().position(|p| *p == Some(name))?)
+                    }
+                    (Some([literal]), _, Some(_)) => {
+                        // A constant can open or close markup around later
+                        // substitutions. Use its Display text when it is known.
+                        let literal = literal_text(*literal, code)?;
+                        if literal.contains(HOLE)
+                            || text.len().saturating_add(literal.len()) > MAX_RENDERER_BYTES
+                        {
+                            return None;
+                        }
+                        text.push_str(&literal);
+                        continue;
+                    }
+                    (None, Arg::Name(name), Some(formals)) => {
+                        HoleOperand::Argument(formals.iter().position(|p| *p == Some(name))?)
+                    }
+                    (_, _, Some(_)) => return None,
+                    (Some(tokens), _, None) => match hole_operand(tokens, code) {
+                        HoleOperand::Value {
+                            root,
+                            wrapper: None,
+                        } => {
+                            let wrapper = first_field(tokens, code)
+                                .and_then(|field| field_wrapper(mac, &root, field, code));
+                            HoleOperand::Value { root, wrapper }
+                        }
+                        operand => operand,
+                    },
+                    (None, Arg::Name(name), None) => HoleOperand::Value {
+                        root: name.to_owned(),
+                        wrapper: None,
+                    },
+                    (None, Arg::Index(_), None) => return None,
+                };
+                if formals.is_some() && holes.len() == MAX_RENDERER_HOLES {
+                    return None;
+                }
+                holes.push((text.len(), operand));
                 text.push(HOLE);
             }
             '}' | HOLE => return None,
             c => text.push(c),
         }
     }
-    if refs.is_empty() {
+    if holes.is_empty() || formals.is_some() && text.len() > MAX_RENDERER_BYTES {
         return None;
     }
-    let mut holes = Vec::with_capacity(refs.len());
-    for (offset, r) in refs {
-        let tokens = match r {
-            Arg::Index(i) => Some(*positional.get(i)?),
-            Arg::Name(name) => named.iter().find(|(n, _)| *n == name).map(|(_, t)| *t),
-        };
-        let operand = match (tokens, r, formals) {
-            (Some([id]), _, Some(formals)) if id.kind() == "identifier" => {
-                let name = id.utf8_text(code).ok()?;
-                HoleOperand::Argument(formals.iter().position(|p| *p == Some(name))?)
-            }
-            (Some(tokens), _, Some(_))
-                if matches!(hole_operand(tokens, code), HoleOperand::Literal) =>
-            {
-                HoleOperand::Literal
-            }
-            (None, Arg::Name(name), Some(formals)) => {
-                HoleOperand::Argument(formals.iter().position(|p| *p == Some(name))?)
-            }
-            (_, _, Some(_)) => return None,
-            (Some(tokens), _, None) => match hole_operand(tokens, code) {
-                HoleOperand::Value {
-                    root,
-                    wrapper: None,
-                } => {
-                    let wrapper = first_field(tokens, code)
-                        .and_then(|field| field_wrapper(mac, &root, field, code));
-                    HoleOperand::Value { root, wrapper }
-                }
-                operand => operand,
-            },
-            (None, Arg::Name(name), None) => HoleOperand::Value {
-                root: name.to_owned(),
-                wrapper: None,
-            },
-            (None, Arg::Index(_), None) => return None,
-        };
-        let need = need_at(&text, offset)?;
-        holes.push(TemplateHole { operand, need });
-    }
-    Some(HtmlTemplate { holes })
+    let holes = holes
+        .into_iter()
+        .map(|(offset, operand)| {
+            let need = need_at(&text, offset)?;
+            Some(TemplateHole { operand, need })
+        })
+        .collect::<Option<_>>()?;
+    Some(HtmlTemplate {
+        holes,
+        is_renderer_result: formals.is_some(),
+    })
 }
 
 /// The field read by an operand `root.field..`.
@@ -1991,6 +2015,7 @@ mod tests {
         assert_eq!(
             templates,
             [HtmlTemplate {
+                is_renderer_result: true,
                 holes: vec![
                     TemplateHole {
                         operand: HoleOperand::Argument(1),
@@ -2003,6 +2028,44 @@ mod tests {
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn local_renderer_literals_contribute_to_markup_context() {
+        let templates = renderer_templates(
+            r#"
+            fn caption(label: &str) -> String {
+                format!("{}{}{}", "<p title='", label, "'>caption</p>")
+            }
+            fn render(label: &str) -> String {
+                let page = caption(label);
+                page
+            }
+            "#,
+        );
+        assert_eq!(
+            templates,
+            [HtmlTemplate {
+                is_renderer_result: true,
+                holes: vec![TemplateHole {
+                    operand: HoleOperand::Argument(0),
+                    need: Need::Quote(b'\''),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn local_renderer_bounds_repeated_literal_expansion() {
+        let literal = "a".repeat(16 * 1024);
+        let repeated = "{0}".repeat(5);
+        let src = format!(
+            "fn caption(label: &str) -> String {{\
+                format!(\"<p>{repeated}{{1}}</p>\", \"{literal}\", label)\
+            }}\
+            fn render(label: &str) -> String {{ let page = caption(label); page }}"
+        );
+        assert!(renderer_templates(&src).is_empty());
     }
 
     #[test]

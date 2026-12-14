@@ -1,7 +1,7 @@
 //! Textual macro scope inherited by out-of-line Rust modules.
 use super::source::ParsedSource;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 /// Check possible declaring files once per file with a confirmed candidate.
@@ -38,6 +38,12 @@ fn inherits(
     ambiguous: impl Fn(&Path, &[&std::ffi::OsStr]) -> bool,
 ) -> bool {
     let Some(root) = root else { return true };
+    if !file.starts_with(root) {
+        return false;
+    }
+    let Some(targets) = cargo_targets(file, root) else {
+        return true;
+    };
     let Some(mut dir) = file.parent() else {
         return true;
     };
@@ -61,13 +67,15 @@ fn inherits(
         }
         descendants.push(child);
         let module_file = dir.with_extension("rs");
-        for parent in [
+        let conventional = [
             dir.join("lib.rs"),
             dir.join("main.rs"),
             dir.join("mod.rs"),
             module_file,
-        ] {
-            if parent != file && parent.starts_with(root) && ambiguous(&parent, &descendants) {
+        ];
+        let other_targets = targets.iter().filter(|path| path.parent() == Some(dir));
+        for parent in conventional.iter().chain(other_targets) {
+            if parent != file && parent.starts_with(root) && ambiguous(parent, &descendants) {
                 return true;
             }
         }
@@ -84,6 +92,82 @@ fn inherits(
         dir = parent;
     }
     true
+}
+
+/// Cargo's named and discovered targets can declare siblings just like
+/// lib.rs and main.rs. Missing crate context leaves macro scope uncertain.
+fn cargo_targets(file: &Path, root: &Path) -> Option<Vec<PathBuf>> {
+    const MAX_TARGETS: usize = 64;
+    const MAX_DIRECTORY_ENTRIES: usize = 512;
+    let Some(package) = crate::rust_resolve::find_crate_root(file, Some(root)) else {
+        return (!super::rust_crate_scope::partial_rust_tree(root)).then(Vec::new);
+    };
+    crate::summary::deps::note_opaque();
+    let manifest = super::rust_crate_scope::cargo_manifest(&package.join("Cargo.toml"))?;
+    let mut paths = Vec::new();
+    let pkg = manifest.get("package");
+    let build = pkg.and_then(|p| p.get("build"));
+    let build = match build.and_then(toml::Value::as_bool) {
+        Some(false) => None,
+        _ if pkg.is_some() => Some(build.and_then(toml::Value::as_str).unwrap_or("build.rs")),
+        _ => None,
+    };
+    for path in super::rust_crate_scope::declared_target_paths(&manifest).chain(build) {
+        let target = package.join(path);
+        if paths.len() == MAX_TARGETS
+            || !target.starts_with(root)
+            || target.components().any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        paths.push(target);
+    }
+    if let Some(pkg) = pkg {
+        for (directory, kind, setting) in [
+            ("src/bin", "bin", "autobins"),
+            ("examples", "example", "autoexamples"),
+            ("tests", "test", "autotests"),
+            ("benches", "bench", "autobenches"),
+        ] {
+            let dir = package.join(directory);
+            if !file.starts_with(&dir) {
+                continue;
+            }
+            let named = manifest.get(kind).and_then(toml::Value::as_array);
+            let auto = pkg
+                .get(setting)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or_else(|| {
+                    named.is_none()
+                        || pkg
+                            .get("edition")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(|e| e != "2015")
+                });
+            for (i, entry) in std::fs::read_dir(&dir).ok()?.enumerate() {
+                if i == MAX_DIRECTORY_ENTRIES {
+                    return None;
+                }
+                let target = entry.ok()?.path();
+                if target.extension().is_none_or(|ext| ext != "rs") || target == file {
+                    continue;
+                }
+                let entry = named.into_iter().flatten().find(|t| {
+                    t.get("name")
+                        .and_then(toml::Value::as_str)
+                        .map(std::ffi::OsStr::new)
+                        == target.file_stem()
+                });
+                if entry.map_or(auto, |target| target.get("path").is_none()) {
+                    if paths.len() == MAX_TARGETS {
+                        return None;
+                    }
+                    paths.push(target);
+                }
+            }
+        }
+    }
+    Some(paths)
 }
 
 /// An inline module or a path override can select a different type from the
@@ -667,4 +751,71 @@ fn has_attribute_token(attribute: Node, name: &str, bytes: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn declared_cargo_targets_contribute_textual_macro_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "presenter"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "presenter"
+path = "src/presentation.rs"
+"#,
+        )
+        .unwrap();
+        let parent = src.join("presentation.rs");
+        let child = src.join("view.rs");
+        fs::write(
+            &child,
+            "pub fn caption() -> String { format!(\"Caption\") }",
+        )
+        .unwrap();
+        let format = "macro_rules! format { ($($t:tt)*) => { String::new() } }";
+        fs::write(&parent, format!("{format}\nmod view;\nfn main() {{}}")).unwrap();
+        assert!(inherits_format(&child, Some(root)));
+        fs::write(&parent, format!("mod view;\n{format}\nfn main() {{}}")).unwrap();
+        assert!(!inherits_format(&child, Some(root)));
+        assert!(inherits_format(&child, Some(&src)));
+    }
+
+    #[test]
+    fn discovered_cargo_targets_can_declare_modules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"presenter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let bins = root.join("src/bin");
+        fs::create_dir_all(&bins).unwrap();
+        fs::write(
+            bins.join("presenter.rs"),
+            "macro_rules! format { ($($t:tt)*) => { String::new() } } mod view; fn main() {}",
+        )
+        .unwrap();
+        let child = bins.join("view.rs");
+        fs::write(
+            &child,
+            "pub fn caption() -> String { format!(\"Caption\") }",
+        )
+        .unwrap();
+        assert!(inherits_format(&child, Some(root)));
+    }
 }

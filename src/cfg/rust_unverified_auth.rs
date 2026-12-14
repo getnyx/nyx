@@ -23,7 +23,7 @@
 use super::helpers::node_str;
 use super::language::rust_returns::resolved_functions;
 use crate::rust_resolve::RustUseMap;
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -87,10 +87,17 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Finding> {
         return Vec::new();
     }
     let mut functions = Vec::new();
+    let mut macros = HashSet::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if n.kind() == "function_item" {
             functions.push(n);
+        } else if n.kind() == "macro_definition"
+            && let Some(name) = n
+                .child_by_field_name("name")
+                .and_then(|n| node_str(n, code))
+        {
+            macros.insert(name.trim_start_matches("r#"));
         }
         stack.extend(n.named_children(&mut n.walk()));
     }
@@ -120,7 +127,9 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Finding> {
         splits: HashMap::new(),
         active: HashSet::new(),
         lets: HashMap::new(),
-        imports: OnceCell::new(),
+        macros,
+        macro_use: contains(code, b"macro_use"),
+        imports: RefCell::new(HashMap::new()),
     };
     let mut out = Vec::new();
     for f in functions {
@@ -252,7 +261,73 @@ struct Cx<'t, 'c> {
     /// Origins of `let` values by statement and search depth, so a chain of
     /// bindings whose calls take many arguments is searched once.
     lets: HashMap<(usize, u8), Option<Origin<'t>>>,
-    imports: OnceCell<RustUseMap>,
+    macros: HashSet<&'c str>,
+    macro_use: bool,
+    imports: RefCell<HashMap<usize, ScopeImports<'t>>>,
+}
+
+#[derive(Default)]
+struct ScopeImports<'t> {
+    uses: RustUseMap,
+    blocked: BTreeSet<String>,
+    statement_macros: smallvec::SmallVec<[Node<'t>; 4]>,
+    uncertain: bool,
+}
+
+impl<'t> ScopeImports<'t> {
+    fn new(scope: Node<'t>, code: &[u8]) -> Self {
+        if scope.named_child_count() > 4096
+            || crate::rust_resolve::uncertain_module_body(scope, code)
+            || scope
+                .named_children(&mut scope.walk())
+                .any(|item| item.kind() == "use_declaration" && item.descendant_count() > 256)
+        {
+            return Self {
+                uncertain: true,
+                ..Self::default()
+            };
+        }
+        let mut blocked = BTreeSet::new();
+        let uses = crate::rust_resolve::lexical_scope_uses(code, scope, &mut blocked);
+        let mut statement_macros = smallvec::SmallVec::new();
+        for item in scope.named_children(&mut scope.walk()) {
+            let name = match item.kind() {
+                "extern_crate_declaration" => item
+                    .child_by_field_name("alias")
+                    .or_else(|| item.child_by_field_name("name")),
+                "mod_item" | "type_item" | "struct_item" | "enum_item" | "union_item"
+                | "trait_item" | "function_item" | "const_item" | "static_item" => {
+                    item.child_by_field_name("name")
+                }
+                _ => None,
+            };
+            if let Some(name) = name.and_then(|name| node_str(name, code)) {
+                blocked.insert(name.trim_start_matches("r#").to_owned());
+            }
+            let invocation = if item.kind() == "expression_statement" {
+                item.named_child(0)
+            } else {
+                Some(item)
+            };
+            if let Some(call) = invocation.filter(|call| call.kind() == "macro_invocation") {
+                if scope.kind() != "block" || statement_macros.len() == 32 {
+                    return Self {
+                        uncertain: true,
+                        ..Self::default()
+                    };
+                }
+                if let Some(path) = call.child_by_field_name("macro") {
+                    statement_macros.push(path);
+                }
+            }
+        }
+        Self {
+            uses,
+            blocked,
+            statement_macros,
+            uncertain: false,
+        }
+    }
 }
 
 impl<'t, 'c: 't> Cx<'t, 'c> {
@@ -1074,22 +1149,155 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
         ) {
             return None;
         }
-        let uses = self
-            .imports
-            .get_or_init(|| crate::rust_resolve::parse_scope_uses(self.code, self.root));
-        let (first, rest) = written.split_once("::").unwrap_or((written, ""));
-        let full = match uses.aliases.get(first) {
-            Some(origin) if rest.is_empty() => origin.clone(),
-            Some(origin) => format!("{origin}::{rest}"),
-            None if rest.is_empty() => return None,
-            None => written.to_owned(),
-        };
+        if path.kind() == "identifier" && binding(path, written, self.code).is_some() {
+            return None;
+        }
+        let full = self.external_path(path, true)?;
         let segments: Vec<&str> = full.split("::").collect();
         match segments.as_slice() {
             ["bcrypt", "verify"] | ["argon2", "verify_encoded"] => Some(Returns::ResultBool),
             ["pwhash", _, "verify"] | ["libpasta", "verify_password"] => Some(Returns::Bool),
             _ => None,
         }
+    }
+
+    /// Expand explicit imports in their declaration scope. A local item,
+    /// conditional binding, or wildcard can leave the crate name uncertain.
+    fn external_path(&self, node: Node<'t>, check_statement_macros: bool) -> Option<String> {
+        if node.descendant_count() > 64 {
+            return None;
+        }
+        let normalize = |path: &str| {
+            path.split("::")
+                .map(|name| name.trim_start_matches("r#"))
+                .collect::<Vec<_>>()
+                .join("::")
+        };
+        let mut path = normalize(&crate::rust_resolve::lexical_module_path(node, self.code)?);
+        let mut start = node;
+        'resolve: for _ in 0..16 {
+            let absolute = path.starts_with("::");
+            let written = path.trim_start_matches("::");
+            let (head, tail) = written.split_once("::").unwrap_or((written, ""));
+            if path.len() > 512 || matches!(head, "" | "crate" | "self" | "super") {
+                return None;
+            }
+            let scope_start = if absolute { self.root } else { start };
+            for scope in std::iter::successors(Some(scope_start), |scope| scope.parent()).take(256)
+            {
+                let module = scope.kind() == "source_file"
+                    || scope.kind() == "declaration_list"
+                        && scope.parent().is_some_and(|n| n.kind() == "mod_item");
+                if !module && scope.kind() != "block" {
+                    if crate::cfg::rust_request::type_parameter_shadows(scope, head, self.code) {
+                        return None;
+                    }
+                    continue;
+                }
+                let macros = {
+                    let mut cache = self.imports.borrow_mut();
+                    let here = cache
+                        .entry(scope.id())
+                        .or_insert_with(|| ScopeImports::new(scope, self.code));
+                    if check_statement_macros && !absolute {
+                        here.statement_macros.clone()
+                    } else {
+                        smallvec::SmallVec::new()
+                    }
+                };
+                // Resolving a macro invocation does not depend on items
+                // emitted by that very invocation.
+                if macros
+                    .into_iter()
+                    .any(|path| path != node && !self.known_statement_macro(path))
+                {
+                    return None;
+                }
+                let cache = self.imports.borrow();
+                let here = &cache[&scope.id()];
+                if here.uncertain || here.blocked.iter().any(|name| same_name(name, head)) {
+                    return None;
+                }
+                if !absolute
+                    && let Some((_, origin)) = here
+                        .uses
+                        .aliases
+                        .iter()
+                        .find(|(name, _)| same_name(name, head))
+                {
+                    let mut full = normalize(origin);
+                    if !tail.is_empty() {
+                        full.push_str("::");
+                        full.push_str(tail);
+                    }
+                    if full != path {
+                        path = full;
+                        start = scope;
+                        continue 'resolve;
+                    }
+                }
+                if !absolute && !here.uses.wildcards.is_empty() {
+                    return None;
+                }
+                if module {
+                    return Some(written.to_owned());
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    fn macro_path(&self, path: Node<'t>, check_statement_macros: bool) -> Option<String> {
+        if path.kind() == "identifier" {
+            let bare = self.text(path).trim_start_matches("r#");
+            if self.macro_use || self.macros.contains(bare) {
+                return None;
+            }
+        }
+        self.external_path(path, check_statement_macros)
+    }
+
+    // These standard macros expand to an expression or a runtime statement.
+    // Prove their names without assuming what other block macros can emit.
+    fn known_statement_macro(&self, path: Node<'t>) -> bool {
+        let Some(full) = self.macro_path(path, false) else {
+            return false;
+        };
+        let bare = full.strip_prefix("std::").unwrap_or(&full);
+        self.known_logging_path(&full)
+            || matches!(
+                bare,
+                "assert"
+                    | "assert_eq"
+                    | "assert_ne"
+                    | "debug_assert"
+                    | "debug_assert_eq"
+                    | "debug_assert_ne"
+                    | "format"
+                    | "format_args"
+                    | "panic"
+                    | "todo"
+                    | "unimplemented"
+                    | "unreachable"
+                    | "vec"
+                    | "write"
+                    | "writeln"
+            ) && (full.starts_with("std::")
+                || super::language::rust_returns::standard_name(bare))
+    }
+
+    fn known_logging_path(&self, path: &str) -> bool {
+        let bare = path.strip_prefix("std::").unwrap_or(path);
+        matches!(bare, "println" | "eprintln" | "print" | "eprint")
+            && (path.starts_with("std::") || super::language::rust_returns::standard_name(bare))
+            || matches!(
+                path.split_once("::"),
+                Some((
+                    "tracing",
+                    "trace" | "debug" | "info" | "warn" | "error" | "event"
+                )) | Some(("log", "trace" | "debug" | "info" | "warn" | "error" | "log"))
+            )
     }
 
     /// The statement that throws the check's result away, when something
@@ -1112,8 +1320,7 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
                 let name = self.text(pattern);
                 pattern.kind() == "_"
                     || name == "_"
-                    || pattern.kind() == "identifier"
-                        && (name.starts_with('_') || self.uses(f, stmt, name).is_empty())
+                    || pattern.kind() == "identifier" && self.uses(f, stmt, name).is_empty()
             }
             _ => false,
         };
@@ -1245,32 +1452,15 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
         match e.kind() {
             "unit_expression" => true,
             "macro_invocation" => {
-                let name = e
-                    .child_by_field_name("macro")
-                    .map(|m| self.text(m))
-                    .unwrap_or_default();
-                matches!(
-                    name.rsplit("::").next(),
-                    Some(
-                        "trace"
-                            | "debug"
-                            | "info"
-                            | "warn"
-                            | "error"
-                            | "log"
-                            | "event"
-                            | "println"
-                            | "eprintln"
-                            | "print"
-                            | "eprint"
-                    )
-                ) && e
-                    .named_children(&mut e.walk())
-                    .filter(|t| t.kind() == "token_tree")
-                    .all(|t| {
-                        !t.named_children(&mut t.walk())
-                            .any(|c| c.kind() == "token_tree")
-                    })
+                e.child_by_field_name("macro")
+                    .and_then(|path| self.macro_path(path, true))
+                    .is_some_and(|path| self.known_logging_path(&path))
+                    && e.named_children(&mut e.walk())
+                        .filter(|t| t.kind() == "token_tree")
+                        .all(|t| {
+                            !t.named_children(&mut t.walk())
+                                .any(|c| c.kind() == "token_tree")
+                        })
             }
             "call_expression" => {
                 let Some(Callee::Plain { path, .. }) = self.callee(e) else {
@@ -1567,14 +1757,13 @@ fn binding<'t>(at: Node<'t>, name: &str, code: &[u8]) -> Option<Binding<'t>> {
                     return None;
                 }
             }
-            "if_expression" | "while_expression" => {
+            "if_expression" | "while_expression"
                 if parent.child_by_field_name("condition") != Some(cur)
                     && parent
                         .child_by_field_name("condition")
-                        .is_some_and(|c| binds_in_condition(c, name, code))
-                {
-                    return None;
-                }
+                        .is_some_and(|c| binds_in_condition(c, name, code)) =>
+            {
+                return None;
             }
             _ => {}
         }

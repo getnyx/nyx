@@ -396,7 +396,10 @@ pub(in crate::taint::ssa_transfer) fn inline_verdict(
     transfer: &SsaTaintTransfer,
     state: &SsaTaintState,
 ) -> Option<Verdict> {
-    let template = cfg[inst.cfg_node].rust_html_template.as_deref()?;
+    let template = cfg[inst.cfg_node]
+        .rust_html_template
+        .as_deref()
+        .filter(|template| !template.is_renderer_result)?;
     let verdict = template_verdict(inst, template, cfg, ssa, transfer, state);
     if verdict != Verdict::Safe {
         return Some(verdict);
@@ -463,12 +466,7 @@ pub(in crate::taint::ssa_transfer) fn payload_verdict(
             }
             SsaOp::Call { .. } => {
                 let template = info.rust_html_template.as_deref()?;
-                if mutated
-                    && template
-                        .holes
-                        .iter()
-                        .any(|h| matches!(h.operand, HoleOperand::Argument(_)))
-                {
+                if mutated && template.is_renderer_result {
                     return None;
                 }
                 return Some(
