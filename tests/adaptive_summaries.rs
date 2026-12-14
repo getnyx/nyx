@@ -68,6 +68,7 @@ fn selector_returns_follow_caller_arguments_and_indexed_edits() {
     enable(true);
     all_languages(&cfg);
     mutable_guards(&cfg);
+    shadowed_selectors(&cfg);
     let fresh = || observations(scan_no_index(&root, &cfg).unwrap());
     let indexed = || {
         observations(
@@ -500,5 +501,112 @@ function trial() {
             BTreeSet::from([line]),
             "{ext}"
         );
+    }
+}
+
+fn shadowed_selectors(cfg: &Config) {
+    let rust = r#"fn choose(a:bool,x:String,y:String) -> String {if a {return x;} return y;}
+fn other(_a:bool,x:String,_y:String) -> String {return x;}
+mod palette;
+fn trial() {
+    REBIND
+    let x = paint();
+    let y = String::new();
+    let v = choose(false,x,y);
+    observe(v);
+}
+fn paint() -> String { String::from("red") }
+fn observe(v:String) { println!("{v}"); }
+fn main() { trial(); }
+"#;
+    let ruby = r#"def choose(a,x,y)
+    if a
+        return x
+    end
+    return y
+end
+def other(a,x,y)
+    return x
+end
+alias choose other
+def trial()
+    x = paint()
+    y = 'grey'
+    v = choose(false,x,y)
+    observe(v)
+end
+def paint() 'red' end
+def observe(v) puts(v) end
+trial()
+"#;
+    let js = r#"import {choose} from './palette.js';
+function other(a,x,y) { return x; }
+function outer() {
+    const choose = other;
+    function trial() {
+        const x = paint();
+        const y = 'grey';
+        const v = choose(false,x,y);
+        observe(v);
+    }
+    trial();
+}
+function paint() { return 'red'; }
+function observe(v) { console.log(v); }
+outer();
+"#;
+    for (ext, code, support) in [
+        (
+            "rs",
+            rust.replace("REBIND", "use crate::other as choose;"),
+            ("palette.rs", ""),
+        ),
+        (
+            "rs",
+            rust.replace("REBIND", "use crate::palette::*;"),
+            (
+                "palette.rs",
+                "pub fn choose(_a:bool,x:String,_y:String) -> String { return x; }",
+            ),
+        ),
+        ("rb", ruby.to_owned(), ("unused.txt", "")),
+        (
+            "js",
+            js.to_owned(),
+            (
+                "palette.js",
+                "export function choose(a,x,y) { if (a) { return x; } return y; }",
+            ),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db = temp.path().join("index.sqlite");
+        fs::write(root.join(format!("main.{ext}")), &code).unwrap();
+        fs::write(root.join(support.0), support.1).unwrap();
+        let line = code
+            .lines()
+            .position(|line| line.trim() == "observe(v);" || line.trim() == "observe(v)")
+            .unwrap()
+            + 1;
+        let expected = BTreeSet::from([line]);
+        assert_eq!(
+            observations(scan_no_index(&root, cfg).unwrap()),
+            expected,
+            "{code}"
+        );
+        for _ in 0..2 {
+            let findings = scan_with_index_parallel(
+                "adaptive",
+                Indexer::init(&db).unwrap(),
+                cfg,
+                false,
+                &root,
+            )
+            .unwrap();
+            assert_eq!(observations(findings), expected, "{code}");
+        }
     }
 }

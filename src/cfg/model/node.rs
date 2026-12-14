@@ -187,6 +187,9 @@ pub struct NodeInfo {
     pub(crate) js_record_read: Option<Box<JsRecordRead>>,
     #[serde(skip)]
     pub(crate) js_record_operand: bool,
+    /// A bare call rooted in an unambiguous named import in this source file.
+    #[serde(skip)]
+    pub(crate) selector_direct_import: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,

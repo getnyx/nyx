@@ -9,6 +9,7 @@ fn unique_target(
     caller: &SsaBody,
     cfg: &Cfg,
     name: &str,
+    info: &NodeInfo,
     selector: &Selector,
 ) -> bool {
     use crate::symbol::FuncKind;
@@ -59,7 +60,11 @@ fn unique_target(
         }
         return key.kind == FuncKind::Function && key.container.is_empty();
     }
-    if transfer.recording_summary || transfer.context_depth != 0 {
+    if transfer.recording_summary
+        || transfer.context_depth != 0
+        || !info.selector_direct_import
+        || info.call.callee.as_deref() != Some(name)
+    {
         return false;
     }
     let Some(gs) = transfer.global_summaries else {
@@ -166,7 +171,7 @@ pub(super) fn positions(
     if covered != u8::MAX
         || selected.is_empty()
         || selected.len() == selector.returns.len()
-        || !unique_target(transfer, caller, cfg, callee, selector)
+        || !unique_target(transfer, caller, cfg, callee, info, selector)
     {
         return None;
     }

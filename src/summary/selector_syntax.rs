@@ -2,8 +2,10 @@
 //! A single SSA use can be a name, a computed expression, or a closure capture.
 
 use super::{Selector, TRUE};
+use crate::cfg::{BodyCfg, CalleeNesting};
 use crate::summary::SinkSiteLocator;
 use crate::symbol::Lang;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Returns the exact support of each returned formal, or declines the whole
@@ -39,7 +41,7 @@ pub(crate) fn extract(
     if remaining != 0 || proof.guards.is_empty() {
         return None;
     }
-    stable_binding(locator, name, lang)?;
+    stable_binding(locator.tree.root_node(), locator.bytes, name, lang)?;
     Some(Selector {
         arity: params.len(),
         guards: proof.guards,
@@ -143,55 +145,210 @@ fn declaration(function: Node<'_>, lang: Lang) -> Option<(Node<'_>, Node<'_>)> {
     ))
 }
 
-/// Check only occurrences of a proven selector's name. A bare identifier
-/// outside a direct call could be a binding, even in a nested scope.
-fn stable_binding(locator: &SinkSiteLocator<'_>, name: Node<'_>, lang: Lang) -> Option<()> {
-    if !matches!(
-        lang,
-        Lang::JavaScript | Lang::TypeScript | Lang::Python | Lang::C | Lang::Cpp
-    ) {
-        return Some(());
+fn bare_call(name: Node<'_>, lang: Lang) -> bool {
+    let Some(parent) = name.parent() else {
+        return false;
+    };
+    let (kind, field) = match lang {
+        Lang::Java => ("method_invocation", "name"),
+        Lang::Ruby => ("call", "method"),
+        Lang::Python => ("call", "function"),
+        Lang::Php => ("function_call_expression", "function"),
+        _ => ("call_expression", "function"),
+    };
+    parent.kind() == kind
+        && parent.child_by_field_name(field) == Some(name)
+        && parent.child_by_field_name("receiver").is_none()
+        && parent.child_by_field_name("object").is_none()
+}
+
+/// A second binding anywhere in the file is enough to withhold the proof.
+/// This includes bindings in an enclosing scope whose definition is absent
+/// from the caller's SSA, and import globs that can introduce unstated names.
+fn stable_binding(root: Node<'_>, bytes: &[u8], name: Node<'_>, lang: Lang) -> Option<()> {
+    if root.has_error() {
+        return None;
     }
-    let source = std::str::from_utf8(locator.bytes).ok()?;
-    let root = locator.tree.root_node();
-    if lang == Lang::Python
+    let source = std::str::from_utf8(bytes).ok()?;
+    let wildcard = match lang {
+        Lang::Python => "wildcard_import",
+        Lang::Rust => "use_wildcard",
+        _ => "",
+    };
+    if !wildcard.is_empty()
         && source.match_indices('*').any(|(i, _)| {
             root.named_descendant_for_byte_range(i, i + 1)
-                .is_some_and(|n| n.kind() == "wildcard_import")
+                .is_some_and(|n| n.kind() == wildcard)
         })
     {
         return None;
     }
+    if matches!(lang, Lang::JavaScript | Lang::TypeScript)
+        && (source.match_indices('\\').any(|(start, _)| {
+            root.named_descendant_for_byte_range(start, start + 1)
+                .is_some_and(|n| n.kind() == "identifier")
+        }) || source.match_indices("with").any(|(start, _)| {
+            root.named_descendant_for_byte_range(start, start + "with".len())
+                .is_some_and(|n| n.kind() == "with_statement")
+        }))
+    {
+        return None;
+    }
+    // PHP function names are case-insensitive, and lowering can discard the
+    // namespace context of a bare call.
+    if lang == Lang::Php {
+        let mut cursor = root.walk();
+        if root
+            .named_children(&mut cursor)
+            .any(|n| n.kind() == "namespace_definition")
+        {
+            return None;
+        }
+    }
+    let folded;
+    let source = if lang == Lang::Php {
+        folded = source.to_ascii_lowercase();
+        &folded
+    } else {
+        source
+    };
     let word = source.get(name.byte_range())?;
+    let word = word
+        .strip_prefix("r#")
+        .filter(|_| lang == Lang::Rust)
+        .unwrap_or(word);
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for (start, _) in source.match_indices(word) {
         let end = start + word.len();
-        if start == name.start_byte()
-            || source[..start].ends_with(ident)
-            || source[end..].starts_with(ident)
-        {
+        if source[..start].ends_with(ident) || source[end..].starts_with(ident) {
             continue;
         }
         let node = root.named_descendant_for_byte_range(start, end)?;
-        if node.byte_range() != (start..end)
-            || !matches!(
+        if node == name {
+            continue;
+        }
+        let is_spelling = node.byte_range() == (start..end)
+            || (lang == Lang::Rust
+                && node.end_byte() == end
+                && source.get(node.start_byte()..start) == Some("r#"))
+            || (lang == Lang::Ruby
+                && node.kind() == "simple_symbol"
+                && node.end_byte() == end
+                && source.get(node.start_byte()..start) == Some(":"));
+        if is_spelling
+            && matches!(
                 node.kind(),
                 "identifier"
                     | "shorthand_property_identifier_pattern"
                     | "type_identifier"
                     | "property_identifier"
+                    | "field_identifier"
+                    | "package_identifier"
+                    | "name"
+                    | "simple_symbol"
             )
-        {
-            continue;
-        }
-        let parent = node.parent()?;
-        if !matches!(parent.kind(), "call" | "call_expression")
-            || parent.child_by_field_name("function") != Some(node)
+            && !bare_call(node, lang)
         {
             return None;
         }
     }
     Some(())
+}
+
+/// Mark calls for which the caller independently proves a single module-level
+/// binding. File-wide import resolution alone does not account for captures.
+pub(crate) fn mark_direct_import_calls(
+    bodies: &mut [BodyCfg],
+    root: Node<'_>,
+    bytes: &[u8],
+    lang: Lang,
+    local_imports: &HashMap<String, String>,
+) {
+    if !matches!(lang, Lang::Python | Lang::JavaScript | Lang::TypeScript)
+        || local_imports.is_empty()
+    {
+        return;
+    }
+    let candidates: HashSet<_> = bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .filter(|info| {
+            (2..=8).contains(&info.call.arg_bool_literals.len())
+                && info.call.receiver.is_none()
+                && info.call.callee_nesting == CalleeNesting::Own
+                && info.call.outer_callee.is_none()
+        })
+        .filter_map(|info| info.call.callee.as_deref())
+        .filter(|name| local_imports.contains_key(*name))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let mut imports = HashSet::new();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        let mut cursor = node.walk();
+        let sites = match (lang, node.kind()) {
+            (Lang::Python, "import_from_statement")
+                if node
+                    .child_by_field_name("module_name")
+                    .is_some_and(|n| n.kind() == "dotted_name") =>
+            {
+                node.children_by_field_name("name", &mut cursor)
+                    .filter_map(|n| (n.kind() == "dotted_name").then(|| only_child(n)).flatten())
+                    .collect::<Vec<_>>()
+            }
+            (Lang::JavaScript | Lang::TypeScript, "import_statement")
+                if !direct_child(node, "type") =>
+            {
+                let Some(clause) = node
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "import_clause")
+                else {
+                    continue;
+                };
+                let mut cursor = clause.walk();
+                let Some(specifiers) = clause
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "named_imports")
+                else {
+                    continue;
+                };
+                let mut cursor = specifiers.walk();
+                specifiers
+                    .named_children(&mut cursor)
+                    .filter(|n| {
+                        n.kind() == "import_specifier"
+                            && !direct_child(*n, "type")
+                            && n.child_by_field_name("alias").is_none()
+                    })
+                    .filter_map(|n| n.child_by_field_name("name"))
+                    .collect::<Vec<_>>()
+            }
+            _ => continue,
+        };
+        for site in sites {
+            if site.kind() == "identifier"
+                && let Ok(name) = site.utf8_text(bytes)
+                && candidates.contains(name)
+                && stable_binding(root, bytes, site, lang).is_some()
+            {
+                imports.insert(name);
+            }
+        }
+    }
+    if imports.is_empty() {
+        return;
+    }
+    for body in bodies {
+        for info in body.graph.node_weights_mut() {
+            info.selector_direct_import = info
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|name| imports.contains(name));
+        }
+    }
 }
 
 impl Proof<'_> {
