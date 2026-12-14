@@ -14,7 +14,7 @@ The scanner internals (SSA, cross-file summaries, abstract interpretation, symbo
 
 ## Runtime verification
 
-Nyx can already attach a runtime verdict to eligible static findings. The standard build includes verification, and `nyx scan --no-verify` runs a static-only scan. The [verification guide](https://nyxsec.dev/docs/nyx/dynamic) describes coverage and how to interpret each verdict.
+Nyx can already attach a runtime verdict to eligible static findings. The standard build includes verification, and `nyx scan --no-verify` runs a static-only scan. The [verification guide](https://getnyx.io/docs/nyx/dynamic) describes coverage and how to interpret each verdict.
 
 ## Later still: reasoning layer
 

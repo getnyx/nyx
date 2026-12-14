@@ -244,15 +244,58 @@ if _route is None:
 
 _path = _route.rule
 # Strip route parameters; replace `<param>` with payload when used as
-# the path slot, otherwise with "x".
+# the path slot, otherwise with "x".  The replacement is a function so
+# backslashes in the payload stay literal.
 import re
+_nyx_slot_used = "query" != "path"
 if "query" == "path":
-    _path = re.sub(r"<[^>]+>", payload, _path, count=1)
-else:
-    _path = re.sub(r"<[^>]+>", "x", _path)
+    _nyx_new_path = re.sub(r"<[^>]+>", lambda _m: payload, _path, count=1)
+    _nyx_slot_used = _nyx_new_path != _path
+    _path = _nyx_new_path
+_path = re.sub(r"<[^>]+>", "x", _path)
+
+if not _nyx_slot_used:
+    # The positional slot names no route parameter, so the view reads
+    # its input from the request itself (`request.args.get("q")`,
+    # `request.form["name"]`, `request.values`).  The key is not known
+    # here: answer every lookup the request does not otherwise hold
+    # with the payload.
+    from werkzeug.datastructures import ImmutableMultiDict as _NyxMultiDict
+
+    class _NyxPayloadDict(_NyxMultiDict):
+        def __contains__(self, key):
+            return True
+
+        def __getitem__(self, key):
+            if _NyxMultiDict.__contains__(self, key):
+                return _NyxMultiDict.__getitem__(self, key)
+            return payload
+
+        def getlist(self, key, type=None):
+            if _NyxMultiDict.__contains__(self, key):
+                return _NyxMultiDict.getlist(self, key, type)
+            return [payload]
+
+    _NyxRequestBase = _app.request_class
+
+    class _NyxRequest(_NyxRequestBase):
+        @property
+        def args(self):
+            return _NyxPayloadDict(_NyxRequestBase.args.__get__(self))
+
+        @property
+        def form(self):
+            return _NyxPayloadDict(_NyxRequestBase.form.__get__(self))
+
+    _app.request_class = _NyxRequest
 
 _client = _app.test_client()
 _method = "GET"
+# A POST-only view answers a GET with 405 before the view runs: use a
+# method the route accepts.
+_nyx_methods = [_m for _m in ("GET", "POST", "PUT", "PATCH", "DELETE") if _m in (_route.methods or ())]
+if _nyx_methods and _method not in _nyx_methods:
+    _method = _nyx_methods[0]
 _query = {}
 _data = None
 if "query" == "query":

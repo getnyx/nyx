@@ -25,6 +25,12 @@ pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config) {
     // decide whether to print them.
     apply_suppressions(diags);
 
+    // Response-splitting is dead on every runtime Nyx models, so a header
+    // write only stays High when the header it sets is one whose value is
+    // itself dangerous.
+    calibrate_header_injection(diags);
+    calibrate_prototype_pollution(diags);
+
     // 1. Compute confidence first (needed by ranking).
     for d in diags.iter_mut() {
         if d.confidence.is_none() {
@@ -38,6 +44,264 @@ pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config) {
     if let Some(max) = cfg.output.max_results {
         diags.truncate(max as usize);
     }
+}
+
+/// Header names whose attacker-chosen value is a vulnerability on its own,
+/// matched against the sink's source text with case, `-` and `_` removed:
+/// `Content-Type` (script served as HTML or SVG), `Location` / redirects
+/// (open redirect), `Set-Cookie`, CORS and CSP headers, `Refresh`.
+const VALUE_SENSITIVE_HEADER_MARKERS: &[&str] = &[
+    "contenttype",
+    "mimetype",
+    "mediatype",
+    "location",
+    "redirect",
+    "cookie",
+    "accesscontrolallow",
+    "contentsecuritypolicy",
+    "refresh",
+    "xaccelredirect",
+    "xsendfile",
+];
+
+/// Lower-case `taint-header-injection` findings to Medium unless the sink
+/// sets a header whose value matters by itself.
+///
+/// The rule's High tier is about CR/LF response splitting, which the HTTP
+/// stacks Nyx models refuse or neutralise: Node's `setHeader` throws on
+/// CR/LF, Go's `net/http` rewrites it to spaces, Werkzeug, Starlette/h11,
+/// Rack servers, Tomcat and Rust's `http::HeaderValue` reject it, and PHP's
+/// `header()` has refused multi-line values since 5.1.2.  What survives is
+/// control of a header's value, which is only dangerous for a few headers
+/// (see [`VALUE_SENSITIVE_HEADER_MARKERS`]).  When the sink's line can't be
+/// read the finding keeps its severity.
+fn calibrate_header_injection(diags: &mut [Diag]) {
+    let mut sources = SinkSources::default();
+    for d in diags.iter_mut() {
+        if d.severity != Severity::High || !d.id.starts_with("taint-header-injection") {
+            continue;
+        }
+        let Some((lines, line)) = sources.sink_lines(d) else {
+            continue;
+        };
+        // The sink line plus two more, for a call split over lines.
+        let text: String = lines[line - 1..lines.len().min(line + 2)].join(" ");
+        if !sink_sets_value_sensitive_header(&text) {
+            d.severity = Severity::Medium;
+        }
+    }
+}
+
+/// Lower `taint-prototype-pollution` findings to Medium when the sink is a
+/// write that cannot reach `Object.prototype`.
+///
+/// Polluting the shared prototype takes two computed keys on one path
+/// (`obj[a][b] = v` with `a = "__proto__"`), a deep-path setter or merge, or
+/// a loop that walks an object by computed keys (`ref = ref[seg]`) before
+/// writing.  A single computed write (`cache[id] = v`) can at most replace
+/// that one object's own prototype, and a write to a named property
+/// (`data.url = v`, `setValue('name', v)`) chooses no key at all.  Calls the
+/// line can't classify (`merge(a, b)`, `processNested(target, src)`) and
+/// unreadable sources keep their severity.
+fn calibrate_prototype_pollution(diags: &mut [Diag]) {
+    let mut sources = SinkSources::default();
+    for d in diags.iter_mut() {
+        if d.severity != Severity::High || !d.id.starts_with("taint-prototype-pollution") {
+            continue;
+        }
+        let Some((lines, line)) = sources.sink_lines(d) else {
+            continue;
+        };
+        let before = &lines[line.saturating_sub(25)..line - 1];
+        if !prototype_write_can_reach_shared_prototype(&lines[line - 1], before) {
+            d.severity = Severity::Medium;
+        }
+    }
+}
+
+/// Whether the sink line `text` can write through to `Object.prototype`;
+/// `before` holds the lines just above it, to spot a key-walking loop.
+fn prototype_write_can_reach_shared_prototype(text: &str, before: &[String]) -> bool {
+    let text = text.trim();
+    let Some(lhs) = assignment_target(text) else {
+        // Not an assignment: a call.  Only a call whose key argument is a
+        // plain string literal is known to be fixed.
+        return !call_with_literal_key(text);
+    };
+    let Some(open) = lhs.find('[') else {
+        // `data.url = v`: a named property.
+        return false;
+    };
+    // Two computed keys on one path: `obj[a][b] = v`, `obj[a].b[c] = v`.
+    if lhs[open + 1..].contains('[') {
+        return true;
+    }
+    // One computed key: dangerous only when the object was reached by
+    // walking computed keys (`ref = ref[seg]`).
+    let object = lhs[..open].trim().trim_start_matches("this.");
+    if object.is_empty()
+        || !object
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    {
+        return true;
+    }
+    let walk = format!("{object} = {object}[");
+    let walk_optional = format!("{object} = {object}?.[");
+    before
+        .iter()
+        .any(|l| l.contains(&walk) || l.contains(&walk_optional))
+}
+
+/// The left-hand side of `text` when it is an assignment statement
+/// (`=`, `??=`, `||=`, `&&=`), else `None`.
+fn assignment_target(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                if next == b'=' || next == b'>' || matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                    return None;
+                }
+                let lhs = text[..i].trim_end_matches(['?', '|', '&']).trim();
+                let lhs = lhs
+                    .strip_prefix("const ")
+                    .or_else(|| lhs.strip_prefix("let "))
+                    .or_else(|| lhs.strip_prefix("var "));
+                // A declaration binds a new local, not a property.
+                return match lhs {
+                    Some(_) => Some(""),
+                    None => Some(text[..i].trim_end_matches(['?', '|', '&']).trim()),
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A call whose first argument is a plain string literal
+/// (`setValue('name', v)`, `form.set("title", v)`): the key is fixed.
+fn call_with_literal_key(text: &str) -> bool {
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let arg = text[open + 1..].trim_start();
+    let Some(q) = arg.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else {
+        return false;
+    };
+    let body = &arg[1..];
+    match body.find(q) {
+        Some(end) => !(q == '`' && body[..end].contains("${")),
+        None => false,
+    }
+}
+
+/// Source lines of the files findings point at, read once per file.
+#[derive(Default)]
+struct SinkSources {
+    files: HashMap<String, Option<Vec<String>>>,
+}
+
+impl SinkSources {
+    /// The sink's file as lines, and its 1-based line number (checked to be
+    /// in range).  `None` when the file can't be read.
+    fn sink_lines(&mut self, d: &Diag) -> Option<(&[String], usize)> {
+        let (path, line) = d
+            .evidence
+            .as_ref()
+            .and_then(|e| e.sink.as_ref())
+            .map(|s| (s.path.clone(), s.line as usize))
+            .unwrap_or_else(|| (d.path.clone(), d.line));
+        let lines = self
+            .files
+            .entry(path.clone())
+            .or_insert_with(|| read_finding_file(&path))
+            .as_deref()?;
+        (line >= 1 && line <= lines.len()).then_some((lines, line))
+    }
+}
+
+/// Read the file a finding names.  A workspace-package path
+/// (`<root>/@scope/pkg::packages/core/x.ts`) names `<root>/packages/core/x.ts`.
+fn read_finding_file(path: &str) -> Option<Vec<String>> {
+    let read = |p: &str| {
+        std::fs::read_to_string(Path::new(p))
+            .ok()
+            .map(|t| t.lines().map(str::to_owned).collect::<Vec<_>>())
+    };
+    if let Some(lines) = read(path) {
+        return Some(lines);
+    }
+    let (prefix, rel) = path.rsplit_once("::")?;
+    prefix
+        .match_indices('/')
+        .map(|(i, _)| format!("{}/{rel}", &prefix[..i]))
+        .find_map(|candidate| read(&candidate))
+}
+
+/// Whether `text` (the source of a header-writing call) names a header whose
+/// value is dangerous by itself, or uses a helper that sets one
+/// (`res.type(..)`, `res.redirect(..)`, `res.cookie(..)`).
+fn sink_sets_value_sensitive_header(text: &str) -> bool {
+    let squashed: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if VALUE_SENSITIVE_HEADER_MARKERS
+        .iter()
+        .any(|m| squashed.contains(m))
+    {
+        return true;
+    }
+    // Express's `res.type(x)` sets Content-Type.
+    text.contains(".type(") || sets_header_with_variable_name(text)
+}
+
+/// Whether a header-writing call takes its header *name* from a variable
+/// (`res.setHeader(key, value)`, `headers[name] = v`).  Such a call can set
+/// any header, a value-sensitive one included, so it is not downgraded.  A
+/// literal (`'ETag'`) or a dotted constant (`xhttp.AmzChecksumType`) is a
+/// fixed name.
+fn sets_header_with_variable_name(text: &str) -> bool {
+    const OPENERS: &[&str] = &[
+        "setHeader(",
+        "set_header(",
+        "header(",
+        "Header(",
+        ".set(",
+        ".Set(",
+        ".add(",
+        ".Add(",
+        "headers[",
+        "Headers[",
+    ];
+    OPENERS.iter().any(|opener| {
+        text.match_indices(opener).any(|(idx, m)| {
+            let rest = &text[idx + m.len()..];
+            let arg: &str = rest.split([',', ']', ')']).next().unwrap_or("").trim();
+            arg.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                // `header()` with one argument is PHP's raw header line,
+                // whose name is inside the string.
+                && rest.trim_start().starts_with(arg)
+                && rest[arg.len()..].trim_start().starts_with([',', ']'])
+        })
+    })
 }
 
 /// Total order over findings by location, rule and message, independent of
@@ -470,6 +734,80 @@ fn apply_suppressions(diags: &mut [Diag]) {
                 diags[i].suppressed = true;
                 diags[i].suppression = Some(meta);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod prototype_pollution_calibration_tests {
+    use super::prototype_write_can_reach_shared_prototype as reaches;
+
+    fn walk(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn writes_that_can_pollute_keep_their_severity() {
+        assert!(reaches("target[key][prop] = value;", &[]));
+        assert!(reaches(
+            "acc[curr][\"__args\"] = variables[combinedPath]",
+            &[]
+        ));
+        assert!(reaches("merge(target, req.body);", &[]));
+        assert!(reaches("_.set(obj, req.query.path, value);", &[]));
+        assert!(reaches("setValue(`members.${index}.userId`, userId);", &[]));
+        assert!(reaches(
+            "currentRef[segment] = true",
+            &walk(&[
+                "for (const segment of path) {",
+                "  currentRef = currentRef[segment] ??= {}"
+            ])
+        ));
+    }
+
+    #[test]
+    fn single_key_and_named_writes_cannot_pollute() {
+        assert!(!reaches("topLevelArgs[key] = variables[key]", &[]));
+        assert!(!reaches("postCache[pid] = postData;", &[]));
+        assert!(!reaches("counters[route] = counters[route] || 0;", &[]));
+        assert!(!reaches("data.allCategoriesUrl = baseUrl + q;", &[]));
+        assert!(!reaches("setValue('name', updatedIntegration.name);", &[]));
+        assert!(!reaches("const flattened = flattenErrors(errors);", &[]));
+    }
+}
+
+#[cfg(test)]
+mod header_injection_calibration_tests {
+    use super::sink_sets_value_sensitive_header as sensitive;
+
+    #[test]
+    fn value_sensitive_headers_keep_their_severity() {
+        for line in [
+            "res.setHeader('Content-Type', mediaType);",
+            "w.Header().Set(xhttp.ContentType, v)",
+            "response.headers['Location'] = next_url",
+            "res.setHeader(key, value);",
+            "for name, v in items: response.headers[name] = v",
+            "res.set('Access-Control-Allow-Origin', origin)",
+            "header('Set-Cookie: ' . $value);",
+            "res.type(ext)",
+            "return redirect(target)",
+        ] {
+            assert!(sensitive(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn other_headers_are_not_value_sensitive() {
+        for line in [
+            "w.Header().Set(xhttp.AmzChecksumType, v)",
+            "writeResponse(w, err.HTTPStatusCode, encodedErrorResponse, mimeXML)",
+            "res.setHeader('X-Request-Id', id)",
+            "response.headers['ETag'] = etag",
+            "header($line);",
+            "w.Header().Set(xhttp.AmzRequestID, id)",
+        ] {
+            assert!(!sensitive(line), "{line}");
         }
     }
 }

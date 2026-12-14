@@ -2,5 +2,5 @@
 // and later read back via subscript before being sunk through
 // child_process.exec.  This exercises container-element taint.
 const items = [];
-items.push(process.env.INPUT);
+items.push(req.query.INPUT);
 require('child_process').exec(items[0]);

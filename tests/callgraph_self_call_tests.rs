@@ -233,7 +233,7 @@ fn calls_through_another_object_are_not_self_edges() {
         "sub.py:Sub::find",
         "sub.py:dumps",
         "finder.rb:Finder::find",
-        "main.go:other",
+        "main.go:main::handler::other",
     ] {
         assert!(
             !has_edge(&edges, f, f),
@@ -259,7 +259,7 @@ fn calls_on_own_instance_keep_self_edges() {
         "sub.py:Sub::walk",
         "finder.rb:Finder::walk",
         "finder.rb:Finder::walk2",
-        "main.go:serve",
+        "main.go:main::handler::serve",
     ] {
         assert!(
             has_edge(&edges, f, f),

@@ -640,3 +640,261 @@ fn call_arg_nesting_descent_matches_the_bottom_up_walk() {
         assert!(checked > 50);
     }
 }
+
+#[test]
+fn c_variadic_signatures_preserve_fixed_slots() {
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let src = b"void report(int, const char *line, ... /* tail */) {}
+void fixed(void (*callback)(int, ...)) {}";
+        let cfg = parse_to_file_cfg(src, lang, grammar.into());
+        let (key, summary) = cfg
+            .summaries
+            .iter()
+            .find(|(k, _)| k.name == "report")
+            .unwrap();
+        assert_eq!(key.variadic_min_arity, Some(2));
+        assert_eq!(key.arity, Some(2));
+        assert_eq!(summary.param_names[1], "line");
+        let fixed = cfg.summaries.keys().find(|k| k.name == "fixed").unwrap();
+        assert!(fixed.variadic_min_arity.is_none());
+    }
+}
+
+#[test]
+fn c_variadic_cpp_template_pack_is_not_a_c_ellipsis() {
+    let src = br"template<class... T> void collect(T... items) {}
+                 void passing(const int &number, ...) {}
+                 auto reader = [](int choice, ...) { return choice; };";
+    let cfg = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
+    let key = |name| cfg.summaries.iter().find(|(k, _)| k.name == name).unwrap();
+    assert!(key("collect").0.variadic_min_arity.is_none());
+    assert_eq!(key("passing").1.param_names, ["number"]);
+    assert!(
+        cfg.summaries
+            .iter()
+            .any(|(k, s)| k.variadic_min_arity == Some(1) && s.param_names == ["choice"])
+    );
+}
+
+#[test]
+fn c_object_macro_operands_reach_the_correct_call_argument() {
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        for (directives, expected) in [
+            ("#define CURRENT value", "value"),
+            ("# define CURRENT value", "value"),
+            ("#if 1\n#define CURRENT value\n#endif", "value"),
+            ("#if 0\n#define CURRENT value\n#endif", "CURRENT"),
+            ("#if 0\n#else\n#define CURRENT value\n#endif", "value"),
+            ("#define ACTUAL value\n#define CURRENT ACTUAL", "CURRENT"),
+            ("#define CURRENT value\n#define F(X) X ## Y", "CURRENT"),
+            (
+                "#if STYLE\n#define CURRENT value\n#else\n#define CURRENT value\n#endif",
+                "value",
+            ),
+            ("#if STYLE\n#define CURRENT value\n#endif", "CURRENT"),
+            (
+                "#if STYLE\n#define CURRENT value\n#else\n#define CURRENT other\n#endif",
+                "CURRENT",
+            ),
+            ("#define CURRENT value\n#undef CURRENT", "CURRENT"),
+            ("#define CURRENT value\n#include \"override.h\"", "CURRENT"),
+            ("#define CURRENT read()", "CURRENT"),
+        ] {
+            let code = format!(
+                "{directives}\nvoid receive(char *, char *);\nvoid demo(char *value, char *other) {{ receive(other, CURRENT); }}"
+            );
+            let file = parse_to_file_cfg(code.as_bytes(), lang, grammar.clone());
+            let item = file
+                .bodies
+                .iter()
+                .flat_map(|b| b.graph.node_weights())
+                .find(|n| n.call.callee.as_deref() == Some("receive"))
+                .unwrap();
+            assert_eq!(
+                item.call.arg_uses,
+                vec![vec!["other".to_owned()], vec![expected.to_owned()]],
+                "{lang} {directives}"
+            );
+        }
+    }
+}
+
+#[test]
+fn c_object_macro_operands_follow_preprocessor_scope_and_value_context() {
+    // The markers select exact identifier tokens in the parsed source. Each
+    // selected token either resolves to 'value' or retains its original name.
+    let cases = [
+        "int flag(void) { return /*raw*/CURRENT; }\n#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }",
+        "void first(void) {\n#define CURRENT value\n}\nint f(int value) { int a[] = {/*use*/CURRENT}; return a[0]; }",
+        "#if MODE\n#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }\n#else\nint f(int value) { return /*raw*/CURRENT; }\n#endif\nint g(int value) { return /*raw*/CURRENT; }",
+        "#if MODE\n#define CURRENT value\n#elif NEXT\n#define CURRENT value\n#else\n#include \"names.h\"\n#define CURRENT value\n#endif\nint f(int value) { return /*use*/CURRENT; }",
+        "#define CURRENT value\n#if 0\nint f(int value) { return /*raw*/CURRENT; }\n#endif\nint g(int value) { return /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }\n#undef CURRENT\nint g(int value) { return /*raw*/CURRENT; }\n#define CURRENT value\nint h(int value) { return /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return /*raw*/CURRENT; }\n# /* gap */ undef CURRENT\nint g(int value) { return /*raw*/CURRENT; }",
+        "int other, CURRENT;\n#define CURRENT value\nint f(int value) { return /*raw*/CURRENT; }",
+        "#define DISCARD(x) 0\n#define CURRENT value\nint f(int value) { return DISCARD(/*raw*/CURRENT) + /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return (/*raw*/CURRENT)() + sizeof(/*raw*/CURRENT) + /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return g(/*use*/CURRENT)(/*use*/CURRENT); }",
+        "#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }\n#pragma pop_macro(\"CURRENT\")\nint g(int value) { return /*raw*/CURRENT; }",
+    ];
+    for grammar in [
+        Language::from(tree_sitter_c::LANGUAGE),
+        Language::from(tree_sitter_cpp::LANGUAGE),
+    ] {
+        for code in cases {
+            assert_c_macro_tokens(code, grammar.clone());
+        }
+    }
+    for grammar in [
+        Language::from(tree_sitter_c::LANGUAGE),
+        Language::from(tree_sitter_cpp::LANGUAGE),
+    ] {
+        for code in [
+            "#define CURRENT value\nint f(int value){return /*use*/CURRENT;}\n#undef CURRENT\n#define CURRENT stable\nint g(int stable){return CURRENT;}\n#undef CURRENT\n#define CURRENT value\nint h(int value){return /*use*/CURRENT;}",
+            "#if 0\n#define CURRENT other\n#include \"unread.h\"\n#endif\n#define CURRENT value // actual replacement\nint f(int value){return /*use*/CURRENT;}",
+            "#define CURRENT value\n#if (0)\n#undef CURRENT\n#endif\n#undef UNRELATED\nint f(int value){return /*use*/CURRENT;}",
+            "/* literal ## in documentation */\n#define CURRENT /* replacement */ value\nint f(int value){return /*use*/CURRENT;}",
+            "#define CURRENT value\nint f(int (*value)(), int (*other)(), int k){return (*/*raw*/CURRENT)() + (k ? /*raw*/CURRENT : other)();}",
+            "#define DROP(x) 0\n#define OTHER DROP\n#define CURRENT value\nint f(int value){return OTHER(/*raw*/CURRENT) + /*use*/CURRENT;}",
+        ] {
+            assert_c_macro_tokens(code, grammar.clone());
+        }
+    }
+    let cpp = Language::from(tree_sitter_cpp::LANGUAGE);
+    assert_c_macro_tokens(
+        "namespace sample {\n#define CURRENT value\n}\nint f(int value) { return other::/*raw*/CURRENT + /*use*/CURRENT; }",
+        cpp.clone(),
+    );
+    assert_c_macro_tokens(
+        "void g() { auto [other, CURRENT] = pair(); }\n#define CURRENT value\nint f(int value) { return /*raw*/CURRENT; }",
+        cpp,
+    );
+}
+
+fn assert_c_macro_tokens(code: &str, grammar: Language) {
+    let tree = parse_tree(code.as_bytes(), grammar);
+    let root = tree.root_node();
+    let _scope = super::super::c_identifier_macros::FileScope::enter(root, code.as_bytes());
+    for (marker, expected) in [("/*use*/", Some("value")), ("/*raw*/", None)] {
+        for (offset, _) in code.match_indices(marker) {
+            let start = offset + marker.len();
+            let node = root
+                .descendant_for_byte_range(start, start + "CURRENT".len())
+                .unwrap();
+            assert_eq!(node.utf8_text(code.as_bytes()).unwrap(), "CURRENT");
+            assert_eq!(
+                super::super::c_identifier_macros::operand(node).as_deref(),
+                expected,
+                "at {start} in {code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cpp_container_family_follows_the_receiver_declaration() {
+    let src = br#"#include <vector>
+#include <set>
+typedef std::vector<char *> Lines;
+class Queue { public: void insert(int at, const char *v); };
+std::vector<int> shared;
+struct Holder {
+    void add(int id) { ids.insert(ids.end(), id); }
+    void reset();
+    std::set<int> ids;
+};
+void Holder::reset() { shared.insert(shared.end(), 1); }
+void fill() { shared.insert(shared.end(), 2); }
+void run(std::deque<int> &d, const char *s) {
+    Lines lines;
+    lines.insert(lines.end(), 1, 0);
+    vector<int> bare;
+    bare.insert(bare.end(), 1);
+    Queue q;
+    q.insert(0, s);
+    d.emplace(d.begin(), 1);
+    {
+        Queue lines;
+        lines.insert(1, s);
+    }
+    auto copy = lines;
+    copy.insert(copy.end(), 0);
+}
+"#;
+    let cfg = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
+    let families: Vec<(String, Option<CppContainer>)> = cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter_map(|n| Some((n.call.callee.clone()?, n.call.cpp_container)))
+        .filter(|(callee, _)| callee.ends_with(".insert") || callee.ends_with(".emplace"))
+        .collect();
+    let seq = Some(CppContainer::Sequence);
+    assert_eq!(
+        families,
+        [
+            // A member declared after the method.
+            ("ids.insert".to_string(), Some(CppContainer::Associative)),
+            // An out-of-line method may see a member named `shared`.
+            ("shared.insert".to_string(), None),
+            ("shared.insert".to_string(), seq),
+            // Through the typedef.
+            ("lines.insert".to_string(), seq),
+            // Unqualified without `using namespace std`.
+            ("bare.insert".to_string(), None),
+            // A project class.
+            ("q.insert".to_string(), None),
+            // A parameter.
+            ("d.emplace".to_string(), seq),
+            // The inner block's own `lines` shadows the vector.
+            ("lines.insert".to_string(), None),
+            // `auto` is not read.
+            ("copy.insert".to_string(), None),
+        ]
+    );
+}
+
+#[test]
+fn cpp_container_clear_statement_defines_the_receiver() {
+    let src = br#"#include <vector>
+void run(int c) {
+    std::vector<int> v;
+    std::vector<int> w;
+    v.clear();
+    c ? v.clear() : w.clear();
+}
+"#;
+    let cfg = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
+    let clears: Vec<(String, Option<String>, Option<CppContainer>)> = cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter_map(|n| {
+            let callee = n.call.callee.clone()?;
+            callee
+                .ends_with(".clear")
+                .then(|| (callee, n.taint.defines.clone(), n.call.cpp_container))
+        })
+        .collect();
+    // Only the statement `v.clear();` is a new, empty `v`; a clear inside a
+    // conditional expression may not run.
+    assert!(clears.contains(&(
+        "v.clear".to_string(),
+        Some("v".to_string()),
+        Some(CppContainer::Sequence)
+    )));
+    assert!(
+        clears
+            .iter()
+            .filter(|(_, defines, _)| defines.is_some())
+            .count()
+            == 1,
+        "{clears:?}"
+    );
+}

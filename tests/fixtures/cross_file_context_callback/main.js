@@ -9,7 +9,7 @@ const { apply } = require('./apply');
 const child_process = require('child_process');
 
 function main() {
-    const envValue = process.env.USER_CMD;
+    const envValue = req.query.USER_CMD;
     const result = apply(child_process.exec, envValue);
     return result;
 }

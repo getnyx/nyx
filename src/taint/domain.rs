@@ -119,6 +119,10 @@ pub struct PredicateSummary {
     /// 3=LeadingSlashCheck, 4=ProtocolRelativeCheck
     pub known_true: u8,
     pub known_false: u8,
+    /// Shell metacharacters the value is known not to contain, as bits of
+    /// the rejection set in [`crate::taint::path_state`].  Collected from
+    /// rejection branches along the path; body-local like the URL bits.
+    pub shell_rejected: u16,
 }
 
 impl PredicateSummary {
@@ -126,6 +130,7 @@ impl PredicateSummary {
         Self {
             known_true: 0,
             known_false: 0,
+            shell_rejected: 0,
         }
     }
 
@@ -134,6 +139,7 @@ impl PredicateSummary {
         Self {
             known_true: self.known_true & other.known_true,
             known_false: self.known_false & other.known_false,
+            shell_rejected: self.shell_rejected & other.shell_rejected,
         }
     }
 
@@ -143,7 +149,7 @@ impl PredicateSummary {
     }
 
     pub fn is_empty(self) -> bool {
-        self.known_true == 0 && self.known_false == 0
+        self.known_true == 0 && self.known_false == 0 && self.shell_rejected == 0
     }
 }
 
@@ -216,6 +222,7 @@ mod tests {
         let s = PredicateSummary {
             known_true: 1,  // NullCheck true
             known_false: 1, // NullCheck false
+            shell_rejected: 0,
         };
         assert!(s.has_contradiction());
     }
@@ -225,6 +232,7 @@ mod tests {
         let s = PredicateSummary {
             known_true: 1,  // NullCheck true
             known_false: 2, // EmptyCheck false (different kind)
+            shell_rejected: 0,
         };
         assert!(!s.has_contradiction());
     }
@@ -234,10 +242,12 @@ mod tests {
         let a = PredicateSummary {
             known_true: 0b011, // NullCheck + EmptyCheck
             known_false: 0,
+            shell_rejected: 0,
         };
         let b = PredicateSummary {
             known_true: 0b010, // EmptyCheck only
             known_false: 0,
+            shell_rejected: 0,
         };
         let joined = a.join(b);
         assert_eq!(joined.known_true, 0b010); // only EmptyCheck on both paths

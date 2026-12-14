@@ -82,6 +82,8 @@ pub enum CapName {
     Ssti,
     Xxe,
     PrototypePollution,
+    LogInjection,
+    TrustBoundary,
     All,
 }
 
@@ -110,6 +112,8 @@ impl CapName {
             Self::Ssti => Cap::SSTI,
             Self::Xxe => Cap::XXE,
             Self::PrototypePollution => Cap::PROTOTYPE_POLLUTION,
+            Self::LogInjection => Cap::LOG_INJECTION,
+            Self::TrustBoundary => Cap::TRUST_BOUNDARY,
             Self::All => Cap::all(),
         }
     }
@@ -139,6 +143,8 @@ impl fmt::Display for CapName {
             Self::Ssti => write!(f, "ssti"),
             Self::Xxe => write!(f, "xxe"),
             Self::PrototypePollution => write!(f, "prototype_pollution"),
+            Self::LogInjection => write!(f, "log_injection"),
+            Self::TrustBoundary => write!(f, "trust_boundary"),
             Self::All => write!(f, "all"),
         }
     }
@@ -169,13 +175,15 @@ impl FromStr for CapName {
             "ssti" | "template_injection" => Ok(Self::Ssti),
             "xxe" => Ok(Self::Xxe),
             "prototype_pollution" | "proto_pollution" => Ok(Self::PrototypePollution),
+            "log_injection" => Ok(Self::LogInjection),
+            "trust_boundary" => Ok(Self::TrustBoundary),
             "all" => Ok(Self::All),
             _ => Err(format!(
                 "invalid cap name: {s:?} (expected env_var, html_escape, shell_escape, \
                  url_encode, json_parse, file_io, fmt_string, sql_query, deserialize, \
                  ssrf, code_exec, crypto, unauthorized_id, data_exfil, ldap_injection, \
                  xpath_injection, header_injection, open_redirect, ssti, xxe, \
-                 prototype_pollution, all)"
+                 prototype_pollution, trust_boundary, log_injection, all)"
             )),
         }
     }
@@ -388,9 +396,19 @@ impl Default for DatabaseConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ModelGapReport {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) written: std::sync::Arc<std::sync::OnceLock<same_file::Handle>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct OutputConfig {
+    /// CLI-only destination. A project configuration cannot request file writes.
+    #[serde(skip)]
+    pub model_gaps: Option<ModelGapReport>,
+
     /// The default output format.
     pub default_format: OutputFormat,
 
@@ -486,6 +504,7 @@ fn default_show_chain_constituents() -> bool {
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
+            model_gaps: None,
             default_format: OutputFormat::Console,
             quiet: false,
             max_results: None,
@@ -955,10 +974,35 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Flask parser and response settings on applications that register a blueprint.
+    #[cfg(not(feature = "dynamic"))]
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub flask_registrations: Option<std::sync::Arc<crate::cfg::FlaskRegistrations>>,
     /// Package declarations visible across the selected Go source files.
     #[doc(hidden)]
     #[serde(skip)]
     pub go_mongo_packages: Option<std::sync::Arc<crate::cfg::MongoPackages>>,
+    /// C++ default arguments from declarations visible to each caller.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cpp_variadic_defaults: Option<std::sync::Arc<crate::cfg::CppVariadicDefaults>>,
+    /// C++ reference parameters declared in selected project headers.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cpp_reference_headers: Option<std::sync::Arc<crate::cfg::CppReferenceHeaders>>,
+    /// Preprocessor declarations in headers selected by the current scan.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub callback_macro_headers: Option<std::sync::Arc<crate::cfg::CallbackMacroHeaders>>,
+    /// External crate names visible to Rust AST rules.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub rust_crate_scopes: Option<std::sync::Arc<crate::ast::RustCrateScopes>>,
+    /// Rust files textually included into another scope. None means include targets are unknown.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub rust_include_paths: Option<std::sync::Arc<std::collections::BTreeSet<std::path::PathBuf>>>,
     /// Literal Java classpath resources discovered in the current scan.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1005,13 +1049,23 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "cpp_variadic_defaults": self.cpp_variadic_defaults.as_deref().map(|p| p.fingerprint()),
+            "cpp_reference_headers": self.cpp_reference_headers.as_deref().map(|p| p.fingerprint()),
+            "callback_macro_headers": self.callback_macro_headers.as_deref().map(|p| p.fingerprint()),
             "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
+            "rust_crate_scopes": self.rust_crate_scopes.as_deref().map(|s| s.fingerprint()),
+            "rust_include_paths": self.rust_include_paths.as_deref().map(|paths| paths.iter()
+                .map(|p| p.as_os_str().as_encoded_bytes()).collect::<Vec<_>>()),
             "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });
-        blake3::hash(inputs.to_string().as_bytes())
-            .to_hex()
-            .to_string()
+        let mut hash = blake3::Hasher::new();
+        hash.update(inputs.to_string().as_bytes());
+        #[cfg(not(feature = "dynamic"))]
+        if let Some(registrations) = self.flask_registrations.as_deref() {
+            hash.update(&registrations.fingerprint().to_le_bytes());
+        }
+        hash.finalize().to_hex().to_string()
     }
 
     /// Load config and return `(config, optional_note)`.

@@ -1,0 +1,23 @@
+{
+  "description": "A deferred closure rewrites the named result of an extension helper with the raw argument, so the helper's summary does not describe what reaches the file sink.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_match": true,
+      "line_range": [
+        22,
+        22
+      ],
+      "notes": "deferred write to the helper's named result"
+    }
+  ]
+}

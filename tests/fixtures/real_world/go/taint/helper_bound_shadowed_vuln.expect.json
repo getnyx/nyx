@@ -1,0 +1,23 @@
+{
+  "description": "A local function value shadows the name of a sanitizing helper and returns its argument unchanged.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_match": true,
+      "line_range": [
+        18,
+        18
+      ],
+      "notes": "call resolves to the local function value"
+    }
+  ]
+}

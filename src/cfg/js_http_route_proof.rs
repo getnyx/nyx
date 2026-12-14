@@ -1,5 +1,11 @@
 //! Identify request arguments passed by verified Express and Koa registrations.
 
+#[path = "js_h3_query.rs"]
+pub(super) mod h3;
+
+#[path = "js_session_fields.rs"]
+pub(super) mod session_fields;
+
 use std::collections::{HashMap, HashSet};
 
 use smallvec::SmallVec;
@@ -1380,9 +1386,9 @@ fn arguments(node: Node<'_>) -> Option<Nodes<'_>> {
         return None;
     }
     let args = match node.child_by_field_name("arguments") {
-        Some(args) => children(args),
+        Some(args) if args.kind() == "arguments" => children(args),
         None if node.kind() == "new_expression" => Nodes::new(),
-        None => return None,
+        _ => return None,
     };
     args.iter()
         .all(|arg| arg.kind() != "spread_element")

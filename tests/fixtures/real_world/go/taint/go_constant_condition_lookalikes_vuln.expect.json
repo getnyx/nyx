@@ -1,0 +1,112 @@
+{
+  "description": "Conditions that look constant but are not: false, shadowed true and len, a bound written by assignment, address or closure, an octal literal, a short key and a shift past the sign bit",
+  "tags": [
+    "go",
+    "constant",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        30,
+        30
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        41,
+        41
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        55,
+        55
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        67,
+        67
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        80,
+        80
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        90,
+        90
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        100,
+        100
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        111,
+        111
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the sink on some path",
+      "must_match": true
+    }
+  ]
+}

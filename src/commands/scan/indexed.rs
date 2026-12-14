@@ -285,6 +285,7 @@ pub fn scan_with_index_parallel_observer(
                                             key.container,
                                             key.disambig,
                                             key.kind,
+                                            key.variadic_min_arity,
                                             sum,
                                         )
                                     })
@@ -302,6 +303,7 @@ pub fn scan_with_index_parallel_observer(
                                             key.container,
                                             key.disambig,
                                             key.kind,
+                                            key.variadic_min_arity,
                                             sum,
                                         )
                                     })
@@ -433,8 +435,18 @@ pub fn scan_with_index_parallel_observer(
                 ssa_summaries = ssa_rows.len(),
                 "loaded SSA summaries from DB"
             );
-            for (file_path, name, lang_str, arity, namespace, container, disambig, kind, ssa_sum) in
-                ssa_rows
+            for (
+                file_path,
+                name,
+                lang_str,
+                arity,
+                namespace,
+                container,
+                disambig,
+                kind,
+                variadic_min_arity,
+                ssa_sum,
+            ) in ssa_rows
             {
                 let lang =
                     crate::symbol::Lang::from_slug(&lang_str).unwrap_or(crate::symbol::Lang::Rust);
@@ -460,7 +472,8 @@ pub fn scan_with_index_parallel_observer(
                     },
                     disambig,
                     kind,
-                );
+                )
+                .with_variadic_min_arity(variadic_min_arity);
                 gs.insert_ssa(key, ssa_sum);
             }
         }
@@ -498,6 +511,7 @@ pub fn scan_with_index_parallel_observer(
                         container,
                         disambig,
                         kind,
+                        variadic_min_arity,
                         body,
                     ) in body_rows
                     {
@@ -524,7 +538,8 @@ pub fn scan_with_index_parallel_observer(
                             },
                             disambig,
                             kind,
-                        );
+                        )
+                        .with_variadic_min_arity(variadic_min_arity);
                         gs.insert_encoded_body(key, body);
                     }
                     count
@@ -556,6 +571,7 @@ pub fn scan_with_index_parallel_observer(
                 container,
                 disambig,
                 kind,
+                variadic_min_arity,
                 auth_sum,
             ) in auth_rows
             {
@@ -582,7 +598,8 @@ pub fn scan_with_index_parallel_observer(
                     },
                     disambig,
                     kind,
-                );
+                )
+                .with_variadic_min_arity(variadic_min_arity);
                 gs.insert_auth(key, auth_sum);
             }
         }
@@ -809,7 +826,7 @@ pub fn scan_with_index_parallel_observer(
     // `GlobalSummaries::install_hierarchy` and
     // `GlobalSummaries::resolve_callee_widened`.
     global_summaries.install_hierarchy();
-    let (call_graph, cg_analysis) = build_and_analyse_call_graph(&global_summaries);
+    let (call_graph, cg_analysis) = build_and_analyse_call_graph(&global_summaries, cfg)?;
     global_summaries.install_called_keys(&call_graph);
     log_unresolved_callees(&call_graph);
     if let Some(p) = progress {

@@ -2,6 +2,7 @@ use super::{
     ImportBinding, ImportBindings, PromisifyAlias, PromisifyAliases, member_expr_text, text_of,
 };
 use crate::cfg::fast_kind::FastKind;
+use crate::labels::{Cap, DataLabel};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
@@ -940,12 +941,29 @@ pub(crate) fn go_import_at(ident: Node, code: &[u8]) -> Option<GoImport> {
     (!crate::labels::go_name_bound_locally(ident, &name, code)).then_some(import)
 }
 
+#[derive(Clone, Copy)]
+struct GoDeclaration {
+    visible: usize,
+    start: usize,
+    end: usize,
+}
+
+/// First declaration in each Go statement list, cached by name.
+#[derive(Default)]
+pub(super) struct GoLocalDeclarations(HashMap<usize, HashMap<String, Option<GoDeclaration>>>);
+
 /// Per-thread state of the Go view while a file's CFG is built: the file's
 /// imports, and the byte span of the top-level function being built with the
 /// import names it rebinds somewhere.
 #[derive(Default)]
 struct GoImportState {
+    package: String,
     imports: Vec<GoImport>,
+    has_database_driver: bool,
+    append_logs: super::go_append_log::Sites,
+    response_bodies: super::go_mongo::response_body::Reads,
+    websocket_destinations: HashMap<usize, &'static [usize]>,
+    declarations: GoLocalDeclarations,
     function: Option<(usize, usize, Vec<String>)>,
 }
 
@@ -954,9 +972,171 @@ thread_local! {
         std::cell::RefCell::new(GoImportState::default());
 }
 
+/// A path prefix may name the body even when the full selector reads a method.
+pub(super) fn go_response_body(selector: Node, candidate: &str) -> bool {
+    candidate
+        .split_once('.')
+        .is_some_and(|(_, field)| field == "Body")
+        && GO_IMPORT_VIEW.with_borrow(|s| {
+            !s.response_bodies.responses.is_empty()
+                && std::iter::successors(Some(selector), |n| n.child_by_field_name("operand"))
+                    .any(|n| s.response_bodies.responses.contains(&n.id()))
+        })
+}
+
+/// Resolve a request imported under an explicit alias at its actual selector.
+pub(super) fn go_request_member(selector: Node, candidate: &str) -> Option<String> {
+    let (_, field) = candidate.split_once('.')?;
+    go_aliased_request_selector(selector).then(|| format!("Request.{field}"))
+}
+
+pub(super) fn go_aliased_request_selector(selector: Node) -> bool {
+    GO_IMPORT_VIEW.with_borrow(|s| {
+        !s.response_bodies.requests.is_empty()
+            && std::iter::successors(Some(selector), |n| match n.kind() {
+                "selector_expression" => n.child_by_field_name("operand"),
+                "call_expression" => n.child_by_field_name("function"),
+                _ => None,
+            })
+            .any(|n| s.response_bodies.requests.contains(&n.id()))
+    })
+}
+
+pub(super) fn go_log_payload(call: Node) -> Option<Vec<usize>> {
+    GO_IMPORT_VIEW.with_borrow(|s| s.append_logs.sinks.get(&call.id()).cloned())
+}
+
+pub(super) fn go_log_source(call: Node, pos: usize) -> Option<(usize, usize)> {
+    GO_IMPORT_VIEW.with_borrow(|s| {
+        s.append_logs
+            .aliased_sources
+            .get(&(call.id(), pos))
+            .copied()
+    })
+}
+
+pub(super) fn go_websocket_gate(call: Node) -> Option<crate::labels::GateMatch> {
+    GO_IMPORT_VIEW.with_borrow(|state| {
+        Some(crate::labels::GateMatch {
+            label: DataLabel::Sink(Cap::SSRF),
+            payload_args: state.websocket_destinations.get(&call.id())?,
+            object_destination_fields: &[],
+        })
+    })
+}
+
+pub(super) fn nested_websocket_calls<'t>(ast: Node<'t>, calls: &mut Vec<Node<'t>>) {
+    GO_IMPORT_VIEW.with_borrow(|state| {
+        if state.websocket_destinations.is_empty() {
+            return;
+        }
+        let anchor = super::find_call_node(ast, "go");
+        let mut pending = vec![ast];
+        while let Some(node) = pending.pop() {
+            if matches!(node.kind(), "func_literal" | "block") {
+                continue;
+            }
+            if Some(node) != anchor && state.websocket_destinations.contains_key(&node.id()) {
+                calls.push(node);
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+    });
+}
+
+/// The Go package and named type together identify a method receiver.
+pub(super) fn go_method_container(name: &str) -> String {
+    GO_IMPORT_VIEW.with(|v| format!("{}::{name}", v.borrow().package))
+}
+
+/// Whether the Go file whose CFG is being built imports `path`.
+pub(super) fn go_file_imports(path: &str) -> bool {
+    GO_IMPORT_VIEW.with_borrow(|view| view.imports.iter().any(|i| i.path == path))
+}
+
+pub(super) fn go_imports_database_driver() -> bool {
+    GO_IMPORT_VIEW.with_borrow(|view| view.has_database_driver)
+}
+
+pub(super) fn go_database_type(
+    qualifier: &str,
+    name: &str,
+) -> Option<super::params::GoDatabaseHandle> {
+    GO_IMPORT_VIEW.with_borrow(|view| {
+        // The driver's default name is known. Candidate names guessed from a
+        // different import path do not override it. Conflicting owners do.
+        let mut owners = view.imports.iter().filter(|i| {
+            i.name == qualifier
+                && (i.aliased || super::params::database_handle_kind(&i.path, "DB").is_some())
+        });
+        let owner = owners.next()?;
+        if owners.any(|i| i.path != owner.path) {
+            return None;
+        }
+        super::params::database_handle_kind(&owner.path, name)
+    })
+}
+
+pub(super) fn go_database_local_binding<'t>(
+    at: Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<Node<'t>> {
+    GO_IMPORT_VIEW.with_borrow_mut(|view| view.declarations.binding(at, name, code))
+}
+
+impl GoLocalDeclarations {
+    pub(super) fn binding<'t>(
+        &mut self,
+        at: Node<'t>,
+        name: &str,
+        code: &[u8],
+    ) -> Option<Node<'t>> {
+        crate::labels::go_local_binding_with(at, name, code, |list, before| {
+            let scope = self.0.entry(list.id()).or_default();
+            let decl = if let Some(decl) = scope.get(name) {
+                *decl
+            } else {
+                let found = list.named_children(&mut list.walk()).find_map(|stmt| {
+                    let ident = crate::labels::go_declaration_binding(stmt, name, code)?;
+                    Some(GoDeclaration {
+                        visible: stmt.end_byte(),
+                        start: ident.start_byte(),
+                        end: ident.end_byte(),
+                    })
+                });
+                scope.insert(name.to_owned(), found);
+                found
+            }?;
+            (decl.visible <= before)
+                .then(|| list.descendant_for_byte_range(decl.start, decl.end))
+                .flatten()
+        })
+    }
+}
+
 /// Run `f` with the Go file's imports published to label classification.
 /// The previous state comes back on drop, so a nested build composes.
 pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
+    with_go_file_imports(
+        imports,
+        "",
+        HashMap::new(),
+        Default::default(),
+        Default::default(),
+        f,
+    )
+}
+
+/// Publish the file's imports and package identity for the duration of a CFG build.
+pub(super) fn with_go_file_imports<R>(
+    imports: Vec<GoImport>,
+    package: &str,
+    websocket_destinations: HashMap<usize, &'static [usize]>,
+    append_logs: super::go_append_log::Sites,
+    response_bodies: super::go_mongo::response_body::Reads,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Restore(Option<GoImportState>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -969,8 +1149,15 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
         std::mem::replace(
             &mut *v.borrow_mut(),
             GoImportState {
+                has_database_driver: imports
+                    .iter()
+                    .any(|i| super::params::database_handle_kind(&i.path, "DB").is_some()),
                 imports,
-                function: None,
+                package: package.to_owned(),
+                websocket_destinations,
+                append_logs,
+                response_bodies,
+                ..GoImportState::default()
             },
         )
     });

@@ -7,7 +7,7 @@ mod javascript;
 mod literals;
 mod php;
 mod python;
-mod python_code;
+pub(super) mod python_code;
 mod ruby;
 
 use super::paths::{is_test_file, is_test_support_path, is_test_suppressible_pattern};
@@ -41,8 +41,26 @@ use ruby::{is_ruby_eval_string_arg, is_ruby_send_closed_set_arg};
 
 impl ParsedSource<'_> {
     /// Run AST pattern queries and return diagnostics.
-    pub(super) fn run_ast_queries(&self, cfg: &Config) -> Vec<Diag> {
+    pub(super) fn run_ast_queries(
+        &self,
+        cfg: &Config,
+        globals: Option<&crate::summary::GlobalSummaries>,
+        scan_root: Option<&std::path::Path>,
+    ) -> Vec<Diag> {
         let root = self.tree.root_node();
+        let namespace = std::cell::LazyCell::new(|| {
+            let root = scan_root.map(|p| p.to_string_lossy());
+            crate::symbol::namespace_with_package(
+                &self.file_path_str,
+                root.as_deref(),
+                cfg.module_graph.as_deref(),
+            )
+        });
+        let getter = |accessor: &crate::cfg::rust_format_dirs::StringAccessor| {
+            globals.is_some_and(|g| {
+                crate::cfg::rust_format_dirs::accessor_forwards_string(accessor, g, &namespace)
+            })
+        };
         let mut cursor = QueryCursor::new();
         let mut out = Vec::new();
         let in_test_file = is_test_file(self.rel_path) || is_test_support_path(self.rel_path);
@@ -79,7 +97,8 @@ impl ParsedSource<'_> {
                     .captures
                     .iter()
                     .find(|c| c.index == slot.primary_capture_index)
-                    && let Some(diag) = self.ast_query_diag(&slot.meta, cap.node, vuln, cfg)
+                    && let Some(diag) =
+                        self.ast_query_diag(&slot.meta, cap.node, vuln, cfg, &getter)
                 {
                     out.push(diag);
                 }
@@ -107,7 +126,7 @@ impl ParsedSource<'_> {
                     .find(|c| Some(c.index) == vuln_idx)
                     .map(|c| c.node);
                 if let Some(cap) = m.captures.iter().find(|c| c.index == 0)
-                    && let Some(diag) = self.ast_query_diag(&cq.meta, cap.node, vuln, cfg)
+                    && let Some(diag) = self.ast_query_diag(&cq.meta, cap.node, vuln, cfg, &getter)
                 {
                     out.push(diag);
                 }
@@ -135,16 +154,21 @@ impl ParsedSource<'_> {
         cap_node: tree_sitter::Node<'tree>,
         mut vuln_node: Option<tree_sitter::Node<'tree>>,
         cfg: &Config,
+        getter: &impl Fn(&crate::cfg::rust_format_dirs::StringAccessor) -> bool,
     ) -> Option<Diag> {
-        if meta.id == "java.crypto.weak_algorithm" && vuln_node.is_none() {
+        let mut severity = meta.severity;
+        let mut resolved_cipher = false;
+        if meta.id == "java.crypto.weak_algorithm" {
             let call = cap_node.parent()?;
-            if !java_classpath_crypto::matches(
+            let algorithm = java_classpath_crypto::resolve(
                 call,
                 self.bytes,
                 self.path,
-                cfg.java_resources.as_deref()?,
-            ) {
-                return None;
+                cfg.java_resources.as_deref(),
+            )?;
+            if let java_classpath_crypto::Algorithm::Cipher(cipher_severity) = algorithm {
+                severity = cipher_severity;
+                resolved_cipher = true;
             }
             vuln_node = Some(call);
         }
@@ -161,8 +185,18 @@ impl ParsedSource<'_> {
         // string literals (`MessageDigest.getInstance("MD5")`,
         // `hashlib.md5(b"…")`) are weak regardless of caller-side
         // data flow.
-        if matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec") {
-            if python_code::arguments_are_constant(layer_a_node, self.bytes, self.python_bindings())
+        if python_code::is_payload_rule(meta.id) {
+            // The code, command or serialized data is proven constant.  The
+            // all-literal check below also covers module-level scalars;
+            // `eval` and `exec` keep their environment arguments in the proof.
+            if python_code::payload_is_constant(
+                meta.id,
+                layer_a_node,
+                self.bytes,
+                self.python_bindings(),
+                None,
+            ) || (!matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec")
+                && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug))
             {
                 return None;
             }
@@ -174,6 +208,8 @@ impl ParsedSource<'_> {
                     | PatternCategory::InsecureConfig
                     | PatternCategory::InsecureTransport
             )
+            // Pointer writes and vector length changes depend on the receiver's storage.
+            && !matches!(meta.id, "rs.memory.int_to_ptr" | "rs.memory.uninit")
             && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug)
         {
             return None;
@@ -202,11 +238,24 @@ impl ParsedSource<'_> {
         }
         // Layer A1c: Go `pkg.NewCipher(..)` reports only when `pkg` is an
         // import of a broken cipher package, not `aes` or a local named `des`.
-        if meta.id == crate::patterns::go_cipher::RULE_ID
-            && !vuln_node.is_some_and(|call| {
-                crate::patterns::go_cipher::is_broken_cipher_constructor(call, self.bytes)
+        if meta.id == crate::patterns::go_cipher::RULE_ID {
+            severity = crate::patterns::go_cipher::constructor_severity(vuln_node?, self.bytes)?;
+        }
+        if meta.id == crate::patterns::go_cipher::STATIC_IV.id
+            && !vuln_node.is_some_and(|selector| {
+                self.go_fixed_ivs
+                    .get_or_init(|| {
+                        crate::patterns::go_cipher::FixedIvs::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(selector)
             })
         {
+            return None;
+        }
+        if severity > cfg.scanner.min_severity {
             return None;
         }
         // Go JWT rules: the query finds the call shape only; the jwt package is
@@ -232,15 +281,16 @@ impl ParsedSource<'_> {
         {
             return None;
         }
-        // Layer A1d: Go string literals in binding positions.  Only one bound
-        // to, compared with or returned under a credential name, with a value
-        // that can hold a credential, is a hardcoded secret.
+        // A Go connection or secret-named binding contains a literal credential.
+        // Test helpers import testing even when their filename does not end in _test.go.
         if meta.id == crate::patterns::go_secrets::RULE_ID
-            && !crate::patterns::go_secrets::is_hardcoded_secret(
+            && (!crate::patterns::go_secrets::is_hardcoded_secret(
                 cap_node,
-                self.tree.root_node(),
                 self.bytes,
-            )
+                &self.go_fmt_receivers,
+            ) || *self.go_imports_testing.get_or_init(|| {
+                crate::patterns::go_secrets::imports_testing(self.tree.root_node(), self.bytes)
+            }))
         {
             return None;
         }
@@ -254,11 +304,37 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go credential comparisons report only when one side is a request
+        // credential, the other a value the server holds, and the result
+        // decides a rejection (see `go_credential`).
+        if meta.id == crate::patterns::go_credential::RULE_ID
+            && !vuln_node.is_some_and(|cmp| {
+                self.go_credentials
+                    .get_or_init(|| {
+                        crate::patterns::go_credential::GoCredentialIndex::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(cmp)
+            })
+        {
+            return None;
+        }
         // Go cookie rules: the query finds a cookie construction or write;
         // `go_cookie` resolves the packages and judges the sent attributes.
         if crate::patterns::go_cookie::is_rule(meta.id)
             && !vuln_node
                 .is_some_and(|n| crate::patterns::go_cookie::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
+        // Go TLS rules: the query finds a config field; `go_tls` resolves the
+        // package, the constant value and whether a used config keeps it.
+        if crate::patterns::go_tls::is_rule(meta.id)
+            && !vuln_node.is_some_and(|n| {
+                crate::patterns::go_tls::confirms(meta.id, cap_node, n, self.bytes)
+            })
         {
             return None;
         }
@@ -475,7 +551,9 @@ impl ParsedSource<'_> {
         // see or classify (another file, an unknown call, a visible field,
         // a response, a comparison) keeps the finding.  See
         // `patterns::crypto_purpose`.
-        if let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id) {
+        if !resolved_cipher
+            && let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id)
+        {
             use crate::patterns::crypto_purpose as cp;
             let value = vuln_node.unwrap_or(cap_node);
             if meta.id == "java.crypto.math_random"
@@ -588,6 +666,128 @@ impl ParsedSource<'_> {
             "rb.code_exec.instance_eval" | "rb.code_exec.class_eval"
         ) && self.lang_slug == "ruby"
             && !is_ruby_eval_string_arg(cap_node)
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.dropped_box_borrow"
+            && !(cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|files| !files.contains(self.path))
+                && vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::box_borrow::uses_dropped_box(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                    )
+                }))
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.int_to_ptr"
+            && !(cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(self.path))
+                && vuln_node.is_some_and(|cast| {
+                    self.rust_parsed_addresses.matches(
+                        cast,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                        getter,
+                    )
+                }))
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.raw_extent"
+            && (!cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+                || !vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::oversized_raw_slice(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                        &self.rust_bounds,
+                    ) == Some(true)
+                }))
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.copy_nonoverlapping"
+            && cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+            && let Some(call) = vuln_node
+            && crate::patterns::rust::bounded_array_copy(
+                call,
+                self.bytes,
+                cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                &self.rust_bounds,
+            ) == Some(true)
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.get_unchecked"
+            && cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+            && let Some(call) = vuln_node
+            && self
+                .rust_bounds
+                .unchecked_index_is_bounded(call, self.bytes)
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.uninit" {
+            severity = vuln_node
+                .filter(|_| {
+                    cfg.rust_include_paths
+                        .as_deref()
+                        .is_some_and(|files| !files.contains(self.path))
+                })
+                .and_then(|call| {
+                    crate::patterns::rust::assumes_fresh_uninit(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                    )
+                })?;
+        }
+        if meta.id == "rs.memory.parsed_extent" {
+            severity = vuln_node
+                .filter(|_| {
+                    cfg.rust_include_paths
+                        .as_deref()
+                        .is_some_and(|files| !files.contains(self.path))
+                })
+                .and_then(|call| {
+                    self.rust_parsed_addresses.unbounded_extent(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                        getter,
+                    )
+                })?;
+        }
+        // The two Rust memory proofs above can lower the severity below the
+        // threshold checked earlier.
+        if severity > cfg.scanner.min_severity {
+            return None;
+        }
+        if meta.id == "rs.memory.transmute"
+            && let Some(call) = vuln_node
+            && !crate::patterns::rust::standard_transmute_path(call, self.bytes)
         {
             return None;
         }
@@ -717,7 +917,7 @@ impl ParsedSource<'_> {
             path: self.path.to_string_lossy().into_owned(),
             line: point.row + 1,
             col: point.column + 1,
-            severity: meta.severity,
+            severity,
             id: meta.id.to_owned(),
             category: meta.reporting_category(),
             path_validated: false,

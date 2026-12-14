@@ -239,7 +239,7 @@ fn outer_function(n: Node) -> Option<Node> {
 
 /// Named nodes under `root` (itself included) in document order, walked with
 /// one cursor: the rules walk a function once per question asked.
-fn descendants(root: Node) -> impl Iterator<Item = Node> {
+pub(crate) fn descendants(root: Node) -> impl Iterator<Item = Node> {
     let mut cursor = root.walk();
     let mut done = false;
     std::iter::from_fn(move || {
@@ -261,7 +261,7 @@ fn descendants(root: Node) -> impl Iterator<Item = Node> {
     })
 }
 
-fn unparen(mut n: Node) -> Node {
+pub(crate) fn unparen(mut n: Node) -> Node {
     while n.kind() == "parenthesized_expression" {
         match n.named_child(0) {
             Some(inner) => n = inner,
@@ -271,7 +271,7 @@ fn unparen(mut n: Node) -> Node {
     n
 }
 
-fn list_items(list: Node) -> SmallVec<[Node; 4]> {
+pub(crate) fn list_items(list: Node) -> SmallVec<[Node; 4]> {
     if list.kind() == "expression_list" {
         list.named_children(&mut list.walk()).collect()
     } else {
@@ -391,6 +391,143 @@ pub(crate) fn sole_local_binding<'t>(
     with_scope(at, code, |ctx| ctx.sole_value(name)).flatten()
 }
 
+/// The only binding of the local `name` used at `use_node`, when it comes
+/// before the use in a scope that holds it.
+pub(crate) fn sole_binding<'t>(
+    use_node: Node<'t>,
+    name: &str,
+    at: Node<'t>,
+    bytes: &'t [u8],
+) -> Option<Binding<'t>> {
+    let binding = sole_local_binding(at, name, bytes)?;
+    let value = match binding {
+        Binding::Value(v) | Binding::Result(v, _) => v,
+        _ => return None,
+    };
+    // The statement binding it, and the block that statement sits in.
+    let statement = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
+        matches!(
+            p.kind(),
+            "short_var_declaration"
+                | "assignment_statement"
+                | "var_declaration"
+                | "const_declaration"
+        )
+    })?;
+    let scope = statement.parent()?;
+    let before = statement.end_byte() <= use_node.start_byte();
+    let inside =
+        scope.start_byte() <= use_node.start_byte() && use_node.end_byte() <= scope.end_byte();
+    (before && inside).then_some(binding)
+}
+
+/// Every Go local the declaration, assignment or formal `n` binds, with
+/// what it is bound to.  Nodes that bind nothing call `bind` never.
+pub(crate) fn node_bindings<'t>(
+    n: Node<'t>,
+    code: &'t [u8],
+    mut bind: impl FnMut(&'t str, Binding<'t>),
+) {
+    let text = |n: Node<'t>| n.utf8_text(code).unwrap_or("");
+    match n.kind() {
+        "parameter_declaration" | "variadic_parameter_declaration" => {
+            let binding = match n.child_by_field_name("type") {
+                Some(t) if n.kind() == "parameter_declaration" => Binding::Param(t),
+                _ => Binding::Opaque,
+            };
+            let mut seen: SmallVec<[&str; 2]> = SmallVec::new();
+            let mut w = n.walk();
+            for id in n.children_by_field_name("name", &mut w) {
+                if !seen.contains(&text(id)) {
+                    seen.push(text(id));
+                    bind(text(id), binding);
+                }
+            }
+        }
+        "inc_statement" | "dec_statement" => {
+            if let Some(t) = n.named_child(0) {
+                bind(text(unparen(t)), Binding::Opaque);
+            }
+        }
+        "short_var_declaration" | "assignment_statement" => {
+            let (Some(left), right) = (
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            ) else {
+                return;
+            };
+            let plain = n.kind() == "short_var_declaration"
+                || n.child_by_field_name("operator")
+                    .is_some_and(|op| text(op) == "=");
+            let targets = list_items(left);
+            let values = right.map(list_items).unwrap_or_default();
+            for (i, t) in targets.iter().enumerate() {
+                if unparen(*t).kind() != "identifier" {
+                    continue;
+                }
+                bind(
+                    text(unparen(*t)),
+                    match values.as_slice() {
+                        _ if !plain => Binding::Opaque,
+                        [one] if targets.len() > 1 => Binding::Result(*one, i),
+                        _ if values.len() == targets.len() => Binding::Value(values[i]),
+                        _ => Binding::Opaque,
+                    },
+                );
+            }
+        }
+        "var_spec" | "const_spec" => {
+            let mut w = n.walk();
+            let names: SmallVec<[Node; 2]> = n.children_by_field_name("name", &mut w).collect();
+            let values = n
+                .child_by_field_name("value")
+                .map(list_items)
+                .unwrap_or_default();
+            for (i, id) in names.iter().enumerate() {
+                bind(
+                    text(*id),
+                    if values.len() == names.len() {
+                        Binding::Value(values[i])
+                    } else if let [one] = values.as_slice() {
+                        Binding::Result(*one, i)
+                    } else if values.is_empty()
+                        && let Some(t) = n.child_by_field_name("type")
+                    {
+                        Binding::Declared(t)
+                    } else {
+                        Binding::Opaque
+                    },
+                );
+            }
+        }
+        "range_clause" | "receive_statement" => {
+            if let Some(left) = n.child_by_field_name("left") {
+                let mut seen: SmallVec<[&str; 2]> = SmallVec::new();
+                for t in list_items(left) {
+                    if t.kind() == "identifier" && !seen.contains(&text(t)) {
+                        seen.push(text(t));
+                        bind(text(t), Binding::Opaque);
+                    }
+                }
+            }
+        }
+        "type_switch_statement" => {
+            let mut seen: SmallVec<[&str; 2]> = SmallVec::new();
+            let mut w = n.walk();
+            for t in n
+                .children_by_field_name("alias", &mut w)
+                .flat_map(list_items)
+            {
+                if !seen.contains(&text(t)) {
+                    seen.push(text(t));
+                    bind(text(t), Binding::Opaque);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn with_scope<'t, R>(at: Node<'t>, code: &'t [u8], f: impl FnOnce(&Ctx<'t, 't>) -> R) -> Option<R> {
     let scope = outer_function(at)?;
     if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
@@ -438,6 +575,182 @@ pub(crate) fn unverified_claim_holders(at: Node, code: &[u8]) -> Vec<(String, us
         }
     }
     out
+}
+
+/// The request text passed to ParseUnverified and the uses which may have
+/// occurred by the time the projected claim is stored.
+pub(crate) struct ClaimInput<'t> {
+    pub raw: Node<'t>,
+    scope: Node<'t>,
+    before: usize,
+}
+
+impl<'t> ClaimInput<'t> {
+    pub fn uses_allowed(
+        &self,
+        name: Node,
+        code: &[u8],
+        after: usize,
+        allowed: impl Fn(Node<'t>) -> bool,
+    ) -> bool {
+        let body = self.scope.child_by_field_name("body").unwrap_or(self.scope);
+        descendants(body)
+            .filter(|n| {
+                n.kind() == "identifier"
+                    && n.start_byte() >= after
+                    && n.start_byte() < self.before
+                    && n.utf8_text(code) == name.utf8_text(code)
+            })
+            .all(|n| n == name || allowed(n))
+    }
+}
+
+/// A short declaration or local var declaration that is in scope at a read.
+fn declared_before(value: Node, read: Node) -> bool {
+    let Some(decl) = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
+        matches!(
+            p.kind(),
+            "short_var_declaration" | "var_declaration" | "statement_list"
+        )
+    }) else {
+        return false;
+    };
+    decl.parent().is_some_and(|scope| {
+        decl.kind() != "statement_list"
+            && scope.kind() == "statement_list"
+            && decl.end_byte() <= read.start_byte()
+            && scope.start_byte() <= read.start_byte()
+            && read.end_byte() <= scope.end_byte()
+    })
+}
+
+pub(crate) fn unverified_map_input(
+    holder: Node,
+    code: &[u8],
+    session_slot: impl Fn(Node) -> bool,
+    accepts: impl FnOnce(&ClaimInput) -> bool,
+) -> Option<()> {
+    let scope = outer_function(holder)?;
+    if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES
+        || !scope.utf8_text(code).ok()?.contains("ParseUnverified")
+    {
+        return None;
+    }
+    let root = std::iter::successors(Some(scope), |n| n.parent()).last()?;
+    let imports = jwt_imports(root, code);
+    let ctx = Ctx {
+        code,
+        imports: &imports,
+        scope,
+    };
+    let claims = match ctx.sole_value(ctx.text(holder))? {
+        Binding::Value(v) | Binding::Result(v, 0) => unparen(v),
+        _ => return None,
+    };
+    let field = claims.child_by_field_name("operand")?;
+    let token = field.child_by_field_name("operand")?;
+    if claims.kind() != "type_assertion_expression"
+        || !ctx.is_jwt_type(claims.child_by_field_name("type")?, "MapClaims")
+        || field.kind() != "selector_expression"
+        || ctx.text(field.child_by_field_name("field")?) != "Claims"
+        || token.kind() != "identifier"
+    {
+        return None;
+    }
+    let Binding::Result(parse, 0) = ctx.sole_value(ctx.text(token))? else {
+        return None;
+    };
+    let (parser, method) = ctx.method(parse)?;
+    let args = call_args(parse);
+    let [raw, map] = args.as_slice() else {
+        return None;
+    };
+    if !declared_before(parse, token)
+        || !declared_before(claims, holder)
+        || method != "ParseUnverified"
+    {
+        return None;
+    }
+    let ParserShape::Built { name, .. } = ctx.parser_shape(parser)? else {
+        return None;
+    };
+    if let Some(name) = name {
+        let (Binding::Value(value) | Binding::Declared(value)) = ctx.sole_value(name)? else {
+            return None;
+        };
+        if !declared_before(value, parser) {
+            return None;
+        }
+    }
+    // Later source text can execute before this write on a back edge or
+    // through a closure. Keep the whole-function check in those cases.
+    let before = if descendants(scope).any(|n| {
+        matches!(
+            n.kind(),
+            "for_statement" | "goto_statement" | "func_literal"
+        )
+    }) {
+        scope.end_byte()
+    } else {
+        holder.end_byte()
+    };
+    if map.kind() != "composite_literal"
+        || !ctx.is_jwt_type(map.child_by_field_name("type")?, "MapClaims")
+        || map.child_by_field_name("body")?.named_child_count() != 0
+        || ctx.verifies_before(parse, before)
+    {
+        return None;
+    }
+    for usage in ctx
+        .uses_after(ctx.text(token), parse.end_byte())
+        .into_iter()
+        .take_while(|n| n.start_byte() < before)
+    {
+        if usage != token
+            && !usage.parent().is_some_and(|p| {
+                p.kind() == "binary_expression"
+                    && p.named_children(&mut p.walk()).any(|n| n.kind() == "nil")
+            })
+        {
+            return None;
+        }
+    }
+    for usage in ctx
+        .uses_after(ctx.text(holder), claims.end_byte())
+        .into_iter()
+        .take_while(|n| n.start_byte() < before)
+    {
+        let lookup = usage.parent()?;
+        if lookup.kind() != "index_expression"
+            || lookup.child_by_field_name("operand") != Some(usage)
+            || !lookup.child_by_field_name("index").is_some_and(|n| {
+                matches!(
+                    n.kind(),
+                    "raw_string_literal" | "interpreted_string_literal"
+                )
+            })
+        {
+            return None;
+        }
+        // A local copy can be authenticated or compared with a trusted
+        // value before the store. Only allow prior direct session writes.
+        let values = lookup.parent()?;
+        let stmt = values.parent()?;
+        let targets = list_items(stmt.child_by_field_name("left")?);
+        if values.kind() != "expression_list"
+            || stmt.child_by_field_name("right") != Some(values)
+            || stmt.kind() != "assignment_statement"
+            || !matches!(targets.as_slice(), [target] if session_slot(*target))
+        {
+            return None;
+        }
+    }
+    accepts(&ClaimInput {
+        raw: *raw,
+        scope,
+        before,
+    })
+    .then_some(())
 }
 
 /// Names holding an unverified token or its claims, with the byte after
@@ -522,87 +835,11 @@ where
     fn bindings(&self, name: &str) -> SmallVec<[Binding<'t>; 2]> {
         let mut out = SmallVec::new();
         for n in descendants(self.scope) {
-            match n.kind() {
-                "parameter_declaration" | "variadic_parameter_declaration" => {
-                    let mut w = n.walk();
-                    if n.children_by_field_name("name", &mut w)
-                        .any(|id| self.text(id) == name)
-                    {
-                        out.push(match n.child_by_field_name("type") {
-                            Some(t) if n.kind() == "parameter_declaration" => Binding::Param(t),
-                            _ => Binding::Opaque,
-                        });
-                    }
+            node_bindings(n, self.code, |bound, binding| {
+                if bound == name {
+                    out.push(binding);
                 }
-                "short_var_declaration" | "assignment_statement" => {
-                    let (Some(left), right) = (
-                        n.child_by_field_name("left"),
-                        n.child_by_field_name("right"),
-                    ) else {
-                        continue;
-                    };
-                    let plain = n.kind() == "short_var_declaration"
-                        || n.child_by_field_name("operator")
-                            .is_some_and(|op| self.text(op) == "=");
-                    let targets = list_items(left);
-                    let values = right.map(list_items).unwrap_or_default();
-                    for (i, t) in targets.iter().enumerate() {
-                        if t.kind() != "identifier" || self.text(*t) != name {
-                            continue;
-                        }
-                        out.push(match values.as_slice() {
-                            _ if !plain => Binding::Opaque,
-                            [one] if targets.len() > 1 => Binding::Result(*one, i),
-                            _ if values.len() == targets.len() => Binding::Value(values[i]),
-                            _ => Binding::Opaque,
-                        });
-                    }
-                }
-                "var_spec" | "const_spec" => {
-                    let mut w = n.walk();
-                    let names: SmallVec<[Node; 2]> =
-                        n.children_by_field_name("name", &mut w).collect();
-                    let values = n
-                        .child_by_field_name("value")
-                        .map(list_items)
-                        .unwrap_or_default();
-                    for (i, id) in names.iter().enumerate() {
-                        if self.text(*id) != name {
-                            continue;
-                        }
-                        out.push(if values.len() == names.len() {
-                            Binding::Value(values[i])
-                        } else if let [one] = values.as_slice() {
-                            Binding::Result(*one, i)
-                        } else if values.is_empty()
-                            && let Some(t) = n.child_by_field_name("type")
-                        {
-                            Binding::Declared(t)
-                        } else {
-                            Binding::Opaque
-                        });
-                    }
-                }
-                "range_clause" | "receive_statement" => {
-                    if let Some(left) = n.child_by_field_name("left")
-                        && list_items(left)
-                            .iter()
-                            .any(|t| t.kind() == "identifier" && self.text(*t) == name)
-                    {
-                        out.push(Binding::Opaque);
-                    }
-                }
-                "type_switch_statement" => {
-                    let mut w = n.walk();
-                    if n.children_by_field_name("alias", &mut w)
-                        .flat_map(list_items)
-                        .any(|t| self.text(t) == name)
-                    {
-                        out.push(Binding::Opaque);
-                    }
-                }
-                _ => {}
-            }
+            });
         }
         out
     }
@@ -623,6 +860,7 @@ where
                 && n.child_by_field_name("operator")
                     .is_some_and(|op| self.text(op) == "&")
                 && n.child_by_field_name("operand")
+                    .map(unparen)
                     .is_some_and(|o| o.kind() == "identifier" && self.text(o) == name)
         })
     }
@@ -764,7 +1002,7 @@ where
             }
             _ => return false,
         };
-        if self.verifies_elsewhere(parse_call) {
+        if self.verifies_before(parse_call, self.scope.end_byte()) {
             return false;
         }
         let claims_arg = (method == "ParseUnverified")
@@ -777,10 +1015,11 @@ where
     /// `Parse(s, keyfunc)`, a jwx parse with options, or a `*verif*` call.
     /// Another unverified parse and the jwt-go claim checks
     /// (`VerifyExpiresAt` and kin) verify nothing.
-    fn verifies_elsewhere(&self, unverified: Node<'t>) -> bool {
+    fn verifies_before(&self, unverified: Node<'t>, before: usize) -> bool {
         descendants(self.scope).any(|n| {
             // The unverified call itself, its options and the calls around it.
             if n.kind() != "call_expression"
+                || n.start_byte() >= before
                 || (n.start_byte() < unverified.end_byte()
                     && unverified.start_byte() < n.end_byte())
             {

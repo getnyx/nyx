@@ -4,7 +4,7 @@
 //!
 //! * `unsafe_xxe.*` — taint flows from a request source into a parser
 //!   entry point that resolves external entities (Java DocumentBuilder,
-//!   Python `xml.sax.parseString`, PHP `simplexml_load_string` with
+//!   a Python SAX parser with `feature_external_ges` on, PHP `simplexml_load_string` with
 //!   `LIBXML_NOENT`, JS `xml2js.parseString` with `processEntities: true`,
 //!   Ruby `REXML::Document.new`).  Must produce >=1 `taint-xxe` finding.
 //! * `safe_xxe.*` — same flow routed through a hardened API
@@ -213,9 +213,86 @@ fn java_literal_external_entity_features_clean() {
     assert_clean("java", "SafeXxeExternalEntities.java");
 }
 
+/// A SAX parser with `feature_external_ges` turned on parses tainted XML
+/// through `xml.dom.minidom.parseString`.
 #[test]
 fn python_sax_parse_with_tainted_xml_fires() {
     assert_unsafe("python", "unsafe_xxe.py");
+}
+
+#[test]
+fn python_sax_feature_through_aliased_handler_fires() {
+    assert_unsafe("python", "unsafe_sax_feature_alias.py");
+}
+
+#[test]
+fn python_sax_feature_on_one_branch_fires() {
+    assert_unsafe("python", "unsafe_sax_feature_one_branch.py");
+}
+
+#[test]
+fn python_sax_reader_feed_with_feature_fires() {
+    assert_unsafe("python", "unsafe_sax_reader_feed.py");
+}
+
+/// pulldom parses while its event stream is read, so a feature turned on
+/// after the call and before the read still applies.
+#[test]
+fn python_pulldom_feature_before_read_fires() {
+    assert_unsafe("python", "unsafe_pulldom_feature_before_read.py");
+}
+
+/// The parse call's arguments run before it; one of them turns the feature on.
+#[test]
+fn python_sax_feature_in_parse_arguments_fires() {
+    assert_unsafe("python", "unsafe_sax_feature_in_parse_arguments.py");
+}
+
+/// A default parse does not clear the sink of a resolving parse nested in it.
+#[test]
+fn python_sax_nested_resolving_parse_fires() {
+    assert_unsafe("python", "unsafe_sax_nested_parse.py");
+}
+
+/// A parser from a parameter or one handed to an unseen helper may have
+/// the feature on, so the parse keeps being reported.
+#[test]
+fn python_sax_parser_of_unknown_state_fires() {
+    assert_unsafe("python", "unknown_sax_parser_param.py");
+    assert_unsafe("python", "unknown_sax_parser_helper.py");
+}
+
+#[test]
+fn python_lxml_resolving_parser_argument_fires() {
+    assert_unsafe("python", "unsafe_lxml_parser_argument.py");
+}
+
+/// Since Python 3.7.1 a fresh SAX parser does not include external general
+/// entities, and minidom without a parser never expands them.
+#[test]
+fn python_sax_default_parser_clean() {
+    assert_clean("python", "safe_sax_default_parser.py");
+    assert_clean("python", "safe_sax_default_entry_points.py");
+}
+
+#[test]
+fn python_sax_feature_false_clean() {
+    assert_clean("python", "safe_sax_feature_false.py");
+}
+
+#[test]
+fn python_sax_feature_on_other_parser_clean() {
+    assert_clean("python", "safe_sax_feature_other_parser.py");
+}
+
+#[test]
+fn python_sax_feature_after_parse_clean() {
+    assert_clean("python", "safe_sax_feature_after_parse.py");
+}
+
+#[test]
+fn python_lxml_non_resolving_parser_argument_clean() {
+    assert_clean("python", "safe_lxml_parser_argument.py");
 }
 
 #[test]

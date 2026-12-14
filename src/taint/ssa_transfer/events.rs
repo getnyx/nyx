@@ -139,6 +139,24 @@ pub(super) fn reconstruct_flow_path(
             None => break,
         };
 
+        // getQuery returns request data. Its event argument locates the
+        // request but does not supply a preceding step in this flow.
+        if inst.cfg_node == origin.node
+            && cfg[origin.node].call.callee.as_deref() == Some(crate::cfg::H3_QUERY_SOURCE)
+            && cfg[origin.node]
+                .taint
+                .labels
+                .iter()
+                .any(|l| matches!(l, crate::labels::DataLabel::Source(_)))
+        {
+            steps.push(FlowStepRaw {
+                cfg_node: origin.node,
+                var_name: inst.var_name.clone(),
+                op_kind: FlowStepKind::Source,
+            });
+            break;
+        }
+
         // Skip if same cfg_node as previous step (dedup consecutive same-line)
         if let Some(prev) = steps.last() {
             if prev.cfg_node == inst.cfg_node {
@@ -288,14 +306,32 @@ fn pick_tainted_operand(
     origin: &crate::taint::domain::TaintOrigin,
     ssa: &SsaBody,
 ) -> Option<SsaValue> {
-    // Prefer operand defined at the origin node
-    for &op in operands {
-        if ssa.def_of(op).cfg_node == origin.node {
-            return Some(op);
-        }
-    }
-    // Fallback: pick first (heuristic)
-    operands.first().copied()
+    // Prefer an operand defined at the origin node.  Several values can
+    // share that node: a parameter source sits on the function's entry
+    // node, and so does every synthetic `Param` lowering adds for a name
+    // the body uses but does not define (the callee `build_cmd` in
+    // `cmd = build_cmd(name)`).  A synthetic external only names that
+    // outer symbol, so a real operand that leads back to the origin wins
+    // over it; otherwise the flow would be shown as starting at the
+    // callee's name.
+    let at_origin = |op: &SsaValue| ssa.def_of(*op).cfg_node == origin.node;
+    let synthetic = |op: &SsaValue| ssa.synthetic_externals.contains(op);
+    operands
+        .iter()
+        .find(|op| at_origin(op) && !synthetic(op))
+        .or_else(|| {
+            if operands.iter().any(&at_origin) {
+                operands
+                    .iter()
+                    .find(|op| !synthetic(op) && reaches_origin(**op, origin.node, ssa))
+            } else {
+                None
+            }
+        })
+        .or_else(|| operands.iter().find(|op| at_origin(op)))
+        // Fallback: pick first (heuristic)
+        .or_else(|| operands.first())
+        .copied()
 }
 
 /// Pick the phi operand to follow.  Only one operand flows on a given path,
@@ -450,7 +486,7 @@ pub fn ssa_events_to_findings(
                 None
             } else {
                 Some(crate::taint::SinkLocation {
-                    file_rel: s.file_rel.clone(),
+                    file_rel: s.diagnostic_path().to_owned(),
                     line: s.line,
                     col: s.col,
                     snippet: s.snippet.clone(),

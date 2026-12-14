@@ -14,14 +14,21 @@
 //!
 //! A bound may also read the length of a string: `strlen(src) + 1`, or a
 //! local assigned from it.  The length comes from the string length facts
-//! of local buffers ([`lengths`]), proven only where something wrote a known
+//! of local buffers (`lengths`), proven only where something wrote a known
 //! string (a literal, `memset` and a terminator, `strcpy` of a known
 //! string, `snprintf`).
 //!
 //! The same facts answer the opposite question for `strcpy(dst, src)` and
 //! `strcat(dst, src)`: when the length of `src`, plus the terminator and for
 //! `strcat` the length already in `dst`, is proven on every path to fit the
-//! smallest object `dst` can point to, the copy fits ([`string_copy_fits`]).
+//! smallest object `dst` can point to, the copy fits (`string_copy_fits`).
+//!
+//! The opposite end is checked too: a pointer moved below the start of a
+//! local array or a fresh allocation by a constant (`p = buf - 8`) and then
+//! written through by a counted loop, a store or a copy that starts at its
+//! destination is reported as an underwrite (`offsets`), when the offset
+//! is negative on every path to the write.  Branches whose conditions are
+//! constant are pruned first, as for the string copy proof.
 //!
 //! The pointer is followed through SSA definitions only while nothing can
 //! change it behind the SSA form: its address is never taken, no C++
@@ -29,18 +36,23 @@
 //! by reference.  A pointer written in a loop that also writes through it
 //! is left to the domain's join, which never shrinks a capacity.
 
+mod constant_index;
+mod constants;
 mod lengths;
+mod offsets;
+
+pub(crate) use constants::FileConstants;
 
 use super::{CfgFinding, Confidence};
 use crate::abstract_interp::IntervalFact;
 use crate::abstract_interp::extent::{
     DefIndex, ExtentFact, ExtentTransfer, LengthFact, Size, Unit, solve_extents,
 };
-use crate::cfg::{BodyCfg, BodyKind, Cfg};
+use crate::cfg::{BodyCfg, BodyKind, Cfg, EdgeKind, StmtKind};
 use crate::patterns::Severity;
 use crate::ssa::{SsaBlock, SsaBody, SsaInst, SsaOp, SsaValue, Terminator};
 use crate::symbol::Lang;
-use lengths::{Lengths, Scope, Width};
+use lengths::{FileNames, Lengths, Scope, Width};
 use petgraph::graph::NodeIndex;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -206,21 +218,9 @@ fn copy_fn(name: &str) -> Option<&'static CopyFn> {
 /// Name a call expression calls: a plain identifier, or the last segment of
 /// a `std::` qualified name.
 fn callee_name<'a>(call: Node, code: &'a [u8]) -> Option<&'a str> {
-    let f = call.child_by_field_name("function")?;
-    match f.kind() {
-        "identifier" => f.utf8_text(code).ok(),
-        "qualified_identifier" => {
-            let scope = f.child_by_field_name("scope")?.utf8_text(code).ok()?;
-            if scope != "std" {
-                return None;
-            }
-            let name = f.child_by_field_name("name")?;
-            (name.kind() == "identifier")
-                .then(|| name.utf8_text(code).ok())
-                .flatten()
-        }
-        _ => None,
-    }
+    crate::cfg::c_library_identifier(call, code)?
+        .utf8_text(code)
+        .ok()
 }
 
 fn call_args(call: Node) -> Vec<Node> {
@@ -341,6 +341,8 @@ fn exact_interval(i: &IntervalFact) -> Option<i64> {
 struct FnSyntax<'t, 'c> {
     body: Node<'t>,
     code: &'c [u8],
+    /// Copy bounds on selected literal branches must hold on every feasible path.
+    literal_paths: bool,
 }
 
 /// A local variable declaration found by scope lookup.
@@ -408,6 +410,26 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                         return Some(d);
                     }
                 }
+                "if_statement" | "while_statement" | "switch_statement" => {
+                    if let Some(cond) = n.child_by_field_name("condition")
+                        && cond.kind() == "condition_clause"
+                    {
+                        for decl in [
+                            cond.child_by_field_name("value"),
+                            cond.child_by_field_name("initializer")
+                                .and_then(|init| init.named_child(0)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if decl.start_byte() < at.start_byte()
+                                && let Some(binding) = self.statement_binding(decl, name)
+                            {
+                                return Some(binding);
+                            }
+                        }
+                    }
+                }
                 "for_statement" => {
                     if let Some(init) = n.child_by_field_name("initializer")
                         && init.kind() == "declaration"
@@ -429,31 +451,105 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         None
     }
 
-    /// Whether `name` is a parameter of the function.
-    fn is_parameter(&self, name: &str) -> bool {
-        let Some(params) = self
-            .body
-            .parent()
-            .and_then(|f| f.child_by_field_name("declarator"))
-            .and_then(|mut d| {
-                for _ in 0..8 {
-                    if d.kind() == "function_declarator" {
-                        return d.child_by_field_name("parameters");
-                    }
-                    d = d.child_by_field_name("declarator")?;
-                }
-                None
-            })
-        else {
-            // Unknown signature: assume it might be.
-            return true;
-        };
-        let mut cursor = params.walk();
-        params.named_children(&mut cursor).any(|p| {
-            p.child_by_field_name("declarator")
-                .and_then(|d| self.declarator_name(d))
-                .is_some_and(|id| self.text(id) == name)
+    fn parameters(&self) -> Option<Node<'t>> {
+        let mut d = self.body.parent()?.child_by_field_name("declarator")?;
+        for _ in 0..8 {
+            if d.kind() == "function_declarator" {
+                return d.child_by_field_name("parameters");
+            }
+            d = d.child_by_field_name("declarator")?;
+        }
+        None
+    }
+
+    fn parameter(&self, params: Node<'t>, name: &str) -> Option<LocalDecl<'t>> {
+        params.named_children(&mut params.walk()).find_map(|decl| {
+            let declarator = self.decl_declarator(decl, name)?;
+            Some(LocalDecl { decl, declarator })
         })
+    }
+
+    fn is_parameter(&self, name: &str) -> bool {
+        self.parameters()
+            .is_none_or(|params| self.parameter(params, name).is_some())
+    }
+
+    /// C++ operator overload resolution requires a class or enum operand.
+    fn builtin_operand(
+        &self,
+        expr: Node<'t>,
+        root: Node<'t>,
+        lengths: &Lengths<'_, 't, 'c>,
+        depth: usize,
+    ) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        let expr = strip_parens(expr);
+        match expr.kind() {
+            "number_literal" | "true" | "false" | "char_literal" | "string_literal" | "null"
+            | "new_expression" | "sizeof_expression" | "alignof_expression" => true,
+            "identifier" | "subscript_expression" => {
+                let element = expr.kind() == "subscript_expression";
+                let id = if element {
+                    expr.child_by_field_name("argument").map(strip_parens)
+                } else {
+                    Some(expr)
+                };
+                let Some(id) = id.filter(|id| id.kind() == "identifier") else {
+                    return false;
+                };
+                let name = self.text(id);
+                let Some(d) = self
+                    .lookup(name, id)
+                    .or_else(|| self.parameter(self.parameters()?, name))
+                else {
+                    return false;
+                };
+                let declarator = if d.declarator.kind() == "init_declarator" {
+                    d.declarator
+                        .child_by_field_name("declarator")
+                        .unwrap_or(d.declarator)
+                } else {
+                    d.declarator
+                };
+                let array_or_pointer =
+                    matches!(declarator.kind(), "array_declarator" | "pointer_declarator");
+                if element && !array_or_pointer {
+                    return false;
+                }
+                if !element && array_or_pointer {
+                    return true;
+                }
+                d.decl.child_by_field_name("type").is_some_and(|ty| {
+                    let name = self.text(ty);
+                    match name {
+                        "wchar_t" | "char8_t" | "char16_t" | "char32_t" => true,
+                        "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t"
+                        | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t"
+                        | "uint32_t" | "uint64_t" => !lengths.declares_type(root, name),
+                        // The grammar also labels user-redefinable names such as
+                        // size_t and the possibly aggregate max_align_t as primitive.
+                        _ => {
+                            !name.ends_with("_t")
+                                && matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
+                        }
+                    }
+                })
+            }
+            "binary_expression" => expr
+                .child_by_field_name("left")
+                .zip(expr.child_by_field_name("right"))
+                .is_some_and(|(left, right)| {
+                    self.builtin_operand(left, root, lengths, depth + 1)
+                        && self.builtin_operand(right, root, lengths, depth + 1)
+                }),
+            "call_expression" => callee_name(expr, self.code).is_some_and(|name| {
+                (allocator_size_args(name).is_some() || is_c_library_reader(name))
+                    && lengths.library_call(root, expr, name)
+            }),
+            _ => false,
+        }
     }
 
     fn lookup_in_block(
@@ -463,24 +559,97 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         name: &str,
     ) -> Option<LocalDecl<'t>> {
         let mut found = None;
-        let mut cursor = block.walk();
-        for stmt in block.named_children(&mut cursor) {
-            if stmt.start_byte() >= child.start_byte() && stmt.id() != child.id() {
+        for stmt in block.named_children(&mut block.walk()) {
+            if stmt.start_byte() > child.start_byte() {
                 break;
             }
-            if stmt.kind() == "declaration"
-                && let Some(dd) = self.decl_declarator(stmt, name)
-            {
-                found = Some(LocalDecl {
-                    decl: stmt,
-                    declarator: dd,
-                });
-            }
-            if stmt.id() == child.id() {
-                break;
+            if let Some(binding) = self.statement_binding(stmt, name) {
+                found = Some(binding);
             }
         }
         found
+    }
+
+    /// A conditional declaration or a C++ using declaration can hide an
+    /// outer local even when its own type and extent are unknown.
+    fn statement_binding(&self, stmt: Node<'t>, name: &str) -> Option<LocalDecl<'t>> {
+        if !matches!(
+            stmt.kind(),
+            "declaration" | "using_declaration" | "preproc_if" | "preproc_ifdef" | "enum_specifier"
+        ) {
+            return None;
+        }
+        let opaque = LocalDecl {
+            decl: stmt,
+            declarator: stmt,
+        };
+        let mut pending = vec![stmt];
+        while let Some(n) = pending.pop() {
+            match n.kind() {
+                "declaration" => {
+                    if let Some(dd) = self.decl_declarator(n, name) {
+                        return Some(if n == stmt {
+                            LocalDecl {
+                                decl: n,
+                                declarator: dd,
+                            }
+                        } else {
+                            opaque
+                        });
+                    }
+                    if let Some(ty) = n.child_by_field_name("type")
+                        && ty.kind() == "enum_specifier"
+                    {
+                        pending.push(ty);
+                    }
+                    for mut dd in n.children_by_field_name("declarator", &mut n.walk()) {
+                        while let Some(inner) = dd.child_by_field_name("declarator").or_else(|| {
+                            (dd.kind() == "reference_declarator")
+                                .then(|| dd.named_child(0))
+                                .flatten()
+                        }) {
+                            dd = inner;
+                        }
+                        if dd.kind() == "structured_binding_declarator"
+                            && dd
+                                .named_children(&mut dd.walk())
+                                .any(|id| self.text(id) == name)
+                        {
+                            return Some(opaque);
+                        }
+                    }
+                }
+                "enum_specifier" => {
+                    if !n
+                        .children(&mut n.walk())
+                        .any(|c| matches!(c.kind(), "class" | "struct"))
+                        && n.child_by_field_name("body").is_some_and(|body| {
+                            body.named_children(&mut body.walk()).any(|enumerator| {
+                                enumerator
+                                    .child_by_field_name("name")
+                                    .is_some_and(|id| self.text(id) == name)
+                            })
+                        })
+                    {
+                        return Some(opaque);
+                    }
+                }
+                "using_declaration" => {
+                    let mut id = n.named_child(0)?;
+                    while let Some(inner) = id.child_by_field_name("name") {
+                        id = inner;
+                    }
+                    if self.text(id) == name {
+                        return Some(opaque);
+                    }
+                }
+                "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_else" => {
+                    pending.extend(n.named_children(&mut n.walk()));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn has_storage_class(&self, decl: Node, classes: &[&str]) -> bool {
@@ -495,11 +664,22 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         self.has_storage_class(decl, &["static", "extern", "thread_local", "_Thread_local"])
     }
 
+    /// A selected branch proves byte counts only for the built-in character types.
+    /// A typedef can shadow a familiar type name, and other element sizes vary by target.
+    fn element_type(&self, spelling: &str) -> Option<Unit> {
+        if self.literal_paths && !matches!(spelling, "char" | "signed char" | "unsigned char") {
+            return None;
+        }
+        Some(Unit::of_type(spelling))
+    }
+
     fn shape(&self, d: LocalDecl<'t>) -> LocalShape {
         let Some(ty) = d.decl.child_by_field_name("type") else {
             return LocalShape::Other;
         };
-        let base = Unit::of_type(self.text(ty));
+        let Some(base) = self.element_type(self.text(ty)) else {
+            return LocalShape::Other;
+        };
         let mut decl = d.declarator;
         if decl.kind() == "init_declarator" {
             match decl.child_by_field_name("declarator") {
@@ -516,12 +696,19 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 if !inner_is_name || self.has_storage_class(d.decl, &["extern"]) {
                     return LocalShape::Other;
                 }
-                let len = decl
-                    .child_by_field_name("size")
-                    .and_then(|s| self.eval(s))
-                    .filter(|q| q.unit.is_none())
-                    .and_then(|q| q.exact())
-                    .filter(|n| *n > 0);
+                let len = match decl.child_by_field_name("size") {
+                    Some(size) => self
+                        .eval(size)
+                        .filter(|q| q.unit.is_none())
+                        .and_then(|q| q.exact())
+                        .filter(|n| *n > 0),
+                    None => d
+                        .declarator
+                        .child_by_field_name("value")
+                        .and_then(|init| crate::cfg::c_string_literal(init, self.code))
+                        .filter(|s| Width::of(&base) == Some(Width::of_literal(s)))
+                        .map(|s| s.size),
+                };
                 match len {
                     Some(len) => LocalShape::Array { elem: base, len },
                     None => LocalShape::Other,
@@ -554,6 +741,56 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         }
     }
 
+    /// C integer literals denote nonnegative mathematical values in comparisons
+    /// until an operator or conversion changes their type or value.  A
+    /// file-scope name or call the whole file fixes stands for its literal
+    /// ([`constants`]).
+    fn literal_condition(&self, condition: Node, lang: Lang, file: &BufferFile) -> Option<bool> {
+        let condition = self.condition_value(condition)?;
+        let number = |n: Node| self.constant_operand(n, file);
+        let mut expr = strip_parens(condition);
+        let mut negate = false;
+        while expr.kind() == "unary_expression"
+            && expr.child_by_field_name("operator")?.kind() == "!"
+        {
+            negate = !negate;
+            expr = strip_parens(expr.child_by_field_name("argument")?);
+        }
+        let value = match expr.kind() {
+            "true" | "false" if lang == Lang::Cpp => expr.kind() == "true",
+            "binary_expression" => {
+                let left = number(expr.child_by_field_name("left")?)?;
+                let right = number(expr.child_by_field_name("right")?)?;
+                compare_integers(expr.child_by_field_name("operator")?.kind(), left, right)?
+            }
+            _ => number(expr)? != 0,
+        };
+        Some(value != negate)
+    }
+
+    /// The expression a condition tests; a C++ condition with an
+    /// initializer statement has none.
+    fn condition_value<'n>(&self, condition: Node<'n>) -> Option<Node<'n>> {
+        if condition.kind() == "condition_clause" {
+            if condition.child_by_field_name("initializer").is_some() {
+                return None;
+            }
+            condition.child_by_field_name("value")
+        } else {
+            Some(condition)
+        }
+    }
+
+    /// An integer literal, or a file-scope name or call the file fixes.
+    fn constant_operand(&self, n: Node, file: &BufferFile) -> Option<i64> {
+        let n = strip_parens(n);
+        match n.kind() {
+            "number_literal" => parse_c_int(self.text(n)),
+            "identifier" | "call_expression" => file.constants().value(n, self.body, self.code),
+            _ => None,
+        }
+    }
+
     /// Fold a size or count expression.
     fn eval(&self, e: Node<'t>) -> Option<Quantity> {
         self.eval_with(e, 0, &mut |_, _| None)
@@ -569,9 +806,10 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         if depth > 16 {
             return None;
         }
-        match e.kind() {
+        let value = match e.kind() {
             "number_literal" => parse_c_int(self.text(e)).map(Quantity::number),
             "parenthesized_expression" => self.eval_with(e.named_child(0)?, depth + 1, leaf),
+            "cast_expression" if self.literal_paths => None,
             "cast_expression" => self.eval_with(e.child_by_field_name("value")?, depth + 1, leaf),
             "sizeof_expression" => self.eval_sizeof(e),
             "binary_expression" => {
@@ -581,7 +819,18 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 combine(op, l, r)
             }
             _ => leaf(e, depth),
-        }
+        }?;
+        // Every operation stays inside the range shared by the promoted C
+        // integer types. A later small result cannot undo an earlier wrap.
+        self.checked_count(value)
+    }
+
+    fn checked_count(&self, value: Quantity) -> Option<Quantity> {
+        (!self.literal_paths
+            || value
+                .exact()
+                .is_some_and(|n| (0..=i64::from(i16::MAX)).contains(&n)))
+        .then_some(value)
     }
 
     fn eval_sizeof(&self, e: Node<'t>) -> Option<Quantity> {
@@ -603,7 +852,7 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 };
             }
             return Some(Quantity::size(
-                Unit::of_type(self.text(ty)),
+                self.element_type(self.text(ty))?,
                 IntervalFact::exact(1),
             ));
         }
@@ -621,7 +870,7 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 // type; its unit only compares against objects declared with
                 // that same element type.
                 None if !self.is_parameter(self.text(v)) => Some(Quantity::size(
-                    Unit::of_type(self.text(v)),
+                    self.element_type(self.text(v))?,
                     IntervalFact::exact(1),
                 )),
                 None => None,
@@ -650,6 +899,18 @@ fn strip_parens(mut e: Node) -> Node {
         }
     }
     e
+}
+
+fn compare_integers(op: &str, left: i64, right: i64) -> Option<bool> {
+    Some(match op {
+        "<" => left < right,
+        "<=" => left <= right,
+        ">" => left > right,
+        ">=" => left >= right,
+        "==" => left == right,
+        "!=" => left != right,
+        _ => return None,
+    })
 }
 
 fn combine(op: &str, l: Quantity, r: Quantity) -> Option<Quantity> {
@@ -699,8 +960,7 @@ struct HiddenWrites<'t, 'c> {
     /// Names whose address is taken or that a C++ reference binds.
     aliased: HashSet<String>,
     /// Calls passing a name bare, with their callee.  A C++ reference
-    /// parameter or a C macro can rebind the name.  Library functions that
-    /// take pointers by value are left out.
+    /// parameter or a C macro can rebind the name.
     calls: Vec<(Node<'t>, &'c str, Vec<String>)>,
     /// Function-like macros the function body defines.
     local_macros: HashSet<&'c str>,
@@ -714,7 +974,18 @@ struct HiddenWrites<'t, 'c> {
 }
 
 impl<'t, 'c> HiddenWrites<'t, 'c> {
-    fn collect(body: Node<'t>, root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+    fn collect(
+        body: Node<'t>,
+        root: Node<'t>,
+        code: &'c [u8],
+        lang: Lang,
+        lengths: &Lengths<'_, 't, 'c>,
+    ) -> Self {
+        let syn = FnSyntax {
+            body,
+            code,
+            literal_paths: false,
+        };
         let text = |n: Node| n.utf8_text(code).unwrap_or("").to_string();
         let mut out = HiddenWrites {
             lang,
@@ -729,6 +1000,9 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
         };
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
+            if lengths.inactive.contains(&n.id()) {
+                continue;
+            }
             let written = match n.kind() {
                 "assignment_expression" => n.child_by_field_name("left"),
                 "update_expression" => n.child_by_field_name("argument"),
@@ -780,24 +1054,57 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
                         out.aliased.insert(text(v));
                     }
                 }
+                "binary_expression" | "assignment_expression" if lang == Lang::Cpp => {
+                    if let Some((left, right)) = n
+                        .child_by_field_name("left")
+                        .zip(n.child_by_field_name("right"))
+                    {
+                        // Only plain assignment must be a member of the left operand.
+                        // Compound assignment can dispatch a free operator on either operand.
+                        let builtin_assignment = n
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "=")
+                            && syn.builtin_operand(left, root, lengths, 0);
+                        for (arg, other) in [(left, right), (right, left)] {
+                            let arg = strip_parens(arg);
+                            if arg.kind() == "identifier"
+                                && !builtin_assignment
+                                && !syn.builtin_operand(other, root, lengths, 0)
+                            {
+                                // A class operand can dispatch an overload taking the
+                                // scalar operand by mutable reference.
+                                out.calls.push((n, "", vec![text(arg)]));
+                            }
+                        }
+                    }
+                }
+                "initializer_list" | "argument_list"
+                    if lang == Lang::Cpp
+                        && !n
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "call_expression") =>
+                {
+                    let names: Vec<_> = n
+                        .named_children(&mut n.walk())
+                        .map(strip_parens)
+                        .filter(|arg| arg.kind() == "identifier")
+                        .map(text)
+                        .collect();
+                    if !names.is_empty() {
+                        out.calls.push((n, "", names));
+                    }
+                }
                 "lambda_expression" => out.has_lambda = true,
                 "call_expression" => {
-                    let callee = callee_name(n, code);
-                    let library = callee.is_some_and(|c| {
-                        copy_fn(c).is_some()
-                            || allocator_size_args(c).is_some()
-                            || is_c_library_reader(c)
-                    });
-                    if !library {
-                        let names: Vec<String> = call_args(n)
-                            .into_iter()
-                            .map(strip_parens)
-                            .filter(|a| a.kind() == "identifier")
-                            .map(text)
-                            .collect();
-                        if !names.is_empty() {
-                            out.calls.push((n, callee.unwrap_or(""), names));
-                        }
+                    let names: Vec<String> = call_args(n)
+                        .into_iter()
+                        .map(strip_parens)
+                        .filter(|a| a.kind() == "identifier")
+                        .map(text)
+                        .collect();
+                    if !names.is_empty() {
+                        out.calls
+                            .push((n, callee_name(n, code).unwrap_or(""), names));
                     }
                 }
                 _ => {}
@@ -824,13 +1131,22 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
 
     /// Whether `name`, read at `at`, may hold a value its SSA definitions do
     /// not show.
-    fn may_change(&self, name: &str, at: Node) -> bool {
+    fn may_change(&self, name: &str, at: Node, lengths: &Lengths<'_, 't, 'c>) -> bool {
         self.has_lambda
             || self.aliased.contains(name)
             || self.calls.iter().any(|(call, callee, names)| {
                 names.iter().any(|n| n == name)
-                    && (call.start_byte() < at.start_byte() || shares_loop(*call, at))
+                    // A copy reads its own pointer argument before the call.
+                    // A different call in this loop may have run on an earlier iteration.
+                    && (call.end_byte() <= at.start_byte()
+                        || (self.lang == Lang::Cpp && same_assignment_rhs(*call, at))
+                        || (shares_loop(*call, at)
+                            && !call_args(*call).iter().any(|arg| strip_parens(*arg).id() == at.id())))
                     && self.call_may_rebind(callee)
+                    && !((copy_fn(callee).is_some()
+                        || allocator_size_args(callee).is_some()
+                        || is_c_library_reader(callee))
+                        && lengths.library_call(self.root, *call, callee))
             })
     }
 
@@ -838,6 +1154,27 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
     fn writes_of(&self, name: &str) -> &[Node<'t>] {
         self.writes.get(name).map_or(&[], Vec::as_slice)
     }
+}
+
+/// C++ evaluates an assignment's right operand before its left operand.
+fn same_assignment_rhs(call: Node, index: Node) -> bool {
+    if call.start_byte() <= index.end_byte() {
+        return false;
+    }
+    let mut n = index;
+    while let Some(parent) = n.parent() {
+        if parent.kind().ends_with("_statement") {
+            break;
+        }
+        if parent.kind() == "assignment_expression"
+            && parent.child_by_field_name("left") == Some(n)
+            && parent.end_byte() >= call.end_byte()
+        {
+            return true;
+        }
+        n = parent;
+    }
+    false
 }
 
 /// The identifier a declarator declares.
@@ -1012,11 +1349,11 @@ struct BodyFacts<'a, 't, 'c> {
     syn: FnSyntax<'t, 'c>,
     hidden: HiddenWrites<'t, 'c>,
     root: Node<'t>,
-    cache: HashMap<SsaValue, ExtentFact>,
+    cache: HashMap<(SsaValue, bool), ExtentFact>,
     /// Per name, whether the SSA form has a definition for each statement
     /// that rebinds it.
     seen_writes: std::cell::RefCell<HashMap<String, bool>>,
-    lengths: Lengths<'t, 'c>,
+    lengths: Lengths<'a, 't, 'c>,
 }
 
 /// Values a walk over the definitions of one variable visits before it
@@ -1028,10 +1365,13 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         body: &'a BodyCfg,
         ssa: &'a SsaBody,
         fn_body: Node<'t>,
-        root: Node<'t>,
-        code: &'c [u8],
-        lang: Lang,
+        file: &'a BufferFile<'t, 'c>,
+        inactive: HashSet<usize>,
     ) -> Self {
+        let BufferFile {
+            root, code, lang, ..
+        } = *file;
+        let lengths = Lengths::new(fn_body, code, &file.names, inactive);
         BodyFacts {
             cfg: &body.graph,
             entry: body.entry,
@@ -1040,18 +1380,20 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
             syn: FnSyntax {
                 body: fn_body,
                 code,
+                literal_paths: false,
             },
-            hidden: HiddenWrites::collect(fn_body, root, code, lang),
+            hidden: HiddenWrites::collect(fn_body, root, code, lang, &lengths),
             root,
             cache: HashMap::new(),
             seen_writes: std::cell::RefCell::new(HashMap::new()),
-            lengths: Lengths::new(fn_body, code),
+            lengths,
         }
     }
 
     fn scope(&self) -> Scope<'_, 't, 'c> {
         Scope {
             syn: &self.syn,
+            lang: self.hidden.lang,
             cfg: self.cfg,
             entry: self.entry,
             root: self.root,
@@ -1105,6 +1447,15 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     /// what each SSA definition reaching the read assigns, when nothing
     /// writes it behind the SSA form.
     fn int_value(&self, ident: Node<'t>, at: NodeIndex, depth: usize) -> Option<Quantity> {
+        self.fold_int(ident, at, |rhs, at, _| self.eval_in(rhs, at, depth + 1))
+    }
+
+    fn fold_int(
+        &self,
+        ident: Node<'t>,
+        at: NodeIndex,
+        mut fold: impl FnMut(Node<'t>, NodeIndex, LocalDecl<'t>) -> Option<Quantity>,
+    ) -> Option<Quantity> {
         let name = self.syn.text(ident);
         let decl = self.syn.lookup(name, ident)?;
         let inner = match decl.declarator.kind() {
@@ -1149,7 +1500,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 "init_declarator" => def.child_by_field_name("value")?,
                 _ => return None,
             };
-            let q = self.eval_in(rhs, inst.cfg_node, depth + 1)?;
+            let q = fold(rhs, inst.cfg_node, decl)?;
             acc = Some(match acc {
                 None => q,
                 Some(a) if a.unit == q.unit => Quantity {
@@ -1175,7 +1526,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     /// and every statement rebinding it lowered to a definition at the CFG
     /// node holding it.
     fn follows_ssa(&self, name: &str, decl: LocalDecl<'t>, at: Node) -> bool {
-        if self.syn.is_static_or_extern(decl.decl) || self.hidden.may_change(name, at) {
+        if self.syn.is_static_or_extern(decl.decl)
+            || self.hidden.may_change(name, at, &self.lengths)
+        {
             return false;
         }
         if let Some(seen) = self.seen_writes.borrow().get(name) {
@@ -1511,6 +1864,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 let Some(idx) = allocator_size_args(callee) else {
                     return top;
                 };
+                if !self.lengths.library_call(self.root, v, callee) {
+                    return top;
+                }
                 let args = call_args(v);
                 let mut total: Option<Quantity> = None;
                 for i in idx {
@@ -1519,7 +1875,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                     };
                     total = match total {
                         None => Some(q),
-                        Some(t) => combine("*", t, q),
+                        Some(t) => {
+                            combine("*", t, q).and_then(|product| self.syn.checked_count(product))
+                        }
                     };
                 }
                 let size = total.and_then(|q| q.as_size(&Unit::Byte));
@@ -1540,11 +1898,10 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                     .child_by_field_name("length")
                     .and_then(|l| self.syn.eval(l))
                     .filter(|q| q.unit.is_none());
-                match len {
-                    Some(q) => ExtentTransfer::Seed(ExtentFact::known(Size::new(
-                        Unit::of_type(self.syn.text(ty)),
-                        q.count,
-                    ))),
+                match len.zip(self.syn.element_type(self.syn.text(ty))) {
+                    Some((q, unit)) => {
+                        ExtentTransfer::Seed(ExtentFact::known(Size::new(unit, q.count)))
+                    }
                     None => top,
                 }
             }
@@ -1553,7 +1910,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     }
 
     /// Extent of the object the expression `e`, read at `node`, refers to.
-    fn extent_at(&mut self, node: NodeIndex, e: Node<'t>) -> ExtentFact {
+    fn extent_at(&mut self, node: NodeIndex, e: Node<'t>, require_object: bool) -> ExtentFact {
         let e = strip(e);
         if e.kind() != "identifier" {
             return ExtentFact::Top;
@@ -1574,12 +1931,20 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 else {
                     return ExtentFact::Top;
                 };
-                if let Some(f) = self.cache.get(&v) {
+                let key = (v, require_object);
+                if let Some(f) = self.cache.get(&key) {
                     return f.clone();
                 }
-                let facts = solve_extents(&self.defs, &[v], |inst| self.transfer(inst));
+                let facts = solve_extents(&self.defs, &[v], |inst| match self.transfer(inst) {
+                    // A missing object contributes no too-small allocation, but it
+                    // cannot establish capacity for a proof about every path.
+                    ExtentTransfer::Seed(ExtentFact::Bottom) if require_object => {
+                        ExtentTransfer::Seed(ExtentFact::Top)
+                    }
+                    other => other,
+                });
                 let f = facts.get(&v).cloned().unwrap_or(ExtentFact::Top);
-                self.cache.insert(v, f.clone());
+                self.cache.insert(key, f.clone());
                 f
             }
             LocalShape::Other => ExtentFact::Top,
@@ -1635,28 +2000,116 @@ fn lang_ok(lang: Lang) -> bool {
     matches!(lang, Lang::C | Lang::Cpp) && crate::abstract_interp::is_enabled()
 }
 
-/// Calls and loop writes of a function body, without entering lambdas.
-fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
-    let mut calls = Vec::new();
-    let mut loops = Vec::new();
+#[derive(Default)]
+struct BufferOperations<'t> {
+    calls: Vec<Node<'t>>,
+    loops: Vec<Node<'t>>,
+    stores: Vec<constant_index::IndexedWrite<'t>>,
+    /// `*p = ..`: the statement and the pointer.
+    derefs: Vec<(Node<'t>, Node<'t>)>,
+    subtracts_literal: bool,
+    /// Some name is defined as a name minus a literal (`p = buf - 8`).
+    offsets_down: bool,
+}
+
+/// Collect candidate operations in one body, without entering lambdas.
+fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> BufferOperations<'t> {
+    let mut ops = BufferOperations::default();
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         match n.kind() {
             "lambda_expression" => continue,
             "call_expression" => {
-                if callee_name(n, code).and_then(copy_fn).is_some() {
-                    calls.push(n);
+                if callee_name(n, code).is_some_and(|name| {
+                    copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat" | "strcpy")
+                }) && evaluated_copy(n, code, lang)
+                {
+                    ops.calls.push(n);
                 }
             }
-            "for_statement" => loops.push(n),
+            "for_statement" => ops.loops.push(n),
+            "expression_statement" => {
+                if let Some(store) = constant_index::indexed_assignment(n) {
+                    ops.stores.push(store);
+                } else if let Some(pointer) = dereferenced_store(n) {
+                    ops.derefs.push((n, pointer));
+                }
+            }
+            "init_declarator" | "assignment_expression" if !ops.offsets_down => {
+                let value = if n.kind() == "init_declarator" {
+                    n.child_by_field_name("value")
+                } else {
+                    n.child_by_field_name("right").filter(|_| {
+                        n.child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "=")
+                    })
+                };
+                ops.offsets_down = value.map(strip).is_some_and(|v| {
+                    v.kind() == "binary_expression"
+                        && v.child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "-")
+                        && v.child_by_field_name("right")
+                            .is_some_and(|r| strip_parens(r).kind() == "number_literal")
+                        && v.child_by_field_name("left")
+                            .is_some_and(|l| strip(l).kind() == "identifier")
+                });
+            }
+            "binary_expression" if !ops.subtracts_literal => {
+                ops.subtracts_literal = n
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "-")
+                    && n.child_by_field_name("right")
+                        .is_some_and(|rhs| strip_parens(rhs).kind() == "number_literal");
+            }
             _ => {}
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
     }
-    calls.sort_by_key(|n| n.start_byte());
-    loops.sort_by_key(|n| n.start_byte());
-    (calls, loops)
+    ops.calls.sort_by_key(|n| n.start_byte());
+    ops.loops.sort_by_key(|n| n.start_byte());
+    ops
+}
+
+/// The pointer of `*p = ..` or `*p += ..`.
+fn dereferenced_store(statement: Node) -> Option<Node> {
+    let expr = strip_parens(statement.named_child(0)?);
+    let dest = strip_parens(match expr.kind() {
+        "assignment_expression" => expr.child_by_field_name("left")?,
+        "update_expression" => expr.child_by_field_name("argument")?,
+        _ => return None,
+    });
+    if dest.kind() != "pointer_expression" || dest.child_by_field_name("operator")?.kind() != "*" {
+        return None;
+    }
+    let pointer = strip_parens(dest.child_by_field_name("argument")?);
+    (pointer.kind() == "identifier").then_some(pointer)
+}
+
+/// Type inquiries do not call a copy appearing in their operand. A C
+/// variably modified type can still evaluate its array bound.
+fn evaluated_copy(call: Node, code: &[u8], lang: Lang) -> bool {
+    let mut in_array_bound = false;
+    let mut parent = call.parent();
+    while let Some(n) = parent {
+        if n.kind().ends_with("_statement") || n.kind() == "function_definition" {
+            break;
+        }
+        if lang == Lang::C && matches!(n.kind(), "array_declarator" | "abstract_array_declarator") {
+            in_array_bound = true;
+        }
+        if !in_array_bound
+            && (crate::cfg::is_c_unevaluated_operand(n, code)
+                || (lang == Lang::Cpp
+                    && (matches!(n.kind(), "noexcept" | "requires_expression")
+                        || (n.kind() == "call_expression"
+                            && callee_name(n, code) == Some("noexcept")))))
+        {
+            return false;
+        }
+        parent = n.parent();
+    }
+    true
 }
 
 fn finding(
@@ -1681,25 +2134,126 @@ fn finding(
 /// Bounded copies and counted loop writes of `body` that write past the
 /// proven capacity of their destination.
 pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgFinding> {
+    findings_in_file(body, &BufferFile::new(root, code, lang))
+}
+
+/// File-wide declarations used by the per-body C and C++ buffer analysis.
+pub(crate) struct BufferFile<'t, 'c> {
+    root: Node<'t>,
+    code: &'c [u8],
+    lang: Lang,
+    names: std::cell::OnceCell<FileNames<'t, 'c>>,
+    constants: std::cell::OnceCell<FileConstants>,
+    /// The file's facts when the caller keeps them across calls.
+    shared_constants: Option<&'c std::cell::OnceCell<FileConstants>>,
+}
+
+impl<'t, 'c> BufferFile<'t, 'c> {
+    pub(crate) fn new(root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+        Self {
+            root,
+            code,
+            lang,
+            names: std::cell::OnceCell::new(),
+            constants: std::cell::OnceCell::new(),
+            shared_constants: None,
+        }
+    }
+
+    fn constants(&self) -> &FileConstants {
+        let cell = self.shared_constants.unwrap_or(&self.constants);
+        cell.get_or_init(|| {
+            let names = self
+                .names
+                .get_or_init(|| FileNames::collect(self.root, self.code));
+            FileConstants::collect(self.root, self.code, self.lang, &|name| {
+                names.macro_mentions(name)
+            })
+        })
+    }
+}
+
+pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFinding> {
+    let BufferFile {
+        root, code, lang, ..
+    } = *file;
     if !lang_ok(lang) {
         return Vec::new();
     }
     let Some(fn_body) = function_body(body, root) else {
         return Vec::new();
     };
-    let (calls, loops) = collect(fn_body, code);
+    let BufferOperations {
+        calls,
+        loops,
+        stores,
+        derefs,
+        subtracts_literal,
+        offsets_down,
+    } = collect(fn_body, code, lang);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
     let syn = FnSyntax {
         body: fn_body,
         code,
+        literal_paths: false,
     };
+    // A write before its object needs a pointer moved down by a literal.
+    let pointer = |e: Node| {
+        let e = strip(e);
+        e.kind() == "identifier"
+            && syn
+                .lookup(syn.text(e), e)
+                .is_some_and(|d| matches!(syn.shape(d), LocalShape::Pointer { .. }))
+    };
+    let mut writes = Vec::new();
+    if offsets_down {
+        for &call in &calls {
+            let args = call_args(call);
+            if let Some(name) = callee_name(call, code)
+                && let Some(bound) = offsets::writes_from_start(name)
+                && let Some(&dest) = args.first()
+                && pointer(dest)
+                && bound.is_none_or(|i| i < args.len())
+            {
+                writes.push(offsets::Write::Call {
+                    call,
+                    dest,
+                    bound: bound.map(|i| args[i]),
+                });
+            }
+        }
+        for store in &stores {
+            if pointer(store.array) {
+                writes.push(offsets::Write::Store {
+                    store: store.statement,
+                    dest: store.array,
+                    index: Some(store.index),
+                });
+            }
+        }
+        for &(store, dest) in &derefs {
+            if pointer(dest) {
+                writes.push(offsets::Write::Store {
+                    store,
+                    dest,
+                    index: None,
+                });
+            }
+        }
+    }
     // A bound read from `strlen` or `wcslen` folds only with the string
     // length facts, which need the SSA form too.
     let names = length_names(fn_body, code);
     let calls: Vec<Node> = calls
         .into_iter()
         .filter(|c| {
+            if matches!(callee_name(*c, code), Some("wcscpy" | "wcscat")) {
+                return call_args(*c).first().is_some_and(|dest| {
+                    strip_parens(*dest).kind() == "identifier"
+                        && syn.element_unit(*dest) == Some(Unit::of_type("wchar_t"))
+                });
+            }
             copy_call(&syn, *c).is_some_and(|(dest, bound, spec)| {
                 syn.eval(bound)
                     .and_then(|q| q.as_size(&copy_unit(&syn, dest, spec)))
@@ -1708,32 +2262,145 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
             })
         })
         .collect();
-    let loops: Vec<Node> = loops
+    let loops: Vec<_> = loops
         .into_iter()
-        .filter(|l| {
-            counted_loop(&syn, *l).is_some_and(|cl| {
-                syn.eval(cl.bound).and_then(|q| cl.max(&q)).is_some()
-                    || mentions_length(cl.bound, code, &names)
-            })
+        .filter_map(|l| {
+            let cl = counted_loop(&syn, l)?;
+            let capacity_bound = syn.eval(cl.bound).is_some_and(|q| q.unit.is_none())
+                || mentions_length(cl.bound, code, &names);
+            // The underwrite check can also prove a named integer bound after
+            // applying the conversion at each reaching definition.
+            let bound = strip_parens(cl.bound);
+            (capacity_bound
+                || (subtracts_literal
+                    && bound.kind() == "identifier"
+                    && syn.lookup(syn.text(bound), bound).is_some()))
+            .then_some((l, cl, capacity_bound))
         })
         .collect();
-    if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
+    let stores: Vec<_> = stores
+        .into_iter()
+        .filter_map(|store| {
+            let decl = syn.lookup(syn.text(store.array), store.array)?;
+            let array = decl
+                .declarator
+                .child_by_field_name("declarator")
+                .filter(|_| decl.declarator.kind() == "init_declarator")
+                .unwrap_or(decl.declarator);
+            if array.kind() != "array_declarator"
+                || array.child_by_field_name("declarator")?.kind() != "identifier"
+                || syn.has_storage_class(decl.decl, &["extern"])
+            {
+                return None;
+            }
+            let size = array.child_by_field_name("size");
+            let literal = match size {
+                Some(n) => parse_c_int(syn.text(strip_parens(n))),
+                None => match syn.shape(decl) {
+                    LocalShape::Array { len, .. } => Some(len),
+                    _ => return None,
+                },
+            };
+            if literal.is_some_and(|len| store.literal_index(&syn).is_some_and(|i| i < len)) {
+                return None;
+            }
+            Some((store, literal, size))
+        })
+        .collect();
+    if (calls.is_empty() && loops.is_empty() && stores.is_empty() && writes.is_empty())
+        || !gotos_are_trivial(fn_body, code)
+    {
         return Vec::new();
     }
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
         return Vec::new();
     };
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, file, HashSet::new());
     let mut out = Vec::new();
+    let mut below = Vec::new();
+    let mut pending = Vec::new();
+    for write in writes {
+        match offsets::underwrite(&facts, &write) {
+            Some(f) => below.push(f),
+            None => pending.push(write),
+        }
+    }
+    if !stores.is_empty() {
+        let reachable = constant_index::reachable_writes(&facts);
+        for (store, literal, size) in stores {
+            let len = literal.or_else(|| offsets::constant(&facts, size?, &mut 32));
+            if let Some(len) = len.filter(|len| *len > 0)
+                && let Some(finding) = constant_index::check(&facts, store, len, &reachable)
+            {
+                out.push(finding);
+            }
+        }
+    }
     for call in calls {
         if let Some(f) = check_call(&mut facts, call) {
             out.push(f);
         }
     }
-    for l in loops {
-        out.extend(check_loop(&mut facts, l));
+    for (l, cl, capacity_bound) in loops {
+        out.extend(check_loop(
+            &mut facts,
+            l,
+            cl,
+            capacity_bound,
+            &mut below,
+            &mut pending,
+        ));
     }
+    if offsets_down && !(below.is_empty() && pending.is_empty()) {
+        below = constant_paths_underwrites(body, file, &facts, below, pending);
+    }
+    out.extend(below);
     out
+}
+
+/// Recheck writes before their object on the paths constant conditions
+/// leave.  A write those conditions never reach is not reported, and one
+/// whose pointer is moved down only inside a branch they always take is.
+fn constant_paths_underwrites<'t>(
+    body: &BodyCfg,
+    file: &BufferFile<'t, '_>,
+    facts: &BodyFacts<'_, 't, '_>,
+    mut found: Vec<CfgFinding>,
+    pending: Vec<offsets::Write<'t>>,
+) -> Vec<CfgFinding> {
+    let mut first_trip = |l: Node<'t>| {
+        counted_loop_header(&facts.syn, l)
+            .is_some_and(|cl| offsets::first_index(facts, &cl).is_some())
+    };
+    let Some((pruned, inactive)) = literal_copy_branches(body, &facts.syn, file, &mut first_trip)
+    else {
+        return found;
+    };
+    let reachable = |node: NodeIndex| {
+        petgraph::algo::has_path_connecting(&pruned.graph, pruned.entry, node, None)
+    };
+    found.retain(|f| f.evidence.first().is_some_and(|n| reachable(*n)));
+    if pending.is_empty() {
+        return found;
+    }
+    let Ok(ssa) = crate::ssa::lower_to_ssa_with_params(
+        &pruned.graph,
+        pruned.entry,
+        pruned.meta.name.as_deref(),
+        pruned.meta.parent_body_id.is_none(),
+        &pruned.meta.params,
+    ) else {
+        return found;
+    };
+    let paths = BodyFacts::new(&pruned, &ssa, facts.syn.body, file, inactive);
+    for write in pending {
+        if paths.node_covering(write.site()).is_some_and(&reachable)
+            && let Some(f) = offsets::underwrite(&paths, &write)
+        {
+            found.push(f);
+        }
+    }
+    found
 }
 
 /// Names the function assigns from an expression that calls `strlen` or
@@ -1832,6 +2499,9 @@ fn copy_unit(syn: &FnSyntax, dest: Node, spec: &CopyFn) -> Unit {
 
 fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
     let name = callee_name(call, facts.syn.code)?;
+    if matches!(name, "wcscpy" | "wcscat") {
+        return check_wide_string_copy(facts, call, name);
+    }
     let (dest, bound, spec) = copy_call(&facts.syn, call)?;
     let unit = copy_unit(&facts.syn, dest, spec);
     if facts.syn.eval(bound).is_none()
@@ -1851,7 +2521,7 @@ fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<C
     }
     let node = facts.node_covering(call)?;
     let need = facts.eval_at(bound, node)?.as_size(&unit)?;
-    let cap = facts.extent_at(node, dest);
+    let cap = facts.extent_at(node, dest, false);
     if !cap.some_definition_too_small(&need) {
         return None;
     }
@@ -1877,6 +2547,56 @@ fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<C
     ))
 }
 
+/// An unbounded wide-string operation writes both the source and the final NUL.
+/// For concatenation the destination already holds a prefix. Compare the
+/// shortest possible result with the destination's capacity in wide elements.
+fn check_wide_string_copy<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    call: Node<'t>,
+    name: &str,
+) -> Option<CfgFinding> {
+    let args = call_args(call);
+    let &[dest, src] = args.as_slice() else {
+        return None;
+    };
+    if !facts.lengths.unshadowed_call(facts.root, call, name)
+        || facts
+            .lengths
+            .redefined_unless(facts.root, call, name, |_| false)
+    {
+        return None;
+    }
+    let min_length = |value| {
+        let (length, initialized) = facts
+            .lengths
+            .source(facts.scope(), value, Width::Wide)?
+            .bounded()?;
+        initialized.then_some(length.lo).flatten()
+    };
+    let prefix = if name == "wcscat" {
+        min_length(dest)?
+    } else {
+        0
+    };
+    let count = prefix.checked_add(min_length(src)?)?.checked_add(1)?;
+    let need = Size::exact(Unit::of_type("wchar_t"), count)?;
+    let node = facts.node_covering(call)?;
+    let capacity = facts.extent_at(node, dest, false);
+    if !capacity.some_definition_too_small(&need) {
+        return None;
+    }
+    let smallest = capacity.smallest()?;
+    let destination = facts.syn.text(dest);
+    Some(finding(
+        (call.start_byte(), call.end_byte()),
+        node,
+        Confidence::High,
+        format!(
+            "{name} needs at least {need} including the terminator, but `{destination}` can point to a buffer of {smallest}"
+        ),
+    ))
+}
+
 fn u_name(u: &Unit) -> Box<str> {
     match u {
         Unit::Byte => "char".into(),
@@ -1889,6 +2609,8 @@ fn u_name(u: &Unit) -> Box<str> {
 struct CountedLoop<'t> {
     body: Node<'t>,
     var: String,
+    counter: Node<'t>,
+    initial: Node<'t>,
     start: i64,
     /// `i <= n` rather than `i < n`.
     inclusive: bool,
@@ -1913,8 +2635,14 @@ impl CountedLoop<'_> {
 }
 
 fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'t>> {
+    counted_loop_header(syn, l).filter(|cl| body_runs_to_the_end(syn, cl.body, &cl.var))
+}
+
+/// The counter, start, bound and step of `for (i = a; i < n; i++)`,
+/// whatever the body does.
+fn counted_loop_header<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'t>> {
     let init = l.child_by_field_name("initializer")?;
-    let (var, start) = match init.kind() {
+    let (var, initial) = match init.kind() {
         "assignment_expression" => {
             let left = init.child_by_field_name("left")?;
             if left.kind() != "identifier"
@@ -1922,8 +2650,7 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
             {
                 return None;
             }
-            let s = syn.eval(init.child_by_field_name("right")?)?;
-            (left, s)
+            (left, init.child_by_field_name("right")?)
         }
         "declaration" => {
             let mut cursor = init.walk();
@@ -1938,11 +2665,12 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
             if id.kind() != "identifier" {
                 return None;
             }
-            (id, syn.eval(d.child_by_field_name("value")?)?)
+            (id, d.child_by_field_name("value")?)
         }
         _ => return None,
     };
     let name = var.utf8_text(syn.code).ok()?.to_string();
+    let start = syn.eval(initial)?;
     let start = start.exact().filter(|_| start.unit.is_none())?;
     let cond = strip_parens(l.child_by_field_name("condition")?);
     if cond.kind() != "binary_expression" {
@@ -1954,10 +2682,11 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
         strip_parens(cond.child_by_field_name("right")?),
     );
     let is_var = |n: Node| n.kind() == "identifier" && syn.text(n) == name.as_str();
-    let (op, bound) = if is_var(lhs) {
-        (op, rhs)
+    let (counter, op, bound) = if is_var(lhs) {
+        (lhs, op, rhs)
     } else if is_var(rhs) {
         (
+            rhs,
             match op {
                 ">" => "<",
                 ">=" => "<=",
@@ -1993,12 +2722,11 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
         return None;
     }
     let body = l.child_by_field_name("body")?;
-    if !body_runs_to_the_end(syn, body, &name) {
-        return None;
-    }
     Some(CountedLoop {
         body,
         var: name,
+        counter,
+        initial,
         start,
         inclusive,
         cond,
@@ -2097,30 +2825,28 @@ fn subscript_index(s: Node) -> Option<Node> {
         .flatten()
 }
 
-fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFinding> {
+fn check_loop<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    l: Node<'t>,
+    cl: CountedLoop<'t>,
+    capacity_bound: bool,
+    below: &mut Vec<CfgFinding>,
+    pending: &mut Vec<offsets::Write<'t>>,
+) -> Vec<CfgFinding> {
     let mut out = Vec::new();
-    let Some(cl) = counted_loop(&facts.syn, l) else {
-        return out;
+    // The capacity check reads its bound at the loop header.
+    let max = if capacity_bound {
+        facts
+            .node_covering(cl.cond)
+            .and_then(|header| facts.eval_at(cl.bound, header))
+            .and_then(|n| cl.max(&n))
+    } else {
+        None
     };
-    // The bound is read at the loop header, where the condition is.
-    let Some(max) = facts
-        .node_covering(cl.cond)
-        .and_then(|header| facts.eval_at(cl.bound, header))
-        .and_then(|n| cl.max(&n))
-    else {
-        return out;
-    };
-    let (body, var) = (cl.body, cl.var);
-    // A counter whose address is taken may be written through a pointer.
-    let count = max.add(&IntervalFact::exact(1));
-    if count.hi.is_none() || facts.hidden.aliased.contains(&var) {
+    let (body, var) = (cl.body, &cl.var);
+    if facts.hidden.aliased.contains(var) {
         return out;
     }
-    let max_text = match (max.lo, max.hi) {
-        (Some(a), Some(b)) if a == b => a.to_string(),
-        (Some(a), Some(b)) => format!("{a} to {b}"),
-        _ => return out,
-    };
     // Statements every iteration runs: the body's direct statements.
     let stmts: Vec<Node> = if body.kind() == "compound_statement" {
         let mut cursor = body.walk();
@@ -2163,18 +2889,37 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         let Some(elem) = facts.syn.element_unit(base) else {
             continue;
         };
-        let Some(need) = Size::new(elem, count.clone()) else {
-            continue;
-        };
         let Some(node) = facts.node_covering(assign) else {
             continue;
         };
-        let cap = facts.extent_at(node, base);
+        // An offset is measured in the destination element type. Prove that
+        // the first indexed store is before the object even on the path
+        // with the largest pointer offset.
+        let write = offsets::Write::Loop {
+            l,
+            store: assign,
+            dest: base,
+        };
+        if let Some(f) = offsets::underwrite(facts, &write) {
+            below.push(f);
+            continue;
+        }
+        pending.push(write);
+        let Some(max) = &max else { continue };
+        let Some(need) = Size::new(elem, max.add(&IntervalFact::exact(1))) else {
+            continue;
+        };
+        let cap = facts.extent_at(node, base, false);
         if !cap.some_definition_too_small(&need) {
             continue;
         }
         let Some(smallest) = cap.smallest() else {
             continue;
+        };
+        let max_text = match (max.lo, max.hi) {
+            (Some(a), Some(b)) if a == b => a.to_string(),
+            (Some(a), Some(b)) => format!("{a} to {b}"),
+            _ => continue,
         };
         out.push(finding(
             (assign.start_byte(), assign.end_byte()),
@@ -2188,18 +2933,438 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
     out
 }
 
+/// A source-only scan can resolve these calls when the translation unit imports
+/// their standard headers and contains no declarations or directives replacing them.
+fn imports_format_library(root: Node, call: Node, code: &[u8]) -> bool {
+    if root.has_error() {
+        return false;
+    }
+    let mut stdio = false;
+    let mut string = false;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() >= call.start_byte() {
+            continue;
+        }
+        match node.kind() {
+            "preproc_include" => {
+                let path = node
+                    .child_by_field_name("path")
+                    .map(|p| &code[p.byte_range()]);
+                let unconditional = node.parent().is_some_and(|p| p == root);
+                match path {
+                    Some(b"<stdio.h>" | b"<cstdio>") => stdio |= unconditional,
+                    Some(b"<string.h>" | b"<cstring>") => string |= unconditional,
+                    Some(
+                        b"<stddef.h>" | b"<stdint.h>" | b"<stdlib.h>" | b"<limits.h>"
+                        | b"<stdbool.h>" | b"<cstddef>" | b"<cstdint>" | b"<cstdlib>"
+                        | b"<climits>",
+                    ) => {}
+                    _ => return false,
+                }
+                continue;
+            }
+            "preproc_def"
+            | "preproc_function_def"
+            | "preproc_call"
+            | "using_declaration"
+            | "gnu_asm_expression" => return false,
+            "identifier" | "field_identifier" | "type_identifier" => {
+                // A block or global prototype can overload a reader or allocator
+                // used by the size and escape proofs as well as the copy itself.
+                if node.parent().is_some_and(|p| {
+                    p.kind() == "function_declarator"
+                        && p.child_by_field_name("declarator") == Some(node)
+                }) && node.utf8_text(code).is_ok_and(|name| {
+                    lengths::models_pointer_arguments(name) || allocator_size_args(name).is_some()
+                }) {
+                    return false;
+                }
+                match &code[node.byte_range()] {
+                    b"import" | b"_Pragma" | b"__pragma" => return false,
+                    b"strcpy" | b"printf"
+                        if !node.parent().is_some_and(|p| {
+                            p.kind() == "call_expression"
+                                && p.child_by_field_name("function") == Some(node)
+                        }) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    stdio && string
+}
+
+/// A standalone printf immediately after a fitting strcpy sees the bytes copied
+/// into that local object. Unknown encodings and format directives stay visible.
+pub fn fixed_local_format(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, call: Node) -> bool {
+    let args = call_args(call);
+    let [format] = args.as_slice() else {
+        return false;
+    };
+    let Some(statement) = call.parent().filter(|node| {
+        node.kind() == "expression_statement"
+            && node
+                .parent()
+                .is_some_and(|block| block.kind() == "compound_statement")
+    }) else {
+        return false;
+    };
+    // Labels, switches and other statements can enter or alter the flow.
+    // Comments between two ordinary sibling statements have no effect.
+    let Some(previous) =
+        std::iter::successors(statement.prev_named_sibling(), |n| n.prev_named_sibling())
+            .find(|n| n.kind() != "comment")
+            .filter(|n| n.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    let Some(copy) = previous
+        .named_child(0)
+        .filter(|n| n.kind() == "call_expression")
+    else {
+        return false;
+    };
+    let copied = call_args(copy);
+    let [target, source] = copied.as_slice() else {
+        return false;
+    };
+    if format.kind() != "identifier"
+        || target.kind() != "identifier"
+        || format.utf8_text(code).ok() != target.utf8_text(code).ok()
+        || source.kind() != "string_literal"
+    {
+        return false;
+    }
+    let bytes = &code[source.byte_range()];
+    let Some(plain) = bytes
+        .strip_prefix(b"\"")
+        .and_then(|s| s.strip_suffix(b"\""))
+    else {
+        return false;
+    };
+    if !plain.iter().all(|c| c.is_ascii_graphic() || *c == b' ')
+        || plain
+            .iter()
+            .any(|c| matches!(c, b'%' | b'\\' | b'?' | b'"'))
+        || callee_name(copy, code) != Some("strcpy")
+        || !crate::cfg::c_library_callee(copy, "strcpy", code)
+        || !crate::cfg::c_library_callee(call, "printf", code)
+    {
+        return false;
+    }
+    if !imports_format_library(root, call, code) {
+        return false;
+    }
+    copy_fits(body, root, code, lang, copy, CopyUse::Format(*format), None)
+}
+
+#[derive(Clone, Copy)]
+enum CopyUse<'t> {
+    Copy,
+    Append,
+    Format(Node<'t>),
+}
+
 /// Whether `strcpy(dst, src)` (or `strcat` when `append`) at `call`
 /// provably fits: on every path reaching the call the string in `src` has a
 /// proven terminator, and its length plus the terminator, plus for `strcat`
 /// the proven length already in `dst`, is at most the smallest object `dst`
 /// can point to.
-pub fn string_copy_fits(
+///
+/// `constants` holds the file-scope facts of the file `root` belongs to;
+/// pass the same cell for every call on one parsed file.
+pub(crate) fn string_copy_fits<'c>(
     body: &BodyCfg,
     root: Node,
-    code: &[u8],
+    code: &'c [u8],
     lang: Lang,
     call: Node,
     append: bool,
+    constants: &'c std::cell::OnceCell<FileConstants>,
+) -> bool {
+    let operation = if append {
+        CopyUse::Append
+    } else {
+        CopyUse::Copy
+    };
+    copy_fits(body, root, code, lang, call, operation, Some(constants))
+}
+
+/// Where an edge out of a branch header lands, judged by the source range
+/// of its target: inside the range one outcome enters, or wholly past the
+/// construct.  Anything else (a condition chain, an enclosing join) is
+/// neither, and the construct is left alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lands {
+    Inside,
+    Outside,
+    Unknown,
+}
+
+fn lands(
+    graph: &Cfg,
+    target: NodeIndex,
+    inside: std::ops::Range<usize>,
+    construct: std::ops::Range<usize>,
+) -> Lands {
+    let (start, end) = graph[target].ast.span;
+    if inside.start <= start && end <= inside.end {
+        Lands::Inside
+    } else if start >= construct.end || end <= construct.start {
+        Lands::Outside
+    } else {
+        Lands::Unknown
+    }
+}
+
+/// Project both the length pass and SSA extents onto the same feasible edges.
+///
+/// An `if` drops the arm its condition never selects.  A `switch` on a
+/// constant enters only the matching label and no other dispatch, so labels
+/// reached only by falling through stay live.  A `while` or `for` whose
+/// condition always holds leaves only through its body.  A counted `for`
+/// whose first comparison holds (`first_trip`) runs its body before the
+/// first exit test.  Conditions fold literals and the file-scope facts of
+/// [`constants`].
+fn literal_copy_branches<'t>(
+    body: &BodyCfg,
+    syn: &FnSyntax<'t, '_>,
+    file: &BufferFile,
+    first_trip: &mut dyn FnMut(Node<'t>) -> bool,
+) -> Option<(BodyCfg, HashSet<usize>)> {
+    use petgraph::Direction;
+    use petgraph::visit::EdgeRef;
+
+    let lang = file.lang;
+    let mut skip = HashSet::new();
+    let mut entries = Vec::new();
+    let mut inactive_arms = HashSet::new();
+    let mut switches = HashMap::new();
+    'nodes: for node in body.graph.node_indices() {
+        let info = &body.graph[node];
+        let (start, end) = info.ast.span;
+        let Some(statement) = syn
+            .body
+            .named_descendant_for_byte_range(start, end)
+            .filter(|s| s.byte_range() == (start..end))
+        else {
+            continue;
+        };
+        if let Some(arms) = info.if_arms.as_ref() {
+            if statement.kind() != "if_statement" {
+                continue;
+            }
+            let Some(taken) = statement
+                .child_by_field_name("condition")
+                .and_then(|c| syn.literal_condition(c, lang, file))
+            else {
+                continue;
+            };
+            // An empty explicit arm can leave the guard itself on the frontier.
+            // Its outgoing edge to the continuation then belongs to that arm.
+            if arms.then_start >= arms.else_start || arms.else_start >= arms.end {
+                continue;
+            }
+            let inactive = if taken {
+                arms.else_start..arms.end
+            } else {
+                arms.then_start..arms.else_start
+            };
+            for edge in body.graph.edges(node) {
+                // Lowering emits a sequential edge alongside the named branch edge.
+                if inactive.contains(&(edge.target().index() as u32)) {
+                    skip.insert(edge.id());
+                }
+            }
+            if let Some(arm) =
+                statement.child_by_field_name(if taken { "alternative" } else { "consequence" })
+            {
+                inactive_arms.insert(arm.id());
+            }
+            continue;
+        }
+        match (info.kind, statement.kind()) {
+            (StmtKind::Loop, "while_statement" | "for_statement") => {
+                let Some(loop_body) = statement.child_by_field_name("body") else {
+                    continue;
+                };
+                let mut into_body = Vec::new();
+                let mut exits = Vec::new();
+                for edge in body.graph.edges(node) {
+                    if edge.target() == node {
+                        continue;
+                    }
+                    match lands(
+                        &body.graph,
+                        edge.target(),
+                        loop_body.byte_range(),
+                        statement.byte_range(),
+                    ) {
+                        Lands::Inside => into_body.push((edge.target(), *edge.weight())),
+                        Lands::Outside => exits.push(edge.id()),
+                        Lands::Unknown => continue 'nodes,
+                    }
+                }
+                let holds = match statement.child_by_field_name("condition") {
+                    Some(c) => syn.literal_condition(c, lang, file),
+                    None => (statement.kind() == "for_statement").then_some(true),
+                };
+                if holds == Some(true) {
+                    skip.extend(exits);
+                } else if holds.is_none()
+                    && statement.kind() == "for_statement"
+                    && !into_body.is_empty()
+                    && first_trip(statement)
+                {
+                    // The initializer flows straight into the body; the test
+                    // runs only after an iteration.
+                    for edge in body.graph.edges_directed(node, Direction::Incoming) {
+                        if edge.source().index() < node.index() && *edge.weight() != EdgeKind::Back
+                        {
+                            skip.insert(edge.id());
+                            entries.extend(
+                                into_body
+                                    .iter()
+                                    .map(|&(target, kind)| (edge.source(), target, kind)),
+                            );
+                        }
+                    }
+                }
+            }
+            (StmtKind::If, "case_statement") => {
+                let Some(labels) = statement
+                    .parent()
+                    .filter(|b| b.kind() == "compound_statement")
+                else {
+                    continue;
+                };
+                let Some(scrutinee) = labels
+                    .parent()
+                    .filter(|s| s.kind() == "switch_statement")
+                    .and_then(|s| s.child_by_field_name("condition"))
+                    .and_then(|c| syn.condition_value(c))
+                    .and_then(|c| syn.constant_operand(c, file))
+                else {
+                    continue;
+                };
+                let small = |v: i64| (0..=i64::from(i16::MAX)).contains(&v);
+                // Every label must fold and own a statement, so a dispatch
+                // edge never lands on the next label's statements.
+                let foldable = *switches.entry(labels.id()).or_insert_with(|| {
+                    small(scrutinee)
+                        && labels
+                            .named_children(&mut labels.walk())
+                            .filter(|case| case.kind() == "case_statement")
+                            .all(|case| {
+                                let value = case.child_by_field_name("value");
+                                value.is_none_or(|v| {
+                                    syn.constant_operand(v, file).is_some_and(small)
+                                }) && case
+                                    .named_children(&mut case.walk())
+                                    .any(|s| Some(s) != value && s.kind() != "comment")
+                            })
+                });
+                let Some(label) = statement
+                    .child_by_field_name("value")
+                    .and_then(|v| syn.constant_operand(v, file))
+                    .filter(|_| foldable)
+                else {
+                    continue;
+                };
+                let mut enters = Vec::new();
+                let mut passes = Vec::new();
+                for edge in body.graph.edges(node) {
+                    match lands(
+                        &body.graph,
+                        edge.target(),
+                        statement.byte_range(),
+                        statement.byte_range(),
+                    ) {
+                        Lands::Inside if edge.target() != node => enters.push(edge.id()),
+                        Lands::Outside => passes.push(edge.id()),
+                        _ => continue 'nodes,
+                    }
+                }
+                skip.extend(if label == scrutinee { passes } else { enters });
+            }
+            _ => {}
+        }
+    }
+    if skip.is_empty() {
+        return None;
+    }
+    // Translation can shorten a literal, splice a comment or introduce a directive.
+    if syn.code.windows(3).any(|w| {
+        w.starts_with(b"??")
+            && matches!(
+                w[2],
+                b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-'
+            )
+    }) {
+        return None;
+    }
+    // A label nested in an if arm or a loop can enter it without evaluating
+    // its condition. A conditional directive can remove a statement present
+    // in the syntax.
+    let mut pending = vec![syn.body];
+    while let Some(n) = pending.pop() {
+        // Array aliases may pass through pointer casts. A conversion through
+        // an integer can truncate the address before it is cast back.
+        if n.kind() == "cast_expression"
+            && !n
+                .child_by_field_name("type")
+                .and_then(|ty| ty.child_by_field_name("declarator"))
+                .is_some_and(|d| d.kind() == "abstract_pointer_declarator")
+        {
+            return None;
+        }
+        let nested_label = n.kind() == "case_statement"
+            && !n
+                .parent()
+                .filter(|b| b.kind() == "compound_statement")
+                .and_then(|b| b.parent())
+                .is_some_and(|s| s.kind() == "switch_statement");
+        if nested_label
+            || matches!(
+                n.kind(),
+                "goto_statement" | "gnu_asm_expression" | "seh_try_statement"
+            )
+            || n.kind().starts_with("preproc_")
+            || n.is_error()
+        {
+            return None;
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    let mut graph = body.graph.clone();
+    graph.retain_edges(|_, edge| !skip.contains(&edge));
+    for (source, target, kind) in entries {
+        graph.add_edge(source, target, kind);
+    }
+    Some((
+        BodyCfg {
+            graph,
+            meta: body.meta.clone(),
+            entry: body.entry,
+        },
+        inactive_arms,
+    ))
+}
+
+fn copy_fits<'t, 'c>(
+    body: &BodyCfg,
+    root: Node<'t>,
+    code: &'c [u8],
+    lang: Lang,
+    call: Node<'t>,
+    operation: CopyUse<'t>,
+    constants: Option<&'c std::cell::OnceCell<FileConstants>>,
 ) -> bool {
     if !lang_ok(lang) {
         return false;
@@ -2214,6 +3379,7 @@ pub fn string_copy_fits(
     let syn = FnSyntax {
         body: fn_body,
         code,
+        literal_paths: false,
     };
     let local = |e: Node| {
         let e = strip(e);
@@ -2225,15 +3391,62 @@ pub fn string_copy_fits(
     if !local(dst) || !gotos_are_trivial(fn_body, code) {
         return false;
     }
-    let Some(ssa) = super::go_values::lower_unpropagated(body) else {
-        return false;
-    };
-    // A branch folded on a variable's value drops the definitions on the
-    // other side, and the proof needs every definition.
-    if !super::go_values::branches_folded_on_literals_only(&body.graph, &ssa) {
+    let mut file = BufferFile::new(root, code, lang);
+    file.shared_constants = constants;
+    let unpropagated = super::go_values::lower_unpropagated(body);
+    if let Some(ssa) = unpropagated.as_ref()
+        && super::go_values::branches_folded_on_literals_only(&body.graph, ssa)
+    {
+        let mut facts = BodyFacts::new(body, ssa, fn_body, &file, HashSet::new());
+        if copy_fits_on_paths(&mut facts, call, dst, src, operation) {
+            return true;
+        }
+    }
+    if matches!(operation, CopyUse::Format(_)) {
         return false;
     }
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let mut unpruned = None;
+    let mut first_trip = |l: Node<'t>| {
+        let (Some(ssa), Some(cl)) = (unpropagated.as_ref(), counted_loop_header(&syn, l)) else {
+            return false;
+        };
+        let facts = unpruned
+            .get_or_insert_with(|| BodyFacts::new(body, ssa, fn_body, &file, HashSet::new()));
+        offsets::first_index(facts, &cl).is_some()
+    };
+    let Some((body, inactive)) = literal_copy_branches(body, &syn, &file, &mut first_trip) else {
+        return false;
+    };
+    // Only the edges proved infeasible in the C source may lose definitions.
+    let Ok(ssa) = crate::ssa::lower_to_ssa_with_params(
+        &body.graph,
+        body.entry,
+        body.meta.name.as_deref(),
+        body.meta.parent_body_id.is_none(),
+        &body.meta.params,
+    ) else {
+        return false;
+    };
+    let mut facts = BodyFacts::new(&body, &ssa, fn_body, &file, inactive);
+    facts.syn.literal_paths = true;
+    // A copy the pruned graph cannot reach is not proven by it.
+    let reachable = facts
+        .node_covering(call)
+        .is_some_and(|n| petgraph::algo::has_path_connecting(&body.graph, body.entry, n, None));
+    reachable
+        && !facts.lengths.macro_can_precede(root, fn_body, call)
+        && copy_fits_on_paths(&mut facts, call, dst, src, operation)
+}
+
+fn copy_fits_on_paths<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    call: Node<'t>,
+    dst: Node<'t>,
+    src: Node<'t>,
+    operation: CopyUse<'t>,
+) -> bool {
+    let root = facts.root;
+    let strict = facts.syn.literal_paths;
     let Some(node) = facts.node_covering(call) else {
         return false;
     };
@@ -2241,15 +3454,68 @@ pub fn string_copy_fits(
         Some((len, true)) => len.hi,
         _ => None,
     };
-    if callee_name(call, code).is_some_and(|name| facts.lengths.redefined(root, call, name)) {
+    if callee_name(call, facts.syn.code)
+        .is_some_and(|name| facts.lengths.redefined(root, call, name))
+    {
         return false;
     }
     let src_len = match facts.lengths.literal_len(facts.scope(), src, Width::Narrow) {
         Some(n) => Some(n),
-        None => proven(facts.string_length(src, Width::Narrow)),
+        None => {
+            let len = proven(facts.string_length(src, Width::Narrow));
+            if strict {
+                let Some(occupied) = len.and_then(|n| Size::exact(Unit::Byte, n.checked_add(1)?))
+                else {
+                    return false;
+                };
+                if !facts.lengths.distinct_objects(facts.scope(), src, dst)
+                    || !facts
+                        .extent_at(node, src, true)
+                        .every_definition_holds(&occupied)
+                {
+                    return false;
+                }
+            }
+            len
+        }
     };
-    let dst_len = if append {
-        proven(facts.string_length(dst, Width::Narrow))
+    if let CopyUse::Format(format) = operation {
+        // The length pass follows the local object through aliases and stops
+        // recording writes once the object escapes. Both reads must see one
+        // complete narrow string in an ordinary free function.
+        let Some(function) = facts.syn.body.parent() else {
+            return false;
+        };
+        if facts.hidden.lang == Lang::Cpp
+            && !(function.parent() == Some(root)
+                && function
+                    .child_by_field_name("declarator")
+                    .and_then(|d| d.child_by_field_name("declarator"))
+                    .is_some_and(|n| n.kind() == "identifier"))
+        {
+            return false;
+        }
+        let length = facts.string_length(format, Width::Narrow);
+        if !length
+            .as_ref()
+            .and_then(LengthFact::bounded)
+            .is_some_and(|(range, written)| {
+                written && src_len.is_some() && range.lo == src_len && range.hi == src_len
+            })
+        {
+            return false;
+        }
+    }
+    let dst_state = if strict || matches!(operation, CopyUse::Append) {
+        facts.string_length(dst, Width::Narrow)
+    } else {
+        None
+    };
+    if strict && !matches!(dst_state, Some(LengthFact::Known { .. })) {
+        return false;
+    }
+    let dst_len = if matches!(operation, CopyUse::Append) {
+        proven(dst_state)
     } else {
         Some(0)
     };
@@ -2262,7 +3528,9 @@ pub fn string_copy_fits(
     let Some(need) = Size::exact(Unit::Byte, need) else {
         return false;
     };
-    facts.extent_at(node, dst).every_definition_holds(&need)
+    facts
+        .extent_at(node, dst, strict)
+        .every_definition_holds(&need)
 }
 
 #[cfg(test)]

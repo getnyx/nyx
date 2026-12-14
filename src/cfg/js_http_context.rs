@@ -6,7 +6,7 @@ use super::js_host_guard::RequestData;
 use super::js_http_route_proof::JsHttpAdapter;
 use crate::labels::Kind;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -24,12 +24,22 @@ type FileContracts = BTreeMap<String, HttpContract>;
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct JsHttpContracts {
+    nest_files: BTreeMap<PathBuf, Arc<super::language::nest::NestControllers>>,
     files: BTreeMap<PathBuf, Arc<FileContracts>>,
+    // Exports with object initializers whose identities never leave the
+    // defining module through a selected import or re-export.
+    local_objects: BTreeMap<PathBuf, Arc<BTreeSet<String>>>,
 }
 
 impl JsHttpContracts {
-    fn new(files: BTreeMap<PathBuf, FileContracts>) -> Self {
+    fn new(
+        nest_files: BTreeMap<PathBuf, Arc<super::language::nest::NestControllers>>,
+        files: BTreeMap<PathBuf, FileContracts>,
+        local_objects: BTreeMap<PathBuf, Arc<BTreeSet<String>>>,
+    ) -> Self {
         Self {
+            nest_files,
+            local_objects,
             files: files
                 .into_iter()
                 .map(|(path, entries)| (path, Arc::new(entries)))
@@ -57,34 +67,87 @@ impl JsHttpContracts {
                 (path.as_os_str().as_encoded_bytes(), handlers)
             })
             .collect();
-        crate::summary::deps::fp_value(&ordered)
+        let objects: Vec<_> = self
+            .local_objects
+            .iter()
+            .map(|(path, names)| (path.as_os_str().as_encoded_bytes(), names.as_ref()))
+            .collect();
+        let controllers: Vec<_> = self
+            .nest_files
+            .iter()
+            .map(|(path, starts)| (path.as_os_str().as_encoded_bytes(), starts.as_ref()))
+            .collect();
+        crate::summary::deps::fp_value(&(ordered, objects, controllers))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.local_objects.is_empty() && self.nest_files.is_empty()
     }
 }
 
 thread_local! {
+    static NEST_CONTROLLERS: RefCell<Option<Arc<super::language::nest::NestControllers>>> = const { RefCell::new(None) };
+    static LOCAL_OBJECTS: RefCell<Option<Arc<BTreeSet<String>>>> = const { RefCell::new(None) };
     static FILE_CONTRACTS: RefCell<Option<Arc<FileContracts>>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct JsHttpRequestScope(Option<Arc<FileContracts>>);
+pub(super) fn nest_common() -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| classes.as_ref().is_none_or(|items| !items.local_common))
+}
+
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn nest_provides(class_start: usize, local: &str) -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| {
+        classes
+            .as_ref()
+            .and_then(|classes| classes.providers.get(&class_start))
+            .is_some_and(|tokens| tokens.contains(local))
+    })
+}
+
+pub(super) fn nest_express(class_start: usize) -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| {
+        classes
+            .as_ref()
+            .is_some_and(|items| items.express.contains(&class_start))
+    })
+}
+
+pub(crate) struct JsHttpRequestScope(
+    Option<Arc<FileContracts>>,
+    Option<Arc<BTreeSet<String>>>,
+    Option<Arc<super::language::nest::NestControllers>>,
+);
 
 impl JsHttpRequestScope {
-    pub(crate) fn enter(project: Option<&JsHttpContracts>, path: &Path) -> Self {
-        let contracts = project.and_then(|project| {
-            let canonical = path.canonicalize().ok()?;
-            project.files.get(&canonical).cloned()
-        });
-        Self(FILE_CONTRACTS.replace(contracts))
+    pub(crate) fn enter(project: Option<&JsHttpContracts>, canonical_path: Option<&Path>) -> Self {
+        let canonical = project.zip(canonical_path);
+        let contracts = canonical.and_then(|(p, file)| p.files.get(file)).cloned();
+        let objects = canonical
+            .and_then(|(p, file)| p.local_objects.get(file))
+            .cloned();
+        Self(
+            FILE_CONTRACTS.replace(contracts),
+            LOCAL_OBJECTS.replace(objects),
+            NEST_CONTROLLERS.replace(
+                canonical
+                    .and_then(|(p, file)| p.nest_files.get(file))
+                    .cloned(),
+            ),
+        )
     }
 }
 
 impl Drop for JsHttpRequestScope {
     fn drop(&mut self) {
         FILE_CONTRACTS.replace(self.0.take());
+        LOCAL_OBJECTS.replace(self.1.take());
+        NEST_CONTROLLERS.replace(self.2.take());
     }
+}
+
+pub(super) fn export_used_only_here(name: &str) -> bool {
+    LOCAL_OBJECTS.with_borrow(|objects| objects.as_ref().is_some_and(|all| all.contains(name)))
 }
 
 pub(super) fn request_data(node: Node, code: &[u8]) -> Option<RequestData> {
@@ -414,16 +477,22 @@ pub(crate) fn collect_contracts(
         JsHttpHandler, JsHttpRouteProof, JsKoaRouterMount, collect_js_http_route_inventory,
     };
     use rayon::prelude::*;
-    use std::collections::BTreeSet;
 
     type Target = (PathBuf, String);
     struct FileEvidence {
+        nest: Option<super::language::nest::NestFile>,
         path: PathBuf,
         routes: Vec<(Target, HttpContract, JsHttpRouteProof)>,
         mounts: Vec<(PathBuf, JsKoaRouterMount)>,
         unproved: BTreeSet<Target>,
+        objects: BTreeSet<String>,
+        imported: BTreeSet<Target>,
     }
 
+    // Computed module loads and unavailable source files leave the set of
+    // clients open. They must not serve as evidence for a local projection.
+    let unresolved = std::sync::atomic::AtomicBool::new(false);
+    let unknown_client = || unresolved.store(true, std::sync::atomic::Ordering::Relaxed);
     let selected: BTreeSet<_> = paths
         .iter()
         .filter(|path| {
@@ -432,7 +501,7 @@ pub(crate) fn collect_contracts(
                 Some("javascript" | "typescript" | "tsx")
             )
         })
-        .filter_map(|path| path.canonicalize().ok())
+        .filter_map(|path| path.canonicalize().inspect_err(|_| unknown_client()).ok())
         .collect();
     let resolve = |path: &Path, specifier: &str| {
         let resolved = modules
@@ -445,16 +514,38 @@ pub(crate) fn collect_contracts(
     let chunks: Vec<FileEvidence> = selected
         .par_iter()
         .filter_map(|path| {
-            let bytes = std::fs::read(path).ok()?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            if !["import", "require", "export"]
-                .iter()
-                .any(|word| text.contains(word))
+            let bytes = std::fs::read(path).inspect_err(|_| unknown_client()).ok()?;
+            let text = std::str::from_utf8(&bytes)
+                .inspect_err(|_| unknown_client())
+                .ok()?;
+            if ![
+                "import",
+                "require",
+                "export",
+                "eval",
+                "Function",
+                "module",
+                "getBuiltinModule",
+                "mainModule",
+                "process",
+                "global",
+                "\\",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
             {
                 return None;
             }
-            let tree = crate::ast::js_http_route_tree(&bytes, path, root)?;
+            let Some(tree) = crate::ast::js_http_route_tree(&bytes, path, root) else {
+                unknown_client();
+                return None;
+            };
             let root = tree.root_node();
+            if root.has_error() {
+                unknown_client();
+            }
+            let objects = super::js_export_uses::object_exports(root, &bytes);
+            let mut imported = BTreeSet::new();
             let inventory = collect_js_http_route_inventory(root, &bytes);
             let mut routes = Vec::new();
             let mut registered_imports = BTreeSet::new();
@@ -491,9 +582,25 @@ pub(crate) fn collect_contracts(
                 .collect();
             let mut unproved = BTreeSet::new();
             for import in crate::resolve::walk_js_root_imports(root, &bytes) {
+                let name = super::js_export_uses::imported_name(&import.exported);
+                // A namespace exposes its loaders through computed keys too.
+                if matches!(import.source_spec.as_str(), "module" | "node:module") {
+                    if import.local.is_empty() || matches!(name, "isBuiltin" | "builtinModules") {
+                        continue;
+                    }
+                    unknown_client();
+                } else if import.source_spec == "node:process"
+                    && matches!(name, "" | "getBuiltinModule" | "mainModule")
+                {
+                    unknown_client();
+                }
                 let Some(target) = resolve(path, &import.source_spec) else {
+                    if !import.source_spec.starts_with("node:") {
+                        unknown_client();
+                    }
                     continue;
                 };
+                imported.insert((target.clone(), name.to_owned()));
                 if import.exported == "*"
                     || import.exported == "default"
                     || import.exported.is_empty()
@@ -515,8 +622,13 @@ pub(crate) fn collect_contracts(
             let mut pending = vec![root];
             while let Some(node) = pending.pop() {
                 pending.extend(node.named_children(&mut node.walk()));
+                if super::js_export_uses::opaque_loader(node, &bytes) {
+                    unknown_client();
+                }
                 let specifier = match node.kind() {
-                    "export_statement" => node.child_by_field_name("source"),
+                    "export_statement" | "import_require_clause" => {
+                        node.child_by_field_name("source")
+                    }
                     "call_expression"
                         if node
                             .child_by_field_name("function")
@@ -528,6 +640,9 @@ pub(crate) fn collect_contracts(
                     }
                     _ => None,
                 };
+                if specifier.is_some_and(|n| n.kind() != "string") {
+                    unknown_client();
+                }
                 let Some(specifier) = specifier.filter(|node| node.kind() == "string") else {
                     continue;
                 };
@@ -535,9 +650,16 @@ pub(crate) fn collect_contracts(
                     continue;
                 };
                 let specifier = raw.trim_matches(['\'', '"']);
+                if matches!(specifier, "module" | "node:module" | "node:process") {
+                    unknown_client();
+                }
                 let Some(target) = resolve(path, specifier) else {
+                    if !specifier.starts_with("node:") {
+                        unknown_client();
+                    }
                     continue;
                 };
+                imported.insert((target.clone(), String::new()));
                 if node.kind() == "export_statement"
                     || !registered_imports
                         .iter()
@@ -546,11 +668,18 @@ pub(crate) fn collect_contracts(
                     unproved.insert((target, String::new()));
                 }
             }
+            let nest = text
+                .contains("@nestjs/")
+                .then(|| super::language::nest::project_file(root, &bytes, path, modules))
+                .flatten();
             Some(FileEvidence {
+                nest,
                 path: path.clone(),
                 routes,
                 mounts,
                 unproved,
+                imported,
+                objects,
             })
         })
         .collect();
@@ -583,7 +712,38 @@ pub(crate) fn collect_contracts(
             files.entry(path).or_default().insert(name, proof);
         }
     }
-    JsHttpContracts::new(files)
+    let mut local_objects = BTreeMap::new();
+    if !unresolved.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut escaped: BTreeMap<&Path, BTreeSet<&str>> = BTreeMap::new();
+        for chunk in &chunks {
+            for (path, name) in &chunk.imported {
+                escaped.entry(path).or_default().insert(name);
+            }
+        }
+        for chunk in &chunks {
+            if chunk.objects.is_empty() {
+                continue;
+            }
+            let exports = escaped.get(chunk.path.as_path());
+            let names: BTreeSet<_> = chunk
+                .objects
+                .iter()
+                .filter(|name| {
+                    !exports.is_some_and(|used| used.contains("") || used.contains(name.as_str()))
+                })
+                .cloned()
+                .collect();
+            if !names.is_empty() {
+                local_objects.insert(chunk.path.clone(), Arc::new(names));
+            }
+        }
+    }
+    let nest_files = super::language::nest::express_controllers(
+        chunks
+            .iter()
+            .filter_map(|chunk| Some((&chunk.path, chunk.nest.as_ref()?))),
+    );
+    JsHttpContracts::new(nest_files, files, local_objects)
 }
 
 fn merge_contract<K: Ord>(

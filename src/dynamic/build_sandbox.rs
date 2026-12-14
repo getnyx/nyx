@@ -1498,7 +1498,7 @@ fn finalize_java_compile(workdir: &Path, cache_path: &Path, lib_on_cp: bool) -> 
 
 /// Resolve the `pom.xml` declared dependencies into `workdir/lib`.
 ///
-/// Runs `mvn dependency:copy-dependencies` on the host with test scope
+/// Runs the pinned Maven dependency plugin on the host with test scope
 /// included. Framework harnesses often need test-only clients such as
 /// MockMvc even when the entry itself is runtime-scoped. Honors
 /// `NYX_MAVEN_BIN` so CI hosts with a pinned Maven install can override
@@ -1530,7 +1530,8 @@ fn maven_copy_dependency_args() -> [&'static str; 5] {
     [
         "-q",
         "-B",
-        "dependency:copy-dependencies",
+        // Use the full goal so a cold cache does not need plugin-prefix metadata.
+        "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies",
         "-DoutputDirectory=lib",
         "-DincludeScope=test",
     ]
@@ -2561,8 +2562,12 @@ mod tests {
     }
 
     #[test]
-    fn maven_dependency_copy_includes_test_scope() {
+    fn maven_dependency_copy_uses_pinned_goal_and_test_scope() {
         let args = maven_copy_dependency_args();
+        assert_eq!(
+            args[2],
+            "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies"
+        );
         assert!(args.contains(&"-DincludeScope=test"));
         assert!(!args.contains(&"-DincludeScope=runtime"));
     }

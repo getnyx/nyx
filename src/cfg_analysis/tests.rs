@@ -11,12 +11,32 @@ fn parse_and_analyse<A: CfgAnalysis>(
     lang_str: &str,
     ts_lang: Language,
 ) -> Vec<CfgFinding> {
+    parse_and_analyse_body(analysis, src, lang_str, ts_lang, None)
+}
+
+/// [`parse_and_analyse`] on the body of the function named `body`, or on
+/// the first body when `None`.
+fn parse_and_analyse_body<A: CfgAnalysis>(
+    analysis: &A,
+    src: &[u8],
+    lang_str: &str,
+    ts_lang: Language,
+    body: Option<&str>,
+) -> Vec<CfgFinding> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&ts_lang).unwrap();
     let tree = parser.parse(src, None).unwrap();
     let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
-    let cfg = &file_cfg.first_body().graph;
-    let entry = file_cfg.first_body().entry;
+    let body = match body {
+        Some(name) => file_cfg
+            .bodies
+            .iter()
+            .find(|b| b.meta.name.as_deref() == Some(name))
+            .unwrap(),
+        None => file_cfg.first_body(),
+    };
+    let cfg = &body.graph;
+    let entry = body.entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug(lang_str).unwrap();
     #[cfg(feature = "dynamic")]
@@ -36,11 +56,12 @@ fn parse_and_analyse<A: CfgAnalysis>(
         auth_decorators: &[],
         closure_released_var_names: None,
         class_constant_scalars: None,
-        body_params: &file_cfg.first_body().meta.params,
+        body_params: &body.meta.params,
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -60,7 +81,7 @@ fn parse_and_analyse<A: CfgAnalysis>(
         auth_decorators: &[],
         closure_released_var_names: None,
         class_constant_scalars: None,
-        body_params: &file_cfg.first_body().meta.params,
+        body_params: &body.meta.params,
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
@@ -106,6 +127,7 @@ fn parse_and_run_all(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<CfgFi
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -176,6 +198,7 @@ fn parse_and_run_all_with_taint(
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -330,6 +353,7 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -365,6 +389,7 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
 
 #[test]
 fn ssa_const_prop_suppresses_sink_on_unused_source() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // rs-safe-003 regression: a tainted source binds a variable that is
     // never used; the sink's arg is a constant reassigned through a local
     // `let`.  SSA const-prop resolves `cmd` to a string literal, so the
@@ -397,6 +422,7 @@ fn ssa_const_prop_suppresses_sink_on_unused_source() {
 
 #[test]
 fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Positive case: even with SSA facts available, a sink whose argument
     // flows from a source must still raise the structural finding.
@@ -451,6 +477,107 @@ fn rust_unguarded_sinks(src: &[u8]) -> Vec<CfgFinding> {
     .into_iter()
     .filter(|f| f.rule_id == "cfg-unguarded-sink")
     .collect()
+}
+
+#[test]
+fn rust_fixed_map_lookup_requires_a_literal_at_the_selected_key() {
+    let check = |import: &str, middle: &str, key: &str| {
+        let src = format!(
+            r#"{import}
+            use std::process::Command;
+            fn run(input: String) {{
+                let mut catalog = HashMap::new();
+                catalog.insert("visible", input.clone());
+                catalog.insert("local", "calendar".to_string());
+                {middle}
+                let selected = catalog.get("{key}").unwrap();
+                let _ = Command::new(selected).output();
+            }}"#
+        );
+        rust_unguarded_sinks(src.as_bytes())
+    };
+    let run = |middle, key| check("use std::collections::HashMap;", middle, key);
+    assert!(!check("use custom::HashMap;", "", "local").is_empty());
+    assert!(
+        !check(
+            "use std::collections::HashMap; use custom::Extension;",
+            "",
+            "local"
+        )
+        .is_empty()
+    );
+    assert!(!run("mutate!();", "local").is_empty());
+    assert!(run("", "local").is_empty());
+    assert!(!run("", "visible").is_empty());
+    assert!(!run(r#"catalog.insert("local", input.clone());"#, "local").is_empty());
+    assert!(!run("update(&mut catalog);", "local").is_empty());
+    assert!(!run(r#"catalog.insert(input.as_str(), input.clone());"#, "local").is_empty());
+}
+
+#[test]
+fn rust_fixed_map_shorthand_checks_the_normalized_binding() {
+    let source = r#"use std::collections::HashMap;
+struct Fields { café: HashMap<&'static str, String> }
+fn select(input: String) {
+    let mut Key = HashMap::new();
+    Key.insert("other", input.clone());
+    Key.insert("fixed", "manual".to_string());
+    let mut next = HashMap::new();
+    next.insert("fixed", input);
+    let fields = Fields { café: next };
+    let Fields { café } = fields;
+    let selected = Key.get("fixed").unwrap();
+    let _ = std::process::Command::new(selected);
+}"#;
+    assert!(rust_unguarded_sinks(source.as_bytes()).is_empty());
+    let rebound = source.replace("café", "\u{212a}ey");
+    assert!(!rust_unguarded_sinks(rebound.as_bytes()).is_empty());
+}
+
+#[test]
+fn rust_fixed_map_requires_unambiguous_names_and_keys() {
+    let source = r#"use std::collections::HashMap;
+        use std::process::Command;
+        fn lookup(input: String) {
+            let mut slots = HashMap::new();
+            slots.insert("other", input.clone());
+            slots.insert("tag", "atlas".to_string());
+            let picked = slots.get("tag").unwrap();
+            let _ = Command::new(picked).status();
+        }"#;
+    assert!(rust_unguarded_sinks(source.as_bytes()).is_empty());
+
+    // A sibling module's macro can declare a block-local type named HashMap.
+    for place in ["let mut slots", "let _ = Command"] {
+        let scoped = source.replace(place, &format!("bindings::declare!(); {place}"));
+        assert!(!rust_unguarded_sinks(scoped.as_bytes()).is_empty());
+    }
+    // `::HashMap` can name an external crate even with a local type import.
+    let absolute = source.replace("= HashMap::new()", "= ::HashMap::new()");
+    assert!(!rust_unguarded_sinks(absolute.as_bytes()).is_empty());
+    // A custom trait's by-value get method can precede the map's borrowed method.
+    let shadowed = format!("mod core; use core::Pick; {source}");
+    assert!(!rust_unguarded_sinks(shadowed.as_bytes()).is_empty());
+
+    // Byte string keys can coerce to a trait object with custom equality.
+    let bytes = source
+        .replace(
+            "mut slots =",
+            "mut slots: HashMap<&dyn keys::Key, String> =",
+        )
+        .replace(r#""other""#, r#"b"alias""#)
+        .replace(r#""tag""#, r#"b"label""#)
+        .replace(
+            "let picked",
+            r#"slots.insert(b"other", input.clone()); let picked"#,
+        );
+    assert!(!rust_unguarded_sinks(bytes.as_bytes()).is_empty());
+
+    let mixed_endings = source.replace("tag", "tag\nkey").replace(
+        "let picked",
+        "slots.insert(\"tag\r\nkey\", input.clone()); let picked",
+    );
+    assert!(!rust_unguarded_sinks(mixed_endings.as_bytes()).is_empty());
 }
 
 #[test]
@@ -644,6 +771,106 @@ fn rust_helper_that_may_return_its_input_is_still_a_sink_operand() {
 }
 
 #[test]
+fn rust_argument_of_constant_arm_helper_is_not_a_sink_operand() {
+    // Every arm of the helper's tail `if` or `match` is a constant, or a
+    // standard macro that never returns, so the request value passed to it
+    // never reaches the command.
+    let caller = r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(program(&req.param("cmd"))).output();
+        }"#;
+    for helper in [
+        "fn program(mode: &str) -> &'static str { match mode { \"t\" => \"date\", _ => \"true\" } }",
+        "fn program(mode: &str) -> String {\n\
+             if mode.is_empty() { String::from(\"date\") } else { \"true\".to_string() }\n\
+         }",
+        "fn program(mode: &str) -> Option<&'static str> {\n\
+             if mode.len() > 8 { return None; }\n\
+             match mode { \"t\" => Some(\"date\"), \"u\" => Some(\"uptime\"), _ => unreachable!() }\n\
+         }",
+    ] {
+        let src = format!("use std::process::Command;\n{caller}\n{helper}\n");
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(
+            findings.is_empty(),
+            "{helper}\nmust not be reported, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_arm_helper_that_may_return_its_input_is_still_a_sink_operand() {
+    let caller = r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(program(&req.param("cmd"))).output();
+        }"#;
+    for helper in [
+        // An arm returns the input, a copy of it or a local.
+        "fn program(mode: &str) -> &str { match mode { \"t\" => \"date\", _ => mode } }",
+        "fn program(mode: &str) -> String { if mode.is_empty() { \"date\".into() } else { mode.to_string() } }",
+        "fn program(mode: &str) -> &str { let d = \"date\"; if mode.is_empty() { d } else { \"true\" } }",
+        // An early return of the input before constant arms.
+        "fn program(mode: &str) -> &str {\n\
+             if mode.len() > 8 { return mode; }\n\
+             match mode { \"t\" => \"date\", _ => \"true\" }\n\
+         }",
+        // The file rebinds a diverging macro name to one that yields a value.
+        "macro_rules! unreachable { ($e:expr) => { $e } }\n\
+         fn program(mode: &str) -> &str { match mode { \"t\" => \"date\", _ => unreachable!(mode) } }",
+    ] {
+        let src = format!("use std::process::Command;\n{caller}\n{helper}\n");
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "a request value passed to\n{helper}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_constant_arm_helper_rejects_calls_with_unknown_results() {
+    let caller = r#"
+        use std::process::Command;
+        fn inspect(req: &Request) { let _selected = Command::new(choose(&req.param("shade"))); }"#;
+    for helper in [
+        r#"fn choose(v: &str) -> &str {
+            let Pick = || v;
+            if v.is_empty() { "blue" } else { Pick() }
+        }"#,
+        r#"fn r#Some(_: &str) -> String { load_saved() }
+        fn choose(v: &str) -> String {
+            save(v);
+            if v.is_empty() { "blue".to_string() } else { Some("green") }
+        }"#,
+        r#"fn choose(v: &str) -> &str {
+            store(v);
+            if v.is_empty() { "blue" } else { "green".read_store() }
+        }"#,
+        r#"macro_rules! maybe_return { ($e:expr) => {{ if !$e.is_empty() { return $e; } true }}; }
+        fn choose(v: &str) -> &str {
+            assert!(maybe_return!(v));
+            if v.is_empty() { "blue" } else { "green" }
+        }"#,
+        r#"include!("constructors.rs");
+        fn choose(v: &str) -> String {
+            save(v);
+            match v { "" => String::from("blue"), _ => String::from("green") }
+        }"#,
+        r#"use project::String;
+        fn choose(v: &str) -> String {
+            remember(v);
+            match v { "" => String::from("blue"), _ => String::from("green") }
+        }"#,
+        r#"fn choose(v: &str) -> Palette {
+            remember(v);
+            match v { "" => "blue".into(), _ => "green".into() }
+        }"#,
+    ] {
+        let src = format!("{caller}\n{helper}");
+        assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{helper}");
+    }
+}
+
+#[test]
 fn rust_constant_helper_beside_other_operands_is_still_reported() {
     // The literal-returning call hides only what it encloses.
     let callers = [
@@ -771,6 +998,80 @@ fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
         findings.is_empty(),
         "literal arms must not be reported, got {findings:?}"
     );
+}
+
+#[test]
+fn rust_spawn_with_inline_argv_choices() {
+    let sources = [
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" })"#,
+            false,
+        ),
+        (
+            r#".args(match req.param("view") { "a" => ["-t", "."], _ => ["-r", "."] })"#,
+            false,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { req.param("word") } else { "-r" })"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" }).arg(req.param("word"))"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { return; } else { "fixed" })"#,
+            true,
+        ),
+        (
+            r#".args(if req.param("view") == "date" { ["a"; 2] } else { ["b"; 2] })"#,
+            true,
+        ),
+        (
+            r#".arg(if Alternate::new(req.param("entry")).status().is_ok() { "a" } else { "b" })"#,
+            true,
+        ),
+    ];
+    for (args, warn) in sources {
+        let src = format!(
+            r#"use std::process::Command; use std::process::Command as Alternate; fn handle(req: &Request) {{
+                let _ = Command::new("ls"){args}.output();
+            }}"#
+        );
+        assert_eq!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            warn,
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rust_fixed_argv_requires_the_original_command_methods() {
+    for (imports, constructor) in [
+        ("use adapter as std; use std::process::Command;", "Command"),
+        ("use adapter as tokio;", "tokio::process::Command"),
+        (
+            "mod std { pub use adapter::process; }",
+            "std::process::Command",
+        ),
+        (
+            "use std::process::Command; use adapter::SpawnExt;",
+            "Command",
+        ),
+        (
+            "use std::process::Command; trait Choose { fn arg(self, word: &str) -> Self; } impl Choose for Command { fn arg(self, _: &str) -> Self { self } }",
+            "Command",
+        ),
+    ] {
+        let src = format!(
+            r#"fn route(req: &Request) {{
+                let _ = {constructor}::new("ls").arg(if req.param("view") == "wide" {{ "wide" }} else {{ "short" }}).output();
+            }}
+            {imports}"#
+        );
+        assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{src}");
+    }
 }
 
 #[test]
@@ -1056,6 +1357,7 @@ fn unguarded_sink_file(
             module_constants: Some(&module_constants),
             module_constant_collections: Some(&module_constant_collections),
             noreturn_functions: None,
+            tree: None,
         };
         for f in guards::UnguardedSink.run(&ctx) {
             let line = src[..f.span.0].iter().filter(|&&b| b == b'\n').count() + 1;
@@ -1692,6 +1994,7 @@ fn chained_rebind_sink_not_suppressed_by_misaligned_syntactic_const() {
 
 #[test]
 fn unguarded_sink_detected() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Sink with no validation, should be flagged
     let src = br#"
@@ -1726,6 +2029,7 @@ fn unguarded_sink_detected() {
 
 #[test]
 fn guarded_sink_with_sanitizer_not_flagged() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // Sink with a sanitizer (shell_escape::unix::escape) before it.
     // The label rules in labels/rust.rs recognise this as a Sanitizer(SHELL_ESCAPE),
     // and the dominator check should suppress the "unguarded sink" finding.
@@ -2496,6 +2800,7 @@ fn shortest_distance_basic() {
 
 #[test]
 fn unguarded_sink_source_derived_is_high() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Sink with source-derived arg (env var → Command) in main → should be HIGH
     let src = br#"
@@ -3190,6 +3495,7 @@ fn config_sanitizer_suppresses_unguarded_sink() {
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -3358,6 +3664,7 @@ int main() {
 
 #[test]
 fn cpp_system_with_getenv_produces_finding() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
 #include <stdlib.h>
@@ -3391,6 +3698,76 @@ int main() {
 }
 
 // ─── Unreachable + unguarded dedup test ─────────────────────────────
+
+/// A Flask view's dead `return` after another `return` carries the HTML
+/// response sink the builder adds for the returned body.  No written call
+/// is dead there, so the unreachable-sink rule stays silent; a real sink
+/// call in the same dead code is still reported.
+#[test]
+fn unreachable_synthetic_response_sink_is_not_reported() {
+    let src = br#"from flask import Flask, redirect, request
+app = Flask(__name__)
+@app.route('/go')
+def go():
+    body = request.args.get('next', '')
+    return redirect('/home')
+    return body
+"#;
+    let ts = || Language::from(tree_sitter_python::LANGUAGE);
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&ts()).unwrap();
+    let tree = parser.parse(src.as_slice(), None).unwrap();
+    let file_cfg = build_cfg(&tree, src, "python", "test.py", None);
+    let view = file_cfg
+        .bodies
+        .iter()
+        .find(|b| b.meta.name.as_deref() == Some("go"))
+        .unwrap();
+    let reachable = dominators::reachable_set(&view.graph, view.entry);
+    assert!(
+        view.graph
+            .node_indices()
+            .any(|n| view.graph[n].synthetic_sink && !reachable.contains(&n)),
+        "the dead return carries the synthetic response sink"
+    );
+    let findings = parse_and_analyse_body(
+        &unreachable::UnreachableCode,
+        src,
+        "python",
+        ts(),
+        Some("go"),
+    );
+    assert!(
+        findings.iter().all(|f| f.rule_id != "cfg-unreachable-sink"),
+        "dead return of a view body is not a dead sink call: {findings:?}"
+    );
+
+    let src = br#"import os
+from flask import Flask, redirect, request
+app = Flask(__name__)
+@app.route('/go')
+def go():
+    body = request.args.get('next', '')
+    return redirect('/home')
+    os.system(body)
+    return body
+"#;
+    let findings = parse_and_analyse_body(
+        &unreachable::UnreachableCode,
+        src,
+        "python",
+        ts(),
+        Some("go"),
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "cfg-unreachable-sink")
+            .count(),
+        1,
+        "the dead os.system call is reported once: {findings:?}"
+    );
+}
 
 #[test]
 fn unreachable_sink_suppresses_unguarded() {
@@ -3645,6 +4022,7 @@ def check():
 
 #[test]
 fn exec_path_guard_suppresses_unguarded_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // resolve_binary(&bin); Command::new(bin); → no finding
     let src = br#"
         use std::process::Command;
@@ -3716,6 +4094,7 @@ fn cfg_only_no_taint_produces_low_severity() {
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -4030,6 +4409,7 @@ def run():
 
 #[test]
 fn js_template_literal_with_interpolation_produces_finding() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // exec(`ls ${dir}`) with interpolation must report
     let src = br#"
@@ -4150,6 +4530,7 @@ function run() {
 
 #[test]
 fn type_facts_suppress_int_typed_shell_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // rs-safe-011 fixture: a u16-typed port (parsed from env) flows into
     // Command::new("listener").arg(port.to_string()).  The taint engine
     // already suppresses the flow via type-aware analysis; the structural
@@ -4183,6 +4564,7 @@ fn type_facts_suppress_int_typed_shell_arg() {
 
 #[test]
 fn type_facts_preserve_untyped_string_shell_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Companion negative test: env::var() flows directly into a Command arg
     // with no int typing.  The sink argument is a String of unknown content,
@@ -4228,6 +4610,7 @@ fn type_facts_preserve_untyped_string_shell_arg() {
 
 #[test]
 fn type_facts_pathbuf_let_annotation_not_suppressed() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Recall counterpart to `type_facts_suppress_int_typed_shell_arg`
     // (deep_engine_fixes #4-deep): a `let p: PathBuf = raw.parse()` binding
@@ -4372,6 +4755,97 @@ func h(w http.ResponseWriter, r *http.Request) {
         !unguarded.is_empty(),
         "http.ResponseWriter fmt.Fprintf must still flag cfg-unguarded-sink, got: {:?}",
         findings
+    );
+}
+
+fn go_unguarded_sink_count(body: &str) -> usize {
+    let src = format!(
+        "package main\nimport (\"database/sql\"; \"fmt\"; \"net/http\"; \"strings\")\nfunc h(db *sql.DB, r *http.Request) {{\n    dir := r.URL.Query().Get(\"dir\")\n{body}}}\n"
+    );
+    parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src.as_bytes(),
+        "go",
+        Language::from(tree_sitter_go::LANGUAGE),
+    )
+    .iter()
+    .filter(|f| f.rule_id == "cfg-unguarded-sink")
+    .count()
+}
+
+#[test]
+fn go_choice_formatted_by_std_string_calls_needs_no_guard() {
+    let choice = "    orders := map[string]string{\"up\": \"asc\", \"down\": \"desc\"}\n    order := orders[dir]\n";
+    for format in [
+        "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order)\n    db.Query(q)\n",
+        "    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+        "    o := strings.ToUpper(order)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+    ] {
+        assert_eq!(
+            go_unguarded_sink_count(&format!("{choice}{format}")),
+            0,
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn go_formatted_request_value_stays_unguarded() {
+    for body in [
+        "    q := fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", dir)\n    db.Query(q)\n",
+        "    o := strings.ToUpper(dir)\n    db.Query(\"SELECT id FROM t ORDER BY id \" + o)\n",
+        // `Scan(&name)` writes the row into `name`, which SSA does not see.
+        "    var name string\n    db.QueryRow(\"SELECT name FROM u LIMIT 1\").Scan(&name)\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", name)\n    db.Query(q)\n",
+        // A local named like the package is a value, not the package.
+        "    fmt := newFormatter(dir)\n    q := fmt.Sprintf(\"SELECT %s FROM t\", \"id\")\n    db.Query(q)\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 1, "{body}");
+    }
+}
+
+#[test]
+fn go_formatted_copy_of_hidden_write_stays_unguarded() {
+    // SSA keeps each name at its declared value and hands that value on to
+    // the copy, so the copy must not pass for a constant either.
+    for body in [
+        "    var name string\n    db.QueryRow(\"SELECT name FROM u LIMIT 1\").Scan(&name)\n    label := name\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", label)\n    db.Query(q)\n",
+        "    var tag string\n    db.QueryRow(\"SELECT tag FROM u LIMIT 1\").Scan(&tag)\n    t := tag\n    db.Query(\"SELECT id FROM t WHERE g = '\" + strings.ToUpper(t) + \"'\")\n",
+        "    var raw []byte\n    db.QueryRow(\"SELECT doc FROM d LIMIT 1\").Scan(&raw)\n    var owner string\n    json.Unmarshal(raw, &owner)\n    o := owner\n    db.Exec(fmt.Sprintf(\"DELETE FROM d WHERE owner = '%s'\", o))\n",
+        "    var login string\n    fill(r, &login)\n    l := login\n    db.Query(fmt.Sprintf(\"SELECT id FROM t WHERE login = '%s'\", l))\n",
+        "    var m struct{ Nick string }\n    db.QueryRow(\"SELECT nick FROM u LIMIT 1\").Scan(&m.Nick)\n    q := fmt.Sprintf(\"SELECT id FROM t WHERE n = '%s'\", m.Nick)\n    db.Query(q)\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 1, "{body}");
+    }
+}
+
+#[test]
+fn go_choice_formatted_beside_hidden_write_needs_no_guard() {
+    // A variable written through its address elsewhere in the body, or used
+    // as the map key, does not reach the chosen literal.
+    for body in [
+        "    var total int\n    db.QueryRow(\"SELECT count(*) FROM t\").Scan(&total)\n    orders := map[string]string{\"up\": \"ASC\", \"down\": \"DESC\"}\n    order := orders[dir]\n    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+        "    var req struct{ Dir string }\n    json.NewDecoder(r.Body).Decode(&req)\n    orders := map[string]string{\"up\": \"ASC\", \"down\": \"DESC\"}\n    order := orders[req.Dir]\n    db.Query(fmt.Sprintf(\"SELECT id FROM t ORDER BY id %s\", order))\n",
+    ] {
+        assert_eq!(go_unguarded_sink_count(body), 0, "{body}");
+    }
+}
+
+#[test]
+fn go_package_alias_named_fmt_is_not_the_standard_package() {
+    let src = "package main\nimport (\n    \"database/sql\"\n    fmt \"example.org/colfmt\"\n)\nfunc h(db *sql.DB) {\n    q := fmt.Sprintf(\"SELECT %s FROM t\", \"id\")\n    db.Query(q)\n}\n";
+    let findings = parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src.as_bytes(),
+        "go",
+        Language::from(tree_sitter_go::LANGUAGE),
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "cfg-unguarded-sink")
+            .count(),
+        1,
+        "{findings:?}"
     );
 }
 
@@ -4684,6 +5158,28 @@ fn go_error_fallthrough_lines(src: &[u8]) -> usize {
     .iter()
     .filter(|f| f.rule_id == "cfg-error-fallthrough")
     .count()
+}
+
+#[test]
+fn go_error_fallthrough_distinguishes_expected_recovery_from_unhandled_error() {
+    let source = br#"package sample
+import ("errors"; "os")
+func createMissing(path string, expected error) {
+    _, err := os.Stat(path)
+    if err != nil {
+        if !errors.Is(err, expected) { return }
+    } else { return }
+    os.Create(path)
+}
+func readUnchecked(path string, err error, disabled bool) {
+    if err != nil {
+        if disabled { return }
+    } else { return }
+    os.ReadFile(path)
+}
+"#;
+    let lines = error_fallthrough_file_lines(source, "go", go_lang());
+    assert_eq!(lines, vec![11]);
 }
 
 #[test]
@@ -5068,6 +5564,7 @@ fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -
             module_constants: None,
             module_constant_collections: None,
             noreturn_functions: Some(&noreturn_functions),
+            tree: None,
         };
         #[cfg(not(feature = "dynamic"))]
         let ctx = AnalysisContext {
@@ -5956,4 +6453,86 @@ def b(p, err):
         error_fallthrough_file_lines(src, "python", py()),
         lines_containing(src, "CHECK")
     );
+}
+
+#[test]
+fn dockerode_cmd_runs_only_the_effective_shell_command() {
+    let cases = [
+        ("{Cmd: ['sh', '-c', command], Tty: false}", true),
+        ("{Cmd: ['sh', '-c', command, ...other]}", true),
+        ("{['Cmd']: ['/bin/bash', '-c', command, 'name']}", true),
+        ("{...other, Cmd: ['sh', '-c', command]}", true),
+        ("{Cmd: ['echo', command], Cmd: ['sh', '-c', command]}", true),
+        (
+            "{Cmd: ['sh', '-c', command], Cmd: ['echo', command]}",
+            false,
+        ),
+        ("{Cmd: ['sh', '-c', command], ...other}", false),
+        ("{Cmd: ['sh', '-c', command], [command]: false}", false),
+        (
+            "{Cmd: ['sh', '-c', command], get Cmd() { return []; }}",
+            false,
+        ),
+        ("{Other: ['sh', '-c', command]}", false),
+        ("{Cmd: ['sh', '-c', 'true', command]}", false),
+        ("{Cmd: ['sh', , '-c', command]}", false),
+        ("['sh', '-c', command]", false),
+    ];
+    for (options, expected) in cases {
+        let src = format!(
+            "import type {{Container as Box}} from 'dockerode';\nexport class Runner {{\n  async run(box: Box, command: string, other: object) {{\n    const result = await box.exec({options});\n    inspect(box); return result;\n  }}\n}}"
+        );
+        let found = unguarded_sink_file(
+            src.as_bytes(),
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        assert_eq!(
+            found.iter().any(|(line, _)| *line == 4),
+            expected,
+            "{options}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn dockerode_cmd_requires_the_imported_receiver_binding() {
+    for (import, signature, prefix) in [
+        (
+            "import type {Container as Box} from 'other';",
+            "run(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Other as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run<Box>(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "box = replacement;",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "let box = replacement;",
+        ),
+        ("", "run(box, command)", ""),
+    ] {
+        let src = format!(
+            "{import}\nfunction {signature} {{ {{ {prefix}\n  box.exec({{Cmd: ['sh', '-c', command]}});\n}} }}"
+        );
+        let found = unguarded_sink_file(
+            src.as_bytes(),
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        assert!(found.iter().all(|(line, _)| *line != 3), "{src}: {found:?}");
+    }
 }

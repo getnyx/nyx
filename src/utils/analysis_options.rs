@@ -4,7 +4,7 @@
 //! These are the release-grade knobs that used to live as ad-hoc `NYX_*`
 //! environment variables (`NYX_CONSTRAINT`, `NYX_ABSTRACT_INTERP`, `NYX_SYMEX`,
 //! `NYX_CROSS_FILE_SYMEX`, `NYX_SYMEX_INTERPROC`, `NYX_CONTEXT_SENSITIVE`,
-//! `NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`).  They are now a single struct loaded
+//! `NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`, `NYX_ENV_SOURCES`).  They are now a single struct loaded
 //! from the `[analysis.engine]` section of `nyx.conf` and overridable by CLI
 //! flags.
 //!
@@ -80,6 +80,55 @@ impl Default for SymexOptions {
     }
 }
 
+/// Whether a read of the process environment is untrusted input.
+///
+/// The label tables of every language carry both readings of an
+/// environment read (`getenv`, `os.Getenv`, `os.environ`, `process.env`,
+/// `System.getenv`, `ENV`, `$_ENV`, `env::var`); this setting picks one at
+/// run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvSourcePolicy {
+    /// Environment reads are inputs of whoever runs the program, not
+    /// attacker sources.  A read keeps that standing only when it names
+    /// its variable with a literal that no web server or CI runner fills
+    /// from remote input (CGI request variables, `HTTP_*`, pull request
+    /// metadata); any other read stays an attacker source.  The value can
+    /// still hold a secret, so sending it out of the process is reported.
+    Operator,
+    /// Every environment read is an attacker source.
+    Attacker,
+}
+
+impl EnvSourcePolicy {
+    /// Treat ordinary environment reads as operator input unless explicitly overridden.
+    pub const BUILD_DEFAULT: EnvSourcePolicy = EnvSourcePolicy::Operator;
+
+    /// Parse the config and `NYX_ENV_SOURCES` spelling, ignoring ASCII case.
+    pub fn parse(s: &str) -> Option<EnvSourcePolicy> {
+        if s.eq_ignore_ascii_case("operator") {
+            Some(EnvSourcePolicy::Operator)
+        } else if s.eq_ignore_ascii_case("attacker") {
+            Some(EnvSourcePolicy::Attacker)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvSourcePolicy::Operator => "operator",
+            EnvSourcePolicy::Attacker => "attacker",
+        }
+    }
+}
+
+impl Default for EnvSourcePolicy {
+    fn default() -> Self {
+        EnvSourcePolicy::BUILD_DEFAULT
+    }
+}
+
 /// Stable configuration for the analysis engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,6 +141,8 @@ pub struct AnalysisOptions {
     pub abstract_interpretation: bool,
     /// k=1 context-sensitive inlining for intra-file callees.
     pub context_sensitive: bool,
+    /// Refine return flows of pure selectors from caller arguments.
+    pub adaptive_summaries: bool,
     /// Symbolic-execution pipeline.
     pub symex: SymexOptions,
     /// Demand-driven backwards taint analysis from sinks.
@@ -128,6 +179,9 @@ pub struct AnalysisOptions {
     /// only when points-to width is a measured bottleneck.  See
     /// [`DEFAULT_MAX_POINTSTO`].
     pub max_pointsto: u32,
+    /// Whether environment reads are attacker sources.  See
+    /// [`EnvSourcePolicy`]; ordinary reads default to operator inputs.
+    pub env_sources: EnvSourcePolicy,
 }
 
 impl Default for AnalysisOptions {
@@ -136,11 +190,13 @@ impl Default for AnalysisOptions {
             constraint_solving: true,
             abstract_interpretation: true,
             context_sensitive: true,
+            adaptive_summaries: true,
             symex: SymexOptions::default(),
             backwards_analysis: false,
             parse_timeout_ms: DEFAULT_PARSE_TIMEOUT_MS,
             max_origins: DEFAULT_MAX_ORIGINS,
             max_pointsto: DEFAULT_MAX_POINTSTO,
+            env_sources: EnvSourcePolicy::BUILD_DEFAULT,
         }
     }
 }
@@ -191,7 +247,8 @@ pub fn reinstall(opts: AnalysisOptions) {
 /// `constraint_solving`, bit 2 = `abstract_interpretation`.  Writers
 /// (`install` / `reinstall`) update the mirror while holding the write
 /// lock, with `HOT_FLAGS` stored last (Release) so a reader that sees the
-/// installed bit also sees the scalar fields.
+/// installed bit also sees the scalar fields.  Bit 3 = `env_sources` is
+/// [`EnvSourcePolicy::Attacker`]. Bit 4 enables adaptive summaries.
 static HOT_FLAGS: AtomicU8 = AtomicU8::new(0);
 static HOT_MAX_ORIGINS: AtomicU32 = AtomicU32::new(0);
 static HOT_MAX_POINTSTO: AtomicU32 = AtomicU32::new(0);
@@ -201,7 +258,9 @@ fn publish_hot(opts: &AnalysisOptions) {
     HOT_MAX_POINTSTO.store(opts.max_pointsto, Ordering::Relaxed);
     let flags = 1u8
         | (u8::from(opts.constraint_solving) << 1)
-        | (u8::from(opts.abstract_interpretation) << 2);
+        | (u8::from(opts.abstract_interpretation) << 2)
+        | (u8::from(opts.env_sources == EnvSourcePolicy::Attacker) << 3)
+        | (u8::from(opts.adaptive_summaries) << 4);
     HOT_FLAGS.store(flags, Ordering::Release);
 }
 
@@ -223,6 +282,7 @@ pub fn current() -> AnalysisOptions {
     AnalysisOptions {
         constraint_solving: env_bool_default("NYX_CONSTRAINT", true),
         abstract_interpretation: env_bool_default("NYX_ABSTRACT_INTERP", true),
+        adaptive_summaries: env_bool_default("NYX_ADAPTIVE_SUMMARIES", true),
         context_sensitive: env_bool_default("NYX_CONTEXT_SENSITIVE", true),
         symex: SymexOptions {
             enabled: env_bool_default("NYX_SYMEX", true),
@@ -235,6 +295,7 @@ pub fn current() -> AnalysisOptions {
         max_origins: env_u32_default("NYX_MAX_ORIGINS", DEFAULT_MAX_ORIGINS).max(MIN_MAX_ORIGINS),
         max_pointsto: env_u32_default("NYX_MAX_POINTSTO", DEFAULT_MAX_POINTSTO)
             .max(MIN_MAX_POINTSTO),
+        env_sources: env_policy_default("NYX_ENV_SOURCES"),
     }
 }
 
@@ -250,9 +311,11 @@ fn env_fallback() -> &'static AnalysisOptions {
     FALLBACK.get_or_init(|| AnalysisOptions {
         constraint_solving: env_bool_default("NYX_CONSTRAINT", true),
         abstract_interpretation: env_bool_default("NYX_ABSTRACT_INTERP", true),
+        adaptive_summaries: env_bool_default("NYX_ADAPTIVE_SUMMARIES", true),
         max_origins: env_u32_default("NYX_MAX_ORIGINS", DEFAULT_MAX_ORIGINS).max(MIN_MAX_ORIGINS),
         max_pointsto: env_u32_default("NYX_MAX_POINTSTO", DEFAULT_MAX_POINTSTO)
             .max(MIN_MAX_POINTSTO),
+        env_sources: env_policy_default("NYX_ENV_SOURCES"),
         ..AnalysisOptions::default()
     })
 }
@@ -260,6 +323,11 @@ fn env_fallback() -> &'static AnalysisOptions {
 /// Same value as `current().constraint_solving`, without the per-call env scan.
 pub fn constraint_solving() -> bool {
     hot_flags().map_or_else(|| env_fallback().constraint_solving, |f| f & 2 != 0)
+}
+
+/// Fast access to the active selector policy.
+pub fn adaptive_summaries() -> bool {
+    hot_flags().map_or_else(|| env_fallback().adaptive_summaries, |f| f & 16 != 0)
 }
 
 /// Same value as `current().abstract_interpretation`, without the per-call env scan.
@@ -281,6 +349,59 @@ pub fn max_pointsto() -> u32 {
         || env_fallback().max_pointsto,
         |_| HOT_MAX_POINTSTO.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    static ATTACKER_ENV_FIXTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Select attacker-controlled environment inputs for one source-analysis fixture.
+/// The override lasts until the last guard on this thread drops.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn attacker_environment_fixture() -> impl Drop {
+    struct Guard(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ATTACKER_ENV_FIXTURES.with(|active| active.set(active.get() - 1));
+        }
+    }
+    ATTACKER_ENV_FIXTURES.with(|active| active.set(active.get() + 1));
+    Guard(std::marker::PhantomData)
+}
+
+/// The active environment policy without the per-call env scan.
+/// Read by label classification on every node.
+pub fn env_source_policy() -> EnvSourcePolicy {
+    #[cfg(test)]
+    if ATTACKER_ENV_FIXTURES.get() > 0 {
+        return EnvSourcePolicy::Attacker;
+    }
+    hot_flags().map_or_else(
+        || env_fallback().env_sources,
+        |f| {
+            if f & 8 != 0 {
+                EnvSourcePolicy::Attacker
+            } else {
+                EnvSourcePolicy::Operator
+            }
+        },
+    )
+}
+
+/// True when environment reads are operator inputs (see
+/// [`EnvSourcePolicy::Operator`]).
+#[inline]
+pub fn env_reads_are_operator_input() -> bool {
+    env_source_policy() == EnvSourcePolicy::Operator
+}
+
+fn env_policy_default(key: &str) -> EnvSourcePolicy {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| EnvSourcePolicy::parse(v.trim()))
+        .unwrap_or(EnvSourcePolicy::BUILD_DEFAULT)
 }
 
 fn env_bool_default(key: &str, default: bool) -> bool {
@@ -314,6 +435,7 @@ mod tests {
         assert!(opts.constraint_solving);
         assert!(opts.abstract_interpretation);
         assert!(opts.context_sensitive);
+        assert!(opts.adaptive_summaries);
         assert!(opts.symex.enabled);
         assert!(opts.symex.cross_file);
         assert!(opts.symex.interprocedural);
@@ -322,6 +444,40 @@ mod tests {
         assert_eq!(opts.parse_timeout_ms, DEFAULT_PARSE_TIMEOUT_MS);
         assert_eq!(opts.max_origins, DEFAULT_MAX_ORIGINS);
         assert_eq!(opts.max_pointsto, DEFAULT_MAX_POINTSTO);
+        assert_eq!(opts.env_sources, EnvSourcePolicy::BUILD_DEFAULT);
+    }
+
+    #[test]
+    fn environment_is_operator_input_by_default() {
+        assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Operator);
+    }
+
+    #[test]
+    fn attacker_environment_fixture_lasts_until_the_last_guard_drops() {
+        let first = attacker_environment_fixture();
+        let second = attacker_environment_fixture();
+        drop(first);
+        assert_eq!(env_source_policy(), EnvSourcePolicy::Attacker);
+        drop(second);
+        assert_eq!(ATTACKER_ENV_FIXTURES.get(), 0);
+    }
+
+    #[test]
+    fn env_source_policy_parses_both_spellings() {
+        assert_eq!(
+            EnvSourcePolicy::parse("Operator"),
+            Some(EnvSourcePolicy::Operator)
+        );
+        assert_eq!(
+            EnvSourcePolicy::parse("ATTACKER"),
+            Some(EnvSourcePolicy::Attacker)
+        );
+        assert_eq!(EnvSourcePolicy::parse("trusted"), None);
+        let opts: AnalysisOptions = toml::from_str("env_sources = \"operator\"").unwrap();
+        assert_eq!(opts.env_sources, EnvSourcePolicy::Operator);
+        let opts: AnalysisOptions = toml::from_str("env_sources = \"attacker\"").unwrap();
+        assert_eq!(opts.env_sources, EnvSourcePolicy::Attacker);
+        assert!(toml::from_str::<AnalysisOptions>("env_sources = \"trusted\"").is_err());
     }
 
     #[test]
@@ -330,6 +486,7 @@ mod tests {
             constraint_solving: false,
             abstract_interpretation: true,
             context_sensitive: false,
+            adaptive_summaries: false,
             symex: SymexOptions {
                 enabled: true,
                 cross_file: false,
@@ -340,6 +497,7 @@ mod tests {
             parse_timeout_ms: 5_000,
             max_origins: 64,
             max_pointsto: 48,
+            env_sources: EnvSourcePolicy::Operator,
         };
         let s = toml::to_string(&opts).unwrap();
         let back: AnalysisOptions = toml::from_str(&s).unwrap();

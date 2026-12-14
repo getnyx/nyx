@@ -1,9 +1,9 @@
 # async_rust — Rust async flow regression
 
 ## Flow
-`fetch_and_exec` reads `CMD` from the environment and passes it to
+`fetch_and_exec` reads `CMD` from a request header and passes it to
 `tokio::process::Command::new("sh").arg("-c").arg(&cmd)`.  The intended
-finding is `taint-unsanitised-flow` from the env source to the Tokio
+finding is `taint-unsanitised-flow` from the request source to the Tokio
 process-spawn sink.
 
 ## Note on `docs/language-maturity.md`

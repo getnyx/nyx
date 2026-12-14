@@ -59,7 +59,7 @@ pub fn build_cfg_for_file(path: &Path, cfg: &Config) -> NyxResult<Option<(FileCf
         return Ok(None);
     };
     let lang = Lang::from_slug(source.lang_slug).unwrap_or(Lang::C);
-    let (file_cfg, _, _) = ParsedFile::build_file_cfg(&source, cfg);
+    let (file_cfg, ..) = ParsedFile::build_file_cfg(&source, cfg);
     Ok(Some((file_cfg, lang)))
 }
 

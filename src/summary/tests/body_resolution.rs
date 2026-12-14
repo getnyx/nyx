@@ -495,12 +495,14 @@ fn global_summaries_resolve_body_requires_body_present() {
     gs.insert_ssa(
         key.clone(),
         SsaFuncSummary {
+            selector: None,
             param_to_return: vec![],
             param_to_sink: vec![],
             source_caps: crate::labels::Cap::empty(),
             param_to_sink_param: vec![],
             param_container_to_return: vec![],
             param_to_container_store: vec![],
+            reference_writes: Default::default(),
             return_type: None,
             return_abstract: None,
             java_constant_return_owner: None,
@@ -531,12 +533,14 @@ fn global_summaries_resolve_body_requires_body_present() {
     gs.insert_ssa(
         key.clone(),
         SsaFuncSummary {
+            selector: None,
             param_to_return: vec![],
             param_to_sink: vec![],
             source_caps: crate::labels::Cap::empty(),
             param_to_sink_param: vec![],
             param_container_to_return: vec![],
             param_to_container_store: vec![],
+            reference_writes: Default::default(),
             return_type: None,
             return_abstract: None,
             java_constant_return_owner: None,

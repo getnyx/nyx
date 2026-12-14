@@ -20,15 +20,20 @@ use crate::cfg::fast_kind::FastKind;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule, classify_all};
 use tree_sitter::Node;
 
-/// A Flask request's form and query field names are user input.
-pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'static str> {
+/// The field names of a request's form, query, header and cookie collections
+/// are user input, like their values: a client picks every name it sends.
+/// The request is Flask's imported global or a parameter annotated with the
+/// Flask or Django request class.
+pub(super) fn request_key_source(iterable: Node, code: &[u8]) -> Option<&'static str> {
     let collection = flask_key_collection(iterable, code)?;
     BINDINGS.with_borrow(|bindings| {
         let bindings = bindings.as_ref()?;
         let qualified = bindings.qualify_imported_alias(collection, code);
-        let (field, request_attribute) =
+        let (class, field, request_attribute) =
             match qualified.as_deref().and_then(|path| path.rsplit_once('.')) {
-                Some(("flask.request" | "flask.globals.request", field)) => (field, "request"),
+                Some(("flask.request" | "flask.globals.request", field)) => {
+                    (RequestClass::Flask, field, "request")
+                }
                 _ => {
                     let collection = follow_assigned_aliases(collection, code, bindings)?;
                     let receiver = collection.child_by_field_name("object")?;
@@ -36,24 +41,61 @@ pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'
                     let formal = bindings.parameter(receiver, code)?;
                     let annotation = formal.child_by_field_name("type")?;
                     let annotation = annotation.named_child(0).unwrap_or(annotation);
-                    if !matches!(
-                        bindings.qualify_imported_alias(annotation, code).as_deref(),
-                        Some("flask.Request" | "flask.wrappers.Request")
-                    ) {
-                        return None;
-                    }
+                    let class = match bindings.qualify_imported_alias(annotation, code).as_deref() {
+                        Some("flask.Request" | "flask.wrappers.Request") => RequestClass::Flask,
+                        Some("django.http.HttpRequest" | "django.http.request.HttpRequest") => {
+                            RequestClass::Django
+                        }
+                        _ => return None,
+                    };
                     let field = collection
                         .child_by_field_name("attribute")?
                         .utf8_text(code)
                         .ok()?;
-                    (field, "Request")
+                    (class, field, "Request")
                 }
             };
+        let request_attribute = match class {
+            RequestClass::Flask => request_attribute,
+            RequestClass::Django => "HttpRequest",
+        };
         if bindings.attributes_may_be_written(&[request_attribute, field, "keys"]) {
             return None;
         }
-        flask_request_collection_source(field)
+        match class {
+            RequestClass::Flask => flask_request_key_collection_source(field),
+            RequestClass::Django => django_request_key_collection_source(field),
+        }
     })
+}
+
+#[derive(Clone, Copy)]
+enum RequestClass {
+    Flask,
+    Django,
+}
+
+/// Werkzeug collections whose keys a client chooses: form and query field
+/// names, header names and cookie names.
+fn flask_request_key_collection_source(field: &str) -> Option<&'static str> {
+    match field {
+        "headers" => Some("flask.request.headers"),
+        "cookies" => Some("flask.request.cookies"),
+        _ => flask_request_collection_source(field),
+    }
+}
+
+/// The same collections of a Django `HttpRequest`. `META` holds the client's
+/// headers under `HTTP_` names next to the server's own variables.
+fn django_request_key_collection_source(field: &str) -> Option<&'static str> {
+    match field {
+        "GET" => Some("django.request.GET"),
+        "POST" => Some("django.request.POST"),
+        "COOKIES" => Some("django.request.COOKIES"),
+        "META" => Some("django.request.META"),
+        "headers" => Some("django.request.headers"),
+        _ => None,
+    }
 }
 
 fn flask_key_collection<'tree>(iterable: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
@@ -191,7 +233,7 @@ fn xpath_value_has_native_replacement(
     .is_some()
 }
 
-fn plain_string_body<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn plain_string_body<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let node = unparen(node);
     if node.fkind() != "string" || node.has_error() {
         return None;
@@ -941,6 +983,129 @@ pub(in crate::cfg) fn keyword_arg_value<'a>(
     None
 }
 
+/// True when `call` returns a slug of its text that names one entry of the directory it is
+/// joined to. python-slugify's `slugify` (the `slugify` module that awesome-slugify and
+/// unicode-slugify install too) and Django's `slugify` keep letters, digits, `_`, `-` and,
+/// for some options, `~` or spaces, and drop every `/`, `\`, `.` and `:`. The callee must
+/// resolve to the library through an import. An option that can keep or insert other
+/// characters (a pattern, replacement pairs, allowed characters, a separator) is refused
+/// unless it is a plain literal separator of those characters, as is any option this check
+/// does not know and any splat.
+pub(super) fn slug_path_component(call: Node, code: &[u8]) -> bool {
+    BINDINGS.with_borrow(|bindings| {
+        let Some(bindings) = bindings
+            .as_ref()
+            .filter(|b| b.imports_module("slugify") || b.imports_module("django"))
+        else {
+            return false;
+        };
+        let Some(path) = call
+            .child_by_field_name("function")
+            .and_then(|function| bindings.qualify_imported(function, code))
+        else {
+            return false;
+        };
+        let (max_positional, options): (usize, &[&str]) = match path.as_str() {
+            "slugify.slugify" | "slugify.slugify.slugify" => (
+                1,
+                &[
+                    "allow_unicode",
+                    "decimal",
+                    "entities",
+                    "hexadecimal",
+                    "lowercase",
+                    "max_length",
+                    "save_order",
+                    "separator",
+                    "stopwords",
+                    "word_boundary",
+                ],
+            ),
+            "django.utils.text.slugify" => (2, &["allow_unicode"]),
+            "django.template.defaultfilters.slugify" => (1, &[]),
+            _ => return false,
+        };
+        if bindings.attributes_may_be_written(&["slugify"]) {
+            return false;
+        }
+        let Some(args) = call
+            .child_by_field_name("arguments")
+            .filter(|args| args.fkind() == "argument_list" && !args.has_error())
+        else {
+            return false;
+        };
+        let mut positional = 0;
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            match arg.fkind() {
+                "comment" => {}
+                "list_splat" | "dictionary_splat" => return false,
+                "keyword_argument" => {
+                    let Some(name) = arg
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(code).ok())
+                    else {
+                        return false;
+                    };
+                    if !options.contains(&name)
+                        || (name == "separator"
+                            && !arg
+                                .child_by_field_name("value")
+                                .is_some_and(|value| plain_slug_separator(value, code)))
+                    {
+                        return false;
+                    }
+                }
+                _ => positional += 1,
+            }
+        }
+        (1..=max_positional).contains(&positional)
+    })
+}
+
+/// True when `call` is all of the value `statement` computes: the statement itself, or the
+/// right side of a plain assignment or a returned value, through parentheses. A call that is
+/// one operand of a larger expression is not.
+pub(super) fn call_is_whole_value(call: Node, statement: Node) -> bool {
+    let mut node = call;
+    while node != statement {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let whole = match parent.kind() {
+            "parenthesized_expression" | "expression_statement" | "return_statement" => {
+                parent.named_child_count() == 1
+            }
+            "assignment" => parent.child_by_field_name("right") == Some(node),
+            _ => false,
+        };
+        if !whole {
+            return false;
+        }
+        node = parent;
+    }
+    true
+}
+
+/// A string literal without escapes or interpolation made only of characters a slug keeps.
+fn plain_slug_separator(value: Node, code: &[u8]) -> bool {
+    let value = unparen(value);
+    if value.fkind() != "string" {
+        return false;
+    }
+    let mut cursor = value.walk();
+    value
+        .named_children(&mut cursor)
+        .all(|part| match part.fkind() {
+            "string_start" | "string_end" => true,
+            "string_content" => part.utf8_text(code).is_ok_and(|text| {
+                text.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '~' | ' '))
+            }),
+            _ => false,
+        })
+}
+
 /// True when `call` is `yaml.load(stream, Loader=<safe loader>)`, with the
 /// loader given by keyword or as the second positional argument. Only the
 /// loaders that never construct arbitrary Python objects count: `FullLoader`,
@@ -969,24 +1134,10 @@ pub(crate) fn yaml_loader_is_safe(call: Node, code: &[u8]) -> bool {
 /// render as HTML.
 pub(crate) fn response_content_type_is_non_html(raw: &str) -> bool {
     let body = raw.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-    let Some(value) = ["\"\"\"", "'''", "\"", "'"]
+    ["\"\"\"", "'''", "\"", "'"]
         .iter()
         .find_map(|q| body.strip_prefix(q)?.strip_suffix(q))
-    else {
-        return false;
-    };
-    let media = value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        media.as_str(),
-        "application/json" | "text/plain" | "text/csv" | "application/octet-stream"
-    ) || (media.starts_with("application/")
-        && media.ends_with("+json")
-        && !media.contains(['{', '}']))
+        .is_some_and(super::helpers::non_html_media_type)
 }
 
 /// True when the body argument of a `make_response` / `HttpResponse` call

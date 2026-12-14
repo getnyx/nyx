@@ -46,7 +46,7 @@ suffix tracking is concat-only; it does not model reordering, reversal, or
 character-level regex constraints. Loop widening deliberately drops
 changing bounds rather than chasing fixpoints.
 
-**Source**: [`src/abstract_interp/`](https://github.com/nyx-sec/nyx/tree/master/src/abstract_interp/).
+**Source**: [`src/abstract_interp/`](https://github.com/getnyx/nyx/tree/master/src/abstract_interp/).
 
 ---
 
@@ -83,9 +83,68 @@ object-pattern formals (`({ column, operator, value }) => …`) seed
 every destructured sibling in the per-parameter probe, so flow through
 any of them counts toward the slot being validated.
 
-**Source**: [`src/taint/ssa_transfer/`](https://github.com/nyx-sec/nyx/tree/master/src/taint/ssa_transfer/)
+**Source**: [`src/taint/ssa_transfer/`](https://github.com/getnyx/nyx/tree/master/src/taint/ssa_transfer/)
 (`ArgTaintSig`, `InlineCache`, `inline_analyse_callee`,
 `propagate_validated_params_to_return`).
+
+---
+
+## Adaptive summaries
+
+When a helper chooses between its arguments, Nyx uses values known at the
+call site to determine which arguments can carry taint to the result.
+This experimental analysis is on by default in all ten supported languages,
+even with inlining disabled.
+
+```javascript
+function choose(flag, left, right) {
+    if (flag) return left;
+    return right;
+}
+
+const result = choose(false, userInput, fallback);
+```
+
+Here, only `fallback` can reach `result`. Writing the body as
+`return flag ? left : right;` gives the same result. Nyx also recognizes
+Python conditional expressions and Rust and Ruby implicit returns.
+If the flag is unknown, Nyx keeps both possible flows.
+
+**Limitations.** Nyx must resolve a direct call to a single helper with
+two to eight positional parameters. The helper can test up to three
+distinct parameters and must return a parameter directly on every path.
+Calls or mutations inside the helper prevent this refinement. A named
+variable initialized with a literal can still change through an alias.
+Nyx uses literals passed directly at the call and requires a matching
+import for cross-file calls.
+
+To disable it, run `nyx scan --no-adaptive-summaries` or set
+`adaptive_summaries = false` under `[analysis.engine]`. Library callers
+without installed engine options can set `NYX_ADAPTIVE_SUMMARIES=0`.
+
+---
+
+## Branch relationships
+
+When two branches set a value and a flag together, an immediate test of
+the flag can tell Nyx which value reaches each use.
+
+```javascript
+let color, chosen;
+if (useInput) {
+    color = input;
+    chosen = true;
+} else {
+    color = "grey";
+    chosen = false;
+}
+if (!chosen) display(color);
+```
+
+Only `"grey"` reaches `display`. This is part of the default taint analysis
+in all ten languages. It requires opposite constant flags on the two
+incoming paths. An intervening write to the flag or an indirect test
+such as `if (check(chosen))` leaves the ordinary analysis in place.
 
 ---
 
@@ -125,7 +184,7 @@ direct field case. The points-to set per value is capped at
 `--max-pointsto` (default 32); when truncation happens, an engine note
 records the precision loss.
 
-**Source**: [`src/pointer/`](https://github.com/nyx-sec/nyx/tree/master/src/pointer/).
+**Source**: [`src/pointer/`](https://github.com/getnyx/nyx/tree/master/src/pointer/).
 
 ---
 
@@ -135,8 +194,8 @@ records the precision loss.
 
 **Limits.** Nyx considers up to eight implementers per call site. A flow through an omitted implementation can be missed. The extractor covers Java, Rust, TypeScript, JavaScript, Python, Ruby, PHP, and C++. Go’s implicitly satisfied interfaces use the ordinary call resolver.
 
-**Source**: [`src/cfg/hierarchy.rs`](https://github.com/nyx-sec/nyx/blob/master/src/cfg/hierarchy.rs)
-and [`src/summary/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/summary/mod.rs)
+**Source**: [`src/cfg/hierarchy.rs`](https://github.com/getnyx/nyx/blob/master/src/cfg/hierarchy.rs)
+and [`src/summary/mod.rs`](https://github.com/getnyx/nyx/blob/master/src/summary/mod.rs)
 (`TypeHierarchyIndex`, `resolve_callee_widened`).
 
 ---
@@ -169,7 +228,7 @@ to its HTML entity, or a quote doubled or backslash-escaped for SQL. Removing
 one shell or SQL metacharacter (`replace(";", "")`, `replace("'", "")`) is a
 partial filter and clears nothing.
 
-**Source**: [`src/symex/`](https://github.com/nyx-sec/nyx/tree/master/src/symex/).
+**Source**: [`src/symex/`](https://github.com/getnyx/nyx/tree/master/src/symex/).
 
 ---
 
@@ -237,7 +296,7 @@ direction confirmed the flow.  See
 `taint::backwards::tests::driver_walks_data_exfil_source_to_sink` for
 the regression guards.
 
-**Source**: [`src/taint/backwards.rs`](https://github.com/nyx-sec/nyx/blob/master/src/taint/backwards.rs).
+**Source**: [`src/taint/backwards.rs`](https://github.com/getnyx/nyx/blob/master/src/taint/backwards.rs).
 
 ---
 
@@ -274,7 +333,7 @@ algebraic unsatisfiability requires a Z3-enabled build. Without Z3,
 Nyx ships a lightweight satisfiability check that catches literal
 contradictions but not deeper reasoning.
 
-**Source**: [`src/constraint/`](https://github.com/nyx-sec/nyx/tree/master/src/constraint/).
+**Source**: [`src/constraint/`](https://github.com/getnyx/nyx/tree/master/src/constraint/).
 
 ---
 

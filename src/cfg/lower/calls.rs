@@ -26,34 +26,7 @@ pub(in crate::cfg) fn compute_hoisted_sink(
         .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
         .unwrap_or_default();
 
-    let matches = classify_gated_sink_with_presence(
-        lang,
-        &callee_text,
-        |idx| {
-            extract_const_string_arg(inner_call, idx, code).or_else(|| {
-                if matches!(lang, "c" | "cpp" | "c++" | "php" | "ruby" | "rb") {
-                    extract_const_macro_arg(inner_call, idx, code)
-                } else {
-                    None
-                }
-            })
-        },
-        |kw| {
-            extract_const_keyword_arg(inner_call, kw, code).or_else(|| {
-                if matches!(lang, "javascript" | "typescript") {
-                    extract_object_arg_property(inner_call, 1, kw, code)
-                } else {
-                    None
-                }
-            })
-        },
-        |kw| {
-            has_keyword_arg(inner_call, kw, code)
-                || (matches!(lang, "javascript" | "typescript")
-                    && has_object_arg_property(inner_call, 1, kw, code))
-        },
-        |idx| call_has_arg_at(inner_call, idx),
-    );
+    let matches = literals::classify_gates_at_call(lang, &callee_text, inner_call, code);
 
     let mut payload: Vec<usize> = Vec::new();
     for gm in &matches {
@@ -105,17 +78,80 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
     pred_edge: EdgeKind,
 ) -> Option<NodeIndex> {
     let nested_sinks = match lang {
+        "javascript" | "typescript" | "tsx" => {
+            crate::cfg::js_template_compilers::nested_calls(ast, lang)
+        }
+        #[cfg(feature = "dynamic")]
         "python" => python_pathlib::nested_path_sinks(ast, code),
+        #[cfg(not(feature = "dynamic"))]
+        "python" => {
+            let mut sinks = python_pathlib::nested_path_sinks(ast, code);
+            if let Some(call) = python_predicate::boolean_operand_sink(ast, code)
+                && !sinks.contains(&call)
+            {
+                sinks.push(call);
+            }
+            sinks
+        }
+
+        "rust" => rust_fs::nested_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
-        "go" => language::go::mixed_go_template_sinks(
-            ast,
-            code,
-            analysis_rules.map(|r| r.extra_labels.as_slice()),
-        ),
+        "go" => {
+            let mut sinks = language::go::mixed_go_template_sinks(
+                ast,
+                code,
+                analysis_rules.map(|r| r.extra_labels.as_slice()),
+            );
+            let prior = sinks.len();
+            imports::nested_websocket_calls(ast, &mut sinks);
+            if sinks.len() > prior {
+                sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));
+                sinks.dedup();
+            }
+            sinks
+        }
         _ => Vec::new(),
     };
     let mut last = None;
     for call in nested_sinks {
+        if lang == "rust"
+            && let Some(read) = rust_fs::inline_path_read(call, code)
+        {
+            let node = push_node(
+                g,
+                StmtKind::Call,
+                read,
+                lang,
+                code,
+                enclosing_func,
+                0,
+                analysis_rules,
+            );
+            g[node].taint.defines = Some(format!("__nyx_fs_path_{}", read.start_byte()));
+            if let Some(previous) = last {
+                g.add_edge(previous, node, EdgeKind::Seq);
+            } else {
+                connect_all(g, preds, node, pred_edge);
+            }
+            last = Some(node);
+            if rust_collections::statement_value(ast, code) == Some(call) {
+                continue;
+            }
+        }
+        let nested_sources = ((lang == "go" && imports::go_websocket_gate(call).is_some())
+            || (matches!(lang, "javascript" | "typescript" | "tsx")
+                && crate::cfg::js_template_compilers::gate(call).is_some()))
+        .then(|| {
+            emit_call_arg_sources(
+                g,
+                call,
+                lang,
+                code,
+                enclosing_func,
+                analysis_rules,
+                last.as_ref().map_or(preds, std::slice::from_ref),
+            )
+        });
         let node = push_node(
             g,
             StmtKind::Call,
@@ -126,7 +162,10 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
             0,
             analysis_rules,
         );
-        if let Some(previous) = last {
+        if let Some((sources, bindings, uses_only)) = nested_sources {
+            apply_arg_source_bindings(g, node, &bindings, &uses_only);
+            connect_all(g, &sources, node, EdgeKind::Seq);
+        } else if let Some(previous) = last {
             g.add_edge(previous, node, EdgeKind::Seq);
         } else {
             connect_all(g, preds, node, pred_edge);
@@ -161,11 +200,7 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     analysis_rules: Option<&LangAnalysisRules>,
     preds: &[NodeIndex],
 ) -> PreEmitArgSourceResult {
-    let mut effective_preds: SmallVec<[NodeIndex; 4]> = SmallVec::from_slice(preds);
-    let mut bindings: Vec<(usize, String)> = Vec::new();
-    let mut uses_only: Vec<String> = Vec::new();
-
-    if let Some(last) = pre_emit_nested_sinks(
+    let last = pre_emit_nested_sinks(
         g,
         ast,
         lang,
@@ -174,10 +209,31 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
         analysis_rules,
         preds,
         EdgeKind::Seq,
-    ) {
-        effective_preds.clear();
-        effective_preds.push(last);
-    }
+    );
+    let effective = last.as_ref().map_or(preds, std::slice::from_ref);
+    emit_call_arg_sources(
+        g,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        analysis_rules,
+        effective,
+    )
+}
+
+fn emit_call_arg_sources(
+    g: &mut Cfg,
+    ast: Node,
+    lang: &str,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+    analysis_rules: Option<&LangAnalysisRules>,
+    preds: &[NodeIndex],
+) -> PreEmitArgSourceResult {
+    let mut effective_preds: SmallVec<[NodeIndex; 4]> = SmallVec::from_slice(preds);
+    let mut bindings: Vec<(usize, String)> = Vec::new();
+    let mut uses_only: Vec<String> = Vec::new();
 
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {
@@ -332,9 +388,28 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     }
 
     let pointer_on = crate::pointer::is_enabled();
+    let reader = lang == "go" && go_http::is_read_all(call_ast, code);
 
     for (pos, child) in children.iter().enumerate() {
-        let src_label = first_member_label(*child, lang, code, extra);
+        let js = matches!(lang, "javascript" | "typescript" | "tsx");
+        let h3_query = js
+            .then(|| js_http_route_proof::h3::source_for(*child))
+            .flatten();
+        let request_source = h3_query.or_else(|| {
+            js.then(|| js_http_route_proof::session_fields::source_for(*child))
+                .flatten()
+        });
+        let log_source = (lang == "go")
+            .then(|| crate::cfg::imports::go_log_source(call_ast, pos))
+            .flatten();
+        let member_label = request_source
+            .is_none()
+            .then(|| helpers::first_member_label_with_node(*child, lang, code, extra))
+            .flatten();
+        let src_label = request_source
+            .map(|_| DataLabel::Source(Cap::all()))
+            .or_else(|| member_label.map(|(label, _)| label))
+            .or_else(|| log_source.map(|_| DataLabel::Source(Cap::LOG_INJECTION)));
         #[cfg(not(feature = "dynamic"))]
         // Ruby `File.open(File.join(DIR, File.basename(params[:p])))`: the
         // source reaches the argument through a sanitizer call, which no
@@ -355,8 +430,29 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
-            let member_text = first_member_text(*child, code, true);
-            let span = (child.start_byte(), child.end_byte());
+            let go_member = reader
+                || lang == "go"
+                    && member_label.is_some_and(|(_, member)| {
+                        crate::cfg::imports::go_aliased_request_selector(member)
+                    });
+            let source_member = member_label
+                .filter(|(_, member)| {
+                    go_member || js && helpers::js_callback_returned_member(*child) == Some(*member)
+                })
+                .map(|(_, member)| member);
+            let member_span = source_member.map(|n| (n.start_byte(), n.end_byte()));
+            let span = log_source
+                .or(member_span.filter(|_| go_member))
+                .unwrap_or_else(|| (child.start_byte(), child.end_byte()));
+            let member_text = if h3_query.is_some() {
+                Some(js_http_route_proof::h3::SOURCE.to_owned())
+            } else if let Some((start, end)) = request_source.or(log_source) {
+                std::str::from_utf8(&code[start..end])
+                    .ok()
+                    .map(str::to_owned)
+            } else {
+                first_member_text(source_member.unwrap_or(*child), code, true)
+            };
 
             let mut src_labels: SmallVec<[DataLabel; 2]> = SmallVec::new();
             src_labels.push(DataLabel::Source(caps));
@@ -365,6 +461,7 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
+                    callee_span: request_source.or(member_span).or(log_source),
                     ..Default::default()
                 },
                 taint: TaintMeta {

@@ -119,6 +119,23 @@ fn check_ownership_gaps(
             if op.kind == OperationKind::Read && unit_is_auth_helper(unit) {
                 continue;
             }
+            // The call is itself the authorization query
+            // (`privileges.topics.get(tid, uid)`, `permitted_document_ids(user)`,
+            // `can_view_chat(user, id)`): looking up what the caller may do
+            // with an id is the check, not an unchecked access.
+            if op.kind == OperationKind::Read && is_authorization_query_callee(&op.callee) {
+                continue;
+            }
+            // The lookup's own name says the caller's scope selects the rows
+            // (`Cipher::find_by_uuid_and_user(id, &headers.user.uuid)`,
+            // `getChatByIdAndUserId(id, req.user.id)`) and the call passes
+            // the caller as that scope, so it cannot return another owner's
+            // row.  A scope that is a plain local or a request value
+            // (`find_for_user(id, uid)` with `uid` from the request) proves
+            // nothing and still goes through the checks below.
+            if is_scope_qualified_lookup(&op.callee) && scope_argument_is_caller(op, unit) {
+                continue;
+            }
             let relevant_subjects: Vec<&ValueRef> = op
                 .subjects
                 .iter()
@@ -228,7 +245,14 @@ fn check_ownership_gaps(
                 if !has_prior_subject_auth(unit, op, &relevant_subjects) {
                     findings.push(AuthFinding {
                         rule_id: rules.rule_id("missing_ownership_check"),
-                        severity: Severity::High,
+                        // Medium, not High: this is a structural guess with no
+                        // data-flow proof that the id reaches the row
+                        // unchecked.  Guards in other functions, base
+                        // classes, middleware, repository layers and policy
+                        // helpers are invisible to it, and on 91 open-source
+                        // apps it produced 5,620 High findings with no true
+                        // positive.
+                        severity: Severity::Medium,
                         span: op.span,
                         message: format!(
                             "operation `{}` uses scoped identifier input without a preceding ownership or membership check",
@@ -1777,6 +1801,168 @@ fn is_stale_session_subject(subject: &ValueRef) -> bool {
         && !is_self_scoped_session_subject(subject)
 }
 
+/// Lower-cased method name of `callee` with `_` removed, so `find_by_uuid_and_user`
+/// and `findByUuidAndUser` compare equal.
+fn normalized_method(callee: &str) -> String {
+    callee
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(callee)
+        .trim_end_matches(['!', '?'])
+        .trim_end_matches("()")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// A call whose purpose is to answer "may the caller do this?": a privilege
+/// or permission lookup (`privileges.topics.get`, `permissions.for_user`),
+/// or a predicate named for access (`can_view_chat`, `has_access_to_file`,
+/// `permitted_document_ids`, `isUserInRoom`).
+fn is_authorization_query_callee(callee: &str) -> bool {
+    const AUTHZ_SEGMENTS: &[&str] = &[
+        "privileges",
+        "privilege",
+        "permissions",
+        "permission",
+        "abilities",
+        "ability",
+        "authz",
+    ];
+    let receiver_segments = callee
+        .rsplit_once('.')
+        .map(|(receiver, _)| receiver)
+        .unwrap_or("");
+    if receiver_segments
+        .split(['.', ':'])
+        .map(|s| s.trim_end_matches("()").to_ascii_lowercase())
+        .any(|s| AUTHZ_SEGMENTS.contains(&s.as_str()))
+    {
+        return true;
+    }
+    let method = normalized_method(callee);
+    let access_word = method.contains("access")
+        || method.contains("permission")
+        || method.contains("permitted")
+        || method.contains("privilege")
+        || method.contains("allowed")
+        || method.contains("authoriz");
+    let predicate = [
+        "can", "has", "is", "check", "assert", "ensure", "verify", "require",
+    ]
+    .iter()
+    .any(|p| method.starts_with(p));
+    (predicate && access_word)
+        || method.starts_with("permitted")
+        || (method.starts_with("can")
+            && [
+                "canread",
+                "canview",
+                "canedit",
+                "canwrite",
+                "candelete",
+                "canaccess",
+                "canmanage",
+                "cansee",
+            ]
+            .iter()
+            .any(|p| method.starts_with(p)))
+        || (method.starts_with("isuserin") || method.starts_with("ismember"))
+}
+
+/// A lookup whose name binds the caller's or tenant's scope next to the id
+/// (`find_by_uuid_and_user`, `getChatByIdAndUserId`, `find_by_uuid_and_org`,
+/// `findOneForUser`).  The scope argument selects the rows, so the id alone
+/// cannot reach another owner's row.
+/// Whether a call passes the signed-in caller among its arguments: a value
+/// the analysis already ties to the caller, or a member chain through the
+/// caller object (`req.user.id`, `headers.user.uuid`, `ctx.session.userId`).
+fn scope_argument_is_caller(op: &SensitiveOperation, unit: &AnalysisUnit) -> bool {
+    op.subjects
+        .iter()
+        .skip(op.receiver_subjects)
+        .any(|subject| {
+            if matches!(
+                subject.source_kind,
+                ValueSourceKind::RequestParam
+                    | ValueSourceKind::RequestBody
+                    | ValueSourceKind::RequestQuery
+            ) {
+                return false;
+            }
+            is_actor_context_subject(subject, unit) || is_caller_member_chain(&subject.name)
+        })
+}
+
+/// `req.user.id`, `headers.user.uuid`, `session.auth.user_id`: a member chain
+/// whose object part names the caller.  A bare `user` or `uid` does not count,
+/// since a local of that name can hold anything.
+fn is_caller_member_chain(name: &str) -> bool {
+    let segments: Vec<String> = name
+        .split(['.', ':'])
+        .map(|segment| {
+            segment
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some((_, objects)) = segments.split_last() else {
+        return false;
+    };
+    !objects.is_empty()
+        && objects.iter().any(|segment| {
+            matches!(
+                segment.as_str(),
+                "user"
+                    | "currentuser"
+                    | "session"
+                    | "auth"
+                    | "claims"
+                    | "principal"
+                    | "viewer"
+                    | "actor"
+                    | "caller"
+                    | "requester"
+                    | "identity"
+            )
+        })
+}
+
+fn is_scope_qualified_lookup(callee: &str) -> bool {
+    let last_segment = callee.rsplit(['.', ':']).next().unwrap_or(callee);
+    if !is_lookup_callee(last_segment) {
+        return false;
+    }
+    let method = normalized_method(callee);
+    const SCOPE_WORDS: &[&str] = &[
+        "user",
+        "owner",
+        "member",
+        "org",
+        "organization",
+        "organisation",
+        "account",
+        "team",
+        "workspace",
+        "tenant",
+        "household",
+        "group",
+    ];
+    // `and` / `for` must follow the id part of the name
+    // (`findbyuuidanduser`), not open it (`forusers`).
+    let after_start = |needle: &str| method.match_indices(needle).any(|(idx, _)| idx > 0);
+    SCOPE_WORDS
+        .iter()
+        .any(|scope| after_start(&format!("and{scope}")) || after_start(&format!("for{scope}")))
+        || ["byowner", "ofuser", "ofowner"]
+            .iter()
+            .any(|needle| after_start(needle))
+}
+
 fn unit_is_auth_helper(unit: &AnalysisUnit) -> bool {
     let Some(name) = unit.name.as_deref() else {
         return false;
@@ -3232,5 +3418,60 @@ mod tests {
         let mut route = empty_unit();
         route.kind = AnalysisUnitKind::RouteHandler;
         assert!(is_relevant_target_subject(&plain("pk"), &route));
+    }
+
+    #[test]
+    fn authorization_query_callees() {
+        use super::is_authorization_query_callee as q;
+        for c in [
+            "privileges.topics.get",
+            "privileges.categories.get",
+            "user.permissions.all",
+            "has_access_to_file",
+            "hasPermission",
+            "can_view_chat",
+            "canRead",
+            "permitted_document_ids",
+            "isUserInRoom",
+            "self.check_object_permissions",
+        ] {
+            assert!(q(c), "{c}");
+        }
+        for c in [
+            "prisma.note.findUnique",
+            "Note.findById",
+            "canonicalize",
+            "Cipher.find_by_uuid",
+            "session.get",
+            "candidates.get",
+        ] {
+            assert!(!q(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn scope_qualified_lookups() {
+        use super::is_scope_qualified_lookup as q;
+        for c in [
+            "Cipher::find_by_uuid_and_user",
+            "Membership.find_by_uuid_and_org",
+            "Chats.get_chat_by_id_and_user_id",
+            "repo.findOneForUser",
+            "getByIdAndOrganizationId",
+            "Folder.find_by_uuid_and_owner",
+        ] {
+            assert!(q(c), "{c}");
+        }
+        for c in [
+            "Cipher::find_by_uuid",
+            "User.find_by_uuid",
+            "Note.findOneAndUpdate",
+            "Note.findById",
+            // A write that names a scope is not a lookup.
+            "Membership.create_for_user",
+            "users.forUser",
+        ] {
+            assert!(!q(c), "{c}");
+        }
     }
 }

@@ -14,49 +14,50 @@ mod pointer_reads;
 mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
-mod rust_encoded_maps;
+pub(in crate::cfg) mod rust_encoded_maps;
 mod rust_macros;
-mod rust_paths;
+pub(super) mod rust_paths;
 mod shell_args;
 mod sql_templates;
 
+pub(crate) use argument_shapes::is_c_unevaluated_operand;
 pub(super) use argument_shapes::{
     extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
     extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
     extract_c_arg_shapes, extract_c_unevaluated_names, js_positional_arity,
-    python_positional_arity,
+    python_positional_arity, selector_arguments,
 };
 #[cfg(not(feature = "dynamic"))]
 pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};
 pub(super) use call_nodes::{
-    call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
-    find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
-    walk_chain_inner_call_args,
+    call_ident_of, chain_level_is_gated, chain_receiver_calls, classify_gates_at_call,
+    find_call_node, find_call_node_deep, find_chained_gated_sink_call, find_chained_inner_call,
+    go_chain_gate_covers_statement, go_prepared_call_covers_statement, walk_chain_inner_call_args,
 };
 pub(crate) use constant_values::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
 };
 pub(super) use constant_values::{
-    extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
-    is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,
+    extract_literal_rhs, flag_assignments, has_only_literal_args, is_syntactic_literal,
+    literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
-    destination_field_reading_source, extract_destination_field_pairs,
+    collect_js_payload_names, destination_field_reading_source, extract_destination_field_pairs,
     extract_destination_kwarg_pairs,
 };
 pub(super) use go_context::go_leading_arg_is_context;
+pub(super) use javascript_args::js_local_initializer;
 pub(super) use javascript_args::{
     is_object_create_null_call, js_arg_is_prototype_object, js_arg_is_string_valued,
     js_arg_is_structured_condition,
 };
 pub(in crate::cfg) use js_string_values::{
-    is_unshadowed_string, js_has_single_read, js_known_string_receiver,
+    is_unshadowed_string, js_binding_reads_match, js_has_single_read, js_known_string_receiver,
 };
 pub(super) use named_args::{
-    call_has_arg_at, extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,
-    extract_ruby_kw_arg_positions, has_keyword_arg, has_object_arg_property,
-    object_arg_sets_property_without_spread,
+    extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,
+    extract_ruby_kw_arg_positions, has_keyword_arg, object_arg_sets_property_without_spread,
 };
 pub(super) use pointer_reads::{drop_address_taken_pointer_reads, extract_c_pointer_reads};
 #[cfg(test)]
@@ -68,10 +69,14 @@ pub(super) use query_shapes::{
 };
 pub(super) use replace_sanitizers::{
     detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
-    detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
+    detect_rust_replace_chain_sanitizer, js_html_entity_encoding, rust_literal_value,
+    rust_single_quote_shell_word,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
-pub(super) use rust_macros::{extract_rust_format_macro_named_idents, is_rust_format_style_macro};
+pub(super) use rust_macros::{
+    extract_rust_format_macro_named_idents, is_rust_format_style_macro, rust_binding_composes_uses,
+    rust_reshapes_scalars,
+};
 pub(super) use rust_paths::mark_rust_path_shapes;
 pub(super) use shell_args::{extract_shell_array_payload_idents, js_shell_option_argv_positions};
 pub(super) use sql_templates::js_sql_template_raw_splices;

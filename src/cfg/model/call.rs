@@ -72,6 +72,13 @@ pub struct PythonReturnedClosure {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
+    /// Call through a C++ function pointer declared in the enclosing function.
+    /// Its callee may already name the resolved target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpp_indirect_call: bool,
+    /// Format position of a resolved va_list call whose output can carry input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_va_format: Option<u8>,
     /// Original textual callee path (e.g. `"c.mu.Lock"`) preserved for legacy
     /// consumers when SSA lowering decomposes a chained-receiver call into a
     /// `FieldProj` chain plus a bare-method `Call`.
@@ -166,6 +173,10 @@ pub struct CallMeta {
     /// analysis (and future literal-aware passes) so they don't need the
     /// source bytes.
     pub arg_string_literals: Vec<Option<String>>,
+    /// Direct calls with only names or Boolean literals. An empty vector
+    /// declines specialization. None denotes a bare name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_bool_literals: Vec<Option<bool>>,
     /// Constant leading text of each positional argument that is a string
     /// built from a literal head (`"https://h/" + id`, a template literal, an
     /// f-string, `fmt.Sprintf("https://h/%s", id)`), parallel to
@@ -223,6 +234,13 @@ pub struct CallMeta {
     /// into `p`.
     #[serde(default)]
     pub out_param_names: Vec<String>,
+    /// C++ only.  Positions of the arguments that are a plain variable name
+    /// and bind a reference to a modifiable object in a function of this
+    /// call's name and arity that the file declares (`void fill(std::string
+    /// &out);`): the call may write that variable.  Sorted; set after the
+    /// function bodies are built.
+    #[serde(default)]
+    pub reference_out_args: Vec<usize>,
     /// C / C++ only.  Names the arguments mention only inside an operand
     /// that is never evaluated (`sizeof(*p)`, `decltype(p)`): the call
     /// reads no value or memory through them.
@@ -297,6 +315,50 @@ pub struct CallMeta {
     /// SSA does not need to re-walk the AST.
     #[serde(default)]
     pub produces_null_proto: bool,
+    /// Rust: every process this node starts runs a fixed program that takes
+    /// caller data only as argv words and cannot run commands through its
+    /// options (`Command::new("ping").arg(host).output()`).  Such a word is
+    /// only dangerous when it can begin with `-`; see `cfg::rust_spawn`.
+    #[serde(default)]
+    pub argv_only_spawn: bool,
+    /// Rust: names a `Command` chain on this node runs whole, as the program
+    /// (`Command::new(prog)`) or as the word after a shell or interpreter
+    /// code flag (`Command::new("sh").arg("-c").arg(&script)`).  Set after
+    /// lowering by `rust_spawn::mark_whole_command_names`; other languages
+    /// read the same fact from `arg_bare_names`
+    /// (see `NodeInfo::runs_shell_text_whole`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whole_command_names: Vec<String>,
+    /// A typed Dockerode Container.exec interprets the Cmd command operand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dockerode_shell_command: bool,
+    /// Rust: this node binds a value composed only of its uses and literals:
+    /// an immutable `let` of a `format!` with a literal template whose
+    /// arguments are names, literals and arithmetic (`let sql =
+    /// format!("LIMIT {}", n)`), or arithmetic and comparisons over names and
+    /// number literals (`let offset = (page - 1) * size`).  Its printed form
+    /// carries nothing beyond its operands' printed forms.  A cast or a call
+    /// never qualifies, since `n as u8 as char` turns a number into any
+    /// character.
+    #[serde(default)]
+    pub rust_composes_uses: bool,
+    /// Rust: this node is an immutable `let` of one name whose value cannot
+    /// begin with `-`: a string literal, a `format!` whose template begins
+    /// with other literal text, or a canonicalised path.  See
+    /// `cfg::rust_spawn::let_binding_facts`.
+    #[serde(default)]
+    pub rust_dash_free_binding: bool,
+    /// Rust: this node is an immutable `let` of one name whose value is
+    /// another name or a reference to one (`let q = &p;`), so it holds the
+    /// same text.
+    #[serde(default)]
+    pub rust_copy_binding: bool,
+    /// Rust: this node turns a number into other text, so a declared number
+    /// among its operands says nothing about what it prints: a cast to
+    /// `char`, a `char` or UTF-8 constructor, or a `format!` hole right
+    /// after `-`, where a negative value starts a `--` SQL comment.
+    #[serde(default)]
+    pub rust_reshapes_scalars: bool,
     /// Provenance for a `Sink` label that was HOISTED onto this wrapper call
     /// from an inner call nested inside a callback-argument function literal.
     ///
@@ -331,6 +393,11 @@ pub struct CallMeta {
     /// `receiver` (see [`RustCollectionCall`]).  `None` for every other node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_collection: Option<RustCollectionCall>,
+    /// C++: family of the standard container the receiver of this
+    /// `recv.method(..)` write is declared as (see `cfg::cpp_containers`).
+    /// `None` for every other node, including receivers of unknown type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpp_container: Option<CppContainer>,
     /// Java: service kind of the call's receiver taken from its declared
     /// type (a field, formal or local such as `private JdbcTemplate jdbc;`).
     /// Spring injects these receivers, so no constructor in the method body
@@ -340,6 +407,9 @@ pub struct CallMeta {
     /// `java_declared_receiver_kind` for the kinds that qualify.
     #[serde(default)]
     pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Concrete Go method receiver established by a declared struct or pointer field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_receiver_type: Option<String>,
     /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +442,19 @@ pub enum RustCollectionCall {
     /// empty list when it changes none.  Such a node has no SSA instruction
     /// of its own, so the pass reads its writes from here.
     HeaderWrites(Box<[Box<str>]>),
+}
+
+/// Family of a C++ standard library container, which decides the argument a
+/// write method stores (see `ssa::pointsto::classify_cpp_std_container_op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CppContainer {
+    /// `vector`, `deque`, `list`, `forward_list`, `inplace_vector`: element
+    /// writes other than at an end take a position first.
+    Sequence,
+    /// `set`, `map` and their `multi`, `unordered` and `flat` forms.
+    Associative,
+    /// `stack`, `queue`, `priority_queue`.
+    Adaptor,
 }
 
 /// The dynamic target of a Go decode sink.  Either way the decode is a

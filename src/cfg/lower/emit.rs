@@ -77,8 +77,64 @@ pub(in crate::cfg) fn split_rmw_call(
     ast: Node,
     lang: &str,
     code: &[u8],
+    analysis_rules: Option<&LangAnalysisRules>,
 ) -> NodeIndex {
     let Some(rmw) = rmw_statement(ast, lang) else {
+        if lang == "rust" {
+            let mut next = call_node;
+            for write in rust_string_mutation::define_fields(ast) {
+                let node = g.add_node(NodeInfo {
+                    ast: g[call_node].ast.clone(),
+                    ..write
+                });
+                connect_all(g, &[next], node, EdgeKind::Seq);
+                next = node;
+            }
+            if let Some((mut write, arg)) = rust_string_mutation::writeback(ast) {
+                if let Some(cap) = crate::cfg::rust_html_flow::loop_escape_push_cap(ast, code) {
+                    write.taint.labels.push(DataLabel::Sanitizer(cap));
+                }
+                let destination = g[call_node].taint.defines.take();
+                if let Some(arg) = arg {
+                    let function = g[call_node].ast.enclosing_func.clone();
+                    let ordinal = g[call_node].call.call_ordinal;
+                    let eval = push_node(
+                        g,
+                        StmtKind::Call,
+                        arg,
+                        lang,
+                        code,
+                        function.as_deref(),
+                        ordinal,
+                        analysis_rules,
+                    );
+                    connect_all(g, &[next], eval, EdgeKind::Seq);
+                    next = eval;
+                    write.rmw_rhs_from_pred = true;
+                }
+                let node = g.add_node(NodeInfo {
+                    ast: g[call_node].ast.clone(),
+                    ..write
+                });
+                connect_all(g, &[next], node, EdgeKind::Seq);
+                next = node;
+                if let Some(name) = destination {
+                    let unit = g.add_node(NodeInfo {
+                        kind: StmtKind::Seq,
+                        ast: g[call_node].ast.clone(),
+                        taint: TaintMeta {
+                            defines: Some(name),
+                            const_text: Some("()".to_owned()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    connect_all(g, &[next], unit, EdgeKind::Seq);
+                    next = unit;
+                }
+            }
+            return next;
+        }
         return call_node;
     };
     if rmw.is_logical()
@@ -147,6 +203,16 @@ pub(in crate::cfg) fn try_lower_subscript_write(
     };
     let lhs = assign_ast.child_by_field_name("left")?;
     if has_call_descendant(assign_ast, lang) {
+        return None;
+    }
+    // A Python session store stays one node that defines the session with
+    // the stored value, read by the sink `python_session` adds after it.
+    if lang == "python"
+        && crate::cfg::python_session::is_item_store((
+            assign_ast.start_byte(),
+            assign_ast.end_byte(),
+        ))
+    {
         return None;
     }
     let subscript_node = subscript_lhs_node(lhs, lang)?;
@@ -317,6 +383,33 @@ pub(in crate::cfg) fn pre_emit_sink_assignment_sources(
     ) else {
         return (effective_preds, names);
     };
+    if crate::pointer::is_enabled()
+        && let Some(key) =
+            crate::cfg::language::js_properties::selected_record::selection_key(assign, code)
+    {
+        let node = g.add_node(NodeInfo {
+            kind: StmtKind::Call,
+            call: CallMeta {
+                callee: Some("__selected_property_write__".into()),
+                arg_uses: vec![vec![key.to_owned()]],
+                sink_payload_args: Some(vec![0]),
+                ..Default::default()
+            },
+            taint: TaintMeta {
+                uses: vec![key.to_owned()],
+                labels: smallvec::smallvec![DataLabel::Sink(Cap::PROTOTYPE_POLLUTION)],
+                ..Default::default()
+            },
+            ast: AstMeta {
+                span: (lhs.start_byte(), lhs.end_byte()),
+                enclosing_func: enclosing_func.map(str::to_owned),
+            },
+            ..Default::default()
+        });
+        connect_all(g, &effective_preds, node, EdgeKind::Seq);
+        effective_preds.clear();
+        effective_preds.push(node);
+    }
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {
             None
@@ -730,5 +823,10 @@ pub(in crate::cfg) fn emit_call_node<'a>(
         }
     }
 
-    (n, false)
+    let exit = if lang == "rust" {
+        split_rmw_call(g, n, ast, lang, code, analysis_rules)
+    } else {
+        n
+    };
+    (exit, false)
 }

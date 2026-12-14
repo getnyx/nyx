@@ -35,7 +35,7 @@ mod typescript;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use c::printf_format_arg;
+pub(crate) use c::{format_builder_at, printf_format_arg, va_format_gate, va_format_position};
 pub use call_models::{
     ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, arg_propagation_size_args,
     is_any_promise_combinator, is_code_flag, is_command_runner_program,
@@ -49,20 +49,24 @@ pub use catalog::{
     CAP_RULE_REGISTRY, CapRuleMeta, RuleInfo, canonical_lang, cap_rule_meta, cap_to_name,
     custom_rule_id, enumerate_builtin_rules, parse_cap, rule_id, rule_id_for_caps,
 };
+pub(crate) use classifier::runtime_label;
 pub use classifier::{classify, classify_all};
 pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
 pub(crate) use go::{
-    GO_TEMPLATE_APIS, GoTemplateApi, binding_is_literal_string as go_binding_is_literal_string,
+    GO_TEMPLATE_APIS, GoTemplateApi, PURE_STRING_CALLS as GO_PURE_STRING_CALLS,
+    binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,
     bound_expression as go_bound_expression, composite_of_literals as go_composite_of_literals,
+    database_method as go_database_method, declaration_binding as go_declaration_binding,
     expr_is_literal_string as go_expr_is_literal_string, local_binding as go_local_binding,
-    local_writes_visible as go_local_writes_visible, name_bound_locally as go_name_bound_locally,
-    package_call as go_package_call, spawn_call_is_benign as go_spawn_call_is_benign,
-    spawn_calls_all as go_spawn_calls_all, spawn_reexecs_self as go_spawn_reexecs_self,
-    sql_text_argument as go_sql_text_argument,
+    local_binding_with as go_local_binding_with, local_writes_visible as go_local_writes_visible,
+    name_bound_locally as go_name_bound_locally, package_call as go_package_call,
+    redeclared_parameter as go_redeclared_parameter,
+    spawn_call_is_benign as go_spawn_call_is_benign, spawn_calls_all as go_spawn_calls_all,
+    spawn_reexecs_self as go_spawn_reexecs_self, sql_text_argument as go_sql_text_argument,
 };
 pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,
@@ -81,12 +85,12 @@ pub use registry::{lookup, param_config};
 pub use runtime_rules::{
     LangAnalysisRules, build_lang_rules, framework_rules_for_lang_pub, lookup_receiver_validator,
 };
+pub(crate) use rust::request_text_source as rust_request_text_source;
 pub use sources::{Sensitivity, SourceKind, infer_source_kind, severity_for_source_kind};
-#[cfg(not(feature = "dynamic"))]
 pub use sources::{env_var_holds_remote_input, unproven_source_caps};
 pub use types::{
-    ALL_ARGS_PAYLOAD, Cap, ClassificationContext, DataLabel, GateActivation, GatedLabelMatch,
-    GatedLabelRule, Kind, LabelGate, LabelRule, RuntimeLabelRule, SinkGate,
+    ALL_ARGS_PAYLOAD, Cap, ClassificationContext, DataLabel, EnvSourceRules, GateActivation,
+    GatedLabelMatch, GatedLabelRule, Kind, LabelGate, LabelRule, RuntimeLabelRule, SinkGate,
 };
 
 use matching::normalize_chained_call;

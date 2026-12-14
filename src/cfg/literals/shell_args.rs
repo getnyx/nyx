@@ -15,6 +15,7 @@ use tree_sitter::Node;
 #[derive(Debug, Clone)]
 pub(in crate::cfg) struct ShellArrayMatch {
     pub arg_position: usize,
+    pub dockerode_command: bool,
     pub payload_idents: Vec<String>,
 }
 
@@ -55,6 +56,9 @@ pub(in crate::cfg) fn extract_shell_array_payload_idents(
     let Some(args_node) = call_node.child_by_field_name("arguments") else {
         return out;
     };
+    if dockerode_exec(call_node, code).is_some() {
+        return dockerode_commands(args_node, code);
+    }
     // `Popen(...)` (Python): the program is the first element of its argv.
     let is_popen = call_node.fkind() == "call"
         && call_node
@@ -71,6 +75,7 @@ pub(in crate::cfg) fn extract_shell_array_payload_idents(
         {
             out.push(ShellArrayMatch {
                 arg_position: idx,
+                dockerode_command: false,
                 payload_idents: idents,
             });
             continue;
@@ -114,6 +119,7 @@ pub(in crate::cfg) fn extract_shell_array_payload_idents(
         if let Some(idents) = shell_array_payload_idents_of(child, code) {
             out.push(ShellArrayMatch {
                 arg_position: idx,
+                dockerode_command: false,
                 payload_idents: idents,
             });
             continue;
@@ -136,13 +142,276 @@ pub(in crate::cfg) fn extract_shell_array_payload_idents(
                 if let Some(idents) = shell_array_payload_idents_of(val_node, code) {
                     out.push(ShellArrayMatch {
                         arg_position: idx,
+                        dockerode_command: false,
                         payload_idents: idents,
                     });
                 }
             }
         }
     }
+    // Python: the argv is a local list filled statement by statement
+    // (`argv = ["sh"]; argv.append("-c"); argv.append(cmd)`).  Any value it
+    // can hold at the call that has the shell-array shape makes the call a
+    // shell sink, as the literal would.  The gate reads the list itself:
+    // in a matching value every word up to the flag is a constant.
+    if out.is_empty()
+        && let Some(argv) = crate::cfg::python_argv::built_argv(call_node, code)
+        && built_argv_is_shell_command(&argv.values, code)
+    {
+        out.push(ShellArrayMatch {
+            arg_position: argv.position,
+            dockerode_command: false,
+            payload_idents: vec![argv.name],
+        });
+    }
     out
+}
+
+/// Whether a list built in place runs its payload through a shell.  The
+/// sink reads the taint of the whole list, so every element that is not a
+/// constant must sit after the command flag in a value with the shell
+/// shape.  A word that only reaches another program's argv
+/// (`argv += ["sh", "-c", script]` on one branch, `argv += ["git", "show",
+/// rev]` on the other) would otherwise taint the list and read as shell
+/// input.
+fn built_argv_is_shell_command(
+    values: &[Vec<crate::cfg::python_argv::ArgvElement>],
+    code: &[u8],
+) -> bool {
+    let mut payload_words: Vec<usize> = Vec::new();
+    for value in values {
+        let nodes: Vec<Node> = value.iter().map(|e| e.node).collect();
+        let Some((_, payload)) = shell_array_code(&nodes, code) else {
+            continue;
+        };
+        let flag_at = nodes.len() - payload.len() - 1;
+        if value[..=flag_at].iter().any(|e| e.opaque)
+            || shell_payload_idents(payload, code).is_none()
+        {
+            continue;
+        }
+        payload_words.extend(payload.iter().map(|n| n.id()));
+    }
+    !payload_words.is_empty()
+        && values.iter().flatten().all(|e| {
+            payload_words.contains(&e.node.id())
+                || (!e.opaque && const_string_value(e.node, code).is_some())
+        })
+}
+
+/// A directly imported Dockerode Container formal in a module-level function
+/// or class method. Its first read cannot be a replacement value or alias.
+fn dockerode_exec(call: Node, code: &[u8]) -> Option<()> {
+    use super::js_request_headers::imported_formal_type;
+    use super::js_string_values::{js_has_single_read, method_call};
+    use crate::cfg::helpers::node_str;
+
+    let (receiver, "exec") = method_call(call, code)? else {
+        return None;
+    };
+    let name = node_str(receiver, code).filter(|_| receiver.fkind() == "identifier")?;
+    let function = std::iter::successors(call.parent(), |n| n.parent()).find(|n| {
+        crate::cfg::fast_kind::lookup_node("typescript", *n) == crate::labels::Kind::Function
+    })?;
+    let params = function.child_by_field_name("parameters")?;
+    let param = params.named_children(&mut params.walk()).find(|p| {
+        p.child_by_field_name("pattern")
+            .and_then(|n| node_str(n, code))
+            == Some(name)
+    })?;
+    if params
+        .named_children(&mut params.walk())
+        .filter(|p| !p.is_extra())
+        .any(|p| {
+            p.fkind() != "required_parameter"
+                || p.child_by_field_name("value").is_some()
+                || !p
+                    .child_by_field_name("pattern")
+                    .is_some_and(|n| n.fkind() == "identifier")
+        })
+    {
+        return None;
+    }
+    let mut scope = function;
+    while scope.fkind() != "program" {
+        if scope.child_by_field_name("type_parameters").is_some() {
+            return None;
+        }
+        let parent = scope.parent()?;
+        if !matches!(
+            parent.fkind(),
+            "class_body" | "class_declaration" | "export_statement" | "program"
+        ) {
+            return None;
+        }
+        scope = parent;
+    }
+    if !imported_formal_type(param, "dockerode", "Container", scope, code) {
+        return None;
+    }
+    let mut declared = Vec::new();
+    crate::cfg::collect_js_declared_names(function, code, true, &mut declared);
+    let body = function.child_by_field_name("body")?;
+    (!declared.iter().any(|local| local == name)
+        && (first_body_call(body) == Some(call) || js_has_single_read(receiver, body, code)))
+    .then_some(())
+}
+
+/// A sole expression, return or initializer in the first body statement.
+/// No intervening call can have changed the receiver or its method.
+fn first_body_call(body: Node) -> Option<Node> {
+    fn first(node: Node) -> Option<Node> {
+        node.named_children(&mut node.walk())
+            .find(|n| !n.is_extra())
+    }
+    let stmt = first(body)?;
+    let expr = match stmt.fkind() {
+        "lexical_declaration" | "variable_declaration" => {
+            first(stmt)?.child_by_field_name("value")?
+        }
+        "return_statement" | "expression_statement" => first(stmt)?,
+        _ => return None,
+    };
+    let expr = unwrap_parens(expr);
+    Some(if expr.fkind() == "await_expression" {
+        unwrap_parens(first(expr)?)
+    } else {
+        expr
+    })
+}
+
+fn dockerode_commands(args: Node, code: &[u8]) -> Vec<ShellArrayMatch> {
+    use crate::cfg::helpers::{node_str, unwrap_ts_expression_wrappers};
+    use crate::cfg::js_returned_records::property_name;
+
+    let mut matches = Vec::new();
+    let Some(object) = args
+        .named_children(&mut args.walk())
+        .find(|n| !n.is_extra())
+        .map(unwrap_ts_expression_wrappers)
+        .filter(|n| n.fkind() == "object")
+    else {
+        return matches;
+    };
+    // A definite Cmd replaces earlier properties. A spread or unknown key
+    // may replace Cmd: retain possible flows but withhold the structural claim.
+    let mut definite = true;
+    let fields: Vec<_> = object.named_children(&mut object.walk()).collect();
+    for field in fields.into_iter().rev() {
+        if field.is_extra() {
+            continue;
+        }
+        let key = match field.fkind() {
+            "pair" | "method_definition" => field
+                .child_by_field_name("key")
+                .or_else(|| field.child_by_field_name("name"))
+                .and_then(|k| property_name(k, code)),
+            "shorthand_property_identifier" => node_str(field, code).filter(|s| !s.contains('\\')),
+            _ => None,
+        };
+        if key.is_some_and(|k| k != "Cmd") {
+            continue;
+        }
+        definite &= key.is_some();
+        if let Some(argv) = field.child_by_field_name("value")
+            && let Some(command) = dockerode_argv(argv, definite, code)
+        {
+            matches.push(command);
+        }
+        if key.is_some() {
+            break;
+        }
+    }
+    matches
+}
+
+fn dockerode_argv(argv: Node, definite: bool, code: &[u8]) -> Option<ShellArrayMatch> {
+    let argv = crate::cfg::helpers::unwrap_ts_expression_wrappers(argv);
+    if argv.fkind() != "array" {
+        return None;
+    }
+    // Named children alone do not preserve the argument positions of holes.
+    let mut expects_element = true;
+    let mut elements = Vec::new();
+    let mut spread_at = None;
+    for part in argv.children(&mut argv.walk()).filter(|p| !p.is_extra()) {
+        match part.fkind() {
+            "[" | "]" => {}
+            "," if !expects_element => expects_element = true,
+            // A hole cannot move a later word into an earlier slot.
+            "," => break,
+            _ if expects_element => {
+                if part.fkind() == "spread_element" {
+                    spread_at.get_or_insert(elements.len());
+                }
+                elements.push(part);
+                expects_element = false;
+            }
+            _ => return None,
+        }
+    }
+    let (program, payload) = shell_array_code(&elements, code)?;
+    let posix = matches!(
+        program.rsplit('/').next()?,
+        "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh"
+    );
+    let command_at = elements.len() - payload.len();
+    // A spread before the flag can move or replace the command slot.
+    if spread_at.is_some_and(|i| i < command_at) {
+        return None;
+    }
+    let operand = payload.first()?;
+    let exact_slot = spread_at != Some(command_at);
+    // A fixed script can itself pass positional parameters to an interpreter.
+    // Retain potential flows for opaque scripts; only the actual command
+    // word establishes that this wrapper constructs executable text.
+    let operand = crate::cfg::helpers::unwrap_ts_expression_wrappers(*operand);
+    let fixed = const_string_value(operand, code).or_else(|| {
+        if operand.fkind() != "identifier" {
+            return None;
+        }
+        let (_, value, false) = super::js_string_values::const_binding(operand, code)? else {
+            return None;
+        };
+        const_string_value(value, code)
+    });
+    let inputs = if posix
+        && exact_slot
+        && let Some(script) = &fixed
+    {
+        if posix_argv_are_data(script) {
+            return None;
+        }
+        &payload[1..]
+    } else {
+        payload
+    };
+    let idents = shell_payload_idents(inputs, code)?;
+    let direct = posix
+        && exact_slot
+        && fixed.is_none()
+        && const_string_value(elements[0], code).as_deref() == Some(&program)
+        && const_string_value(elements[1], code).as_deref() == Some("-c");
+    Some(ShellArrayMatch {
+        arg_position: 0,
+        payload_idents: idents,
+        dockerode_command: direct && definite,
+    })
+}
+
+/// A simple builtin can print or discard positional arguments as data.
+/// Substitutions, command separators and redirects are outside this proof.
+fn posix_argv_are_data(script: &str) -> bool {
+    let mut words = script.split_ascii_whitespace();
+    let builtin = match words.next() {
+        Some("true" | "false" | ":" | "echo") => true,
+        Some("printf") => matches!(words.next(), Some("%s" | "'%s'" | "\"%s\"")),
+        _ => false,
+    };
+    builtin
+        && script
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b" _./:-$@%\"'".contains(&c))
 }
 
 /// Record the shell-exec matches of one `Popen` argv argument: a literal
@@ -158,6 +427,7 @@ fn push_argv_matches(
     if let Some(idents) = shell_array_payload_idents_of(node, code) {
         out.push(ShellArrayMatch {
             arg_position: position,
+            dockerode_command: false,
             payload_idents: idents,
         });
         return;
@@ -185,6 +455,7 @@ fn push_argv_matches(
     if !paths.is_empty() {
         out.push(ShellArrayMatch {
             arg_position: position,
+            dockerode_command: false,
             payload_idents: paths,
         });
     }
@@ -203,6 +474,13 @@ fn shell_array_payload_idents_of(node: Node, code: &[u8]) -> Option<Vec<String>>
     // Walk named children to skip commas and other trivia.
     let mut cursor = node.walk();
     let elems: Vec<Node> = node.named_children(&mut cursor).collect();
+    shell_payload_idents(shell_array_code(&elems, code)?.1, code)
+}
+
+fn shell_array_code<'a, 't>(
+    elems: &'a [Node<'t>],
+    code: &[u8],
+) -> Option<(String, &'a [Node<'t>])> {
     if elems.len() < 3 {
         return None;
     }
@@ -240,7 +518,7 @@ fn shell_array_payload_idents_of(node: Node, code: &[u8]) -> Option<Vec<String>>
             return None;
         }
     }
-    shell_payload_idents(&elems[flag_idx? + 1..], code)
+    Some((program, &elems[flag_idx? + 1..]))
 }
 
 /// Positional args of an argv-taking `child_process` call (`spawn`,

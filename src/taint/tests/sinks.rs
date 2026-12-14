@@ -380,3 +380,410 @@ fn reading_process_output_keeps_the_next_call_independent() {
             .any(|f| f.id.starts_with("taint-unsanitised-flow"))
     );
 }
+
+#[test]
+fn python_shell_argv_built_in_place_is_a_shell_sink() {
+    let src = r#"
+import os
+import subprocess
+from subprocess import Popen
+from flask import request
+
+def appended():
+    word = request.args.get("w")
+    argv = []
+    argv.append("sh")
+    argv.append("-c")
+    argv.append("echo " + word)
+    subprocess.run(argv)
+
+def extended():
+    word = request.args.get("w")
+    argv = ["bash"]
+    argv.extend(["-c", word])
+    Popen(argv)
+
+def added():
+    word = request.args.get("w")
+    argv = ["sh", "-c"]
+    argv += [word]
+    subprocess.call(argv)
+
+def inserted():
+    word = request.args.get("w")
+    argv = ["sh", word]
+    argv.insert(1, "-c")
+    subprocess.run(args=argv)
+
+def branched(windows):
+    word = request.args.get("w")
+    argv = []
+    if windows:
+        argv.append("cmd.exe")
+        argv.append("/c")
+    else:
+        argv.append("sh")
+        argv.append("-c")
+    argv.append(f"echo {word}")
+    subprocess.run(argv)
+
+def exec_image():
+    word = request.args.get("w")
+    argv = ["sh", "-c"]
+    argv.append(word)
+    os.execv("/bin/sh", argv)
+
+def held_literal():
+    word = request.args.get("w")
+    argv = ["sh", "-c", word]
+    subprocess.run(argv)
+
+def elif_chain(mode):
+    word = request.args.get("w")
+    argv = []
+    if mode == "a":
+        argv.append("git")
+    elif mode == "b":
+        argv.append("sh")
+        argv.append("-c")
+    else:
+        argv.append("true")
+    argv.append(word)
+    subprocess.run(argv)
+"#;
+    assert_eq!(
+        lang_taint_sink_lines(src, "python"),
+        [13, 19, 25, 31, 43, 49, 54, 67]
+    );
+}
+
+#[test]
+fn python_argv_built_in_place_without_a_shell_command_is_not_a_sink() {
+    let src = r#"
+import subprocess
+from flask import request
+
+def fixed_program():
+    word = request.args.get("w")
+    argv = ["git", "log"]
+    argv.append(word)
+    subprocess.run(argv)
+
+def constant_script():
+    word = request.args.get("w")
+    argv = ["sh", "-c"]
+    argv.append("uptime")
+    subprocess.run(argv)
+    print(word)
+
+def other_list():
+    word = request.args.get("w")
+    notes = []
+    notes.append(word)
+    argv = ["sh", "-c", "uptime"]
+    subprocess.run(argv)
+    print(notes)
+
+def unknown_program(extra):
+    word = request.args.get("w")
+    argv = []
+    argv.extend(extra)
+    argv.append(word)
+    subprocess.run(argv)
+
+def shell_branch_returns(use_shell):
+    word = request.args.get("w")
+    argv = []
+    if use_shell:
+        argv.append("sh")
+        argv.append("-c")
+        return None
+    argv.append("ls")
+    argv.append(word)
+    subprocess.run(argv)
+
+def flag_after_payload():
+    word = request.args.get("w")
+    argv = ["sh"]
+    argv.append(word)
+    argv.append("-c")
+    subprocess.run(argv)
+"#;
+    assert_taint_clean("python", src);
+}
+
+#[test]
+fn python_argv_built_in_place_keeps_words_of_other_programs_out_of_the_shell() {
+    let src = r#"
+import subprocess
+from flask import request
+
+SCRIPTS = {"load": "uptime"}
+
+def script_branch_or_program_branch(kind):
+    rev = request.args.get("rev")
+    argv = []
+    if kind == "load":
+        script = SCRIPTS["load"]
+        argv.extend(["sh", "-c", script])
+    else:
+        argv.extend(["git", "show", rev])
+    subprocess.run(argv)
+
+def shell_branch_leaves_through_nested_if(use_shell):
+    word = request.args.get("w")
+    argv = []
+    if use_shell:
+        argv.extend(["sh", "-c"])
+        if word:
+            return "refused"
+        else:
+            return "empty"
+    argv.append("ls")
+    argv.append(word)
+    subprocess.run(argv)
+"#;
+    assert_taint_clean("python", src);
+}
+
+#[test]
+fn python_argv_built_in_place_honours_an_allowlist_on_the_payload() {
+    let src = r#"
+import subprocess
+from flask import request
+
+TASKS = {"uptime", "date"}
+
+def allowlisted():
+    task = request.args.get("t")
+    if task not in TASKS:
+        return None
+    argv = ["sh", "-c"]
+    argv.append(task)
+    subprocess.run(argv)
+
+def other_word_unchecked():
+    task = request.args.get("t")
+    word = request.args.get("w")
+    if task not in TASKS:
+        return None
+    argv = ["sh", "-c"]
+    argv.append(task)
+    argv.append(word)
+    subprocess.run(argv)
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
+}
+
+#[test]
+fn python_request_data_stored_in_a_session_is_a_trust_boundary_sink() {
+    let src = r#"
+import flask
+from flask import request, session
+from flask import session as store
+from django.http import HttpRequest
+from starlette.requests import Request
+
+def item_value():
+    session["nick"] = request.form["nick"]
+
+def module_value():
+    label = request.args.get("name", "") + "-guest"
+    flask.session["label"] = label
+
+def item_key():
+    flag = request.form.get("flag")
+    session[flag] = "on"
+
+def defaulted():
+    store.setdefault("theme", request.args.get("theme"))
+
+def updated():
+    lang = request.form["lang"]
+    session.update({"lang": lang})
+
+def django_view(request: HttpRequest):
+    request.session["last_search"] = request.GET.get("q", "")
+
+async def starlette_view(request: Request):
+    target = request.query_params.get("next")
+    request.session["next"] = target
+"#;
+    assert_eq!(
+        lang_taint_sink_lines(src, "python"),
+        [9, 13, 17, 20, 24, 27, 31]
+    );
+}
+
+#[test]
+fn python_session_writes_without_request_data_or_resolved_session_stay_quiet() {
+    let src = r#"
+from flask import abort, request, session
+from werkzeug.security import check_password_hash
+
+LANGUAGES = ("en", "fr")
+TOGGLES = {"beta", "compact"}
+USERS = {"admin": "pbkdf2:sha256:1$a$b"}
+
+def constant():
+    session["agreed"] = True
+
+def converted():
+    session["page"] = int(request.args.get("page", "1"))
+
+def allowlisted():
+    choice = request.args.get("lang")
+    if choice not in LANGUAGES:
+        abort(400)
+    session["lang"] = choice
+
+def allowlisted_key():
+    name = request.args.get("name")
+    if name in TOGGLES:
+        session[name] = "on"
+
+def compared():
+    mode = request.args.get("mode")
+    if mode == "dark":
+        session["mode"] = mode
+
+def read_back():
+    session["copy"] = session.get("other")
+    session["mirror"] = session["other"]
+
+def local_dict():
+    session = {}
+    session["x"] = request.args.get("x")
+    return session
+
+def other_object(holder):
+    holder.session["x"] = request.args.get("x")
+
+def logged_in():
+    name = request.form["name"]
+    stored = USERS.get(name)
+    if stored is None or not check_password_hash(stored, request.form["password"]):
+        return "denied"
+    session["user"] = name
+"#;
+    assert!(lang_taint_sink_lines(src, "python").is_empty());
+}
+
+#[test]
+fn python_one_session_store_does_not_taint_the_next() {
+    let src = r#"
+from flask import request, session
+
+def carry():
+    session["origin"] = request.args.get("origin")
+    session["fixed"] = "constant"
+    session["copy"] = session.get("other")
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [5]);
+}
+
+#[test]
+fn python_session_booleans_and_lengths_carry_no_request_text() {
+    let src = r#"
+from flask import request, session
+
+def inline():
+    session["mail"] = request.form.get("mail") == "yes"
+    session["ref"] = request.args.get("ref") is not None
+    session["chars"] = len(request.form.get("text", ""))
+
+def through_locals():
+    wants = request.form.get("mail") in ("yes", "y")
+    absent = not request.args.get("ref")
+    session["wants"] = wants
+    session["both"] = wants and absent
+"#;
+    assert!(lang_taint_sink_lines(src, "python").is_empty());
+}
+
+#[test]
+fn python_session_values_that_keep_request_text_are_still_reported() {
+    let src = r#"
+from flask import request, session
+
+def len(text):
+    return text.strip()
+
+def or_default():
+    session["name"] = request.form.get("name") or "anon"
+
+def string_operand():
+    session["mixed"] = (request.form.get("a") == "1") and request.form.get("b")
+
+def rebound():
+    value = request.form.get("x") == "1"
+    if request.form.get("raw"):
+        value = request.form["raw"]
+    session["value"] = value
+
+def shadowed_len():
+    session["text"] = len(request.form["text"])
+
+def request_key():
+    name = request.form["name"]
+    session[name] = request.form.get("on") == "1"
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [8, 11, 17, 20, 24]);
+}
+
+#[test]
+fn python_environment_values_stored_in_a_session_stay_operator_config() {
+    let src = r#"
+import os
+from flask import request, session
+
+def region():
+    session["region"] = os.environ["REGION"]
+    session["zone"] = os.environ.get("ZONE", "a")
+
+def labelled():
+    session["label"] = os.environ.get("PREFIX", "") + request.form["label"]
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [10]);
+}
+
+#[test]
+fn python_session_reads_mixed_with_environment_values_stay_session_data() {
+    let src = r#"
+import os
+from flask import request, session
+
+def badge():
+    label = session.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+    session["badge"] = label
+
+def banner():
+    session["banner"] = f"{session.get('locale', 'en')}-{os.environ['SITE_CODE']}"
+
+def from_request():
+    label = request.args.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+    session["badge"] = label
+
+def joined():
+    return session.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+
+def store_joined():
+    session["joined"] = joined()
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [14]);
+}
+
+#[test]
+fn python_environment_values_mixed_with_partial_request_sources_keep_attacker_caps() {
+    let src = r#"
+import os
+import sqlite3
+from flask import request
+
+def raw_query():
+    text = os.environ.get("PREFIX", "") + request.query_string.decode()
+    conn = sqlite3.connect("app.db")
+    return conn.execute("SELECT * FROM t WHERE c = '" + text + "'").fetchall()
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [9]);
+}

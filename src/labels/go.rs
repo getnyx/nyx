@@ -1,24 +1,28 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`os.Getenv`, `os.LookupEnv`, `os.Environ`), one rule set
+/// per environment source policy (`EnvSourcePolicy`).  The registry puts the
+/// active set in front of [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["os.Getenv", "os.LookupEnv", "os.Environ"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    // ─────────── Sources ───────────
-    LabelRule {
+    }],
+    operator: &[LabelRule {
         matchers: &["os.Getenv", "os.LookupEnv", "os.Environ"],
         label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
-    },
+    }],
+};
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
     LabelRule {
         matchers: &[
             "http.Request",
@@ -34,9 +38,13 @@ pub static RULES: &[LabelRule] = &[
             "r.Cookies",
             "Request.FormValue",
             "Request.URL",
+            "request.FormValue",
+            "request.URL",
         ],
         label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
+        // Go names are case-sensitive and every request member is exported,
+        // so a lowercase field such as a client's own `r.url` is not one.
+        case_sensitive: true,
     },
     // `*http.Request` accessors keyed on the canonical `Request` receiver.
     // A formal declared `*http.Request` is classified with its root
@@ -257,7 +265,7 @@ pub static RULES: &[LabelRule] = &[
     // `Exec(sql)` as raw-SQL passthrough; the type-qualified resolver
     // rewrites `db.Raw(...)` → `GormDb.Raw`.  `*sqlx.DB` likewise gets
     // `NamedExec` / `NamedQuery` / `Select` / `Get` rewriting via
-    // `SqlxDb.<verb>`.  `DatabaseConnection.<verb>` covers the stdlib
+    // `github.com/jmoiron/sqlx#DB.<verb>`.  `DatabaseConnection.<verb>` covers the stdlib
     // `*sql.DB` / `*sql.Tx` receivers tagged by the existing
     // `sql.Open` / `sql.OpenDB` constructor mapping — currently the
     // chained QueryContext shape suffix-matches `db.QueryContext` above,
@@ -267,11 +275,20 @@ pub static RULES: &[LabelRule] = &[
         matchers: &[
             "GormDb.Raw",
             "GormDb.Exec",
-            "SqlxDb.NamedExec",
-            "SqlxDb.NamedQuery",
-            "SqlxDb.Select",
-            "SqlxDb.Get",
-            "SqlxDb.MustExec",
+            "github.com/jmoiron/sqlx#DB.Queryx",
+            "github.com/jmoiron/sqlx#DB.QueryRowx",
+            "github.com/jmoiron/sqlx#DB.NamedExec",
+            "github.com/jmoiron/sqlx#DB.NamedQuery",
+            "github.com/jmoiron/sqlx#DB.MustExec",
+            "github.com/jmoiron/sqlx#DB.Select",
+            "github.com/jmoiron/sqlx#DB.Get",
+            "github.com/jmoiron/sqlx#DB.QueryxContext",
+            "github.com/jmoiron/sqlx#DB.QueryRowxContext",
+            "github.com/jmoiron/sqlx#DB.NamedExecContext",
+            "github.com/jmoiron/sqlx#DB.NamedQueryContext",
+            "github.com/jmoiron/sqlx#DB.MustExecContext",
+            "github.com/jmoiron/sqlx#DB.SelectContext",
+            "github.com/jmoiron/sqlx#DB.GetContext",
             "DatabaseConnection.QueryContext",
             "DatabaseConnection.ExecContext",
             "DatabaseConnection.QueryRowContext",
@@ -1519,76 +1536,20 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
-    SinkGate {
-        callee_matcher: "SqlxDb.NamedExec",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.NamedQuery",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.Select",
-        arg_index: 1,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[1],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.Get",
-        arg_index: 1,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[1],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.MustExec",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Queryx", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryRowx", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedExec", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedQuery", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.MustExec", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Select", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Get", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryxContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryRowxContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedExecContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedQueryContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.MustExecContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.SelectContext", &[2]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.GetContext", &[2]),
     SinkGate {
         callee_matcher: "DatabaseConnection.Query",
         arg_index: 0,
@@ -1930,6 +1891,43 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "package_clause"           => Kind::Trivia,
 };
 
+/// sqlx passes the words after the query to the driver as bound parameters.
+const fn sqlx_query_gate(matcher: &'static str, query: &'static [usize; 1]) -> SinkGate {
+    SinkGate {
+        callee_matcher: matcher,
+        arg_index: query[0],
+        payload_args: query,
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: true,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    }
+}
+
+/// Methods with a query-text gate on a concrete database receiver.
+pub(crate) fn database_method(method: &str) -> bool {
+    static METHODS: std::sync::LazyLock<std::collections::HashSet<&str>> =
+        std::sync::LazyLock::new(|| {
+            GATED_SINKS
+                .iter()
+                .filter_map(|gate| {
+                    let (owner, method) = gate.callee_matcher.rsplit_once('.')?;
+                    matches!(
+                        owner,
+                        "DatabaseConnection" | "GormDb" | "github.com/jmoiron/sqlx#DB"
+                    )
+                    .then_some(method)
+                })
+                .collect()
+        });
+    METHODS.contains(method)
+}
+
 pub static PARAM_CONFIG: ParamConfig = ParamConfig {
     params_field: "parameters",
     // `variadic_parameter_declaration` covers `func run(args ...string)`;
@@ -2103,25 +2101,43 @@ pub fn local_binding<'t>(
     name: &str,
     code: &[u8],
 ) -> Option<tree_sitter::Node<'t>> {
+    local_binding_with(at, name, code, |list, before| {
+        if list.kind() != "statement_list" {
+            return None;
+        }
+        let mut cursor = list.walk();
+        list.named_children(&mut cursor)
+            .take_while(|s| s.end_byte() <= before)
+            .find_map(|s| declaration_binding(s, name, code))
+    })
+}
+
+/// Resolve a Go local using the caller's lookup for preceding declarations.
+pub(crate) fn local_binding_with<'t>(
+    at: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+    mut prior: impl FnMut(tree_sitter::Node<'t>, usize) -> Option<tree_sitter::Node<'t>>,
+) -> Option<tree_sitter::Node<'t>> {
     let mut child = at;
     while let Some(parent) = child.parent() {
         let before = |n: tree_sitter::Node| n.end_byte() <= child.start_byte();
         let bound = match parent.kind() {
             "function_declaration" | "method_declaration" | "func_literal" => {
-                ["receiver", "type_parameters", "parameters", "result"]
-                    .iter()
-                    .find_map(|f| {
-                        parent
-                            .child_by_field_name(f)
-                            .and_then(|list| parameters_binding(list, name, code))
-                    })
+                // Value parameters, receivers and results enter scope in the body.
+                let lists: &[&str] = if parent.child_by_field_name("body") == Some(child) {
+                    &["receiver", "type_parameters", "parameters", "result"]
+                } else {
+                    &["type_parameters"]
+                };
+                lists.iter().find_map(|f| {
+                    parent
+                        .child_by_field_name(f)
+                        .and_then(|list| parameters_binding(list, name, code))
+                })
             }
-            "statement_list" => {
-                let mut cursor = parent.walk();
-                parent
-                    .named_children(&mut cursor)
-                    .take_while(|s| before(*s))
-                    .find_map(|s| declaration_binding(s, name, code))
+            "statement_list" | "var_spec_list" | "const_spec_list" => {
+                prior(parent, child.start_byte())
             }
             "if_statement"
             | "expression_switch_statement"
@@ -2196,7 +2212,7 @@ fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
 
 /// The identifier with which the declaration or simple statement `stmt`
 /// binds `name`.
-fn declaration_binding<'t>(
+pub(crate) fn declaration_binding<'t>(
     stmt: tree_sitter::Node<'t>,
     name: &str,
     code: &[u8],
@@ -2212,7 +2228,8 @@ fn declaration_binding<'t>(
         "range_clause" | "receive_statement" if defines() => stmt
             .child_by_field_name("left")
             .and_then(|l| identifiers_binding(l, name, code)),
-        "var_declaration" | "var_spec_list" | "const_declaration" | "type_declaration" => {
+        "labeled_statement" | "var_declaration" | "var_spec_list" | "const_declaration"
+        | "type_declaration" => {
             let mut cursor = stmt.walk();
             stmt.named_children(&mut cursor)
                 .find_map(|c| declaration_binding(c, name, code))
@@ -2243,6 +2260,27 @@ fn identifiers_binding<'t>(
     let mut cursor = list.walk();
     list.named_children(&mut cursor)
         .find(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
+}
+
+/// A short declaration in the function body's block can reassign a formal.
+pub(crate) fn redeclared_parameter<'t>(
+    short: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let list = short.parent().filter(|n| n.kind() == "statement_list")?;
+    let block = list.parent()?;
+    let func = block.parent()?;
+    if !matches!(
+        func.kind(),
+        "function_declaration" | "method_declaration" | "func_literal"
+    ) || func.child_by_field_name("body") != Some(block)
+    {
+        return None;
+    }
+    ["receiver", "parameters", "result"]
+        .iter()
+        .find_map(|field| parameters_binding(func.child_by_field_name(field)?, name, code))
 }
 
 /// The identifier with which a parameter, receiver, result or type
@@ -2554,19 +2592,44 @@ pub fn binding_is_own_executable(
     }
 }
 
+/// Go standard library calls, by package, whose result is spelled only by
+/// their arguments.
+pub(crate) const PURE_STRING_CALLS: &[(&str, &[&str])] = &[
+    ("fmt", &["Sprintf", "Sprint", "Sprintln"]),
+    (
+        "strings",
+        &[
+            "ToUpper",
+            "ToLower",
+            "TrimSpace",
+            "Trim",
+            "TrimLeft",
+            "TrimRight",
+            "TrimPrefix",
+            "TrimSuffix",
+            "Replace",
+            "ReplaceAll",
+            "Repeat",
+        ],
+    ),
+];
+
 /// True when the Go expression `expr` can only be a string spelled by
 /// literals in the code: a string literal, a parenthesised expression or a
-/// `+` of such expressions, or an identifier `resolve` proves holds one.
-/// Calls, conversions, index and field reads and channel receives are not.
+/// `+` of such expressions, a call of [`PURE_STRING_CALLS`] over such
+/// arguments ([`pure_call_of_literals`]), or an identifier or a field read
+/// `resolve` proves holds one.  Other calls, conversions, index reads and
+/// channel receives are not.
 pub fn expr_is_literal_string(
     expr: tree_sitter::Node,
+    code: &[u8],
     resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
     match expr.kind() {
         kind if is_string_literal(kind) => true,
         "parenthesized_expression" => expr
             .named_child(0)
-            .is_some_and(|e| expr_is_literal_string(e, resolve)),
+            .is_some_and(|e| expr_is_literal_string(e, code, resolve)),
         "binary_expression" => {
             expr.child_by_field_name("operator")
                 .is_some_and(|o| o.kind() == "+")
@@ -2575,17 +2638,114 @@ pub fn expr_is_literal_string(
                     expr.child_by_field_name("right"),
                 ]
                 .into_iter()
-                .all(|side| side.is_some_and(|e| expr_is_literal_string(e, resolve)))
+                .all(|side| side.is_some_and(|e| expr_is_literal_string(e, code, resolve)))
         }
-        "identifier" => resolve(expr),
+        "call_expression" => pure_call_of_literals(expr, code, resolve),
+        "identifier" | "selector_expression" => resolve(expr),
+        _ => false,
+    }
+}
+
+/// A call of [`PURE_STRING_CALLS`] through the standard package itself (an
+/// import of `fmt` or `strings` in this file that no local shadows) whose
+/// arguments are integer literals or strings [`expr_is_literal_string`]
+/// accepts.  `fmt` formats its operands through their own methods
+/// (`String`, `Format`), so past the format string it takes literals only,
+/// and a format taking its width from an operand (`%*d`) is refused.  A
+/// spread argument (`args...`) is not a literal.
+fn pure_call_of_literals(
+    call: tree_sitter::Node,
+    code: &[u8],
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    let Some((package, function)) = package_call(call, code) else {
+        return false;
+    };
+    let pure = PURE_STRING_CALLS
+        .iter()
+        .any(|(p, fs)| *p == package && fs.contains(&function));
+    let standard = call_function(call)
+        .and_then(|f| f.child_by_field_name("operand"))
+        .and_then(|operand| crate::cfg::go_import_at(operand, code))
+        .is_some_and(|import| import.path == package);
+    if !pure || !standard {
+        return false;
+    }
+    let Some(list) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = list.walk();
+    let args: Vec<_> = list
+        .children(&mut cursor)
+        .filter(|a| a.is_named() && !a.is_extra())
+        .collect();
+    let spread = list
+        .children(&mut list.walk())
+        .any(|c| !c.is_named() && c.kind() == "...");
+    !spread
+        && args.iter().enumerate().all(|(i, arg)| {
+            let mut arg = *arg;
+            while arg.kind() == "parenthesized_expression" {
+                match arg.named_child(0) {
+                    Some(inner) => arg = inner,
+                    None => return false,
+                }
+            }
+            if is_integer_literal(arg) {
+                return true;
+            }
+            if package == "fmt" && i > 0 {
+                return literal_only(arg);
+            }
+            // A width or precision read from an operand (`%*d`) is not
+            // spelled by the format.
+            if package == "fmt" && arg.utf8_text(code).is_ok_and(|t| t.contains('*')) {
+                return false;
+            }
+            expr_is_literal_string(arg, code, resolve)
+        })
+}
+
+/// An integer literal, negated or not.
+fn is_integer_literal(node: tree_sitter::Node) -> bool {
+    match node.kind() {
+        "int_literal" => true,
+        "unary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "-")
+                && node
+                    .child_by_field_name("operand")
+                    .is_some_and(|o| o.kind() == "int_literal")
+        }
+        _ => false,
+    }
+}
+
+/// A string literal or a `+` of string literals, with no name at all.
+fn literal_only(node: tree_sitter::Node) -> bool {
+    match node.kind() {
+        kind if is_string_literal(kind) => true,
+        "parenthesized_expression" => node.named_child(0).is_some_and(literal_only),
+        "binary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "+")
+                && [
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ]
+                .into_iter()
+                .all(|side| side.is_some_and(literal_only))
+        }
         _ => false,
     }
 }
 
 /// True when the Go statement `stmt` binds `name` to a string
-/// [`expr_is_literal_string`] accepts, declares it `var name string` without
-/// a value (the empty string), or appends such a string to a value of `name`
-/// `resolve` accepts (`name += " -l"`).
+/// [`expr_is_literal_string`] accepts, reads it from a fresh local map that
+/// can only hold literal strings there
+/// (`crate::cfg::go_fixed_map_slots::read_is_literal_string`), declares it
+/// `var name string` without a value (the empty string), or appends such a
+/// string to a value of `name` `resolve` accepts (`name += " -l"`).
 pub fn binding_is_literal_string(
     stmt: tree_sitter::Node,
     name: &str,
@@ -2593,12 +2753,15 @@ pub fn binding_is_literal_string(
     resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
     match bound_value(stmt, name, code) {
-        Some(Bound::Value(value)) => expr_is_literal_string(value, resolve),
+        Some(Bound::Value(value)) => {
+            expr_is_literal_string(value, code, resolve)
+                || crate::cfg::go_fixed_map_slots::read_is_literal_string(value, code)
+        }
         Some(Bound::Zero(ty)) => ty.is_some_and(|t| {
             t.kind() == "type_identifier" && t.utf8_text(code).ok() == Some("string")
         }),
         Some(Bound::Append(target, value)) => {
-            resolve(target) && expr_is_literal_string(value, resolve)
+            resolve(target) && expr_is_literal_string(value, code, resolve)
         }
         _ => false,
     }

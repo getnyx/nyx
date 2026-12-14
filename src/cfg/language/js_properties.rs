@@ -1,3 +1,4 @@
+pub(in crate::cfg) mod selected_record;
 use crate::cfg::*;
 
 ///

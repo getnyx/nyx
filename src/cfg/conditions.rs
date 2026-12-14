@@ -262,14 +262,17 @@ pub(super) fn comparison_parts<'a>(
 pub(super) fn extract_null_check(cond: Node, lang: &str, code: &[u8]) -> Option<NullCheck> {
     let mut node = cond;
     let mut flip = false;
+    let mut direct = true;
     // Bounded: real conditions nest a handful of parens / nots at most.
     for _ in 0..16 {
         if node.fkind() == "parenthesized_expression" {
+            direct &= node.named_child_count() == 1;
             node = node.named_child(0)?;
             continue;
         }
         // C++ wraps the condition as `condition_clause` (`if (init; value)`).
         if node.fkind() == "condition_clause" {
+            direct &= node.named_child_count() == 1;
             node = node.child_by_field_name("value")?;
             continue;
         }
@@ -284,6 +287,7 @@ pub(super) fn extract_null_check(cond: Node, lang: &str, code: &[u8]) -> Option<
     let (var, null_on_true) = if let Some(var) = null_check_operand_name(node, code) {
         (var, false)
     } else {
+        direct = false;
         let (left, op, right) = comparison_parts(node, code)?;
         let (mut left, mut right) = (unwrap_parens(left), unwrap_parens(right));
         let mut op = op.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -324,6 +328,7 @@ pub(super) fn extract_null_check(cond: Node, lang: &str, code: &[u8]) -> Option<
     Some(NullCheck {
         var,
         null_on_true: null_on_true ^ flip,
+        direct,
     })
 }
 
@@ -498,7 +503,9 @@ pub(super) fn push_condition_node<'a>(
         || (lang == "java"
             && (super::java_is_exists_call(inner, code)
                 || super::java_xpath::expression_sink(inner, code)))
-        || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
+        || (lang == "python"
+            && (super::python_pathlib::is_path_sink_call(inner, code)
+                || matches!(inner.fkind(), "call" | "await")))
     {
         let ord = *call_ordinal;
         *call_ordinal += 1;
@@ -1391,6 +1398,31 @@ pub(super) fn classify_ternary_lhs(
     (lhs_text, labels)
 }
 
+/// Connect a condition node to its predecessors. A Python helper call in the condition that
+/// reads request fields in its arguments first passes through their source nodes.
+#[inline(never)]
+pub(super) fn connect_condition(
+    g: &mut Cfg,
+    condition: Node,
+    node: NodeIndex,
+    preds: &[NodeIndex],
+    edge: EdgeKind,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+) {
+    #[cfg(not(feature = "dynamic"))]
+    if let Some((first, last)) =
+        super::python_predicate::emit_field_sources(g, node, condition, code, enclosing_func)
+    {
+        connect_all(g, preds, first, edge);
+        g.add_edge(last, node, EdgeKind::Seq);
+        return;
+    }
+    #[cfg(feature = "dynamic")]
+    let _ = (condition, code, enclosing_func);
+    connect_all(g, preds, node, edge);
+}
+
 /// Recursively decompose a boolean condition into a chain of `StmtKind::If` nodes
 /// with short-circuit edges.
 ///
@@ -1516,7 +1548,7 @@ pub(super) fn build_condition_chain<'a>(
                 call_ordinal,
                 analysis_rules,
             );
-            connect_all(g, preds, node, pred_edge);
+            connect_condition(g, inner, node, preds, pred_edge, code, enclosing_func);
             (vec![node], vec![node])
         }
     }

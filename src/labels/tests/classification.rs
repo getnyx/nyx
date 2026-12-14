@@ -871,6 +871,19 @@ fn go_struct_field_alias_classifies_through_the_formal() {
 }
 
 #[test]
+fn go_request_fields_match_with_their_exported_case() {
+    let source = Some(DataLabel::Source(Cap::all()));
+    assert_eq!(classify("go", "r.URL", None), source);
+    assert_eq!(classify("go", "r.Header.Get", None), source);
+    assert_eq!(classify("go", "request.URL", None), source);
+    assert_eq!(classify("go", "request.FormValue", None), source);
+    // A lowercase field belongs to the program's own type.
+    assert_eq!(classify("go", "r.url", None), None);
+    assert_eq!(classify("go", "r.body", None), None);
+    assert_eq!(classify("go", "request.formvalue", None), None);
+}
+
+#[test]
 fn go_request_receiver_prefix_maps_declared_types() {
     assert_eq!(go_request_receiver_prefix("*http.Request"), Some("Request"));
     assert_eq!(go_request_receiver_prefix("http.Request"), Some("Request"));

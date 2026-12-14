@@ -2,7 +2,7 @@ use super::call_transfer::transfer_call;
 use crate::taint::ssa_transfer::calls::confinement::{
     apply_call_post_confinement, apply_call_return_confinement, apply_path_validator_confinement,
 };
-use crate::taint::ssa_transfer::flow::abstract_values::transfer_abstract;
+use crate::taint::ssa_transfer::flow::abstract_values::{forget_abstract_value, transfer_abstract};
 use crate::taint::ssa_transfer::flow::aliases::{
     propagate_sanitization_to_aliases, propagate_taint_to_aliases,
 };
@@ -309,6 +309,74 @@ fn kill_elem_facts_on_index_store(
     }
 }
 
+/// The definition `x' = x` lowering adds after a C++ call that may write
+/// `x` through a reference parameter ([`SsaBody::call_writebacks`]).  It
+/// holds what `x` held after the call plus what the call wrote through that
+/// parameter, which the call's transfer put on `x'` just before (see
+/// `apply_reference_writes`).  Data the call wrote is not covered by any
+/// check made on `x` earlier, and its abstract value is unknown; otherwise
+/// `x'` keeps the facts of `x`.  The call node's own labels describe the
+/// call, not this definition, and do not apply.
+fn transfer_reference_writeback(
+    inst: &SsaInst,
+    transfer: &SsaTaintTransfer,
+    state: &mut SsaTaintState,
+) {
+    let SsaOp::Assign(uses) = &inst.op else {
+        return;
+    };
+    let old = uses.first().copied();
+    let written = state.get(inst.value).cloned();
+    let mut value = old.and_then(|v| state.get(v)).cloned();
+    if let Some(w) = &written {
+        match &mut value {
+            Some(t) => {
+                t.caps |= w.caps;
+                t.uses_summary |= w.uses_summary;
+                for orig in &w.origins {
+                    push_origin_bounded(&mut t.origins, *orig);
+                }
+            }
+            None => value = Some(w.clone()),
+        }
+    }
+    match value {
+        Some(t) if !t.caps.is_empty() => state.set(inst.value, t),
+        _ => state.remove(inst.value),
+    }
+    let wrote = written.is_some_and(|w| !w.caps.is_empty());
+    if wrote {
+        if let Some(sym) = inst
+            .var_name
+            .as_deref()
+            .and_then(|n| transfer.interner.get(n))
+        {
+            state.validated_must.remove(sym);
+            state.validated_may.remove(sym);
+            if let Ok(idx) = state.predicates.binary_search_by_key(&sym, |(id, _)| *id) {
+                state.predicates.remove(idx);
+            }
+        }
+        forget_abstract_value(state, inst.value);
+        return;
+    }
+    let Some(old) = old else {
+        return;
+    };
+    if let Some(abs) = state.abstract_state.as_mut() {
+        let src = abs.get(old);
+        Arc::make_mut(abs).set(inst.value, src);
+    }
+    if let Some(env_arc) = state.path_env.as_mut() {
+        let src_fact = env_arc.get(old);
+        if !src_fact.is_top() {
+            let env = Arc::make_mut(env_arc);
+            env.refine(inst.value, &src_fact);
+            env.assert_equal(inst.value, old);
+        }
+    }
+}
+
 /// Transfer a single SSA instruction.
 pub(in crate::taint) fn transfer_inst(
     inst: &SsaInst,
@@ -317,8 +385,33 @@ pub(in crate::taint) fn transfer_inst(
     transfer: &SsaTaintTransfer,
     state: &mut SsaTaintState,
 ) {
+    if ssa.call_writebacks.contains_key(&inst.value) {
+        transfer_reference_writeback(inst, transfer, state);
+        return;
+    }
     let info = &cfg[inst.cfg_node];
+    transfer_inst_value(inst, info, cfg, ssa, transfer, state);
+    if let Some(proof) = info.literal_arm_value {
+        if proof.supported_at(inst, ssa, cfg, transfer.type_facts) {
+            // The choice can still carry an authorization or confidentiality
+            // decision. Only its spelling is restricted to program literals.
+            super::super::branch::validation::clear_value_cap(
+                state,
+                inst.value,
+                crate::cfg::LiteralArmValue::SPELLING_CAPS,
+            );
+        }
+    }
+}
 
+fn transfer_inst_value(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &mut SsaTaintState,
+) {
     kill_redefined_symbol_facts(inst, info, ssa, transfer, state);
     kill_elem_facts_on_index_store(info, transfer, state);
 
@@ -377,6 +470,14 @@ pub(in crate::taint) fn transfer_inst(
             receiver,
             ..
         } => {
+            // The call fills the definitions lowering gives the variables it
+            // may write through reference parameters; drop what an earlier
+            // visit of a loop left there.
+            if !ssa.call_writebacks.is_empty() {
+                for (_, def) in ssa.call_writebacks_of(inst.value) {
+                    state.remove(def);
+                }
+            }
             let std::ops::ControlFlow::Continue(abstract_return) = transfer_call(
                 inst, info, cfg, ssa, transfer, state, callee, args, receiver,
             ) else {
@@ -1118,7 +1219,8 @@ pub(in crate::taint) fn transfer_inst(
     }
 
     if transfer.lang == Lang::Rust {
-        rust_rooted_format_path(inst, info, state);
+        rust_rooted_format_path(inst, info, state, ssa, transfer);
+        super::rust_html::transfer_template(inst, info, cfg, ssa, transfer, state);
     }
 }
 
@@ -1132,11 +1234,47 @@ pub(in crate::taint) fn transfer_inst(
 /// by the program itself and are not read.  The root is the template's
 /// literal head, which ends in a separator, so a sibling directory sharing
 /// its name (`/srv/files-old`) is not inside it.
-fn rust_rooted_format_path(inst: &SsaInst, info: &NodeInfo, state: &mut SsaTaintState) {
+fn rust_rooted_format_path(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    state: &mut SsaTaintState,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+) {
     let SsaOp::Call { callee, .. } = &inst.op else {
         return;
     };
     if callee != "format" {
+        return;
+    }
+    if let Some(format) = info.directory_format.as_deref() {
+        let Some(abs) = state.abstract_state.as_mut() else {
+            return;
+        };
+        let Some(leaf) = inst
+            .uses_iter()
+            .into_iter()
+            .find(|v| ssa.def_of(*v).var_name.as_deref() == Some(&format.leaf))
+        else {
+            return;
+        };
+        if abs.get(leaf).path.dotdot == crate::abstract_interp::Tri::No
+            && format.accessors.iter().all(|a| {
+                crate::cfg::rust_format_dirs::accessor_returns_string(
+                    a,
+                    transfer.global_summaries,
+                    transfer.namespace,
+                )
+            })
+        {
+            let abs = Arc::make_mut(abs);
+            let mut value = abs.get(inst.value);
+            value.path = crate::abstract_interp::PathFact::top()
+                .with_dotdot_cleared()
+                .with_prefix_lock(crate::abstract_interp::path_domain::OPAQUE_PREFIX_LOCK);
+            value.path.absolute = crate::abstract_interp::Tri::Yes;
+            abs.set(inst.value, value);
+        }
         return;
     }
     let Some(root) = info.format_path_root.as_deref() else {

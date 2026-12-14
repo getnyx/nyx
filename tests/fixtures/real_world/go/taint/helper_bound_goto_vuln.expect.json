@@ -1,0 +1,23 @@
+{
+  "description": "A goto in the helper reaches a return of the raw argument that the helper's summary does not show, so the bound value still reaches the file sink.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "sanitizer-helper"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "must_match": true,
+      "line_range": [
+        22,
+        22
+      ],
+      "notes": "goto to a raw return in the helper"
+    }
+  ]
+}

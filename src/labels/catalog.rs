@@ -1,6 +1,6 @@
 //! Rule IDs and metadata exposed to the CLI, server, and reports.
 
-use super::registry::{GATED_REGISTRY, REGISTRY};
+use super::registry::{GATED_REGISTRY, registry};
 use super::{Cap, DataLabel};
 use serde::Serialize;
 
@@ -30,8 +30,10 @@ pub fn parse_cap(s: &str) -> Option<Cap> {
         "open_redirect" | "redirect" => Some(Cap::OPEN_REDIRECT),
         "ssti" | "template_injection" => Some(Cap::SSTI),
         "xxe" => Some(Cap::XXE),
+        "trust_boundary" => Some(Cap::TRUST_BOUNDARY),
         "nosql_query" => Some(Cap::NOSQL_QUERY),
         "prototype_pollution" | "proto_pollution" => Some(Cap::PROTOTYPE_POLLUTION),
+        "log_injection" => Some(Cap::LOG_INJECTION),
         "all" => Some(Cap::all()),
         _ => None,
     }
@@ -96,8 +98,10 @@ pub fn cap_to_name(cap: Cap) -> &'static str {
         Cap::OPEN_REDIRECT => "open_redirect",
         Cap::SSTI => "ssti",
         Cap::XXE => "xxe",
+        Cap::TRUST_BOUNDARY => "trust_boundary",
         Cap::NOSQL_QUERY => "nosql_query",
         Cap::PROTOTYPE_POLLUTION => "prototype_pollution",
+        Cap::LOG_INJECTION => "log_injection",
         _ => "unknown",
     }
 }
@@ -336,6 +340,28 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
         emission_active: true,
     },
     CapRuleMeta {
+        cap: Cap::LOG_INJECTION,
+        rule_id: "taint-log-injection",
+        title: "Log Injection",
+        severity: crate::patterns::Severity::Low,
+        owasp_code: "A03",
+        owasp_label: "Injection",
+        description: "Request-controlled text reaches a plain-text log where line breaks can start another record.",
+        default_enabled: true,
+        emission_active: true,
+    },
+    CapRuleMeta {
+        cap: Cap::TRUST_BOUNDARY,
+        rule_id: "taint-trust-boundary",
+        title: "Untrusted session write",
+        severity: crate::patterns::Severity::Low,
+        owasp_code: "A04",
+        owasp_label: "Insecure Design",
+        description: "Request data selects a session key, is stored in a Python server-side session, or supplies an unverified JWT claim stored in a session entry.",
+        default_enabled: true,
+        emission_active: true,
+    },
+    CapRuleMeta {
         cap: Cap::NOSQL_QUERY,
         rule_id: "taint-nosql-injection",
         title: "NoSQL Query Injection",
@@ -457,7 +483,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
     }
 
     for &lang in CANONICAL_LANGS {
-        if let Some(rules) = REGISTRY.get(lang) {
+        if let Some(rules) = registry().get(lang) {
             for rule in *rules {
                 let (kind_str, cap) = match rule.label {
                     DataLabel::Source(c) => ("source", c),

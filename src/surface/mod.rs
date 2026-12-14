@@ -348,6 +348,8 @@ pub fn cap_labels(bits: u32) -> Vec<&'static str> {
         (Cap::OPEN_REDIRECT, "open-redirect"),
         (Cap::XXE, "xxe"),
         (Cap::PROTOTYPE_POLLUTION, "prototype-pollution"),
+        (Cap::LOG_INJECTION, "log-injection"),
+        (Cap::TRUST_BOUNDARY, "trust-boundary"),
         (Cap::CRYPTO, "weak-crypto"),
         (Cap::DATA_EXFIL, "data-exfil"),
         (Cap::UNAUTHORIZED_ID, "unauthorized-id"),

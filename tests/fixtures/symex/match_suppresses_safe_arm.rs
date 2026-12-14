@@ -7,7 +7,7 @@
 // constraint; the Safe arm explores along its own state where the
 // allowlist guards the sink.
 
-use std::env;
+use http::HeaderMap;
 use std::process::Command;
 
 #[derive(PartialEq)]
@@ -16,8 +16,8 @@ enum Cap {
     Safe,
 }
 
-pub fn dispatch(cap: Cap) {
-    let user_cmd = env::var("USER_CMD").unwrap_or_default();
+pub fn dispatch(cap: Cap, headers: &HeaderMap) {
+    let user_cmd = headers.get("user-cmd").unwrap().to_str().map(str::to_string).unwrap_or_default();
     match cap {
         // Raw arm, tainted user_cmd flows directly into the shell.
         Cap::Raw => {

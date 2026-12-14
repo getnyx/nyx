@@ -1,5 +1,8 @@
 use crate::cfg::*;
 
+#[path = "go_tuple_slots.rs"]
+pub(in crate::cfg) mod tuple_slots;
+
 /// True when the writer argument (arg 0) of a Go `fmt.Fprint*` /
 /// `io.WriteString` call is never an `http.ResponseWriter`: a stdlib stream
 /// such as `os.Stderr` ([`crate::ssa::type_facts::is_go_non_response_writer`]),
@@ -30,6 +33,180 @@ pub(in crate::cfg) fn go_writer_arg_is_non_response(call: Node, code: &[u8]) -> 
     let file_handle = crate::ssa::type_facts::TypeKind::FileHandle.label_prefix();
     writer.fkind() == "identifier"
         && crate::labels::receiver_alias_prefix(&writer_text) == file_handle
+}
+
+/// A standalone write into a fresh standard digest consumes bytes in memory.
+/// Keep the statement's labels when another argument evaluates a call: that
+/// call may write to the response in its own right.
+pub(in crate::cfg) fn go_writes_to_fresh_digest(call: Node, code: &[u8]) -> bool {
+    use crate::cfg::go_http::{only_child, selector_call};
+    use crate::patterns::go_jwt::{descendants, unparen};
+    let Some((package, method)) = selector_call(call, code) else {
+        return false;
+    };
+    if !matches!(method, "WriteString" | "Fprint" | "Fprintf" | "Fprintln") {
+        return false;
+    }
+    let Some(statement) = call
+        .parent()
+        .filter(|n| n.kind() == "expression_statement" && only_child(*n) == Some(call))
+    else {
+        return false;
+    };
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let Some(writer) = args.next().map(unparen) else {
+        return false;
+    };
+    let ctor = if writer.kind() == "identifier" {
+        // The declaration and use are adjacent in the same statement list:
+        // no alternative assignment or escaping pointer can change the writer.
+        let Some(previous) =
+            std::iter::successors(statement.prev_named_sibling(), |n| n.prev_named_sibling())
+                .find(|n| !n.is_extra())
+        else {
+            return false;
+        };
+        if previous.kind() != "short_var_declaration" {
+            return false;
+        }
+        let Some(left) = previous.child_by_field_name("left").and_then(only_child) else {
+            return false;
+        };
+        if left.kind() != "identifier" || left.utf8_text(code).ok() != writer.utf8_text(code).ok() {
+            return false;
+        }
+        let Some(right) = previous.child_by_field_name("right").and_then(only_child) else {
+            return false;
+        };
+        unparen(right)
+    } else {
+        writer
+    };
+    let Some((digest_package, constructor)) = selector_call(ctor, code) else {
+        return false;
+    };
+    if !ctor
+        .child_by_field_name("arguments")
+        .is_some_and(|args| args.named_children(&mut args.walk()).all(|n| n.is_extra()))
+    {
+        return false;
+    }
+    let Some(digest) = go_import_at(digest_package, code) else {
+        return false;
+    };
+    if !matches!(
+        (digest.path.as_str(), constructor),
+        ("crypto/md5" | "crypto/sha1", "New")
+            | ("crypto/sha256", "New" | "New224")
+            | (
+                "crypto/sha512",
+                "New" | "New384" | "New512_224" | "New512_256"
+            )
+            | (
+                "crypto/sha3",
+                "New224" | "New256" | "New384" | "New512" | "NewSHAKE128" | "NewSHAKE256"
+            )
+    ) {
+        return false;
+    }
+    go_import_at(package, code).is_some_and(|p| {
+        matches!(
+            (p.path.as_str(), method),
+            ("io", "WriteString") | ("fmt", "Fprint" | "Fprintf" | "Fprintln")
+        )
+    }) && args.all(|arg| !descendants(arg).any(|n| n.kind() == "call_expression"))
+}
+
+/// A call of the standard library's `filepath.Ext`, through a package name
+/// the file imports from `path/filepath` and no local declaration in scope
+/// rebinds.  The result is empty or runs from the last `.` after the last
+/// separator of the platform the program runs on, so it holds one dot, at
+/// its start, and no separator its file calls split on.  It cannot be or
+/// hold a `..` component or a root, so it cannot move a path out of the
+/// directory the program's own text names.  With the dot cut off, a Windows
+/// value such as `C:x` is still one name, which only a path that starts with
+/// it reads as a drive.  `path.Ext` is not listed: it stops at `/` only, so
+/// on Windows its result can hold `\` and, once the dot is cut off, name a
+/// root, as `path.Base` is left out of the sanitizer labels.  Callers clear
+/// only `Cap::FILE_IO`: the request still picks the extension's text for
+/// every other sink.
+pub(in crate::cfg) fn go_std_extension_call(call: Node, code: &[u8]) -> bool {
+    let Some((package, "Ext")) = crate::cfg::go_http::selector_call(call, code) else {
+        return false;
+    };
+    go_import_at(package, code).is_some_and(|i| i.path == "path/filepath")
+}
+
+/// [`go_std_extension_call`] when the call is the whole value `ast` binds,
+/// assigns or returns (`ext := filepath.Ext(name)`), parentheses aside, or
+/// is the text a standard `strings` case or trim call of that value works on
+/// (`strings.ToLower(filepath.Ext(name))`): those only change the case of
+/// letters or drop characters, so no dot or separator is added.  A call
+/// inside a larger expression takes its label in the nested-call tree
+/// instead, where the other operands keep their capabilities.
+pub(in crate::cfg) fn go_std_extension_value(ast: Node, call: Node, code: &[u8]) -> bool {
+    use crate::cfg::go_http::selector_call;
+    use crate::patterns::go_jwt::unparen;
+    const TEXT_KEEPING: &[&str] = &[
+        "ToLower",
+        "ToUpper",
+        "TrimSpace",
+        "Trim",
+        "TrimLeft",
+        "TrimRight",
+        "TrimPrefix",
+        "TrimSuffix",
+    ];
+    let mut wrappers: SmallVec<[Node; 2]> = SmallVec::new();
+    let mut value = call;
+    loop {
+        match selector_call(value, code) {
+            Some((_, "Ext")) => break,
+            Some((package, function)) if TEXT_KEEPING.contains(&function) => {
+                let Some(text) = value.child_by_field_name("arguments").and_then(|args| {
+                    args.named_children(&mut args.walk())
+                        .find(|a| !a.is_extra())
+                }) else {
+                    return false;
+                };
+                wrappers.push(package);
+                value = unparen(text);
+            }
+            _ => return false,
+        }
+    }
+    let mut node = call;
+    while node != ast {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let direct = match parent.fkind() {
+            "parenthesized_expression" | "return_statement" | "expression_statement" => true,
+            "expression_list" | "var_declaration" => parent.named_child_count() == 1,
+            "short_var_declaration" => parent.child_by_field_name("right") == Some(node),
+            "assignment_statement" => {
+                parent.child_by_field_name("right") == Some(node)
+                    && parent
+                        .child_by_field_name("operator")
+                        .and_then(|op| op.utf8_text(code).ok())
+                        == Some("=")
+            }
+            "var_spec" => parent.child_by_field_name("value") == Some(node),
+            _ => false,
+        };
+        if !direct {
+            return false;
+        }
+        node = parent;
+    }
+    wrappers
+        .iter()
+        .all(|p| go_import_at(*p, code).is_some_and(|i| i.path == "strings"))
+        && go_std_extension_call(value, code)
 }
 
 /// First concrete expression inside an `expression_list` (or the node itself
@@ -252,6 +429,9 @@ fn go_call_is_sink(
     code: &[u8],
     extra: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> bool {
+    if crate::cfg::imports::go_websocket_gate(call).is_some() {
+        return true;
+    }
     let Some(callee) = crate::cfg::literals::call_ident_of(call, "go", code) else {
         return false;
     };
@@ -384,4 +564,171 @@ fn go_call_args(args: Option<Node>) -> SmallVec<[Node; 2]> {
         );
     }
     out
+}
+
+fn only_named_value(n: Node) -> Option<Node> {
+    let mut cursor = n.walk();
+    let mut children = n.named_children(&mut cursor).filter(|c| !c.is_extra());
+    let value = children.next()?;
+    children.next().is_none().then_some(value)
+}
+
+/// The only expression in a Go return, including transparent parentheses.
+fn returned_expression(ret: Node) -> Option<Node> {
+    let list = only_named_value(ret)?;
+    (list.fkind() == "expression_list").then_some(())?;
+    let mut value = only_named_value(list)?;
+    while value.fkind() == "parenthesized_expression" {
+        value = only_named_value(value)?;
+    }
+    Some(value)
+}
+
+fn has_unnamed_result(function: Node) -> bool {
+    let Some(result) = function.child_by_field_name("result") else {
+        return false;
+    };
+    result.fkind() != "parameter_list"
+        || only_named_value(result).is_some_and(|param| {
+            param.fkind() == "parameter_declaration" && param.child_by_field_name("name").is_none()
+        })
+}
+
+/// A package function reached by this plain call. A parameter or local can
+/// have the same name and return a completely different value.
+fn returned_function<'a>(call: Node, code: &'a [u8]) -> Option<&'a str> {
+    if call.fkind() != "call_expression" {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    if function.fkind() != "identifier" {
+        return None;
+    }
+    let name = node_str(function, code)?;
+    (!crate::labels::go_name_bound_locally(function, name, code)).then_some(name)
+}
+
+/// Dependencies of a function whose every return is a literal or forwards
+/// a package function. A deferred closure can change a named result after
+/// its return expression is evaluated.
+fn fixed_return_dependencies<'a>(function: Node, code: &'a [u8]) -> Option<Vec<&'a str>> {
+    if !has_unnamed_result(function) {
+        return None;
+    }
+    let body = function.child_by_field_name("body")?;
+    let mut returned = false;
+    let mut calls = Vec::new();
+    let mut work = vec![body];
+    while let Some(node) = work.pop() {
+        match node.fkind() {
+            "func_literal" => {}
+            "return_statement" => {
+                returned = true;
+                let value = returned_expression(node)?;
+                match value.fkind() {
+                    "interpreted_string_literal"
+                    | "raw_string_literal"
+                    | "rune_literal"
+                    | "int_literal"
+                    | "float_literal"
+                    | "imaginary_literal" => {}
+                    _ => calls.push(returned_function(value, code)?),
+                }
+            }
+            _ => work.extend(node.named_children(&mut node.walk())),
+        }
+    }
+    returned.then_some(calls)
+}
+
+/// Resolve chains from literal-returning leaves. Cycles and calls outside
+/// this file have no proved result.
+fn fixed_return_functions<'a>(root: Node, code: &'a [u8]) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    let mut ready = Vec::new();
+    let mut pending = HashMap::new();
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for function in root
+        .named_children(&mut root.walk())
+        .filter(|f| f.fkind() == "function_declaration")
+    {
+        let Some(name) = function
+            .child_by_field_name("name")
+            .and_then(|n| node_str(n, code))
+        else {
+            continue;
+        };
+        if !seen.insert(name) {
+            ambiguous.insert(name);
+            continue;
+        }
+        let Some(calls) = fixed_return_dependencies(function, code) else {
+            continue;
+        };
+        if calls.is_empty() {
+            ready.push(name);
+        } else {
+            pending.insert(name, calls.len());
+            for callee in calls {
+                callers.entry(callee).or_default().push(name);
+            }
+        }
+    }
+    let mut fixed = HashSet::new();
+    while let Some(callee) = ready.pop() {
+        if ambiguous.contains(callee) {
+            continue;
+        }
+        fixed.insert(callee);
+        for caller in callers.remove(callee).unwrap_or_default() {
+            if let Some(count) = pending.get_mut(caller) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(caller);
+                }
+            }
+        }
+    }
+    fixed
+}
+
+/// A return of a proved literal-valued helper reads none of the call's
+/// inputs. The separate Call node still evaluates its arguments and keeps
+/// their sources and sinks.
+pub(in crate::cfg) fn mark_fixed_return_calls(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+    let fixed = fixed_return_functions(root, code);
+    if fixed.is_empty() {
+        return;
+    }
+    for body in bodies {
+        // A deferred call can also overwrite the result of the forwarding function.
+        let (start, end) = body.meta.span;
+        if !root
+            .descendant_for_byte_range(start, end)
+            .is_some_and(has_unnamed_result)
+        {
+            continue;
+        }
+        for info in body.graph.node_weights_mut() {
+            if info.kind != StmtKind::Return
+                || info.taint.uses.is_empty()
+                || !info.taint.labels.is_empty()
+            {
+                continue;
+            }
+            let (start, end) = info.ast.span;
+            let Some(stmt) = root.descendant_for_byte_range(start, end) else {
+                continue;
+            };
+            if stmt.fkind() == "return_statement"
+                && stmt.byte_range() == (start..end)
+                && returned_expression(stmt)
+                    .and_then(|v| returned_function(v, code))
+                    .is_some_and(|name| fixed.contains(name))
+            {
+                info.taint.uses.clear();
+            }
+        }
+    }
 }

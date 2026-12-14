@@ -46,7 +46,9 @@ nyx scan [OPTIONS] [PATH]
 | `off` | Skip indexing, scan filesystem directly |
 | `rebuild` | Force rebuild index before scanning |
 
-With the index, a rescan only re-analyses what changed. Pass 1 skips files whose bytes are unchanged, and pass 2 reuses a file's result when its bytes and every cross-file summary it looked up are unchanged. An edit that leaves a function's summary as it was re-analyses only the edited file. Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any difference from the cached result; it costs a full pass 2 and is meant for debugging. `NYX_INCREMENTAL_EXPLAIN=1` logs, for every file pass 2 analyses again, the lookups whose answers changed.
+With the same settings, pass 1 skips unchanged files. Pass 2 reuses a result when the file and the answers to its cross-file lookups are unchanged. For example, adding an unrelated Python constructor leaves a check for `Color.__init__` valid. Removing `Color.__init__` causes Nyx to repeat that check.
+
+Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any difference from the cached result; it costs a full pass 2 and is meant for debugging. `NYX_INCREMENTAL_EXPLAIN=1` logs, for every file pass 2 analyses again, the lookups whose answers changed.
 
 **Deprecated aliases**: `--no-index` (use `--index off`), `--rebuild-index` (use `--index rebuild`).
 
@@ -55,9 +57,16 @@ With the index, a rescan only re-analyses what changed. Pass 1 skips files whose
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-f, --format <FMT>` | `console` | Output format: `console`, `json`, or `sarif` |
+| `--model-gaps <PATH>` | off | Write a separate JSON list of potential missing function models to a new file |
 | `--quiet` | off | Suppress status messages (stderr), including the Preview-tier banner for C/C++ scans |
 | `--no-rank` | off | Disable attack-surface ranking |
 | `--no-state` | off | Disable state-model analysis (resource lifecycle + auth state). Overrides `scanner.enable_state_analysis` |
+
+### Missing function models
+
+`nyx scan . --model-gaps models.json` groups unresolved names by language and ranks them by distinct calling functions, then by distinct files. A name called ten times by one function counts as one caller. Each row contains `language`, `callee`, `callers` and `files`.
+
+The report omits ambiguous calls and models Nyx can recognize by name. Some models depend on imports or argument values and may still appear. The report requires a new output path and a mode that builds the call graph (`full`, `cfg` or `taint`).
 
 ### Profiles
 
@@ -120,12 +129,24 @@ These flags override `[analysis.engine]` in `nyx.local` for a single scan. With 
 | `--constraint-solving` / `--no-constraint-solving` | `constraint_solving` | Skip path-constraint solving; infeasible paths no longer pruned |
 | `--abstract-interp` / `--no-abstract-interp` | `abstract_interpretation` | Skip interval / string / bit abstract domains |
 | `--context-sensitive` / `--no-context-sensitive` | `context_sensitive` | Treat intra-file callees insensitively (summary-only) |
+| `--adaptive-summaries` / `--no-adaptive-summaries` | `adaptive_summaries` | Skip [return flow refinement](advanced-analysis.md#adaptive-summaries) for simple selectors |
 | `--symex` / `--no-symex` | `symex.enabled` | Skip the symex pipeline; no symbolic verdicts or witnesses |
 | `--cross-file-symex` / `--no-cross-file-symex` | `symex.cross_file` | Skip extracting / consulting cross-file SSA bodies |
 | `--symex-interproc` / `--no-symex-interproc` | `symex.interprocedural` | Cap symex frame stack at the entry function |
 | `--smt` / `--no-smt` | `symex.smt` | Skip the SMT backend (requires the `smt` or `smt-system-z3` build feature) |
 | `--backwards-analysis` / `--no-backwards-analysis` | `backwards_analysis` | Skip the demand-driven backwards taint walk from sinks (default off) |
 | `--parse-timeout-ms <N>` | `parse_timeout_ms` | Per-file tree-sitter parse timeout (ms); `0` disables the cap |
+
+### Environment Sources
+
+`--env-sources <operator|attacker>` sets `env_sources`, which decides whether a read of the process environment (`getenv`, `os.Getenv`, `os.environ`, `process.env`, `System.getenv`, `ENV`, `$_ENV`, `std::env::var`) is an attacker source.
+
+| Value | Effect |
+|---|---|
+| `operator` | A read is input of whoever runs the program and reaches no injection sink. This holds only for a read that names its variable with a string literal that no web server or CI runner fills from a request. CGI request variables, `HTTP_*` headers, `SSH_ORIGINAL_COMMAND` and pull request metadata stay attacker sources, as do reads by a computed name and reads of a variable the program sets itself. A secret read that leaves the process is still reported. |
+| `attacker` | Every environment read is an attacker source. |
+
+All builds default to `operator`. Set `--env-sources attacker` to treat every environment read as untrusted. Engine profiles preserve the selected policy.
 
 ### Lattice-width Caps
 
@@ -488,8 +509,10 @@ Library consumers that have not installed engine options can use the following e
 | `NYX_CONSTRAINT` | `--constraint-solving` |
 | `NYX_ABSTRACT_INTERP` | `--abstract-interp` |
 | `NYX_CONTEXT_SENSITIVE` | `--context-sensitive` |
+| `NYX_ADAPTIVE_SUMMARIES` | `--adaptive-summaries` |
 | `NYX_SYMEX`, `NYX_CROSS_FILE_SYMEX`, `NYX_SYMEX_INTERPROC` | `--symex` and friends |
 | `NYX_SMT` | `--smt` (requires a solver-enabled build) |
 | `NYX_BACKWARDS` | `--backwards-analysis` |
 | `NYX_PARSE_TIMEOUT_MS` | `--parse-timeout-ms` |
 | `NYX_MAX_ORIGINS`, `NYX_MAX_POINTSTO` | `--max-origins`, `--max-pointsto` |
+| `NYX_ENV_SOURCES` | `--env-sources` |

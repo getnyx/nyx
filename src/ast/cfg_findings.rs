@@ -2,13 +2,11 @@
 
 use super::diagnostics::{build_taint_diag, byte_offset_to_point, resolve_file_rel};
 use super::parsed_file::ParsedFile;
-#[cfg(not(feature = "dynamic"))]
 use super::paths::rust_cargo_build_or_test_only_file;
 use super::paths::{is_test_file, is_test_support_path};
 use super::queries::{
     is_python_deser_inside_unittest_assertion, is_ruby_deser_inside_test_assertion,
 };
-#[cfg(not(feature = "dynamic"))]
 use super::suppression::proven_operator_only_sinks;
 use crate::cfg_analysis;
 use crate::commands::scan::Diag;
@@ -32,6 +30,7 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
             | "cfg-resource-leak"
             | "cfg-error-fallthrough"
             | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     ) || id.starts_with("cfg-unreachable-")
 }
 
@@ -43,7 +42,10 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
 fn is_preproc_whole_function_rule(id: &str) -> bool {
     matches!(
         id,
-        "state-double-close" | "state-use-after-close" | "cfg-buffer-overflow"
+        "state-double-close"
+            | "state-use-after-close"
+            | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     )
 }
 
@@ -267,8 +269,25 @@ impl ParsedFile<'_> {
         } else {
             Some(&cross_package_imports)
         };
-        let taint_results = crate::taint::analyse_file_with_lowered(
+        #[cfg(not(feature = "dynamic"))]
+        let refined = super::rust_format_input::refined_bodies(
+            self,
+            cfg,
+            global_summaries,
+            &namespace,
+            scan_root,
+        );
+        let body_for_finding = |id| {
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(body) = refined.get(&id) {
+                return body;
+            }
+            self.file_cfg.body(id)
+        };
+        let mut taint_results = crate::taint::analyse_file_with_lowered(
             &self.file_cfg,
+            #[cfg(not(feature = "dynamic"))]
+            Some(&refined),
             self.local_summaries(),
             global_summaries,
             caller_lang,
@@ -279,15 +298,178 @@ impl ParsedFile<'_> {
             callee_bodies,
             cross_package_imports_ref,
         );
+        if caller_lang == Lang::Rust {
+            let inherited_format = std::cell::LazyCell::new(|| {
+                super::rust_format_scope::inherits_format(self.source.path, scan_root)
+            });
+            // A response constructor's body is judged as a `format!` template,
+            // which a macro inherited from a parent module can replace.
+            taint_results.retain(|finding| {
+                body_for_finding(finding.body_id).graph[finding.sink]
+                    .rust_html_response_ctor
+                    .is_none()
+                    || !*inherited_format
+            });
+            let consumed = std::cell::LazyCell::new(|| {
+                let mut sites = std::collections::HashSet::new();
+                for finding in &taint_results {
+                    for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE, Cap::OPEN_REDIRECT] {
+                        if finding.effective_sink_caps.contains(cap) {
+                            let source = finding.source_span.unwrap_or_else(|| {
+                                body_for_finding(finding.body_id).graph[finding.source]
+                                    .classification_span()
+                                    .0
+                            });
+                            sites.insert((finding.body_id, source, cap.bits()));
+                        }
+                    }
+                }
+                sites
+            });
+            let mut emit = |source_byte,
+                            sink_byte,
+                            sink_kind,
+                            id: &str,
+                            message: &str,
+                            severity: crate::patterns::Severity| {
+                let location = |offset, kind: &str| {
+                    let point = byte_offset_to_point(&self.source.tree, offset);
+                    SpanEvidence {
+                        path: self.source.file_path_str.to_string(),
+                        line: (point.row + 1) as u32,
+                        col: (point.column + 1) as u32,
+                        kind: kind.to_owned(),
+                        snippet: None,
+                    }
+                };
+                let construction = location(sink_byte, sink_kind);
+                out.push(Diag {
+                    path: construction.path.clone(),
+                    line: construction.line as usize,
+                    col: construction.col as usize,
+                    id: id.to_owned(),
+                    severity,
+                    category: FindingCategory::Security,
+                    message: Some(message.to_owned()),
+                    confidence: Some(crate::evidence::Confidence::Medium),
+                    evidence: Some(Evidence {
+                        source: Some(location(source_byte, "source")),
+                        sink: Some(construction),
+                        ..Default::default()
+                    }),
+                    path_validated: false,
+                    guard_kind: None,
+                    labels: Vec::new(),
+                    rank_score: None,
+                    rank_reason: None,
+                    exposure: None,
+                    suppressed: false,
+                    suppression: None,
+                    triage_state: "open".into(),
+                    triage_note: String::new(),
+                    rollup: None,
+                    finding_id: String::new(),
+                    alternative_finding_ids: Vec::new(),
+                    stable_hash: 0,
+                });
+            };
+            if let Some(globals) = global_summaries {
+                for candidate in &self.file_cfg.rust_credential_comparisons {
+                    if candidate.confirmed(globals, &namespace, self.source.path, scan_root)
+                        && (!candidate.uses_format || !*inherited_format)
+                    {
+                        let (id, message) = candidate.diagnostic();
+                        emit(
+                            candidate.source,
+                            candidate.comparison,
+                            "comparison",
+                            id,
+                            message,
+                            crate::patterns::Severity::Medium,
+                        );
+                    }
+                }
+                for decision in &self.file_cfg.rust_client_decisions {
+                    if let Some((id, message)) = decision.confirmed(globals, &namespace)
+                        && (!decision.uses_format || !*inherited_format)
+                    {
+                        emit(
+                            decision.source,
+                            decision.site,
+                            "comparison",
+                            id,
+                            &message,
+                            crate::patterns::Severity::High,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(feature = "dynamic"))]
+            for finding in &self.file_cfg.rust_unverified_auth {
+                let (id, message) = finding.diagnostic();
+                emit(
+                    finding.source,
+                    finding.sink,
+                    "decision",
+                    id,
+                    message,
+                    crate::patterns::Severity::Medium,
+                );
+            }
+            for (body, candidate) in self
+                .file_cfg
+                .bodies
+                .iter()
+                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
+            {
+                for &kind in candidate.kinds {
+                    // The candidate body has a single request read and one use of
+                    // that value. Prefer a modeled sink of the same kind when it consumes that input.
+                    if consumed.contains(&(
+                        body.meta.id,
+                        candidate.source,
+                        kind.capability().bits(),
+                    )) || !candidate.confirmed(kind, global_summaries, &namespace)
+                        || (kind != crate::cfg::rust_returned_text::TemplateKind::Sql
+                            && *inherited_format)
+                    {
+                        continue;
+                    }
+                    emit(
+                        candidate.source,
+                        candidate.construction,
+                        "construction",
+                        kind.id(),
+                        kind.message(),
+                        crate::patterns::Severity::Medium,
+                    );
+                }
+            }
+        }
         // Drain the path-safe-suppressed sink-span set published by the
         // SSA taint engine.  Used below by the state-analysis pass to
         // suppress `state-unauthed-access` on sinks the taint engine has
         // already proved cannot reach a privileged location.
         let path_safe_suppressed_spans =
             crate::taint::ssa_transfer::take_path_safe_suppressed_spans();
+
+        // Environment values read by a Cargo build script or by a file
+        // compiled only for tests come from the developer or CI running
+        // cargo, not from a deployment.  Only the operator policy draws
+        // that line; under the attacker policy every read is a source.
+        let env_set_by_cargo_run = caller_lang == Lang::Rust
+            && !cfg.scanner.include_nonprod
+            && !taint_results.is_empty()
+            && crate::utils::analysis_options::env_reads_are_operator_input()
+            && rust_cargo_build_or_test_only_file(
+                self.source.tree.root_node(),
+                self.source.bytes,
+                self.source.path,
+            );
+
         #[cfg(feature = "dynamic")]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &body_for_finding(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open
@@ -317,6 +499,12 @@ impl ParsedFile<'_> {
                 && !is_test_support_path(Path::new(&loc.file_rel))
                 && resolve_file_rel(&loc.file_rel, scan_root, self.source.path)
                     != self.source.path.to_string_lossy()
+            {
+                continue;
+            }
+
+            if env_set_by_cargo_run
+                && finding.source_kind == crate::labels::SourceKind::EnvironmentConfig
             {
                 continue;
             }
@@ -335,18 +523,8 @@ impl ParsedFile<'_> {
         }
 
         #[cfg(not(feature = "dynamic"))]
-        let env_set_by_cargo_run = caller_lang == Lang::Rust
-            && !cfg.scanner.include_nonprod
-            && !taint_results.is_empty()
-            && rust_cargo_build_or_test_only_file(
-                self.source.tree.root_node(),
-                self.source.bytes,
-                self.source.path,
-            );
-
-        #[cfg(not(feature = "dynamic"))]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &body_for_finding(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open
@@ -380,9 +558,6 @@ impl ParsedFile<'_> {
                 continue;
             }
 
-            // Environment values read by a Cargo build script or by a file
-            // compiled only for tests come from the developer or CI running
-            // cargo, not from a deployment.
             if env_set_by_cargo_run
                 && finding.source_kind == crate::labels::SourceKind::EnvironmentConfig
             {
@@ -419,11 +594,23 @@ impl ParsedFile<'_> {
         let module_constant_collections =
             cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
         let java_raw_lexing = std::cell::OnceCell::new();
+        // Sinks the taint engine proved read nothing but constants and
+        // proven operator-config reads: an operator-set value is no more an
+        // input than a literal, so the structural rule has nothing to report
+        // there.  A sink that also reads a formal, a call result or any other
+        // value the proof cannot account for is left to the rule.  Empty
+        // under the attacker policy, which records no such proof.
+        let operator_only_sinks = proven_operator_only_sinks();
         let noreturn_functions = cfg_analysis::error_handling::noreturn_function_names(
             &self.file_cfg.bodies,
             caller_lang,
             &self.source.tree,
             self.source.bytes,
+        );
+        let buffer_file = cfg_analysis::buffers::BufferFile::new(
+            self.source.tree.root_node(),
+            self.source.bytes,
+            caller_lang,
         );
         #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
@@ -470,15 +657,11 @@ impl ParsedFile<'_> {
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
                 noreturn_functions: Some(&noreturn_functions),
+                tree: Some(&self.source.tree),
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.
-            let buffer_findings = cfg_analysis::buffers::findings(
-                body,
-                self.source.tree.root_node(),
-                self.source.bytes,
-                caller_lang,
-            );
+            let buffer_findings = cfg_analysis::buffers::findings_in_file(body, &buffer_file);
             for cf in cfg_analysis::run_all(&cfg_ctx)
                 .into_iter()
                 .chain(buffer_findings)
@@ -489,6 +672,11 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
+                {
+                    continue;
+                }
+                if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
                 {
                     continue;
                 }
@@ -599,14 +787,6 @@ impl ParsedFile<'_> {
         }
 
         #[cfg(not(feature = "dynamic"))]
-        // Sinks the taint engine proved read nothing but constants and
-        // proven operator-config reads: an operator-set value is no more an
-        // input than a literal, so the structural rule has nothing to report
-        // there.  A sink that also reads a formal, a call result or any other
-        // value the proof cannot account for is left to the rule.
-        let operator_only_sinks = proven_operator_only_sinks();
-
-        #[cfg(not(feature = "dynamic"))]
         let input_bodies = cfg_analysis::input_reachable_bodies(
             &self.file_cfg.bodies,
             &self.file_cfg.entry_kinds,
@@ -670,12 +850,7 @@ impl ParsedFile<'_> {
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.
-            let buffer_findings = cfg_analysis::buffers::findings(
-                body,
-                self.source.tree.root_node(),
-                self.source.bytes,
-                caller_lang,
-            );
+            let buffer_findings = cfg_analysis::buffers::findings_in_file(body, &buffer_file);
             for cf in cfg_analysis::run_all(&cfg_ctx)
                 .into_iter()
                 .chain(buffer_findings)
@@ -686,6 +861,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }

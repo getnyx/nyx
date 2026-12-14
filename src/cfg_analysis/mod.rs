@@ -58,6 +58,7 @@ pub mod guards;
 pub(crate) mod java_sql;
 #[cfg(not(feature = "dynamic"))]
 mod param_basis;
+pub(crate) mod rust_values;
 
 #[cfg(not(feature = "dynamic"))]
 pub use param_basis::FileFacts;
@@ -266,6 +267,9 @@ pub struct AnalysisContext<'a> {
     /// [`error_handling::noreturn_function_names`]).  `None` on call sites
     /// that have not threaded the facts through.
     pub noreturn_functions: Option<&'a error_handling::LocalFunctionFacts>,
+    /// Syntax tree of the file.  Lets structural passes read the shape of a
+    /// statement.  `None` when the caller has no tree.
+    pub tree: Option<&'a tree_sitter::Tree>,
 }
 #[cfg(not(feature = "dynamic"))]
 pub struct AnalysisContext<'a> {
@@ -493,6 +497,19 @@ pub fn run_all(ctx: &AnalysisContext) -> Vec<CfgFinding> {
 
     findings
         .retain(|f| !(f.rule_id == "cfg-unguarded-sink" && unreachable_spans.contains(&f.span)));
+
+    // A sink the builder synthesized (no written call) is not reported as
+    // unreachable, so drop an unguarded-sink finding on one in dead code too.
+    let synthetic_sink = |f: &CfgFinding| {
+        f.rule_id == "cfg-unguarded-sink"
+            && f.evidence
+                .first()
+                .is_some_and(|&n| ctx.cfg[n].synthetic_sink)
+    };
+    if findings.iter().any(synthetic_sink) {
+        let reachable = dominators::reachable_set(ctx.cfg, ctx.entry);
+        findings.retain(|f| !(synthetic_sink(f) && !reachable.contains(&f.evidence[0])));
+    }
 
     scoring::score_findings(&mut findings, ctx);
     findings.sort_by(|a, b| {

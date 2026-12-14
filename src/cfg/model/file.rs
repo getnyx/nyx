@@ -13,6 +13,8 @@ pub struct LocalFuncSummary {
     pub sink_caps: Cap,
     pub param_count: usize,
     pub param_names: Vec<String>,
+    #[cfg(not(feature = "dynamic"))]
+    pub python_predicate_signature: Option<Box<crate::cfg::python_predicate::Signature>>,
     /// Which parameter indices (0‑based) flow through to the return value.
     pub propagating_params: Vec<usize>,
     /// Which parameter indices flow to internal sinks.
@@ -50,9 +52,24 @@ pub enum BodyKind {
     AnonymousFunction,
 }
 
+/// A C++ formal declared as a reference to a modifiable object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceParam {
+    /// Position in `BodyMeta::params`.
+    pub index: usize,
+    /// The referenced object is a pointer or an array (`char *&p`), so a
+    /// write through it without rebinding it lands in storage that copies
+    /// of the caller's pointer share.
+    pub indirect: bool,
+}
+
 /// Metadata for a single executable body.
 #[derive(Debug, Clone)]
 pub struct BodyMeta {
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) format_input: Option<Box<crate::cfg::rust_format_input::FormatInput>>,
+    /// Direct request data interpolated into a returned template.
+    pub returned_request_text: Option<Box<crate::cfg::rust_returned_text::ReturnedRequestText>>,
     pub id: BodyId,
     pub kind: BodyKind,
     pub name: Option<String>,
@@ -75,6 +92,8 @@ pub struct BodyMeta {
     /// being validated.  Closes the residual gap behind CVE-2026-25544.
     pub param_destructured_fields: Vec<Vec<String>>,
     pub param_count: usize,
+    /// The enclosing local dispatcher provides all callback argument flows.
+    pub(crate) local_event_callback: bool,
     pub span: (usize, usize),
     pub parent_body_id: Option<BodyId>,
     /// Canonical identity for this body.
@@ -100,7 +119,8 @@ pub struct BodyMeta {
     /// appears as a path capture in a framework routing decorator on this
     /// function (Flask `@app.route("/users/<name>")`, blueprint-prefixed
     /// `@bp.get("/u/<int:id>")`, FastAPI / Starlette verb decorators,
-    /// Sinatra `:name` segments). For Java, `true` iff the formal carries a
+    /// Sinatra `:name` segments), or a Flask parser supplies that keyword
+    /// from a request field in a static scan. For Java, `true` iff the formal carries a
     /// Spring / JAX-RS binding annotation or has a non-infrastructure type
     /// (see `params::java_formal_is_request_bound`). For TypeScript, `true`
     /// iff the formal carries a request-binding parameter decorator (NestJS
@@ -119,6 +139,10 @@ pub struct BodyMeta {
     /// body does not bind (module-level or captured variables) leave the
     /// body.  Sorted and deduplicated; empty for other languages.
     pub declared_names: Vec<String>,
+    /// C++ only: the formals declared as references to a modifiable object
+    /// (`std::string &out`, `char *&p`).  Through them the body may write
+    /// objects its caller owns.  Sorted by position; empty elsewhere.
+    pub out_reference_params: Vec<ReferenceParam>,
     #[cfg(not(feature = "dynamic"))]
     /// Accessor shape of a method (a setter storing parameters into receiver
     /// fields, a getter returning one).  PHP only; `None` elsewhere and for
@@ -132,6 +156,7 @@ pub struct BodyMeta {
 
 /// A single executable body's CFG plus metadata.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "dynamic"), derive(Clone))]
 pub struct BodyCfg {
     pub meta: BodyMeta,
     pub graph: Cfg,
@@ -170,6 +195,10 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 /// All CFGs for a file.
 #[derive(Debug)]
 pub struct FileCfg {
+    pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) rust_unverified_auth: Vec<crate::cfg::rust_unverified_auth::Finding>,
+    pub(crate) rust_client_decisions: Vec<crate::cfg::rust_client_auth::Decision>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,
     /// Import alias bindings: local alias → (original name, module path).
@@ -228,6 +257,8 @@ pub struct FileCfg {
     /// identifier and would otherwise treat the binding as runtime-dynamic).
     /// Empty for non-Java files.
     pub class_constant_scalars: HashMap<String, String>,
+    /// C functions whose explicit return statements all select string literals.
+    pub(crate) c_literal_returns: std::collections::HashSet<BodyId>,
     /// Qualified owners of Java methods proven to return fixed string text.
     pub(crate) java_constant_return_owners: HashMap<BodyId, String>,
 }
@@ -257,5 +288,39 @@ impl FileCfg {
     /// Total CFG node count across all bodies.
     pub fn total_node_count(&self) -> usize {
         self.bodies.iter().map(|b| b.graph.node_count()).sum()
+    }
+}
+
+impl BodyCfg {
+    /// Insert a synthetic definition before continuing along the original outgoing edges.
+    pub(in crate::cfg) fn insert_after(&mut self, after: NodeIndex, store: NodeInfo) {
+        use petgraph::visit::EdgeRef;
+        let store = self.graph.add_node(store);
+        while let Some((edge, next, kind)) = self
+            .graph
+            .edges(after)
+            .next()
+            .map(|e| (e.id(), e.target(), *e.weight()))
+        {
+            self.graph.remove_edge(edge);
+            self.graph.add_edge(store, next, kind);
+        }
+        self.graph.add_edge(after, store, EdgeKind::Seq);
+    }
+
+    /// Insert a synthetic node that every path into `before` passes first.
+    pub(in crate::cfg) fn insert_before(&mut self, before: NodeIndex, node: NodeInfo) {
+        use petgraph::visit::EdgeRef;
+        let node = self.graph.add_node(node);
+        while let Some((edge, prev, kind)) = self
+            .graph
+            .edges_directed(before, petgraph::Direction::Incoming)
+            .next()
+            .map(|e| (e.id(), e.source(), *e.weight()))
+        {
+            self.graph.remove_edge(edge);
+            self.graph.add_edge(prev, node, kind);
+        }
+        self.graph.add_edge(node, before, EdgeKind::Seq);
     }
 }

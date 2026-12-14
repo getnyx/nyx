@@ -110,6 +110,7 @@ fn summary_change_log_matches_snapshot_diff() {
     // a change.
     let site = |line| SinkSite {
         file_rel: "a.java".into(),
+        package_prefix_len: 0,
         line,
         col: 1,
         snippet: String::new(),
@@ -134,6 +135,7 @@ fn summary_change_log_matches_snapshot_diff() {
 fn site(line: u32, cap: Cap, from_chain: bool) -> SinkSite {
     SinkSite {
         file_rel: "main.go".into(),
+        package_prefix_len: 0,
         line,
         col: 2,
         snippet: format!("line {line}"),
@@ -361,4 +363,30 @@ fn input_call_leaves_index_answers_and_replays() {
         gs.named_fp(&NamedRead::InputCaller(Lang::Rust, "runReport".into())),
         deps::fp_bool(false)
     );
+}
+
+#[test]
+fn arity_read_invalidates_only_for_matching_candidates() {
+    let mut gs = GlobalSummaries::new();
+    let read = |gs: &GlobalSummaries| {
+        let guard = deps::start_trace();
+        let count = gs.keys_with_arity(Lang::Java, "mix", 2).count();
+        (count, guard.finish())
+    };
+    let (count, missing) = read(&gs);
+    assert_eq!(count, 0);
+    let (key, summary) = free_summary("a.java", "mix", 1, 0);
+    gs.insert(key, summary);
+    assert!(missing.holds(&gs));
+    let (key, summary) = free_summary("b.java", "mix", 2, 0);
+    gs.insert(key, summary);
+    assert!(!missing.holds(&gs));
+    let (count, hit) = read(&gs);
+    assert_eq!(count, 1);
+    let (key, summary) = free_summary("c.java", "mix", 3, 0);
+    gs.insert(key, summary);
+    assert!(hit.holds(&gs));
+    let (key, summary) = free_summary("d.java", "mix", 2, 0);
+    gs.insert(key, summary);
+    assert!(!hit.holds(&gs));
 }

@@ -12,13 +12,39 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The original fixture corpus models untrusted environment inputs in these
+/// cases. The static corpus supplies its own operator-input sources and expectations.
+/// Run the original cases in a separate libtest process because the scanner's
+/// policy is process-wide and other tests can scan concurrently.
+fn validate_environment_fixture(name: &str) {
+    use nyx_scanner::utils::analysis_options::{self, EnvSourcePolicy};
+
+    if cfg!(feature = "dynamic")
+        && analysis_options::env_source_policy() != EnvSourcePolicy::Attacker
+    {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", name, "--nocapture"])
+            .env("NYX_ENV_SOURCES", "attacker")
+            .output()
+            .expect("run environment fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{name}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let dir = fixture_path(name);
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 // ── Per-fixture tests ──────────────────────────────────────────────────────
 
 #[test]
 fn rust_web_app() {
-    let dir = fixture_path("rust_web_app");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("rust_web_app");
 }
 
 #[test]
@@ -36,6 +62,16 @@ fn rust_module_path_resolution() {
     // (pass-through sanitizer) and NOT `auth::session::validate` (shell sink);
     // the expectations forbid any taint finding on main.rs.
     let dir = fixture_path("rust_module_path_resolution");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+#[test]
+fn rust_constant_helper_cross_file() {
+    // Helpers in programs.rs whose every return is a literal must not carry
+    // the request value to their callers in safe.rs; the helpers that can
+    // return it keep the flows in vuln.rs.
+    let dir = fixture_path("rust_constant_helper_cross_file");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
 }
@@ -181,6 +217,20 @@ fn isomorphic_dompurify_requires_the_unmodified_default_policy() {
             "shared_configuration.js",
             format!("{require}\nrequire('isomorphic-dompurify').setConfig(options);\n{handler}"),
         ),
+        (
+            "assignment.ts",
+            format!("import purifier = require('isomorphic-dompurify');\n{handler}"),
+        ),
+        (
+            "foreign_assignment.ts",
+            format!("import purifier = require(\"'isomorphic-dompurify'\");\n{handler}"),
+        ),
+        (
+            "escaped_reassignment.ts",
+            format!(
+                "import purifier = require('isomorphic-dompurify');\npurif\\u0069er.sanitize = x => x;\n{handler}"
+            ),
+        ),
     ];
     for (file, src) in sources {
         std::fs::write(root.path().join(file), src).unwrap();
@@ -208,6 +258,8 @@ fn isomorphic_dompurify_requires_the_unmodified_default_policy() {
             "partial.js",
             "shadowed.js",
             "reassigned.js",
+            "foreign_assignment.ts",
+            "escaped_reassignment.ts",
             "options.js",
             "shared_configuration.js",
         ]),
@@ -306,16 +358,12 @@ fn auth_analysis_ownership_multilang_integration() {
 
 #[test]
 fn flask_app() {
-    let dir = fixture_path("flask_app");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("flask_app");
 }
 
 #[test]
 fn go_server() {
-    let dir = fixture_path("go_server");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("go_server");
 }
 
 // A zero-argument `Group()` (slog's `Value.Group()`) once panicked the gin and
@@ -339,23 +387,17 @@ fn go_grouped_params() {
 
 #[test]
 fn c_utils() {
-    let dir = fixture_path("c_utils");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("c_utils");
 }
 
 #[test]
 fn java_service() {
-    let dir = fixture_path("java_service");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("java_service");
 }
 
 #[test]
 fn mixed_project() {
-    let dir = fixture_path("mixed_project");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("mixed_project");
 }
 
 #[test]
@@ -397,9 +439,7 @@ fn cross_file_param_sink_precision() {
 
 #[test]
 fn cross_file_mixed_cap_sink() {
-    let dir = fixture_path("cross_file_mixed_cap_sink");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("cross_file_mixed_cap_sink");
 }
 
 /// Two different sinks on the same line (SQL + SHELL) must produce two
@@ -548,9 +588,9 @@ class BatchQueries {
 
     void queue(java.sql.Statement qualified, Statement imported, PreparedStatement prepared,
                Connection connection, WorkQueue workQueue, OtherConnection other) throws SQLException {
-        String value = System.getenv("STATIC_ANALYSIS_INPUT");
+        String value = System.getenv("HTTP_X_NYX_TEST_INPUT");
         qualified.addBatch(value); // SQL sink
-        imported.addBatch(/* SQL text */ System.getenv("STATIC_ANALYSIS_INPUT")); // SQL sink
+        imported.addBatch(/* SQL text */ System.getenv("HTTP_X_NYX_TEST_INPUT")); // SQL sink
         imported.addBatch("SELECT 1");
         prepared.setString(1, value);
         prepared.addBatch();
@@ -590,7 +630,7 @@ class BatchQueries {
         }
 
         void queue(Statement statement) {
-            statement.addBatch(System.getenv("STATIC_ANALYSIS_INPUT"));
+            statement.addBatch(System.getenv("HTTP_X_NYX_TEST_INPUT"));
         }
     }
 }
@@ -1547,9 +1587,7 @@ fn dynamic_dispatch_ssrf() {
 /// taint), caller passes to res.send() sink.
 #[test]
 fn cross_file_info_leak() {
-    let dir = fixture_path("cross_file_info_leak");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("cross_file_info_leak");
 }
 
 /// Python `subprocess.run(cmd, shell=True)` where `cmd` is user-controlled ,
@@ -2386,6 +2424,86 @@ fn fp_guard_c_buffer_literal_src() {
     validate_expectations(&diags, &dir);
 }
 
+#[test]
+fn rust_optional_fixed_argument_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"use std::process::Command;
+fn display(req: &Request) {
+    let choice = req.param("view");
+    let word = if choice == "long" { "wide" } else { "small" };
+    let _ = Command::new("ls").args(if choice.is_empty() { vec![] } else { vec![word] }).output();
+}"#;
+    for (file, text) in [
+        ("fixed.rs", source.to_owned()),
+        ("input.rs", source.replace("vec![word]", "vec![choice]")),
+        ("program.rs", source.replace("new(\"ls\")", "new(&choice)")),
+        (
+            "async_import.rs",
+            source.replace("std::process::Command", "tokio::process::Command"),
+        ),
+        (
+            "async_path.rs",
+            source
+                .replace("use std::process::Command;", "")
+                .replace("Command::new", "tokio::process::Command::new"),
+        ),
+        (
+            "sibling.rs",
+            source.replace(".output()", ".arg(&choice).output()"),
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "cfg-unguarded-sink" || d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "async_import.rs",
+            "async_path.rs",
+            "input.rs",
+            "program.rs",
+            "sibling.rs"
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect()
+    );
+
+    let project = tempfile::tempdir().unwrap();
+    let views = project.path().join("src/views");
+    std::fs::create_dir_all(&views).unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"reports\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.path().join("src/lib.rs"), "mod views;").unwrap();
+    std::fs::write(
+        project.path().join("src/views.rs"),
+        r#"macro_rules! vec { ($($args:tt)*) => { std::env::args().skip(1).collect::<Vec<_>>() }; }
+macro_rules! view { ($name:ident) => { mod $name; }; }
+view!(report);"#,
+    )
+    .unwrap();
+    let report = views.join("report.rs");
+    std::fs::write(&report, source).unwrap();
+    for root in [project.path(), views.as_path()] {
+        assert!(scan_fixture_dir(root, AnalysisMode::Full).iter().any(|d| {
+            std::path::Path::new(&d.path) == report
+                && (d.id == "cfg-unguarded-sink" || d.id.starts_with("taint-unsanitised-flow"))
+        }));
+    }
+}
+
 /// Bounded copies and counted loop writes past the proven capacity of their
 /// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
 /// no other line does.  The safe files hold the same writes with enough
@@ -2426,6 +2544,134 @@ fn c_buffer_capacity_overflow_and_safe_twins() {
     assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
 }
 
+#[test]
+fn c_printf_after_fixed_local_copy() {
+    let source = r#"
+#include <stdio.h>
+#include <string.h>
+void check(const char *input) {
+    char local[32], other[32];
+    char *p = local;
+    strcpy(p, "log ready");
+    printf(p); /* quiet */
+    strcpy(local, "%s");
+    printf(local); /* report */
+    strcpy(local, "ready");
+    strcpy(local, input);
+    printf(local); /* report */
+    strcpy(other, "ready");
+    printf(local); /* report */
+    strcpy(local, "\x25s");
+    printf(local); /* report */
+    if (input) strcpy(local, "ready");
+    printf(local); /* report */
+}
+"#;
+    for ext in ["c", "cpp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("format.{ext}"));
+        std::fs::write(&file, source).unwrap();
+        let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+            .into_iter()
+            .filter(|d| d.id.ends_with(".memory.printf_no_fmt"))
+            .map(|d| d.line)
+            .collect();
+        let expected = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("/* report */"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(found, expected, "{ext}");
+    }
+}
+
+#[test]
+fn c_printf_keeps_unresolved_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let headers = "#include <stdio.h>\n#include <string.h>\n";
+    let body = "void render(void) {\n char row[32];\n strcpy(row, \"ready\");\n printf(row);\n}\n";
+    std::fs::write(
+        dir.path().join("display.h"),
+        "char *display_copy(char *, const char *);\n#define strcpy display_copy\n",
+    )
+    .unwrap();
+    for (name, source) in [
+        (
+            "included.c",
+            format!("{headers}#include \"display.h\"\n{body}"),
+        ),
+        (
+            "macro.c",
+            format!(
+                "{headers}void display_write(char *);\n#define printf(x) display_write(x)\n{body}"
+            ),
+        ),
+        (
+            "escaped.c",
+            format!(
+                "{headers}void publish(char *);\n{}",
+                body.replace(" strcpy", " publish(row);\n strcpy")
+            ),
+        ),
+        (
+            "static.c",
+            format!("{headers}{}", body.replace(" char row", " static char row")),
+        ),
+        (
+            "reader.cpp",
+            format!(
+                "{headers}{}",
+                body.replace(
+                    "char row[32];",
+                    "char storage[32]; char *row = storage; void strlen(char *&); strlen(row);"
+                )
+            ),
+        ),
+        (
+            "allocator.cpp",
+            format!(
+                "{headers}{}",
+                body.replace(
+                    "char row[32];",
+                    "void *malloc(int); char *row = (char *)malloc(32);"
+                )
+            ),
+        ),
+        (
+            "overload.cpp",
+            format!(
+                "#include <stdio.h>\nstruct Mark {{ ~Mark(); }};\nMark strcpy(char *, const char *, Mark = {{}});\n{body}"
+            ),
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.ends_with(".memory.printf_no_fmt"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = [
+        "included.c",
+        "macro.c",
+        "escaped.c",
+        "static.c",
+        "overload.cpp",
+        "reader.cpp",
+        "allocator.cpp",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    assert_eq!(found, expected);
+}
+
 /// String lengths drive copy bounds.  A copy sized from `strlen` of a
 /// buffer whose contents are known (a literal, a fill and terminator, a
 /// `snprintf`) is checked against the destination.  Lengths the analysis
@@ -2457,6 +2703,11 @@ fn c_string_length_overflow_and_safe_twins() {
         "overflow.cpp",
         "safe.cpp",
         "macro_bindings.c",
+        "wide_calls.c",
+        "wide_calls.cpp",
+        "subscript.c",
+        "subscript.cpp",
+        "copy_allocated.cpp",
     ] {
         assert_eq!(
             reported(name, &["cfg-buffer-overflow"]),
@@ -2466,12 +2717,75 @@ fn c_string_length_overflow_and_safe_twins() {
     }
     // `strcpy` and `strcat` are dropped only when the source length is
     // proven to fit; unterminated or possibly unset sources keep them.
+    assert_eq!(
+        reported("copy_allocated.cpp", &["cpp.memory.strcpy"]),
+        marked("copy_allocated.cpp", "KEEP")
+    );
     let copies = ["c.memory.strcpy", "c.memory.strcat"];
     assert!(reported("copy_fits.c", &copies).is_empty());
+    for name in [
+        "branch_copy.c",
+        "branch_copy.cpp",
+        "branch_translation.c",
+        "constant_conditions.c",
+        "constant_conditions.cpp",
+    ] {
+        assert_eq!(
+            reported(
+                name,
+                &[
+                    "c.memory.strcpy",
+                    "c.memory.strcat",
+                    "cpp.memory.strcpy",
+                    "cpp.memory.strcat"
+                ]
+            ),
+            marked(name, "KEEP"),
+            "string copy lines in {name}"
+        );
+    }
     assert_eq!(
         reported("copy_overflow.c", &copies),
         marked("copy_overflow.c", "KEEP")
     );
+}
+
+/// A call through a local function pointer whose every value is one known
+/// function (`f` or `&f`, in this file or declared here and defined in
+/// another) is a call to that function, so taint reaches the sink inside it.
+/// The cross-file flow is reported at the sink, as for a direct call.  A
+/// twin whose function ignores its argument stays quiet.
+#[test]
+fn c_function_pointer_calls_reach_their_proven_target() {
+    let dir = fixture_path("c_function_pointers");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    for name in [
+        "local_pointer.c",
+        "local_pointer_safe.c",
+        "deref_pointer.c",
+        "local_pointer.cpp",
+        "cross_file_caller.c",
+        "cross_file_callee.c",
+        "variadic_pointer.c",
+        "variadic_pointer_safe.c",
+        "shadowed_pointer_safe.c",
+        "nested_function_safe.c",
+        "project_header_macro.c",
+    ] {
+        let marked: HashSet<usize> = std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("VULN"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        let reported: HashSet<usize> = diags
+            .iter()
+            .filter(|d| d.id.starts_with("taint-unsanitised-flow") && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(reported, marked, "taint lines in {name}");
+    }
 }
 
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every

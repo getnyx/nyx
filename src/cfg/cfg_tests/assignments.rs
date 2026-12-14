@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn c_variadic_sibling_call_preserves_argument_positions() {
+    let src = b"int report(char *left, char *right, char *next) {
+        int status = inspect(left, right) || fallback(next, 0, 1);
+        return status;
+    }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let (graph, _) = parse_and_build(src, lang, grammar);
+        let call = graph
+            .node_weights()
+            .find(|n| n.call.callee.as_deref() == Some("inspect"))
+            .unwrap();
+        assert_eq!(call.call.arg_uses, [vec!["left"], vec!["right"]]);
+    }
+}
+
+#[test]
 fn c_function_extracts_param_names() {
     let src = b"void handle_command(int cmd, char *arg) { }";
     let ts_lang = Language::from(tree_sitter_c::LANGUAGE);
@@ -489,6 +508,7 @@ fn left_assignment_list_indexed_bindings_recognise_ruby_destructure() {
 /// alignment (spread / list splat).
 #[test]
 fn rhs_array_literal_elements_recognise_per_language_shapes() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::RhsArraySlot;
     use crate::cfg::helpers::collect_rhs_array_literal_elements;
 
@@ -1522,4 +1542,105 @@ fn c_file_scope_array_literal_dropped_when_written() {
         ),
         None
     );
+}
+
+#[test]
+fn object_keys_do_not_read_same_named_variables() {
+    let src = b"const record = {port: 3, nested: {value: item.path}, short, [selector]: other};";
+    for lang in [
+        tree_sitter_javascript::LANGUAGE.into(),
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    ] {
+        let tree = parse_tree(src, lang);
+        let object = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("value")
+            .unwrap();
+        let mut idents = Vec::new();
+        helpers::collect_idents(object, src, &mut idents);
+        assert_eq!(idents, ["item", "path", "short", "selector", "other"]);
+        let mut with_paths = Vec::new();
+        let mut paths = Vec::new();
+        helpers::collect_idents_with_paths(object, src, &mut with_paths, &mut paths);
+        assert_eq!(with_paths, idents);
+        assert_eq!(paths, ["item.path"]);
+    }
+}
+
+#[test]
+fn php_concatenation_keeps_only_string_operands() {
+    for (expression, reads_input) in [
+        ("($value ? 'visible' : 'hidden')", false),
+        ("($value ? $value : 'hidden')", true),
+        ("($value ? 'visible' : $value)", true),
+        ("($value ?: 'hidden')", true),
+        ("($value ? 'on' : 'off') . $value", true),
+        ("($value ? 'on' : 'off') . $copy", true),
+        ("$options['shade'] . ($value ? 'on' : 'off')", true),
+        ("($value ? 'on' : 'off') . label()", true),
+        ("Palette::label('key') . ($value ? 'on' : 'off')", true),
+        (r#"($value ? "visible" : "hidden")"#, false),
+        (r#"($value ? "tone {$palette['shade']}" : "hidden")"#, true),
+        ("$value . ($value ? 'on' : 'off')", true),
+        (r#"($value ? "note $value" : 'hidden')"#, true),
+        ("($flag ? 'visible' $value : 'hidden')", true),
+        ("(($flag ? 'visible' : 'hidden') $value)", true),
+    ] {
+        let code = format!(
+            "<?php\nfunction line($value) {{ $text = '[' . {expression} . ']'; echo $text; }}"
+        );
+        let nodes = rmw_all_nodes(
+            code.as_bytes(),
+            "php",
+            Language::from(tree_sitter_php::LANGUAGE_PHP),
+        );
+        let assignment = nodes
+            .iter()
+            .find(|node| node.taint.defines.as_deref() == Some("text"))
+            .unwrap();
+        assert_eq!(
+            assignment.taint.uses.iter().any(|s| s == "value"),
+            reads_input,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn cpp_calls_record_arguments_bound_to_modifiable_references() {
+    let src = br#"
+void fill(std::string &);
+void show(const std::string &s, std::string copy);
+void pick(char *&p, int n = 0);
+struct Reader { void next(std::string &dst); };
+void run(Reader &r) {
+    std::string a, b, c;
+    char *p = 0;
+    fill(a);
+    show(b, c);
+    pick(p);
+    pick(p, 1, 2);
+    r.next(c);
+    fill(a.data);
+}
+"#;
+    let file_cfg = parse_to_file_cfg(src, "cpp", Language::from(tree_sitter_cpp::LANGUAGE));
+    let marked = |callee: &str| -> Vec<Vec<usize>> {
+        file_cfg
+            .bodies
+            .iter()
+            .flat_map(|b| b.graph.node_weights())
+            .filter(|n| n.call.callee.as_deref() == Some(callee))
+            .map(|n| n.call.reference_out_args.clone())
+            .collect()
+    };
+    assert_eq!(marked("fill"), [vec![0], vec![]]);
+    assert_eq!(marked("show"), [Vec::<usize>::new()]);
+    // The second call passes more arguments than `pick` takes.
+    assert_eq!(marked("pick"), [vec![0], vec![]]);
+    assert_eq!(marked("r.next"), [vec![0]]);
 }

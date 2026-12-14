@@ -1,25 +1,28 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, GateMatch, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
-    SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, GateMatch, Kind, LabelRule, ParamConfig,
+    RuntimeLabelRule, SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`os.getenv`, `os.environ`), one rule set per environment
+/// source policy (`EnvSourcePolicy`).  The registry puts the active set in front
+/// of [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["os.getenv", "os.environ"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    // ─────────── Sources ───────────
-    LabelRule {
+    }],
+    operator: &[LabelRule {
         matchers: &["os.getenv", "os.environ"],
         label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
-    },
+    }],
+};
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
     LabelRule {
         matchers: &[
             "request.args",
@@ -83,6 +86,10 @@ pub static RULES: &[LabelRule] = &[
     // `session(...)` so accidental field projections like
     // `obj.client.session` (chained-receiver lowering) don't get
     // mis-labelled as sources.
+    //
+    // A value read back from the server-side session already crossed the
+    // trust boundary, so writing it to the session again is not a
+    // `TRUST_BOUNDARY` flow.
     LabelRule {
         matchers: &[
             "request.session",
@@ -93,7 +100,7 @@ pub static RULES: &[LabelRule] = &[
             "session.get",
             "session.pop",
         ],
-        label: DataLabel::Source(Cap::all()),
+        label: DataLabel::Source(Cap::SESSION_READ),
         case_sensitive: true,
     },
     // Django-specific sources (case-sensitive to avoid request.get() dict method FP)
@@ -618,10 +625,12 @@ pub static RULES: &[LabelRule] = &[
     },
     // ─── XXE sinks ───
     //
-    // Python's stock `xml.sax.parseString` / `xml.sax.parse` parsers are
-    // XXE-vulnerable by default; `xml.dom.minidom.parseString` /
-    // `xml.dom.minidom.parse` likewise resolve external entities through
-    // the underlying expat parser unless the entity-loader is hardened.
+    // Standard library parse entry points. Since Python 3.7.1 their SAX
+    // parsers leave external general entities off unless the program
+    // calls `setFeature(feature_external_ges, True)`, and minidom without a
+    // parser never expands them. The CFG builder (`python_xml_entities`)
+    // drops this label where the parser is proven to leave them off and
+    // keeps it where the parser's state is not known.
     // Each entry is the dotted-module suffix; bare `parseString` / `parse`
     // are intentionally avoided to prevent collisions with JSON parsers
     // (`json.loads`), `lxml.etree.fromstring` is excluded — modern lxml

@@ -103,7 +103,7 @@ pub fn run_rules_on_bytes(
         out = run_parsed_cfg_rules(&parsed, cfg, global_summaries, scan_root);
     } else {
         // AST-only: no CFG construction (fast path preserved)
-        out.extend(source.run_ast_queries(cfg));
+        out.extend(source.run_ast_queries(cfg, global_summaries, scan_root));
         let parsed = ParsedFile::from_source(source, cfg);
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
         parsed.source.finalize_diags(&mut out, cfg);
@@ -122,7 +122,9 @@ fn run_parsed_cfg_rules(
     if cfg.scanner.mode == AnalysisMode::Full {
         // Layer B: suppress AST findings where taint confirmed safety.
         let suppression = TaintSuppressionCtx::build(parsed, &out);
-        let ast_findings = parsed.source.run_ast_queries(cfg);
+        let ast_findings = parsed
+            .source
+            .run_ast_queries(cfg, global_summaries, scan_root);
         out.extend(
             ast_findings
                 .into_iter()
@@ -154,7 +156,7 @@ pub(crate) fn run_pass2_rules_on_file(
     preparation: Preparation<'_>,
 ) -> NyxResult<Vec<Diag>> {
     let bytes = std::fs::read(path)?;
-    if let Some(parsed) = preparation.load(&bytes, path, scan_root) {
+    if let Some(parsed) = preparation.load(&bytes, path, cfg, scan_root) {
         let _span = tracing::debug_span!("run_rules", file = %path.display()).entered();
         maybe_inject_test_panic(path);
         return Ok(run_parsed_cfg_rules(
@@ -470,7 +472,9 @@ fn analyse_file_fused_impl(
 
     if cfg.scanner.mode == AnalysisMode::Full || cfg.scanner.mode == AnalysisMode::Ast {
         if report_findings {
-            let ast_findings = parsed.source.run_ast_queries(cfg);
+            let ast_findings = parsed
+                .source
+                .run_ast_queries(cfg, global_summaries, scan_root);
             // Layer B only applies when taint had the opportunity to evaluate
             if needs_cfg && cfg.scanner.mode == AnalysisMode::Full {
                 let suppression = TaintSuppressionCtx::build(&parsed, &out);
@@ -566,7 +570,7 @@ fn analyse_file_fused_impl(
     let cross_package_imports_for_this_file =
         parsed.cross_package_imports(scan_root, cfg.module_graph.as_deref());
 
-    preparation.record(&parsed);
+    preparation.record(&parsed, cfg);
     Ok(FusedResult {
         summaries,
         diags: out,

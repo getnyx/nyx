@@ -15,7 +15,11 @@
 //! which no environment read can be located, and a read of a variable the
 //! same file writes (`os.environ["X"] = v`, `os.Setenv("X", v)`,
 //! `process.env.X = v`): the program set that value itself, from data this
-//! pass does not follow.
+//! pass does not follow.  A proven read in the same expression as an
+//! attacker source gets the full attacker caps too, unless every such
+//! source is a server-side session read ([`Cap::SESSION_READ`]): the
+//! statement then carries those caps, so the environment read does not turn
+//! session data into request data.
 
 use super::{BodyCfg, FuncSummaries};
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule};
@@ -45,7 +49,8 @@ pub(super) fn decide_env_read_sources(
         written: std::cell::OnceCell::new(),
     };
     for body in bodies.iter_mut() {
-        let mut widened = false;
+        // Caps the pass added to some label of this body.
+        let mut widened = Cap::empty();
         for info in body.graph.node_weights_mut() {
             let has_operator_label = info
                 .taint
@@ -76,14 +81,16 @@ pub(super) fn decide_env_read_sources(
                     // environment read alone, so it needs the proof.  One that
                     // also carries other caps (a union with a partial source)
                     // is widened only when an unproven read is present.
-                    let widen = match verdict {
-                        Verdict::Proven => false,
-                        Verdict::Unproven => true,
-                        Verdict::NotFound => *c == Cap::OPERATOR_CONFIG,
+                    let added = match verdict {
+                        Verdict::Proven => Cap::empty(),
+                        Verdict::Unproven => Cap::all(),
+                        Verdict::NotFound if *c == Cap::OPERATOR_CONFIG => Cap::all(),
+                        Verdict::NotFound => Cap::empty(),
+                        Verdict::Mixed(attacker) => mixed_caps(attacker),
                     };
-                    if widen {
-                        *c = Cap::all();
-                        widened = true;
+                    if !c.contains(added) {
+                        *c |= added;
+                        widened |= added;
                     }
                 }
             }
@@ -97,20 +104,37 @@ pub(super) fn decide_env_read_sources(
                     let verdict = root
                         .descendant_for_byte_range(call.span.0, call.span.1)
                         .map_or(Verdict::NotFound, |n| ctx.scan(n, Some(&call.callee)));
-                    if verdict != Verdict::Proven {
-                        call.label_source = Cap::all();
-                        widened = true;
+                    let added = match verdict {
+                        Verdict::Proven => Cap::empty(),
+                        Verdict::Mixed(attacker) => mixed_caps(attacker),
+                        Verdict::Unproven | Verdict::NotFound => Cap::all(),
+                    };
+                    if !call.label_source.contains(added) {
+                        call.label_source |= added;
+                        widened |= added;
                     }
                 }
             }
         }
-        if widened
+        if !widened.is_empty()
             && let Some(key) = body.meta.func_key.as_ref()
             && let Some(summary) = summaries.get_mut(key)
             && summary.source_caps.contains(Cap::OPERATOR_CONFIG)
         {
-            summary.source_caps = Cap::all();
+            summary.source_caps |= widened;
         }
+    }
+}
+
+/// Caps a proven environment read takes on when its expression also reads
+/// attacker sources with `attacker` caps.  Session reads keep their own
+/// caps; any other source keeps the full set, as a source whose label omits
+/// an injection class still holds the raw request text.
+fn mixed_caps(attacker: Cap) -> Cap {
+    if attacker == Cap::SESSION_READ {
+        Cap::SESSION_READ
+    } else {
+        Cap::all()
     }
 }
 
@@ -122,6 +146,9 @@ enum Verdict {
     Unproven,
     /// No environment read under the node.
     NotFound,
+    /// Every environment read names operator config, and the expression
+    /// also reads attacker sources with these caps.
+    Mixed(Cap),
 }
 
 /// Per-file inputs of the decision.
@@ -162,7 +189,7 @@ impl Ctx<'_, '_, '_> {
         let mut stack = vec![node];
         let mut seen = 0usize;
         let mut objects: Vec<Node> = Vec::new();
-        let mut attacker_source = false;
+        let mut attacker_caps = Cap::empty();
         // When the statement's callee is the environment read itself, the
         // SSA proof of an operator-only sink skips operands named like its
         // path segments.
@@ -212,17 +239,16 @@ impl Ctx<'_, '_, '_> {
             }
             // An attacker source in the same expression
             // (`os.getenv("TOOL") + " " + request.args.get("t")`): the
-            // statement's one Source label would stand for both, so the
-            // statement keeps the attacker caps.
-            attacker_source |= !attacker_source && self.is_attacker_source(n);
+            // statement's one Source label stands for both, so it keeps the
+            // attacker caps ([`mixed_caps`]).
+            if attacker_caps != Cap::all() {
+                attacker_caps |= self.attacker_source_caps(n);
+            }
             let mut cursor = n.walk();
             stack.extend(n.named_children(&mut cursor));
         }
         if objects.is_empty() {
             return Verdict::NotFound;
-        }
-        if attacker_source {
-            return Verdict::Unproven;
         }
         // A variable outside the reads spelled like a segment of their paths
         // (`process.env.HOME + env`) is indistinguishable from the read's own
@@ -230,14 +256,20 @@ impl Ctx<'_, '_, '_> {
         if self.shadows_read_path(node, &objects, &segments) {
             return Verdict::Unproven;
         }
+        if !attacker_caps.is_empty() {
+            return Verdict::Mixed(attacker_caps);
+        }
         Verdict::Proven
     }
 
-    /// True when `n`, a call or a name outside any environment read,
-    /// classifies as a source an attacker can steer (`request.args.get(..)`,
-    /// `params`, `$_GET`).
-    fn is_attacker_source(&self, n: Node) -> bool {
+    /// The caps of the sources an attacker can steer (`request.args.get(..)`,
+    /// `params`, `$_GET`) that `n`, a call or a name outside any environment
+    /// read, classifies as.  Empty when it is none.
+    fn attacker_source_caps(&self, n: Node) -> Cap {
         const MAX_TEXT: usize = 256;
+        if self.lang == "python" && is_python_item_store_target(n) {
+            return Cap::empty();
+        }
         let text = match n.kind() {
             "call"
             | "call_expression"
@@ -254,11 +286,17 @@ impl Ctx<'_, '_, '_> {
             }
             _ => None,
         };
-        text.filter(|t| !t.is_empty() && t.len() <= MAX_TEXT)
-            .is_some_and(|t| {
-                crate::labels::classify_all(self.lang, &t, self.extra)
-                    .iter()
-                    .any(DataLabel::is_attacker_source)
+        let Some(text) = text.filter(|t| !t.is_empty() && t.len() <= MAX_TEXT) else {
+            return Cap::empty();
+        };
+        crate::labels::classify_all(self.lang, &text, self.extra)
+            .iter()
+            .filter(|label| label.is_attacker_source())
+            .fold(Cap::empty(), |caps, label| match label {
+                // A source counted as attacker input only by the policy
+                // carries no caps of its own beyond operator config.
+                DataLabel::Source(c) if !c.difference(Cap::OPERATOR_CONFIG).is_empty() => caps | *c,
+                _ => Cap::all(),
             })
     }
 
@@ -540,6 +578,23 @@ fn is_binding_target(n: Node) -> bool {
                 .iter()
                 .any(|f| same(p.child_by_field_name(f), child))
     })
+}
+
+/// True when `n` is the container of a Python item store
+/// (`session` in `session["k"] = v`): the statement writes it and does not
+/// read it as the stored value.
+fn is_python_item_store_target(n: Node) -> bool {
+    n.parent()
+        .filter(|subscript| {
+            subscript.kind() == "subscript" && same(subscript.child_by_field_name("value"), n)
+        })
+        .and_then(|subscript| {
+            let assignment = subscript.parent()?;
+            (assignment.kind() == "assignment"
+                && same(assignment.child_by_field_name("left"), subscript))
+            .then_some(())
+        })
+        .is_some()
 }
 
 /// First positional argument of a call's argument list.

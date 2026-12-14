@@ -16,6 +16,7 @@
     clippy::too_many_arguments,
     clippy::unnecessary_map_or
 )]
+mod adaptive;
 mod call_text;
 mod events;
 #[cfg(not(feature = "dynamic"))]
@@ -54,20 +55,12 @@ pub use inline::{CalleeSsaBody, CrossFileNodeMeta, populate_node_meta, rebuild_b
 pub(crate) use inline::{inline_cache_clear_epoch, inline_cache_fingerprint};
 use petgraph::graph::NodeIndex;
 use smallvec::SmallVec;
-#[cfg(not(feature = "dynamic"))]
 pub use state::{
     BindingKey, OperatorSinkFact, SsaTaintState, max_worklist_iterations, operator_sink_facts,
     origins_truncation_count, reset_all_validated_spans, reset_origins_observability,
     reset_path_safe_suppressed_spans, reset_worklist_observability, seed_lookup,
     set_max_origins_override, set_worklist_cap_override, take_all_validated_spans,
     take_path_safe_suppressed_spans, worklist_cap_hit_count,
-};
-#[cfg(feature = "dynamic")]
-pub use state::{
-    BindingKey, SsaTaintState, max_worklist_iterations, origins_truncation_count,
-    reset_all_validated_spans, reset_origins_observability, reset_path_safe_suppressed_spans,
-    reset_worklist_observability, seed_lookup, set_max_origins_override, set_worklist_cap_override,
-    take_all_validated_spans, take_path_safe_suppressed_spans, worklist_cap_hit_count,
 };
 use state::{
     MAX_WORKLIST_ITERATIONS, ORIGINS_TRUNCATION_COUNT, WORKLIST_CAP_HITS, effective_max_origins,
@@ -80,6 +73,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+pub(super) use summary_extract::extract_ssa_func_summary_with_constants;
 pub(crate) use summary_extract::{MAX_PROBE_PARAMS, detect_path_confined_return};
 pub use summary_extract::{extract_ssa_func_summary, extract_ssa_func_summary_full};
 
@@ -98,6 +92,8 @@ use branch::path_safety::apply_path_fact_branch_narrowing;
 use branch::path_safety::apply_path_fact_branch_narrowing_with_aliases;
 #[cfg(test)]
 use branch::successors::apply_branch_predicates;
+#[cfg(test)]
+use branch::successors::apply_shell_rejection;
 use branch::successors::compute_succ_states;
 #[cfg(test)]
 use branch::validation::null_check_true_branch_is_success;
@@ -112,11 +108,13 @@ pub(crate) use calls::local_names::{
     FuncNameIndex, LocalNameIndexGuard, resolve_local_func_key, resolve_local_func_key_query,
     split_qualifier,
 };
-pub(super) use calls::resolve::ResolveMemoScope;
-use calls::resolve::resolve_callee_hinted;
-use calls::resolve::resolve_callee_typed;
 #[cfg(not(feature = "dynamic"))]
-use calls::resolve::{ReceiverDecl, resolve_callee_full};
+use calls::resolve::ReceiverDecl;
+pub(super) use calls::resolve::ResolveMemoScope;
+use calls::resolve::resolve_callee_full;
+use calls::resolve::resolve_callee_hinted;
+#[cfg(not(feature = "dynamic"))]
+use calls::resolve::resolve_callee_typed;
 use calls::resolved_summary::{
     ResolvedSummary, effective_param_sanitizer, merge_resolved_summaries_fanout,
 };
@@ -458,6 +456,8 @@ mod namespace_qualifier_authority_tests {
             sanitizer_caps: Cap::empty(),
             sink_caps: Cap::empty(),
             param_count: arity,
+            #[cfg(not(feature = "dynamic"))]
+            python_predicate_signature: None,
             param_names: Vec::new(),
             propagating_params: Vec::new(),
             tainted_sink_params: Vec::new(),

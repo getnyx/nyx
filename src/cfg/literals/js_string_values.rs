@@ -118,7 +118,7 @@ fn containing_block(node: Node) -> Option<Node> {
     containing_statement(node)?.parent()
 }
 
-fn const_binding<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>, bool)> {
+pub(super) fn const_binding<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>, bool)> {
     let name = node.utf8_text(code).ok()?;
     let statement = containing_statement(node)?;
     for earlier in std::iter::successors(statement.prev_named_sibling(), |node| {
@@ -165,6 +165,15 @@ fn binding_used_only_at(read: Node, declaration: Option<Node>, scope: Node, code
 }
 
 fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -> bool {
+    js_binding_reads_match(read, scope, code, |node| other_uses.contains(&node))
+}
+
+pub(in crate::cfg) fn js_binding_reads_match(
+    read: Node,
+    scope: Node,
+    code: &[u8],
+    accepts: impl Fn(Node) -> bool,
+) -> bool {
     if read.fkind() != "identifier" {
         return false;
     }
@@ -173,9 +182,7 @@ fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -
     };
     let mut pending = vec![scope];
     while let Some(node) = pending.pop() {
-        if node.fkind() == "with_statement"
-            || (node.fkind() == "identifier" && node.utf8_text(code).ok() == Some("eval"))
-        {
+        if node.fkind() == "with_statement" {
             return false;
         }
         if matches!(
@@ -183,11 +190,17 @@ fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -
             "identifier"
                 | "shorthand_property_identifier"
                 | "shorthand_property_identifier_pattern"
-        ) && node.utf8_text(code).ok() == Some(name)
-            && node != read
-            && !other_uses.contains(&node)
-        {
-            return false;
+        ) {
+            let Ok(spelling) = node.utf8_text(code) else {
+                return false;
+            };
+            // An escape can spell the same binding or a direct eval.
+            if spelling.contains('\\')
+                || node.fkind() == "identifier" && spelling == "eval"
+                || spelling == name && node != read && !accepts(node)
+            {
+                return false;
+            }
         }
         pending.extend(node.named_children(&mut node.walk()));
     }
@@ -319,7 +332,7 @@ fn array_intrinsic_name(name: &str) -> bool {
     )
 }
 
-fn method_call<'a, 't>(node: Node<'t>, code: &'a [u8]) -> Option<(Node<'t>, &'a str)> {
+pub(super) fn method_call<'a, 't>(node: Node<'t>, code: &'a [u8]) -> Option<(Node<'t>, &'a str)> {
     if node.fkind() != "call_expression" || node.child_by_field_name("optional_chain").is_some() {
         return None;
     }

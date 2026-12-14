@@ -156,6 +156,15 @@ pub(super) struct ParsedSource<'a> {
     /// Go `math/rand` calls whose value reaches a secret, built on the first
     /// match of the Go insecure random rule.
     pub(super) go_rand: std::cell::OnceCell<crate::patterns::go_rand::GoRandIndex>,
+    pub(super) go_fixed_ivs: std::cell::OnceCell<crate::patterns::go_cipher::FixedIvs>,
+    /// Go comparisons of a request credential that decide a rejection,
+    /// built on the first match of the Go credential comparison rule.
+    pub(super) go_credentials:
+        std::cell::OnceCell<crate::patterns::go_credential::GoCredentialIndex>,
+    pub(super) go_imports_testing: std::cell::OnceCell<bool>,
+    pub(super) rust_parsed_addresses: crate::patterns::rust::parsed_addresses::ParsedAddresses,
+    pub(super) rust_bounds: crate::patterns::rust_bounds::RustBounds<'a>,
+    pub(super) go_fmt_receivers: crate::patterns::go_secrets::FmtReceivers,
     python_bindings: std::cell::OnceCell<crate::cfg::python_bindings::PythonBindings>,
     /// Java pattern layer J: per-file memo of the local-variable walks behind
     /// the reflective-call recognizer, so many calls on one local walk its
@@ -262,8 +271,14 @@ impl<'a> ParsedSource<'a> {
             rel_path,
             file_path_str: path.to_string_lossy(),
             crypto_names: std::cell::OnceCell::new(),
-            go_rand: std::cell::OnceCell::new(),
             python_bindings: std::cell::OnceCell::new(),
+            go_rand: std::cell::OnceCell::new(),
+            go_fixed_ivs: std::cell::OnceCell::new(),
+            go_credentials: std::cell::OnceCell::new(),
+            go_imports_testing: std::cell::OnceCell::new(),
+            go_fmt_receivers: Default::default(),
+            rust_bounds: Default::default(),
+            rust_parsed_addresses: Default::default(),
             #[cfg(not(feature = "dynamic"))]
             java_method_locals: Default::default(),
             #[cfg(not(feature = "dynamic"))]

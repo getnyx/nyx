@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ir::*;
 use crate::cfg::Cfg;
@@ -10,7 +10,7 @@ use crate::cfg::Cfg;
 /// all uses of the destination value to use the source value directly.
 ///
 /// Returns `(copies_eliminated, resolved_replacement_map)`. The replacement map
-/// maps each eliminated destination SsaValue to its transitive root source
+/// maps each known copy destination SsaValue to its transitive root source
 /// SsaValue, used downstream by alias analysis to recover base-variable
 /// aliasing relationships.
 pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue, SsaValue>) {
@@ -22,7 +22,15 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
             if let SsaOp::Assign(uses) = &inst.op {
                 if uses.len() == 1 {
                     let src = uses[0];
+                    // A variable's definition after a call that may write it
+                    // through a reference parameter is a new value of it.
+                    if body.call_writebacks.contains_key(&inst.value) {
+                        continue;
+                    }
                     let info = &cfg[inst.cfg_node];
+                    if info.js_record_operand && inst.var_name == info.taint.defines {
+                        continue;
+                    }
                     // Flattened Python expressions can mention just one
                     // binding without returning that binding's value.
                     if info
@@ -117,6 +125,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
 
     // 3. Rewrite all uses
     let mut count = 0;
+    let mut retained = HashSet::new();
     for block in &mut body.blocks {
         // Rewrite phi operands
         for phi in &mut block.phis {
@@ -150,10 +159,20 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                             *rv = root;
                         }
                     }
-                    for arg in args.iter_mut() {
-                        for val in arg.iter_mut() {
+                    for (position, arg) in args.iter_mut().enumerate() {
+                        // Object-field filters match the name used at the call.
+                        // Replacing that operand with its source changes which
+                        // binding the destination names. Other uses can fold.
+                        let keep_names = cfg[inst.cfg_node].call.gate_filters.iter().any(|gate| {
+                            gate.destination_uses.is_some() && gate.payload_args.contains(&position)
+                        });
+                        for val in arg {
                             if let Some(&root) = resolved.get(val) {
-                                *val = root;
+                                if keep_names {
+                                    retained.insert(*val);
+                                } else {
+                                    *val = root;
+                                }
                             }
                         }
                     }
@@ -166,7 +185,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
     // 4. Convert copy instructions to Nop (DCE will clean up)
     for block in &mut body.blocks {
         for inst in &mut block.body {
-            if resolved.contains_key(&inst.value) {
+            if resolved.contains_key(&inst.value) && !retained.contains(&inst.value) {
                 inst.op = SsaOp::Nop;
                 count += 1;
             }
@@ -297,6 +316,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
@@ -381,6 +401,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
@@ -452,6 +473,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (cfg, body)
     }
@@ -577,6 +599,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 0, "two-operand Assign is not a copy");
@@ -659,6 +682,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 1, "v1 should be eliminated");
@@ -759,6 +783,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 1);
@@ -810,6 +835,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 0);
@@ -953,6 +979,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);

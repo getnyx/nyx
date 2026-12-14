@@ -336,8 +336,18 @@ fn load_global_summaries_from_pool(
     let ssa_rows = indexer.load_all_ssa_summaries().ok()?;
 
     let mut global = crate::summary::merge_summaries(func_summaries, Some(&root_str));
-    for (_file_path, name, lang_str, arity, namespace, container, disambig, kind, summary) in
-        ssa_rows
+    for (
+        _file_path,
+        name,
+        lang_str,
+        arity,
+        namespace,
+        container,
+        disambig,
+        kind,
+        variadic_min_arity,
+        summary,
+    ) in ssa_rows
     {
         let lang = crate::symbol::Lang::from_slug(&lang_str).unwrap_or(crate::symbol::Lang::Rust);
         let key = crate::symbol::FuncKey::from_parts(
@@ -356,7 +366,8 @@ fn load_global_summaries_from_pool(
             },
             disambig,
             kind,
-        );
+        )
+        .with_variadic_min_arity(variadic_min_arity);
         global.insert_ssa(key, summary);
     }
 
@@ -424,13 +435,16 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::all(),
                         param_to_sink_param: vec![],
                         param_container_to_return: vec![],
                         param_to_container_store: vec![],
+                        reference_writes: Default::default(),
                         return_type: None,
                         return_abstract: None,
                         java_constant_return_owner: None,
@@ -472,13 +486,16 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::all(),
                         param_to_sink_param: vec![],
                         param_container_to_return: vec![],
                         param_to_container_store: vec![],
+                        reference_writes: Default::default(),
                         return_type: None,
                         return_abstract: None,
                         java_constant_return_owner: None,
@@ -577,6 +594,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             false,
             false,
@@ -602,6 +620,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             true,
             true,
@@ -627,6 +646,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             true,
             false,
@@ -716,13 +736,16 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::ENV_VAR,
                         param_to_sink_param: vec![],
                         param_container_to_return: vec![],
                         param_to_container_store: vec![],
+                        reference_writes: Default::default(),
                         return_type: None,
                         return_abstract: None,
                         java_constant_return_owner: None,
@@ -764,13 +787,16 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::ENV_VAR,
                         param_to_sink_param: vec![],
                         param_container_to_return: vec![],
                         param_to_container_store: vec![],
+                        reference_writes: Default::default(),
                         return_type: None,
                         return_abstract: None,
                         java_constant_return_owner: None,

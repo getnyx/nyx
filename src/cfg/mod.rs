@@ -21,8 +21,7 @@ use tracing::{debug, warn};
 use tree_sitter::{Node, Tree};
 
 use crate::labels::{
-    Cap, DataLabel, Kind, LangAnalysisRules, classify, classify_all, classify_gated_sink,
-    classify_gated_sink_with_presence, lookup,
+    Cap, DataLabel, Kind, LangAnalysisRules, classify, classify_all, classify_gated_sink, lookup,
 };
 use crate::summary::FuncSummary;
 use crate::symbol::{FuncKey, Lang};
@@ -38,22 +37,43 @@ mod blocks;
 #[cfg(not(feature = "dynamic"))]
 mod c_labels;
 
+mod c_function_pointers;
+pub use c_function_pointers::CallbackMacroHeaders;
+mod c_identifier_macros;
+mod cpp_containers;
+mod cpp_references;
+#[doc(hidden)]
+pub use cpp_references::CppReferenceHeaders;
+pub(crate) use cpp_references::reference_writeback_names;
+mod cpp_variadic_defaults;
+pub use cpp_variadic_defaults::CppVariadicDefaults;
+
 mod conditions;
 mod decorators;
 mod dto;
-#[cfg(not(feature = "dynamic"))]
 mod env_reads;
 
 mod fast_kind;
+mod go_append_log;
+mod go_constants;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+pub(crate) mod go_fixed_map_slots;
+mod go_host_allowlist;
+pub(crate) mod go_http;
+mod go_log;
+mod go_mac_verified;
 mod go_mongo;
+mod go_redirect_origin;
+mod go_response_media;
+mod go_text_template;
 pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
 mod helpers;
 mod hierarchy;
+mod html_template;
 mod imports;
 pub(crate) mod java_cookie;
 #[cfg(not(feature = "dynamic"))]
@@ -67,10 +87,17 @@ mod java_xpath;
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
 mod js_destination_sinks;
+mod js_event_callbacks;
+mod js_export_uses;
 mod js_host_guard;
 mod js_html_sanitizers;
 mod js_http_context;
 mod js_http_route_proof;
+pub(crate) use js_http_route_proof::h3::SOURCE as H3_QUERY_SOURCE;
+mod js_object_projection;
+mod js_package_calls;
+mod js_returned_records;
+mod js_template_compilers;
 #[doc(hidden)]
 pub use js_http_context::JsHttpContracts;
 pub(crate) use js_http_context::{
@@ -85,22 +112,54 @@ mod literals;
 mod module_consts;
 mod nested_calls;
 mod params;
+mod python_argv;
 pub(crate) mod python_bindings;
 mod python_configparser;
+#[cfg(not(feature = "dynamic"))]
+mod python_flask_fields;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) use python_flask_fields::FlaskRegistrationScope;
+#[cfg(not(feature = "dynamic"))]
+pub use python_flask_fields::FlaskRegistrations;
 pub(crate) mod python_flask_html;
 mod python_html_tokens;
 mod python_literal_collections;
+#[cfg(not(feature = "dynamic"))]
+pub mod python_predicate;
 mod python_request;
 mod python_returned_closure;
+mod python_session;
+pub(crate) use python_configparser::stored_option_value as python_config_stored_value;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
 mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
+mod python_xml_entities;
+pub(crate) mod rust_client_auth;
 mod rust_collections;
+pub(crate) mod rust_credential;
+mod rust_fixed_map_slots;
+pub(crate) mod rust_format_dirs;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_format_input;
+mod rust_fs;
+pub(crate) mod rust_html_flow;
+mod rust_meta_refresh;
 mod rust_receivers;
+mod rust_redirect_origin;
 mod rust_request;
+mod rust_response_sinks;
+pub(crate) mod rust_returned_text;
+mod rust_shell_words;
+pub(crate) mod rust_spawn;
+mod rust_std_names;
+mod rust_string_mutation;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_unverified_auth;
 pub mod safe_fields;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod ts_repository;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
     build_condition_chain, build_ternary_diamond, classify_ternary_lhs,
@@ -146,34 +205,32 @@ use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
 pub(crate) use literals::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
+    is_c_unevaluated_operand,
 };
 use literals::{
-    ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
+    ParamQueryShape, call_ident_of, def_use, destination_field_reading_source,
     detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
     detect_rust_replace_chain_sanitizer, extract_arg_bare_name_mask, extract_arg_callees,
     extract_arg_raw_string_mask, extract_arg_string_literals, extract_arg_string_prefixes,
-    extract_arg_uses, extract_const_keyword_arg, extract_const_macro_arg, extract_const_string_arg,
-    extract_destination_field_pairs, extract_destination_kwarg_pairs, extract_kwargs,
-    extract_literal_rhs, extract_object_arg_property, extract_shell_array_payload_idents,
-    find_call_node, find_call_node_deep, find_chained_gated_sink_call, find_chained_inner_call,
-    find_orm_query_chain_call, has_keyword_arg, has_object_arg_property, has_only_literal_args,
-    is_object_create_null_call, is_rust_format_style_macro, java_chain_arg0_kind_for_method,
-    js_arg_is_prototype_object, js_arg_is_string_valued, js_arg_is_structured_condition,
-    js_chain_arg0_kind_for_method, js_chain_outer_method_for_inner, js_orm_query_arg0_is_uid_ref,
-    js_positional_arity, js_shell_option_argv_positions, js_sql_template_raw_splices,
-    parameterized_query_shape, python_positional_arity, returns_literal_choice,
-    ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
+    extract_arg_uses, extract_const_keyword_arg, extract_destination_field_pairs,
+    extract_destination_kwarg_pairs, extract_kwargs, extract_literal_rhs,
+    extract_shell_array_payload_idents, find_call_node, find_call_node_deep,
+    find_chained_gated_sink_call, find_chained_inner_call, find_orm_query_chain_call,
+    has_keyword_arg, has_only_literal_args, is_object_create_null_call, is_rust_format_style_macro,
+    java_chain_arg0_kind_for_method, js_arg_is_prototype_object, js_arg_is_string_valued,
+    js_arg_is_structured_condition, js_chain_arg0_kind_for_method, js_chain_outer_method_for_inner,
+    js_orm_query_arg0_is_uid_ref, js_positional_arity, js_shell_option_argv_positions,
+    js_sql_template_raw_splices, parameterized_query_shape, python_positional_arity,
+    returns_literal_choice, ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
 };
 
-use params::{
-    compute_container_and_kind, extract_param_meta, inject_framework_param_sources,
-    is_terminator_call,
-};
+use params::{compute_container_and_kind, inject_framework_param_sources, is_terminator_call};
 
 mod context;
 mod expressions;
 mod file;
 mod language;
+pub(crate) use language::c_printf::{c_library_callee, c_library_identifier};
 pub(crate) use language::nest::DecoratorMetadataScope;
 mod lower;
 mod model;
@@ -195,7 +252,7 @@ use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
 #[cfg(test)]
 pub(crate) use file::build_cfg;
-pub(crate) use file::build_cfg_with_mongo;
+pub(crate) use file::{CfgProjectScope, RustProjectScope, build_cfg_with_project_scope};
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
@@ -227,7 +284,7 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
+    CallMeta, CalleeNesting, CppContainer, GoDecodeTarget, HoistedSink, PythonConfigAccess,
     PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
@@ -236,13 +293,14 @@ pub use model::condition::{BinOp, CondArith, CondCall, CondVal, NullCheck};
 use model::condition::{MAX_COND_VARS, MAX_CONDITION_TEXT_LEN};
 pub use model::file::{
     BodyCfg, BodyId, BodyKind, BodyMeta, Cfg, FileCfg, FuncSummaries, ImportBinding,
-    ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
+    ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases, ReferenceParam,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings,
-    MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
-    RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, GoMacVerified,
+    LiteralArmValue, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer,
+    PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
+pub(crate) use model::node::{JsRecordInput, JsRecordRead};
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
 
@@ -257,7 +315,8 @@ pub fn extract_param_meta_for_test<'a>(
     lang: &str,
     code: &'a [u8],
 ) -> Vec<(String, Option<crate::ssa::type_facts::TypeKind>)> {
-    extract_param_meta(func_node, lang, code)
+    params::function_signature(func_node, lang, code)
+        .0
         .into_iter()
         .map(|(name, ty, _siblings)| (name, ty))
         .collect()
@@ -276,7 +335,7 @@ pub fn extract_param_meta_with_destructured_for_test<'a>(
     Option<crate::ssa::type_facts::TypeKind>,
     Vec<String>,
 )> {
-    extract_param_meta(func_node, lang, code)
+    params::function_signature(func_node, lang, code).0
 }
 
 /// Test-only helper to populate the per-file DTO class map without

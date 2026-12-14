@@ -211,6 +211,12 @@ pub(in crate::taint::ssa_transfer) struct BranchCondClass {
     /// on.  `None` for every other kind.
     pub(in crate::taint::ssa_transfer) charset:
         Option<crate::taint::charset_allowlist::CharsetCheck>,
+    /// For [`PredicateKind::ShellMetaValidated`]: the shell metacharacters
+    /// the condition rejects (see
+    /// [`crate::taint::path_state::shell_metachars_rejected`]), and whether
+    /// it is the dash-prefix argv check instead.  Empty for every other kind.
+    pub(in crate::taint::ssa_transfer) shell_rejected: u16,
+    pub(in crate::taint::ssa_transfer) shell_dash_prefix: bool,
 }
 
 /// Compute the (state-independent) classification of a branch condition.
@@ -306,6 +312,13 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
         } else {
             None
         },
+        shell_rejected: if kind == PredicateKind::ShellMetaValidated {
+            crate::taint::path_state::shell_metachars_rejected(cond_text)
+        } else {
+            0
+        },
+        shell_dash_prefix: kind == PredicateKind::ShellMetaValidated
+            && crate::taint::path_state::is_dash_prefix_rejection(cond_text),
     }
 }
 

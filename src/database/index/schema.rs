@@ -27,6 +27,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             container TEXT NOT NULL DEFAULT '',
             disambig INTEGER,
@@ -34,7 +35,7 @@ pub(super) const SCHEMA: &str = r#"
             summary TEXT NOT NULL,
             entry_kind TEXT,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS ssa_function_summaries (
@@ -44,6 +45,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             namespace TEXT NOT NULL DEFAULT '',
             container TEXT NOT NULL DEFAULT '',
@@ -52,7 +54,7 @@ pub(super) const SCHEMA: &str = r#"
             summary TEXT NOT NULL,
             entry_kind TEXT,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS auth_check_summaries (
@@ -62,6 +64,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             namespace TEXT NOT NULL DEFAULT '',
             container TEXT NOT NULL DEFAULT '',
@@ -69,7 +72,7 @@ pub(super) const SCHEMA: &str = r#"
             kind TEXT NOT NULL DEFAULT 'fn',
             summary TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS ssa_function_bodies (
@@ -79,6 +82,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             namespace TEXT NOT NULL DEFAULT '',
             container TEXT NOT NULL DEFAULT '',
@@ -90,7 +94,7 @@ pub(super) const SCHEMA: &str = r#"
             body_fp INTEGER NOT NULL DEFAULT 0,
             shape_fp INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS cross_package_imports (
@@ -355,4 +359,35 @@ pub(super) const SCHEMA: &str = r#"
 ///   "not summarised", so the bump makes unchanged files fill it.
 /// * `10` (`9` in dynamic builds), C and C++ parameter summaries identify
 ///   exact aggregate elements and definite heap releases.
-pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "9" } else { "10" };
+/// * `12` (`11` in dynamic builds), store the required and total fixed slots
+///   of C-style variadic functions.
+/// * `13` (static-only builds), re-extract Python predicate signatures from unchanged files.
+/// * `14` (static-only builds), record credential getter and response roles on Rust methods.
+/// * `15` (static-only builds), refresh roles on conditionally defined Rust methods.
+/// * `16` (static-only builds), include successful responses without an HTTP body.
+/// * `17` (static-only builds), re-extract TypeScript constructor field and provider metadata.
+/// * `18` (static-only builds), retain physical package sink paths and refresh property-key summaries.
+/// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
+/// * `20` (static-only builds), refresh query provenance in property-write summaries.
+/// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
+/// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
+/// * `25` (`12` in dynamic builds), mark Go response writes that follow a
+///   literal non-HTML `Content-Type`.
+/// * `13` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
+///   an object property selected by query input, as static-only builds have since `20`.
+/// * `26` (static-only builds), record query and form field lookups on Rust request methods.
+/// * `14` (dynamic builds), record the credential and client roles of Rust
+///   request and response methods, as static builds do.
+/// * `27` (`15` in dynamic builds), C++ writes to a declared standard container
+///   store the argument their overload keeps.
+/// * `28` (`16` in dynamic builds), record Rust methods that return constants
+///   and Rust helpers that escape HTML with a per-character loop.
+/// * `29` (`17` in dynamic builds), name C and C++ calls through a local
+///   function pointer after the one function it can hold.
+/// * `30` (`18` in dynamic builds), record taint C++ functions leave on
+///   their reference parameters.
+pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
+    "18"
+} else {
+    "30"
+};

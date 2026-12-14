@@ -1081,6 +1081,27 @@ pub(super) fn first_member_label_with_node<'a>(
     code: &[u8],
     extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> Option<(DataLabel, Node<'a>)> {
+    let own_args = crate::cfg::lower::stores::is_js_ts_lang(lang)
+        .then(|| crate::cfg::literals::find_call_node(n, lang))
+        .flatten()
+        .and_then(|call| call.child_by_field_name("arguments"));
+    first_member_label_at(n, lang, code, extra_labels, own_args)
+}
+
+fn first_member_label_at<'a>(
+    n: Node<'a>,
+    lang: &str,
+    code: &[u8],
+    extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
+    own_args: Option<Node<'a>>,
+) -> Option<(DataLabel, Node<'a>)> {
+    #[cfg(not(feature = "dynamic"))]
+    if lang == "python"
+        && matches!(n.fkind(), "subscript" | "call")
+        && crate::cfg::python_flask_fields::request_field_read(n, code)
+    {
+        return Some((DataLabel::Source(crate::labels::Cap::all()), n));
+    }
     match n.fkind() {
         "member_expression" | "attribute" | "selector_expression" => {
             if let Some(full) = member_expr_text_full(n, code) {
@@ -1107,7 +1128,22 @@ pub(super) fn first_member_label_with_node<'a>(
                 let capped_len = capped_path_len(&full);
                 let mut candidate = full.as_str();
                 loop {
-                    if let Some(lbl) = classify(lang, candidate, extra_labels) {
+                    if let Some(lbl) = classify(lang, candidate, extra_labels).or_else(|| {
+                        (lang == "go")
+                            .then(|| super::imports::go_request_member(n, candidate))
+                            .flatten()
+                            .and_then(|text| classify(lang, &text, extra_labels))
+                            .filter(|l| matches!(l, DataLabel::Source(_)))
+                    }) && !(lang == "go"
+                        && matches!(lbl, DataLabel::Source(_))
+                        && super::imports::go_response_body(n, candidate)
+                        && crate::labels::runtime_label(
+                            candidate.as_bytes(),
+                            candidate.as_bytes(),
+                            extra_labels,
+                        )
+                        .is_none())
+                    {
                         if candidate.len() == capped_len
                             || (matches!(lbl, DataLabel::Source(_))
                                 && long_source_path_ok(candidate))
@@ -1126,7 +1162,7 @@ pub(super) fn first_member_label_with_node<'a>(
             // v`) is not this operation, so as for a subscript read below only
             // a Source on the object carries over.
             if let Some(obj) = read_accessor_object(n, code) {
-                return first_member_label_with_node(obj, lang, code, extra_labels)
+                return first_member_label_at(obj, lang, code, extra_labels, own_args)
                     .filter(|(label, _)| matches!(label, DataLabel::Source(_)));
             }
         }
@@ -1157,7 +1193,7 @@ pub(super) fn first_member_label_with_node<'a>(
                 // keep the same Source-only restriction as above by passing
                 // through the dedicated source-only walker.
                 if let Some(source @ (DataLabel::Source(_), _)) =
-                    first_member_label_with_node(obj, lang, code, extra_labels)
+                    first_member_label_at(obj, lang, code, extra_labels, own_args)
                 {
                     return Some(source);
                 }
@@ -1184,7 +1220,42 @@ pub(super) fn first_member_label_with_node<'a>(
     // the caps of every source seen.
     let mut partial: Option<(Cap, Node)> = None;
     for child in n.children(&mut cursor) {
-        let label = first_member_label_with_node(child, lang, code, extra_labels);
+        let label = first_member_label_at(child, lang, code, extra_labels, own_args);
+        if n.fkind() == "arguments"
+            && crate::cfg::lower::stores::is_js_ts_lang(lang)
+            && lookup_node(lang, unwrap_ts_expression_wrappers(child)) == Kind::Function
+        {
+            // Discard a returned member only when the wrapper returns an
+            // independent value. An opaque wrapper may invoke the callback.
+            // Its sink also matters unless all classified calls use literals.
+            match label {
+                Some((DataLabel::Source(_), member))
+                    if own_args == Some(n)
+                        && js_callback_returned_member(child) == Some(member)
+                        && js_callback_value_is_discarded(n, child, code) =>
+                {
+                    continue;
+                }
+                // A direct callback belongs to this call. Keep its sink
+                // provenance, including payload positions and literal values.
+                Some((DataLabel::Sink(_), _))
+                    if own_args != Some(n)
+                        && nested_member_sink_calls(child, lang, code, extra_labels)
+                            .is_some_and(|calls| {
+                                !calls.is_empty()
+                                    && calls.into_iter().all(|call| {
+                                        crate::cfg::lower::calls::compute_hoisted_sink(
+                                            call, lang, code,
+                                        )
+                                        .is_constant()
+                                    })
+                            }) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if assign_target == Some(child.id()) && !matches!(label, Some((DataLabel::Sink(_), _))) {
             continue;
         }
@@ -1862,6 +1933,58 @@ pub(crate) fn control_header_expr<'a>(ast: Node<'a>, lang: &str) -> Option<Heade
     }
 }
 
+// The key of a JS/TS object pair names a property. A shorthand or a
+// computed key instead evaluates an expression and must keep its operands.
+fn is_literal_property_key(node: Node) -> bool {
+    let Some(pair) = node
+        .parent()
+        .filter(|p| p.fkind() == "pair" && p.child_by_field_name("key") == Some(node))
+    else {
+        return false;
+    };
+    // A call argument, stored value or condition has an observable value at
+    // this use. A returned aggregate uses a separate interprocedural summary.
+    let mut value = pair;
+    while let Some(parent) = value.parent() {
+        match parent.fkind() {
+            "arguments" => {
+                return parent
+                    .parent()
+                    .is_some_and(|n| matches!(n.fkind(), "call_expression" | "new_expression"));
+            }
+            "variable_declarator" => return parent.child_by_field_name("value") == Some(value),
+            "assignment_expression" => return parent.child_by_field_name("right") == Some(value),
+            "if_statement" | "while_statement" | "do_statement" | "for_statement"
+            | "ternary_expression" => {
+                return parent.child_by_field_name("condition") == Some(value);
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "return_statement"
+            | "statement_block"
+            | "program" => return false,
+            _ => value = parent,
+        }
+    }
+    false
+}
+
+// A property selected on a call result cannot refer to a same-named local.
+// The walk still visits the call receiver, its arguments and computed keys.
+fn is_call_result_property(node: Node) -> bool {
+    node.parent().is_some_and(|member| {
+        member.fkind() == "member_expression"
+            && member.child_by_field_name("property") == Some(node)
+            && member.child_by_field_name("object").is_some_and(|object| {
+                unwrap_ts_expression_wrappers(object).fkind() == "call_expression"
+            })
+    })
+}
+
 /// Recursively collect identifiers AND full dotted member-expression paths.
 ///
 /// For `member_expression` / `attribute` / `selector_expression` / `field_expression`
@@ -1875,6 +1998,7 @@ pub(crate) fn collect_idents_with_paths(
     paths: &mut Vec<String>,
 ) {
     match n.fkind() {
+        "property_identifier" if is_literal_property_key(n) || is_call_result_property(n) => {}
         "member_expression" | "attribute" | "selector_expression" | "field_expression" => {
             if let Some(path) = member_expr_text(n, code) {
                 paths.push(path);
@@ -1887,7 +2011,7 @@ pub(crate) fn collect_idents_with_paths(
         | "shorthand_property_identifier"
         | "shorthand_property_identifier_pattern" => {
             if let Some(txt) = text_of(n, code) {
-                idents.push(txt);
+                idents.push(super::c_identifier_macros::operand(n).unwrap_or(txt));
             }
         }
         "variable_name" => {
@@ -2276,44 +2400,271 @@ pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
     }
 }
 
-#[cfg(feature = "dynamic")]
-/// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
-/// `x!`, `<T>x`) that do not change the runtime value.
-pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
-    loop {
-        let inner = match n.fkind() {
-            "parenthesized_expression"
-            | "as_expression"
-            | "satisfies_expression"
-            | "non_null_expression" => n.named_child(0),
-            // `<T>expr`: the type comes first, the expression last.
-            "type_assertion" => n.named_child(n.named_child_count().saturating_sub(1) as u32),
-            _ => None,
+/// A stable local wrapper can return a literal or a different actual argument.
+/// An opaque call can return its callback's value through another function.
+fn js_callback_value_is_discarded(args: Node, callback: Node, code: &[u8]) -> bool {
+    use crate::cfg::js_host_guard::{descendants, stable_builtins_except};
+
+    let Some(callee) = args
+        .parent()
+        .and_then(|call| call.child_by_field_name("function"))
+    else {
+        return false;
+    };
+    let Some(name) = (callee.fkind() == "identifier")
+        .then(|| node_str(callee, code))
+        .flatten()
+    else {
+        return false;
+    };
+    let root = std::iter::successors(Some(callee), |n| n.parent())
+        .last()
+        .unwrap_or(callee);
+    let mut cursor = root.walk();
+    let Some(def) = root.named_children(&mut cursor).find(|n| {
+        n.fkind() == "function_declaration"
+            && n.child_by_field_name("name")
+                .and_then(|id| node_str(id, code))
+                == Some(name)
+    }) else {
+        return false;
+    };
+    let Some(body) = def.child_by_field_name("body") else {
+        return false;
+    };
+    let mut returns = descendants(body).filter(|n| n.fkind() == "return_statement");
+    let Some(ret) = returns.next() else {
+        return false;
+    };
+    if ret.parent() != Some(body) || returns.next().is_some() {
+        return false;
+    }
+    let mut cursor = ret.walk();
+    let Some(value) = ret.named_children(&mut cursor).find(|n| !n.is_extra()) else {
+        return false;
+    };
+    let value = unwrap_ts_expression_wrappers(value);
+    let independent = match value.fkind() {
+        "string" | "number" | "true" | "false" | "null" => true,
+        "identifier"
+            if body
+                .named_children(&mut body.walk())
+                .filter(|n| !n.is_extra())
+                .count()
+                == 1 =>
+        {
+            let Some(params) = def.child_by_field_name("parameters") else {
+                return false;
+            };
+            let mut pos = None;
+            for (i, param) in params
+                .named_children(&mut params.walk())
+                .filter(|n| !n.is_extra())
+                .enumerate()
+            {
+                if param.child_by_field_name("value").is_some()
+                    || param.child_by_field_name("decorator").is_some()
+                {
+                    return false;
+                }
+                let param = param.child_by_field_name("pattern").unwrap_or(param);
+                if param.fkind() != "identifier" {
+                    return false;
+                }
+                if node_str(param, code) == node_str(value, code) && pos.replace(i).is_some() {
+                    return false;
+                }
+            }
+            let mut cursor = args.walk();
+            let operands: SmallVec<[Node; 4]> = args
+                .named_children(&mut cursor)
+                .filter(|n| !n.is_extra())
+                .collect();
+            !operands.iter().any(|n| n.fkind() == "spread_element")
+                && pos
+                    .and_then(|i| operands.get(i))
+                    .is_some_and(|arg| *arg != callback)
+        }
+        _ => false,
+    };
+    independent
+        && !root.has_error()
+        && stable_builtins_except(root, code, |_| false)
+        && descendants(root)
+            .filter(|n| {
+                matches!(
+                    n.fkind(),
+                    "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ) && node_str(*n, code) == Some(name)
+            })
+            .all(|n| {
+                def.child_by_field_name("name") == Some(n)
+                    || n.parent().is_some_and(|p| {
+                        p.fkind() == "call_expression"
+                            && p.child_by_field_name("function") == Some(n)
+                    })
+            })
+}
+
+/// A registration may pass values through these explicit or implicit inputs.
+fn js_callback_may_read_arguments(callback: Node, code: &[u8]) -> bool {
+    callback.child_by_field_name("parameter").is_some()
+        || callback
+            .child_by_field_name("parameters")
+            .is_some_and(|params| {
+                params
+                    .named_children(&mut params.walk())
+                    .any(|n| !n.is_extra())
+            })
+        || callback.child_by_field_name("body").is_some_and(|body| {
+            crate::cfg::js_host_guard::descendants(body).any(|node| {
+                node.fkind() == "this"
+                    || (node.fkind() == "identifier" && node_str(node, code) == Some("arguments"))
+            })
+        })
+}
+
+/// Passing the header collection or placing it in a record reads the property.
+fn js_header_collection_read(member: Node, label: DataLabel, code: &[u8]) -> bool {
+    if label != DataLabel::Sink(Cap::HEADER_INJECTION)
+        || !member
+            .child_by_field_name("property")
+            .and_then(|p| node_str(p, code))
+            .is_some_and(|name| name.eq_ignore_ascii_case("headers"))
+    {
+        return false;
+    }
+    let mut value = member;
+    while let Some(parent) = value.parent()
+        && unwrap_ts_expression_wrappers(parent) == member
+    {
+        value = parent;
+    }
+    value.parent().is_some_and(|p| {
+        matches!(
+            p.fkind(),
+            "arguments" | "array" | "return_statement" | "await_expression"
+        ) || p.child_by_field_name("value") == Some(value)
+            && matches!(p.fkind(), "pair" | "variable_declarator")
+            || p.child_by_field_name("right") == Some(value)
+    })
+}
+
+/// The first classified member can be a read or a constant call. A later
+/// write in the same callback can still consume a registration input.
+pub(super) fn js_callback_input_sink<'a>(
+    callback: Node<'a>,
+    member: Node<'a>,
+    first: DataLabel,
+    lang: &str,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<(DataLabel, Option<Node<'a>>)> {
+    if !js_callback_may_read_arguments(callback, code) {
+        return None;
+    }
+    let constant_call = |call: Node| {
+        if !super::has_only_literal_args(call, code) {
+            return false;
+        }
+        let Some(callee) = call
+            .child_by_field_name("function")
+            .and_then(|f| member_expr_text(f, code))
+        else {
+            return false;
         };
-        match inner {
-            Some(i) => n = i,
-            None => return n,
+        !super::literals::classify_gates_at_call(lang, &callee, call, code).is_empty()
+    };
+    let call = member
+        .parent()
+        .filter(|p| p.child_by_field_name("function") == Some(member));
+    if !js_header_collection_read(member, first, code) && !call.is_some_and(constant_call) {
+        return Some((first, call));
+    }
+    let mut sinks = Cap::empty();
+    let mut sole_call = None;
+    for node in crate::cfg::js_host_guard::descendants(callback) {
+        let label = if lookup_node(lang, node) == Kind::Assignment
+            && let Some(lhs) = node.child_by_field_name("left")
+            && !(node.fkind() == "assignment_expression"
+                && node
+                    .child_by_field_name("right")
+                    .is_some_and(|rhs| super::literals::is_syntactic_literal(rhs, code)))
+        {
+            super::lower::emit::classify_assignment_lhs(lhs, lang, code, extra)
+        } else if node.fkind() == "call_expression"
+            && let Some(callee) = node.child_by_field_name("function")
+            && let Some(name) = member_expr_text(callee, code)
+            && let Some(label @ DataLabel::Sink(_)) = classify(lang, &name, extra)
+            && !constant_call(node)
+        {
+            Some(label)
+        } else {
+            None
+        };
+        if let Some(DataLabel::Sink(bits)) = label {
+            sole_call = (sinks.is_empty() && node.fkind() == "call_expression").then_some(node);
+            sinks |= bits;
         }
     }
+    (!sinks.is_empty()).then_some((DataLabel::Sink(sinks), sole_call))
 }
-#[cfg(not(feature = "dynamic"))]
-/// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
-/// `x!`, `<T>x`) that do not change the runtime value.
+
+/// A callback that returns one member directly, with or without an explicit return.
+pub(super) fn js_callback_returned_member(callback: Node) -> Option<Node> {
+    let callback = unwrap_ts_expression_wrappers(callback);
+    if !matches!(callback.fkind(), "arrow_function" | "function_expression") {
+        return None;
+    }
+    let body = callback.child_by_field_name("body")?;
+    let value = if body.fkind() == "statement_block" {
+        let mut cursor = body.walk();
+        let mut statements = body
+            .named_children(&mut cursor)
+            .filter(|node| !node.is_extra());
+        let ret = statements.next()?;
+        if ret.fkind() != "return_statement" || statements.next().is_some() {
+            return None;
+        }
+        let mut cursor = ret.walk();
+        ret.named_children(&mut cursor)
+            .find(|node| !node.is_extra())?
+    } else {
+        body
+    };
+    let value = unwrap_ts_expression_wrappers(value);
+    (value.fkind() == "member_expression").then_some(value)
+}
+
+/// Strip JavaScript parentheses and TypeScript type-only wrappers.
 pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
     loop {
-        let inner = match n.fkind() {
+        let last = match n.fkind() {
             "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
-            | "non_null_expression" => n.named_child(0),
-            // `<T>expr`: the type comes first, the expression last.
-            "type_assertion" => n.named_child(n.named_child_count().saturating_sub(1) as u32),
-            _ => None,
+            | "non_null_expression" => false,
+            // In `<T>expr` the type precedes the value.
+            "type_assertion" => true,
+            _ => return n,
         };
-        match inner {
-            Some(i) => n = i,
-            None => return n,
+        let index = if last {
+            n.named_child_count().saturating_sub(1) as u32
+        } else {
+            0
+        };
+        let mut inner = n.named_child(index);
+        while let Some(extra) = inner.filter(|child| child.is_extra()) {
+            inner = if last {
+                extra.prev_named_sibling()
+            } else {
+                extra.next_named_sibling()
+            };
         }
+        let Some(value) = inner else { return n };
+        n = value;
     }
 }
 
@@ -2405,6 +2756,7 @@ fn object_slot(value: Node, code: &[u8], depth: usize) -> crate::cfg::RhsObjectS
 /// (JS/TS object-literal shorthand uses and destructuring binding patterns).
 pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
+        "property_identifier" if is_literal_property_key(n) || is_call_result_property(n) => {}
         "identifier"
         | "field_identifier"
         | "property_identifier"
@@ -2417,7 +2769,7 @@ pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
         // breaking cross-function summary lookup at the call site.
         | "name" => {
             if let Some(txt) = text_of(n, code) {
-                out.push(txt);
+                out.push(super::c_identifier_macros::operand(n).unwrap_or(txt));
             }
         }
         // PHP: $x is `variable_name` → `$` + `name`. Use the whole text minus `$`.
@@ -3338,25 +3690,46 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether a C / C++ call `name(..)` goes through a variable or parameter
-/// named `name` declared in the enclosing function (a function pointer),
-/// rather than naming a function.
-pub(super) fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8]) -> bool {
+/// The pointer name and the enclosing function when a C / C++ call
+/// `name(..)` or `(*name)(..)`, whose callee text is `callee`, goes through a
+/// variable or parameter named `name` declared in that function (a function
+/// pointer), rather than naming a function.
+pub(super) fn c_callee_local_pointer<'a, 't>(
+    call: Node<'t>,
+    callee: &'a str,
+    code: &'a [u8],
+) -> Option<(&'a str, Node<'t>)> {
     if call.fkind() != "call_expression" {
-        return false;
+        return None;
     }
-    let Some(f) = call.child_by_field_name("function") else {
-        return false;
+    let f = call.child_by_field_name("function")?;
+    let name = match f.fkind() {
+        "identifier" => callee,
+        "parenthesized_expression" if f.utf8_text(code).ok()? == callee => {
+            let deref = f.named_child(0)?;
+            let arg = deref.child_by_field_name("argument")?;
+            if deref.fkind() != "pointer_expression"
+                || !deref
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "*")
+                || arg.fkind() != "identifier"
+            {
+                return None;
+            }
+            arg.utf8_text(code).ok()?
+        }
+        _ => return None,
     };
-    if f.fkind() != "identifier" {
-        return false;
-    }
+    let func = c_local_pointer_function(call, name, code)?;
+    Some((name, func))
+}
+
+/// The enclosing function when a C / C++ call through the identifier `name`
+/// goes through a variable or parameter named `name` declared in it.
+fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
     let mut func = call;
     while func.fkind() != "function_definition" {
-        match func.parent() {
-            Some(p) => func = p,
-            None => return false,
-        }
+        func = func.parent()?;
     }
     let body = code
         .get(func.start_byte()..func.end_byte())
@@ -3379,23 +3752,41 @@ pub(super) fn c_callee_is_local_pointer(call: Node<'_>, name: &str, code: &[u8])
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut names = std::collections::HashSet::new();
-            let mut stack = vec![func];
-            while let Some(n) = stack.pop() {
+            let mut stack = vec![(func, "")];
+            while let Some((n, parent_kind)) = stack.pop() {
                 if n.fkind() == "identifier"
-                    && let Some(p) = n.parent()
-                    && p.fkind().ends_with("declarator")
-                    && p.fkind() != "function_declarator"
+                    && parent_kind.ends_with("declarator")
+                    && parent_kind != "function_declarator"
                     && let Ok(t) = n.utf8_text(code)
                 {
                     names.insert(t.to_string());
                 }
-                let mut c = n.walk();
-                for ch in n.children(&mut c) {
-                    stack.push(ch);
-                }
+                let mut cursor = n.walk();
+                let kind = n.fkind();
+                stack.extend(n.children(&mut cursor).map(|ch| (ch, kind)));
             }
             *slot = Some((key, names));
         }
-        slot.as_ref().is_some_and(|(_, names)| names.contains(name))
+        slot.as_ref()
+            .is_some_and(|(_, names)| names.contains(name))
+            .then_some(func)
     })
+}
+
+/// Media types a browser does not render as a document or run script in.
+/// The type before `;` is compared case-insensitively.  SVG, XML, XHTML,
+/// HTML, event streams and every other type stay HTML sinks.
+pub(super) fn non_html_media_type(value: &str) -> bool {
+    let media = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media.as_str(),
+        "application/json" | "text/plain" | "text/csv" | "application/octet-stream"
+    ) || (media.starts_with("application/")
+        && media.ends_with("+json")
+        && !media.contains(['{', '}']))
 }

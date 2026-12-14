@@ -1,0 +1,62 @@
+{
+  "description": "Go MAC checks that prove nothing about the destination stay reported: a key from an unchecked environment variable, a MAC over the link and its expiry together, a destination decoded after the check, and a key from the request",
+  "tags": [
+    "taint",
+    "ssrf",
+    "open_redirect",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        23,
+        23
+      ],
+      "evidence_contains": [],
+      "notes": "an unset variable gives an empty key"
+    },
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        37,
+        37
+      ],
+      "evidence_contains": [],
+      "notes": "the code covers next and exp together"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        55,
+        55
+      ],
+      "evidence_contains": [],
+      "notes": "the decoded text is not the signed value"
+    },
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        71,
+        71
+      ],
+      "evidence_contains": [],
+      "notes": "the client chooses the key"
+    }
+  ]
+}

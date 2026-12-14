@@ -35,6 +35,42 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tree_sitter::{Node, Tree};
 
+/// Attributes outside this set may remove or rewrite an item before name resolution.
+pub(crate) fn has_uncertain_attribute(f: Node, code: &[u8]) -> bool {
+    std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
+        .filter(|n| !n.is_extra())
+        .take_while(|n| n.kind() == "attribute_item")
+        .any(|item| uncertain_attribute(item, code))
+}
+
+pub(crate) fn uncertain_module_body(scope: Node, code: &[u8]) -> bool {
+    scope.has_error()
+        || scope
+            .named_children(&mut scope.walk())
+            .any(|item| item.kind() == "inner_attribute_item" && uncertain_attribute(item, code))
+}
+
+pub(crate) fn uncertain_attribute(item: Node, code: &[u8]) -> bool {
+    !matches!(
+        item.named_child(0)
+            .and_then(|a| a.named_child(0))
+            .and_then(|n| n.utf8_text(code).ok()),
+        Some(
+            "inline"
+                | "cold"
+                | "must_use"
+                | "doc"
+                | "allow"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "expect"
+                | "deprecated"
+                | "track_caller"
+        )
+    )
+}
+
 /// Per-file Rust import surface produced once during pass 1.
 ///
 /// `aliases` maps local identifiers to their fully qualified paths
@@ -52,6 +88,151 @@ impl RustUseMap {
     }
 }
 
+// Textually included code shares the including scope's imports and item names.
+pub(crate) fn rust_source_scopes(
+    root: &Path,
+    files: &[std::path::PathBuf],
+) -> Option<(
+    std::collections::BTreeSet<std::path::PathBuf>,
+    Option<crate::ast::RustCrateScopes>,
+)> {
+    static INCLUDE: std::sync::LazyLock<regex::bytes::Regex> =
+        std::sync::LazyLock::new(|| regex::bytes::Regex::new(r"(?-u:\binclude\b)").unwrap());
+    let rust_files = files
+        .iter()
+        .filter(|p| crate::ast::lang_slug_for_path(p) == Some("rust"));
+    let mut included = std::collections::BTreeSet::new();
+    let mut crate_scopes = crate::ast::RustCrateScopes::default();
+    let mut directories = std::collections::BTreeSet::new();
+    let mut uses_crate_scopes = false;
+    let mut uses_vector_arguments = false;
+    #[cfg(not(feature = "dynamic"))]
+    let mut possible_macro_exports = Vec::new();
+    let mut uses_format_input = false;
+
+    let mut borrow_redirects = Vec::new();
+    let mut macro_files = Vec::new();
+    let mut any_rust = false;
+    for path in rust_files.clone() {
+        any_rust = true;
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.contains(&b'!') || bytes.contains(&b'#') {
+            macro_files.push(path);
+        }
+        // Whitespace, comments and other forms can separate `#` from the
+        // `!` of an inner attribute, so only an outer `#[` is ruled out.
+        #[cfg(not(feature = "dynamic"))]
+        if bytes.contains(&b'!')
+            && bytes
+                .split(|b| *b == b'#')
+                .skip(1)
+                .any(|tail| tail.first().is_some_and(|b| *b != b'['))
+        {
+            possible_macro_exports.push(path);
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if text.contains('#') && text.contains("path") && text.contains("mod") {
+                borrow_redirects.push(path);
+            }
+            uses_vector_arguments =
+                uses_vector_arguments || text.contains("args") && text.contains("vec");
+            uses_format_input = uses_format_input
+                || cfg!(not(feature = "dynamic"))
+                    && text.contains("super::")
+                    && text.contains("Request")
+                    && text.contains("format");
+            uses_crate_scopes = uses_crate_scopes
+                || text.contains("HashMap")
+                || text.contains("BTreeMap")
+                || (text.contains("from_raw_parts") && text.contains("collect"))
+                || text.contains("assume_init")
+                || text.contains("set_len")
+                || (text.contains("as") && text.contains('*'));
+        }
+        let tree = if INCLUDE.is_match(&bytes) {
+            Some(crate::ast::rust_include_tree(&bytes, path, root)?)
+        } else {
+            None
+        };
+        crate_scopes.record(root, path, &bytes, &mut directories, tree.as_ref());
+        let Some(tree) = tree else {
+            continue;
+        };
+        let mut nodes = vec![tree.root_node()];
+        while let Some(node) = nodes.pop() {
+            let mut cursor = node.walk();
+            if node.kind() == "macro_invocation"
+                && node
+                    .child_by_field_name("macro")
+                    .and_then(|n| n.utf8_text(&bytes).ok())
+                    .and_then(|p| p.rsplit("::").next())
+                    .is_some_and(|p| p.trim_start_matches("r#") == "include")
+            {
+                let args = node
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "token_tree")?;
+                let mut walk = args.walk();
+                let mut args = args.named_children(&mut walk).filter(|n| !n.is_extra());
+                let literal = args.next()?;
+                if args.next().is_some()
+                    || !matches!(literal.kind(), "string_literal" | "raw_string_literal")
+                    || literal.named_child_count() != 1
+                {
+                    return None;
+                }
+                let content = literal
+                    .named_child(0)
+                    .filter(|n| n.kind() == "string_content")?;
+                let target = path.parent()?.join(content.utf8_text(&bytes).ok()?);
+                included.insert(target.canonicalize().ok()?);
+                continue;
+            }
+            // An alias or macro body can hide which file will be included.
+            if node.kind() == "identifier"
+                && node
+                    .utf8_text(&bytes)
+                    .ok()
+                    .is_some_and(|s| s.trim_start_matches("r#") == "include")
+                && std::iter::successors(node.parent(), |n| n.parent()).any(|p| {
+                    matches!(
+                        p.kind(),
+                        "use_declaration" | "token_tree" | "macro_definition" | "ERROR"
+                    )
+                })
+            {
+                return None;
+            }
+            nodes.extend(node.named_children(&mut cursor));
+        }
+    }
+    if !any_rust {
+        return None;
+    }
+    if uses_crate_scopes {
+        crate_scopes.check_borrow_root(root, files, &borrow_redirects);
+    }
+    if uses_vector_arguments {
+        crate_scopes.collect_vector_modules(root, &macro_files);
+    }
+    #[cfg(not(feature = "dynamic"))]
+    if uses_format_input {
+        crate_scopes.collect_format_modules(files, &possible_macro_exports);
+    }
+    let crates = ((uses_crate_scopes || uses_vector_arguments || uses_format_input)
+        && crate_scopes.has_bindings())
+    .then_some(crate_scopes);
+    if included.is_empty() {
+        return Some((included, crates));
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for path in rust_files {
+        if included.contains(&path.canonicalize().ok()?) {
+            paths.insert(path.clone());
+        }
+    }
+    Some((paths, crates))
+}
+
 //  Module path derivation
 
 /// Find the crate root by walking up from `file_path` looking for `Cargo.toml`.
@@ -60,7 +241,10 @@ impl RustUseMap {
 /// has one. When `scan_root` is provided we stop at the scan root rather than
 /// climbing past it, so a project nested inside the workspace does not pick
 /// up an outer crate's `Cargo.toml`.
-fn find_crate_root(file_path: &Path, scan_root: Option<&Path>) -> Option<std::path::PathBuf> {
+pub(crate) fn find_crate_root(
+    file_path: &Path,
+    scan_root: Option<&Path>,
+) -> Option<std::path::PathBuf> {
     let mut cur = file_path.parent()?;
     loop {
         let manifest = cur.join("Cargo.toml");
@@ -147,10 +331,63 @@ pub fn derive_module_path(file_path: &Path, scan_root: Option<&Path>) -> Option<
 /// inside functions or impls are deliberately skipped, their scope is local
 /// and does not influence the cross-file call graph at the module level.
 pub fn parse_rust_use_map(src: &[u8], tree: &Tree) -> RustUseMap {
+    parse_scope_uses(src, tree.root_node())
+}
+
+/// Imports declared directly in a file or inline module.
+pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
+    parse_scope_uses_tracking_conditions(src, root, None)
+}
+
+/// Track conditional imports when a caller needs the origin of a runtime value.
+/// Mutually exclusive imports of the same name do not have a single origin.
+pub(crate) fn parse_scope_uses_tracking_conditions(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: Option<&mut std::collections::BTreeSet<String>>,
+) -> RustUseMap {
+    scope_uses(src, root, conditional, false).0
+}
+
+/// Lexical resolution distinguishes absolute crate paths from relative imports.
+pub(crate) fn lexical_scope_uses(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: &mut std::collections::BTreeSet<String>,
+) -> RustUseMap {
+    scope_uses(src, root, Some(conditional), true).0
+}
+
+/// Method lookup must retain every anonymous trait import. Rust permits many
+/// `use Trait as _` items in one scope, including inside the same use group.
+pub(crate) fn lexical_method_imports(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: &mut std::collections::BTreeSet<String>,
+) -> (RustUseMap, Vec<String>) {
+    scope_uses(src, root, Some(conditional), true)
+}
+
+fn scope_uses(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: Option<&mut std::collections::BTreeSet<String>>,
+    lexical: bool,
+) -> (RustUseMap, Vec<String>) {
+    let mut anonymous = Vec::new();
+    let mut conditional_bindings = RustUseMap::default();
+    let mut conditional_next = false;
     let mut map = RustUseMap::default();
-    let root = tree.root_node();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
+        if child.is_extra() {
+            continue;
+        }
+        if child.kind() == "attribute_item" {
+            conditional_next |= conditional.is_some() && is_cfg_attribute(child, src);
+            continue;
+        }
+        let conditional_item = std::mem::take(&mut conditional_next);
         if child.kind() != "use_declaration" {
             continue;
         }
@@ -166,9 +403,47 @@ pub fn parse_rust_use_map(src: &[u8], tree: &Tree) -> RustUseMap {
                 }
             }
         };
-        collect_use_paths(arg, src, &[], &mut map);
+        if conditional_item {
+            collect_use_paths(
+                arg,
+                src,
+                &[],
+                &mut conditional_bindings,
+                lexical,
+                &mut Vec::new(),
+            );
+        }
+        collect_use_paths(arg, src, &[], &mut map, lexical, &mut anonymous);
     }
-    map
+    if let Some(conditional) = conditional {
+        conditional.extend(conditional_bindings.aliases.into_keys());
+    }
+    (map, anonymous)
+}
+
+pub(crate) fn is_cfg_attribute(attribute: Node<'_>, src: &[u8]) -> bool {
+    attribute
+        .named_child(0)
+        .and_then(|attr| attr.named_child(0))
+        .is_some_and(|name| matches!(name.utf8_text(src), Ok("cfg" | "cfg_attr")))
+}
+
+/// Only the bound names matter for a crate-root shadow. Limit each use tree
+/// before expanding paths, including nested groups that repeat a long prefix.
+pub(crate) fn use_may_bind_standard_crate(item: Node<'_>, src: &[u8]) -> bool {
+    let Some(arg) = item.child_by_field_name("argument") else {
+        return true;
+    };
+    if arg.descendant_count() > 128 {
+        return true;
+    }
+    let mut imports = RustUseMap::default();
+    collect_use_paths(arg, src, &[], &mut imports, false, &mut Vec::new());
+    !imports.wildcards.is_empty()
+        || imports
+            .aliases
+            .keys()
+            .any(|name| matches!(name.trim_start_matches("r#"), "std" | "core"))
 }
 
 /// Recursively flatten a use clause into `(local_alias, fully_qualified)`
@@ -176,7 +451,20 @@ pub fn parse_rust_use_map(src: &[u8], tree: &Tree) -> RustUseMap {
 ///
 /// `prefix` carries the parent path segments already consumed (so a nested
 /// `b::c` inside `a::{b::c}` is flattened to `a::b::c`).
-fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut RustUseMap) {
+fn collect_use_paths(
+    node: Node<'_>,
+    src: &[u8],
+    prefix: &[String],
+    map: &mut RustUseMap,
+    lexical: bool,
+    anonymous: &mut Vec<String>,
+) {
+    let absolute = [String::new()];
+    let prefix = if lexical && prefix.is_empty() && node_text(node, src).starts_with("::") {
+        &absolute[..]
+    } else {
+        prefix
+    };
     match node.kind() {
         // `crate::auth::token::validate`, terminal scoped path, leaf is the alias.
         "scoped_identifier" => {
@@ -204,9 +492,7 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
         // right side is a use_list of further use clauses.
         "scoped_use_list" => {
             // path field carries the prefix; the list field carries the body.
-            let path_node = node
-                .child_by_field_name("path")
-                .or_else(|| node.named_child(0));
+            let path_node = node.child_by_field_name("path");
             let mut new_prefix: Vec<String> = prefix.to_vec();
             if let Some(p) = path_node {
                 let segs = scoped_segments_or_ident(p, src);
@@ -227,7 +513,7 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
             if let Some(list) = list_node {
                 let mut cursor = list.walk();
                 for c in list.named_children(&mut cursor) {
-                    collect_use_paths(c, src, &new_prefix, map);
+                    collect_use_paths(c, src, &new_prefix, map, lexical, anonymous);
                 }
             }
         }
@@ -242,7 +528,7 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
         "use_list" => {
             let mut cursor = node.walk();
             for c in node.named_children(&mut cursor) {
-                collect_use_paths(c, src, prefix, map);
+                collect_use_paths(c, src, prefix, map, lexical, anonymous);
             }
         }
         // `crate::auth::token::validate as ok`, alias the leaf identifier.
@@ -263,6 +549,9 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
                 } else {
                     join_segments(prefix, &scoped_segments_or_ident(p, src))
                 };
+                if lexical && alias_name == "_" {
+                    anonymous.push(full.clone());
+                }
                 map.aliases.insert(alias_name, full);
             }
         }
@@ -276,6 +565,8 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
                 if !full.is_empty() {
                     map.wildcards.push(full);
                 }
+            } else if lexical && !prefix.is_empty() {
+                map.wildcards.push(prefix.join("::"));
             }
         }
         _ => {
@@ -284,6 +575,18 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
             // here to keep the walk total.
         }
     }
+}
+
+/// Return a plain module path as Rust resolves it, preserving its leading `::`.
+pub(crate) fn lexical_module_path(node: Node<'_>, src: &[u8]) -> Option<String> {
+    if !matches!(node.kind(), "identifier" | "scoped_identifier") {
+        return None;
+    }
+    let mut path = scoped_segments_or_ident(node, src).join("::");
+    if node_text(node, src).starts_with("::") {
+        path.insert_str(0, "::");
+    }
+    Some(path)
 }
 
 /// Pull dotted identifier segments out of a `scoped_identifier` node.
@@ -414,6 +717,37 @@ mod tests {
     }
 
     // ── derive_module_path ─────────────────────────────────────────────
+
+    #[test]
+    fn rust_optional_vectors_preserve_other_scopes_on_an_unparsed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.rs");
+        let opaque = dir.path().join("asset.rs");
+        std::fs::write(&main, "fn display() { let args = vec![1]; }").unwrap();
+        std::fs::write(&opaque, b"!\0").unwrap();
+        let (includes, scopes) = rust_source_scopes(dir.path(), &[main.clone(), opaque]).unwrap();
+        let scopes = scopes.unwrap();
+        assert!(includes.is_empty());
+        assert!(!scopes.standard_vector_scope(&main));
+        assert!(scopes.standard_map_scope(&main));
+    }
+
+    #[test]
+    fn rust_fixed_map_root_imports_have_a_bounded_proof() {
+        let may_shadow = |src: &str| {
+            let tree = parse(src);
+            use_may_bind_standard_crate(tree.root_node().named_child(0).unwrap(), src.as_bytes())
+        };
+        assert!(!may_shadow("use std::collections::{BTreeMap, HashMap};"));
+        assert!(may_shadow("use adapter::{runtime as r#std};"));
+        assert!(may_shadow("use adapter::core::{self};"));
+        assert!(may_shadow("use adapter::*;"));
+        let many = (0..128)
+            .map(|n| format!("T{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(may_shadow(&format!("use adapter::{{{many}}};")));
+    }
 
     #[test]
     fn module_path_lib_root() {

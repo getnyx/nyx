@@ -2,12 +2,12 @@ mod assignments;
 mod call_labels;
 mod call_sites;
 mod conditions;
-#[cfg(not(feature = "dynamic"))]
 mod environment;
 mod exceptions;
 mod functions;
 mod go_decode;
 mod go_mongo;
+mod go_response_media;
 mod imports;
 mod java;
 mod loops_and_switches;
@@ -785,7 +785,6 @@ fn go_elem_base_unstable_in(src: &str) -> bool {
     nodes.iter().any(|n| n.elem_base_unstable)
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Source caps the CFG gives the statement whose text starts with `stmt`:
 /// the node's own Source labels plus the Source caps of the calls in its
 /// nested-call tree.

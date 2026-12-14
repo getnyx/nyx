@@ -1,5 +1,34 @@
 use crate::cfg::*;
 
+/// Keep format strings and JavaScript property keys on their own argument in
+/// the early body summary. Other arguments can carry an unrelated value.
+pub(super) fn reads_sink_operand(info: &NodeInfo, lang: &str, caps: Cap, name: &str) -> bool {
+    let format = matches!(lang, "c" | "cpp") && caps == Cap::FMT_STRING;
+    let property_key = matches!(lang, "javascript" | "typescript" | "tsx")
+        && caps == Cap::PROTOTYPE_POLLUTION
+        && match info.call.callee.as_deref() {
+            Some("__index_set__") => !cfg!(feature = "dynamic"),
+            Some("__selected_property_write__") => true,
+            _ => false,
+        };
+    if (format || property_key)
+        && let Some(positions) = info.call.sink_payload_args.as_deref()
+        && !positions.is_empty()
+        && info
+            .call
+            .gate_filters
+            .iter()
+            .all(|gate| gate.label_caps == caps && gate.payload_args == positions)
+    {
+        return positions
+            .iter()
+            .filter_map(|&p| info.call.arg_uses.get(p))
+            .flatten()
+            .any(|n| n == name);
+    }
+    true
+}
+
 /// Build a `CalleeSite` carrying the richer per-call-site metadata for a
 /// CFG node.
 ///
@@ -101,6 +130,7 @@ pub(crate) fn export_summaries(
                 file_path: file_path.to_owned(),
                 lang: lang.to_owned(),
                 param_count: local.param_count,
+                variadic_min_arity: key.variadic_min_arity,
                 param_names: local.param_names.clone(),
                 source_caps: local.source_caps.bits(),
                 sanitizer_caps: local.sanitizer_caps.bits(),
@@ -150,6 +180,8 @@ pub(crate) fn export_summaries(
                 file_path: file_path.to_owned(),
                 lang: lang.to_owned(),
                 param_count: local.param_count,
+                variadic_min_arity: key.variadic_min_arity,
+                python_predicate_signature: local.python_predicate_signature.clone(),
                 param_names: local.param_names.clone(),
                 source_caps: local.source_caps.bits(),
                 sanitizer_caps: local.sanitizer_caps.bits(),

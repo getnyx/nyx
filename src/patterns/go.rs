@@ -13,6 +13,7 @@ pub const PATTERNS: &[Pattern] = &[
     super::go_jwt::UNPINNED_ALGORITHM_PATTERN,
     super::go_cookie::SECURE_PATTERN,
     super::go_cookie::HTTP_ONLY_PATTERN,
+    super::go_credential::PATTERN,
     // ── Tier A: Command execution ──────────────────────────────────────
     Pattern {
         id: "go.cmdi.exec_command",
@@ -47,19 +48,8 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
     // ── Tier A: TLS misconfiguration ───────────────────────────────────
-    Pattern {
-        id: "go.transport.insecure_skip_verify",
-        description: "InsecureSkipVerify: true disables TLS certificate validation",
-        query: r#"(keyed_element
-                     (literal_element
-                       (identifier) @k (#eq? @k "InsecureSkipVerify"))
-                     (literal_element (true)))
-                   @vuln"#,
-        severity: Severity::High,
-        tier: PatternTier::A,
-        category: PatternCategory::InsecureTransport,
-        confidence: Confidence::High,
-    },
+    super::go_tls::SKIP_VERIFY_PATTERN,
+    super::go_tls::WEAK_VERSION_PATTERN,
     // ── Tier A: Weak crypto ────────────────────────────────────────────
     Pattern {
         id: "go.crypto.md5",
@@ -86,6 +76,7 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::Medium,
     },
     super::go_cipher::PATTERN,
+    super::go_cipher::STATIC_IV,
     super::go_rand::PATTERN,
     // ── Tier B: SQL injection (concatenation heuristic) ────────────────
     Pattern {
