@@ -2535,9 +2535,18 @@ fn apply_reference_writes(
         ));
     }
     for (to, written) in flows {
+        // Several reference arguments can name the same variable. Lowering
+        // emits its new definition at the first such position.
+        let written_arg = info
+            .call
+            .reference_out_args
+            .binary_search(&to)
+            .ok()
+            .and_then(|_| info.call.arg_uses.get(to));
         let mut redefined = false;
         for (pos, def) in ssa.call_writebacks_of(inst.value) {
-            if pos == to {
+            if pos == to || written_arg.is_some_and(|arg| info.call.arg_uses.get(pos) == Some(arg))
+            {
                 merge_taint_into(state, def, written.caps, &written.origins);
                 redefined = true;
             }

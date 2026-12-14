@@ -460,6 +460,31 @@ int run() {
 }
 
 #[test]
+fn second_reference_argument_writes_the_same_variable() {
+    let caller = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void read_second(std::string &first, std::string &output) {
+    std::getline(std::cin, output);
+}
+int run() {
+    std::string line = "uptime";
+    std::string saved = line;
+    std::string &view = line;
+    read_second(FIRST_ARG, line);
+    return system(SINK_ARG.c_str());
+}
+"#;
+    // The first argument can be the same object, a reference to it, or a
+    // separate copy with the same value. Only the old copy stays clean.
+    for first_arg in ["line", "view", "saved"] {
+        let program = caller.replace("FIRST_ARG", first_arg);
+        assert!(!one(&program.replace("SINK_ARG", "saved")), "{first_arg}");
+        assert!(one(&program.replace("SINK_ARG", "line")), "{first_arg}");
+    }
+}
+
+#[test]
 fn reference_write_reaches_later_readers_and_aliases() {
     // A reference bound before the call names the written object.
     assert!(one(r#"#include <iostream>
