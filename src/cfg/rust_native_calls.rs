@@ -1,6 +1,7 @@
-//! Resolve single-path std::fs inspection and directory creation calls.
+//! Resolve standard filesystem and libc shell calls through Rust imports.
 use super::fast_kind::FastKind;
 use super::helpers::node_str;
+use crate::labels::Cap;
 use crate::rust_resolve::parse_scope_uses_tracking_conditions;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -16,14 +17,16 @@ struct Names {
 }
 
 thread_local! {
-    static CALLS: RefCell<HashSet<usize>> = RefCell::default();
+    static CALLS: RefCell<HashMap<usize, Cap>> = RefCell::default();
 }
 
-pub(super) struct Scope(HashSet<usize>);
+pub(super) struct Scope(HashMap<usize, Cap>);
+
+type Packages = BTreeMap<String, Option<String>>;
 
 impl Scope {
-    pub(super) fn enter(root: Node, code: &[u8]) -> Self {
-        Self(CALLS.replace(collect(root, code)))
+    pub(super) fn enter(root: Node, code: &[u8], packages: Option<&Packages>) -> Self {
+        Self(CALLS.replace(collect(root, code, packages)))
     }
 }
 
@@ -34,16 +37,16 @@ impl Drop for Scope {
 }
 
 pub(super) fn is_path_sink(call: Node) -> bool {
-    CALLS.with_borrow(|calls| calls.contains(&call.id()))
+    CALLS.with_borrow(|calls| calls.get(&call.id()) == Some(&Cap::FILE_IO))
 }
 
-pub(super) fn statement_sink<'t>(ast: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+pub(super) fn statement_sink<'t>(ast: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Cap)> {
     CALLS.with_borrow(|calls| {
         if calls.is_empty() {
             return None;
         }
-        super::rust_collections::statement_value(ast, code)
-            .filter(|call| calls.contains(&call.id()))
+        let call = super::rust_collections::statement_value(ast, code)?;
+        Some((call, *calls.get(&call.id())?))
     })
 }
 
@@ -103,13 +106,20 @@ fn spelling<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     node_str(node, code).map(|s| s.trim_start_matches("r#"))
 }
 
-fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
+fn collect(root: Node, code: &[u8], packages: Option<&Packages>) -> HashMap<usize, Cap> {
     if !root.utf8_text(code).is_ok_and(|text| {
-        ["metadata", "read_dir", "read_link", "create_dir"]
-            .iter()
-            .any(|word| text.contains(word))
+        [
+            "metadata",
+            "read_dir",
+            "read_link",
+            "create_dir",
+            "system",
+            "popen",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
     }) {
-        return HashSet::new();
+        return HashMap::new();
     }
     let mut names = vec![Names::default()];
     let mut calls = Vec::new();
@@ -187,8 +197,9 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
     }
     calls
         .into_iter()
-        .filter(|&(n, scope)| resolved_call(n, scope, &names, code).is_some())
-        .map(|(n, _)| n.id())
+        .filter_map(|(n, scope)| {
+            resolved_call(n, scope, &names, code, packages).map(|cap| (n.id(), cap))
+        })
         .collect()
 }
 
@@ -216,19 +227,25 @@ fn binding<'a>(
         if let Some(parent) = here.parent {
             scope = parent;
         } else {
-            return (name == "std").then_some((scope, None));
+            return Some((scope, None));
         }
     }
     None
 }
 
-fn resolved_call(call: Node, scope: usize, names: &[Names], code: &[u8]) -> Option<()> {
+fn resolved_call(
+    call: Node,
+    scope: usize,
+    names: &[Names],
+    code: &[u8],
+    packages: Option<&Packages>,
+) -> Option<Cap> {
     let mut node = call.child_by_field_name("function")?;
     if node.fkind() == "generic_function" {
         node = node.child_by_field_name("function")?;
     }
     let mut segments = smallvec::SmallVec::<[&str; 3]>::new();
-    let absolute = loop {
+    let mut absolute = loop {
         match node.fkind() {
             "identifier" => {
                 segments.push(spelling(node, code)?);
@@ -246,21 +263,28 @@ fn resolved_call(call: Node, scope: usize, names: &[Names], code: &[u8]) -> Opti
     };
     let mut scope = scope;
     let mut value_pos = (segments.len() == 1).then(|| call.start_byte());
-    if absolute && segments.last() != Some(&"std") {
-        return None;
-    }
     // Expand the head of each import in its declaration's scope. A long or
-    // cyclic alias chain cannot prove a standard-library origin.
+    // cyclic alias chain cannot prove a library origin.
     for _ in 0..64 {
         let head = segments.pop()?;
-        let (origin, path) = binding(names, scope, head, value_pos.take())?;
-        let Some(path) = path else {
-            let [leaf, "fs"] = segments.as_slice() else {
-                return None;
-            };
-            return supported_leaf(leaf).then_some(());
+        let (origin, path) = if absolute && head != "std" {
+            (scope, None)
+        } else {
+            binding(names, scope, head, value_pos.take())?
         };
-        for segment in path.rsplit("::") {
+        let Some(path) = path else {
+            return match segments.as_slice() {
+                [leaf, "fs"] if head == "std" && supported_leaf(leaf) => Some(Cap::FILE_IO),
+                ["system" | "popen"]
+                    if packages.and_then(|deps| deps.get(head)?.as_deref()) == Some("libc") =>
+                {
+                    Some(Cap::SHELL_ESCAPE)
+                }
+                _ => None,
+            };
+        };
+        absolute = path.starts_with("::");
+        for segment in path.trim_start_matches("::").rsplit("::") {
             if segments.len() == 3 {
                 return None;
             }
@@ -340,6 +364,9 @@ fn tail_binding_value<'t>(tail: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
 /// A request accessor passed directly as the filesystem path. Its receiver
 /// must be the request formal established by the current function's scope.
 pub(super) fn inline_path_read<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    if !is_path_sink(call) {
+        return None;
+    }
     let arg = path_operand(call)?;
     let method = arg.child_by_field_name("function")?;
     let receiver = method.child_by_field_name("value")?;
@@ -359,7 +386,7 @@ pub(super) fn nested_sinks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Node<'t>> {
         let mut sinks = Vec::new();
         let mut pending = vec![root];
         while let Some(n) = pending.pop() {
-            if calls.contains(&n.id())
+            if calls.contains_key(&n.id())
                 && (Some(n) != primary || inline_path_read(n, code).is_some())
             {
                 sinks.push(n);
@@ -388,4 +415,35 @@ pub(super) fn nested_sinks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Node<'t>> {
         sinks.reverse();
         sinks
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libc_calls_require_an_unshadowed_cargo_dependency() {
+        let src = br#"
+            use ffi::system as invoke;
+            fn example(input: *const core::ffi::c_char) {
+                unsafe { invoke(input); }
+                unsafe { ::ffi::popen(input, c"r".as_ptr()); }
+                let invoke = |_: *const core::ffi::c_char| {};
+                invoke(input);
+                mod ffi { pub fn system(_: *const core::ffi::c_char) {} }
+                ffi::system(input);
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let _kinds = crate::cfg::fast_kind::install(&tree.language(), "rust");
+        let packages = BTreeMap::from([("ffi".to_owned(), Some("libc".to_owned()))]);
+        let calls = collect(tree.root_node(), src, Some(&packages));
+        assert_eq!(calls.len(), 2);
+        assert!(calls.values().all(|cap| *cap == Cap::SHELL_ESCAPE));
+        assert!(collect(tree.root_node(), src, None).is_empty());
+    }
 }

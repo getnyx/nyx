@@ -80,15 +80,14 @@ pub(in crate::cfg) fn push_node<'a>(
         php_test_in_output,
     } = initial_node_text(ast, header, lang, code);
 
-    // The path call owns the sink span. Its inline request accessor gets a
-    // separate source node, so it must not take over the filesystem callee.
-    let rust_path_call = if lang == "rust" {
-        scope.and_then(|s| rust_fs::statement_sink(s, code))
+    // The native call owns the sink span even when an argument is a second call.
+    let rust_native_sink = if lang == "rust" {
+        scope.and_then(|s| rust_native_calls::statement_sink(s, code))
     } else {
         None
     };
     if let Some((callee, span)) =
-        rust_path_call.and_then(|c| call_node_ident_with_span(c, lang, code))
+        rust_native_sink.and_then(|(call, _)| call_node_ident_with_span(call, lang, code))
     {
         text = callee;
         inner_text_span = Some(span);
@@ -105,8 +104,8 @@ pub(in crate::cfg) fn push_node<'a>(
     if h3_query.is_some() {
         labels.push(DataLabel::Source(Cap::all()));
     }
-    if rust_path_call.is_some() {
-        labels.push(DataLabel::Sink(Cap::FILE_IO));
+    if let Some((_, cap)) = rust_native_sink {
+        labels.push(DataLabel::Sink(cap));
     }
     let express_end_html_sink = matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "res.end"
@@ -927,7 +926,9 @@ pub(in crate::cfg) fn push_node<'a>(
     }
 
     // Hoist call-node lookup: reused for gated sinks and arg_uses.
-    let mut call_ast = java_xpath_call.or_else(|| scope.and_then(|s| find_call_node(s, lang)));
+    let mut call_ast = java_xpath_call
+        .or(rust_native_sink.map(|(call, _)| call))
+        .or_else(|| scope.and_then(|s| find_call_node(s, lang)));
     if lang == "python"
         && let Some((start, end)) = inner_callee_span
         && let Some(inner) = ast.descendant_for_byte_range(start, end)
@@ -1288,9 +1289,11 @@ pub(in crate::cfg) fn push_node<'a>(
             {
                 matches.push(compiler);
             }
-            if rust_path_call == Some(cn) {
+            if let Some((call, cap)) = rust_native_sink
+                && call == cn
+            {
                 matches.push(crate::labels::GateMatch {
-                    label: DataLabel::Sink(Cap::FILE_IO),
+                    label: DataLabel::Sink(cap),
                     payload_args: &[0],
                     object_destination_fields: &[],
                 });
@@ -2044,6 +2047,7 @@ pub(in crate::cfg) fn push_node<'a>(
     }
 
     let rust_shell_sink = lang == "rust"
+        && !rust_native_sink.is_some_and(|(_, cap)| cap == Cap::SHELL_ESCAPE)
         && labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
@@ -2971,13 +2975,13 @@ pub(in crate::cfg) fn push_node<'a>(
         arg_uses.push(paths);
     }
     if lang == "rust"
-        && let Some(call) = call_ast.filter(|c| rust_fs::is_path_sink(*c))
+        && let Some(call) = call_ast.filter(|c| rust_native_calls::is_path_sink(*c))
         && let Some(path_uses) = arg_uses.first_mut()
     {
-        if let Some(values) = rust_fs::path_value_uses(call, code) {
+        if let Some(values) = rust_native_calls::path_value_uses(call, code) {
             *path_uses = values;
         }
-        if let Some(read) = rust_fs::inline_path_read(call, code) {
+        if let Some(read) = rust_native_calls::inline_path_read(call, code) {
             let binding = format!("__nyx_fs_path_{}", read.start_byte());
             path_uses.push(binding.clone());
             uses.push(binding);
