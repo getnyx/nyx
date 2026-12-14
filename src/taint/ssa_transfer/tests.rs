@@ -2414,6 +2414,7 @@ mod fanout_merge_tests {
         #[cfg(feature = "dynamic")]
         {
             ResolvedSummary {
+                selector: None,
                 source_caps: Cap::empty(),
                 sanitizer_caps: Cap::empty(),
                 sink_caps: Cap::empty(),
@@ -2441,6 +2442,7 @@ mod fanout_merge_tests {
         #[cfg(not(feature = "dynamic"))]
         {
             ResolvedSummary {
+                selector: None,
                 source_caps: Cap::empty(),
                 sanitizer_caps: Cap::empty(),
                 sink_caps: Cap::empty(),

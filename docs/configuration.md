@@ -185,6 +185,7 @@ config/CLI surface is the stable path.
 | `constraint_solving` | bool | `true` | Path-constraint solving (prunes infeasible paths in taint) |
 | `abstract_interpretation` | bool | `true` | Interval / string / bit abstract domains carried through the SSA worklist |
 | `context_sensitive` | bool | `true` | k=1 context-sensitive callee inlining for intra-file calls |
+| `adaptive_summaries` | bool | `true` | [Experimental caller-specific return summaries](advanced-analysis.md#adaptive-summaries) for simple selectors in all ten languages |
 | `backwards_analysis` | bool | `false` | Demand-driven backwards taint walk from sinks (adds scan time; default off) |
 | `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout; `0` disables the cap |
 | `max_origins` | int | `32` | Maximum taint origins retained per lattice value. Excess origins are dropped deterministically (sorted by source location) and an `OriginsTruncated` engine note is recorded. CLI: `--max-origins`. |
@@ -207,6 +208,7 @@ CLI flag map (each pair is `--enable / --no-enable`):
 | `constraint_solving` | `--constraint-solving` / `--no-constraint-solving` |
 | `abstract_interpretation` | `--abstract-interp` / `--no-abstract-interp` |
 | `context_sensitive` | `--context-sensitive` / `--no-context-sensitive` |
+| `adaptive_summaries` | `--adaptive-summaries` / `--no-adaptive-summaries` |
 | `backwards_analysis` | `--backwards-analysis` / `--no-backwards-analysis` |
 | `parse_timeout_ms` | `--parse-timeout-ms <N>` |
 | `symex.enabled` | `--symex` / `--no-symex` |

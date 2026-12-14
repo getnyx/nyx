@@ -2986,6 +2986,15 @@ pub(in crate::cfg) fn push_node<'a>(
         Vec::new()
     };
 
+    let arg_bool_literals = if (2..=8).contains(&arg_uses.len())
+        && crate::utils::analysis_options::adaptive_summaries()
+    {
+        call_ast
+            .map(|c| literals::selector_arguments(c, lang, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let arg_bare_names = call_ast.map(extract_arg_bare_name_mask).unwrap_or(0);
     let (arg_projection_mask, out_param_names) = if matches!(lang, "c" | "cpp") {
         call_ast
@@ -3494,6 +3503,7 @@ pub(in crate::cfg) fn push_node<'a>(
             kwargs,
             kw_arg_positions,
             arg_string_literals,
+            arg_bool_literals,
             arg_string_prefixes,
             arg_bare_names,
             arg_raw_string_mask,
@@ -3670,6 +3680,7 @@ pub(in crate::cfg) fn push_node<'a>(
             kwargs,
             kw_arg_positions,
             arg_string_literals,
+            arg_bool_literals,
             arg_string_prefixes,
             arg_const_names,
             arg_bare_names,

@@ -21,7 +21,10 @@ pub mod deps;
 pub mod field_flow;
 pub mod lifetime;
 
+pub(crate) mod adaptive;
 pub mod points_to;
+pub mod selector;
+pub(crate) mod selector_code;
 pub mod ssa_summary;
 
 use crate::labels::Cap;

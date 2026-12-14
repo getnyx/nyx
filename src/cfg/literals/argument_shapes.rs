@@ -667,3 +667,112 @@ pub(in crate::cfg) fn python_positional_arity(call_node: Node) -> Option<usize> 
     }
     Some(arity)
 }
+
+/// Bind only direct calls that supply an entire value, with positional
+/// arguments that cannot run user code between reads of a guard.
+pub(in crate::cfg) fn selector_arguments(call: Node, lang: &str, code: &[u8]) -> Vec<Option<bool>> {
+    fn direct(call: Node, lang: &str) -> Option<()> {
+        let field = match lang {
+            "java" => "name",
+            "ruby" => "method",
+            _ => "function",
+        };
+        if call.has_error()
+            || call.child_by_field_name("receiver").is_some()
+            || call.child_by_field_name("object").is_some()
+            || call.child_by_field_name("block").is_some()
+            || !matches!(
+                call.child_by_field_name(field)?.kind(),
+                "identifier" | "name"
+            )
+        {
+            return None;
+        }
+        let mut parent = call.parent()?;
+        let mut value = call;
+        if parent.kind() == "expression_list" && parent.named_child_count() == 1 {
+            value = parent;
+            parent = parent.parent()?;
+        }
+        match parent.kind() {
+            "assignment"
+            | "assignment_expression"
+            | "short_var_declaration"
+            | "assignment_statement"
+                if parent.child_by_field_name("right") == Some(value) =>
+            {
+                Some(())
+            }
+            "variable_declarator" | "let_declaration" | "init_declarator" | "var_spec"
+                if parent.child_by_field_name("value") == Some(value) =>
+            {
+                Some(())
+            }
+            "return_statement" | "return_expression" | "expression_statement"
+                if parent.named_child_count() == 1 =>
+            {
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    if direct(call, lang).is_none() {
+        return Vec::new();
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .map(|arg| {
+            let arg = match arg.kind() {
+                "argument"
+                    if lang == "php"
+                        && arg.named_child_count() == 1
+                        && arg.child_by_field_name("name").is_none() =>
+                {
+                    arg.named_child(0)?
+                }
+                _ => arg,
+            };
+            match (lang, arg.kind()) {
+                (_, "identifier" | "variable_name") => Some(None),
+                // In Go the predeclared identifiers true and false can be
+                // shadowed. An untyped comparison of two integer literals
+                // has a fixed Boolean result even in that situation.
+                ("go", "binary_expression") => {
+                    let a = arg.child_by_field_name("left")?;
+                    let b = arg.child_by_field_name("right")?;
+                    if a.kind() != "int_literal"
+                        || b.kind() != "int_literal"
+                        || arg.child_by_field_name("operator")?.kind() != "=="
+                    {
+                        return None;
+                    }
+                    let x = a.utf8_text(code).ok()?;
+                    let y = b.utf8_text(code).ok()?;
+                    (matches!(x, "0" | "1") && matches!(y, "0" | "1")).then_some(Some(x == y))
+                }
+                ("c" | "cpp", "number_literal") => match arg.utf8_text(code).ok()? {
+                    "0" => Some(Some(false)),
+                    "1" => Some(Some(true)),
+                    _ => None,
+                },
+                ("go" | "c", _) => None,
+                (_, "true") => Some(Some(true)),
+                (_, "false") => Some(Some(false)),
+                ("php" | "rust", "boolean" | "boolean_literal") => {
+                    match arg.utf8_text(code).ok()? {
+                        "true" => Some(Some(true)),
+                        "false" => Some(Some(false)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}

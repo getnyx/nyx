@@ -763,48 +763,6 @@ pub(super) fn transfer_call(
             && info.call.cpp_container.is_some()
             && info.call.callee.as_deref() == Some(callee));
 
-    // Context-sensitive inline analysis: attempt before summary fallback.
-    // Only for intra-file calls when context sensitivity is enabled.
-    // Only claims resolution when the inline result produces non-empty
-    // return taint, otherwise falls through to summary for cases like
-    // receiver-only method calls where summary propagation is needed.
-    if !known_container_call && transfer.inline_cache.is_some() && transfer.context_depth < 1 {
-        if let Some(result) =
-            inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
-        {
-            resolved_callee |= result.record_projection == Some(true);
-            if let Some(ref ret) = result.return_taint {
-                resolved_callee |= result.record_projection != Some(false);
-                return_bits |= ret.caps;
-                for orig in &ret.origins {
-                    push_origin_bounded(&mut return_origins, *orig);
-                }
-            }
-            // PathFact propagation from inline analysis: when the
-            // callee's body narrowed its return value's [`PathFact`]
-            // (e.g. a `sanitize(s) -> Option<String>` helper whose
-            // `Some` arm is gated by `s.contains("..")` rejection),
-            // meet that fact into the call-result's abstract state
-            // so downstream FILE_IO sinks see the sanitised axis.
-            //
-            // Uses meet rather than set so any caller-side narrowing
-            // from constant propagation or local transfer wins over
-            // callee-derived Top axes.
-            if !result.return_path_fact.is_top() {
-                if let Some(ref mut abs) = state.abstract_state {
-                    let mut av = abs.get(inst.value);
-                    av.path = <crate::abstract_interp::PathFact as crate::state::lattice::AbstractDomain>::meet(
-                        &av.path,
-                        &result.return_path_fact,
-                    );
-                    if !av.is_top() {
-                        Arc::make_mut(abs).set(inst.value, av);
-                    }
-                }
-            }
-        }
-    }
-
     // Inter-procedural container fields: populated from resolve_callee
     // even when inline analysis already handled return taint, since inline
     // analysis doesn't model cross-parameter container stores.
@@ -852,28 +810,88 @@ pub(super) fn transfer_call(
     // no call of this node, so its text must not bind to a same-leaf
     // project function (`MailPit.search`); the wrapping call is
     // resolved through `outer_callee` below.
-    let callee_summary = if known_container_call
-        || info.call.callee_nesting == CalleeNesting::Hoisted
-    {
-        None
-    } else {
-        let receiver_type = info.call.go_receiver_type.as_deref().or_else(|| {
-            crate::taint::ssa_transfer::calls::resolve::receiver_type_prefix(transfer, *receiver)
-        });
-        resolve_callee_full(
-            transfer,
-            callee,
-            caller_func,
-            info.call.call_ordinal,
-            arity_hint,
-            receiver_type,
-            #[cfg(not(feature = "dynamic"))]
-            ReceiverDecl {
-                class: info.call.receiver_decl_class.as_deref(),
-                dispatch: false,
-            },
-        )
+    let resolve_summary = || {
+        if known_container_call || info.call.callee_nesting == CalleeNesting::Hoisted {
+            None
+        } else {
+            let receiver_type = info.call.go_receiver_type.as_deref().or_else(|| {
+                crate::taint::ssa_transfer::calls::resolve::receiver_type_prefix(
+                    transfer, *receiver,
+                )
+            });
+            resolve_callee_full(
+                transfer,
+                callee,
+                caller_func,
+                info.call.call_ordinal,
+                arity_hint,
+                receiver_type,
+                #[cfg(not(feature = "dynamic"))]
+                ReceiverDecl {
+                    class: info.call.receiver_decl_class.as_deref(),
+                    dispatch: false,
+                },
+            )
+        }
     };
+
+    // A proved selector already accounts for every possible returned
+    // formal. Do not mix in a k=1 result cached under taint bits alone.
+    // Keeping the regular summary path also preserves non-return effects.
+    let early = (!info.call.arg_bool_literals.is_empty()).then(resolve_summary);
+    let selected = early
+        .as_ref()
+        .and_then(Option::as_deref)
+        .and_then(|summary| adaptive::positions(transfer, ssa, cfg, inst, callee, summary));
+
+    // Context-sensitive inline analysis: attempt before summary fallback.
+    // Only for intra-file calls when context sensitivity is enabled.
+    // Only claims resolution when the inline result produces non-empty
+    // return taint, otherwise falls through to summary for cases like
+    // receiver-only method calls where summary propagation is needed.
+    if selected.is_none()
+        && !known_container_call
+        && transfer.inline_cache.is_some()
+        && transfer.context_depth < 1
+    {
+        if let Some(result) =
+            inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
+        {
+            resolved_callee |= result.record_projection == Some(true);
+            if let Some(ref ret) = result.return_taint {
+                resolved_callee |= result.record_projection != Some(false);
+                return_bits |= ret.caps;
+                for orig in &ret.origins {
+                    push_origin_bounded(&mut return_origins, *orig);
+                }
+            }
+            // PathFact propagation from inline analysis: when the
+            // callee's body narrowed its return value's [`PathFact`]
+            // (e.g. a `sanitize(s) -> Option<String>` helper whose
+            // `Some` arm is gated by `s.contains("..")` rejection),
+            // meet that fact into the call-result's abstract state
+            // so downstream FILE_IO sinks see the sanitised axis.
+            //
+            // Uses meet rather than set so any caller-side narrowing
+            // from constant propagation or local transfer wins over
+            // callee-derived Top axes.
+            if !result.return_path_fact.is_top() {
+                if let Some(ref mut abs) = state.abstract_state {
+                    let mut av = abs.get(inst.value);
+                    av.path = <crate::abstract_interp::PathFact as crate::state::lattice::AbstractDomain>::meet(
+                        &av.path,
+                        &result.return_path_fact,
+                    );
+                    if !av.is_top() {
+                        Arc::make_mut(abs).set(inst.value, av);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the original inline-first lookup order on ordinary calls.
+    let callee_summary = early.unwrap_or_else(resolve_summary);
 
     if transfer.lang == Lang::Python
         && inst.var_name.is_some()
@@ -1185,7 +1203,7 @@ pub(super) fn transfer_call(
             let effective_params = if info.call.arg_uses.is_empty() {
                 &[] as &[usize]
             } else {
-                &resolved.propagating_params
+                selected.as_deref().unwrap_or(&resolved.propagating_params)
             };
 
             if !effective_params.is_empty() {

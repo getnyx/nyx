@@ -42,6 +42,7 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 
 ### Scanner, browser UI, and installation
 
+- Use caller arguments to narrow the possible return values of simple selectors in all ten languages. This experimental analysis is enabled by default. Use `--no-adaptive-summaries` to disable it.
 - Preserve taint through Node and Python path joins and recognize their filename sanitizers. Keep a helper’s own source in cross-file return summaries even when the return also depends on a parameter or capture. Header reads no longer inherit a header-write sink. [#210](https://github.com/getnyx/nyx/pull/210) · [#216](https://github.com/getnyx/nyx/pull/216)
 - Unindexed scans skip diagnostics that pass one would discard. Set `NYX_REUSE_PASS2_PREPARATION=1` to reuse a bounded set of parsed files and local control-flow graphs in pass two. Control-flow construction also uses less stack on deeply nested code. [#184](https://github.com/getnyx/nyx/pull/184) · [#185](https://github.com/getnyx/nyx/pull/185) · [#218](https://github.com/getnyx/nyx/pull/218)
 - Split scanner, SQLite persistence, framework adapters, and browser UI code into smaller modules. Shared SQLite writes roll back if a later write fails, and the Type Facts view recognizes Java file receivers. [#185](https://github.com/getnyx/nyx/pull/185) · [#187](https://github.com/getnyx/nyx/pull/187)
