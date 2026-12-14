@@ -26,10 +26,38 @@ pub(crate) fn extract(
     if function.has_error() || function.byte_range() != (span.0..span.1) {
         return None;
     }
+    let (name, selector) = prove(function, locator.bytes, params, lang)?;
+    stable_binding(locator.tree.root_node(), locator.bytes, name, lang)?;
+    Some(selector)
+}
+
+/// The caller has already checked the exact local binding and the primitive
+/// types. Reuse the body proof without depending on adaptive return narrowing.
+pub(crate) fn reads_cpp_pointer_parameters(
+    function: Node<'_>,
+    source: &[u8],
+    params: &[String],
+    pointer_params: &[bool],
+) -> bool {
+    (1..=64).contains(&params.len())
+        && prove(function, source, params, Lang::Cpp).is_some_and(|(_, selector)| {
+            selector
+                .returns
+                .iter()
+                .all(|&(position, _)| pointer_params.get(position) == Some(&true))
+        })
+}
+
+fn prove<'tree>(
+    function: Node<'tree>,
+    source: &[u8],
+    params: &[String],
+    lang: Lang,
+) -> Option<(Node<'tree>, Selector)> {
     let mut proof = Proof {
         params,
         lang,
-        bytes: locator.bytes,
+        bytes: source,
         allowed: 0,
         guards: Vec::new(),
         tested: [0; 3],
@@ -42,17 +70,19 @@ pub(crate) fn extract(
     if remaining != 0 || proof.guards.is_empty() {
         return None;
     }
-    stable_binding(locator.tree.root_node(), locator.bytes, name, lang)?;
-    Some(Selector {
-        arity: params.len(),
-        guards: proof.guards,
-        returns: proof
-            .returned
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, bits)| bits != 0)
-            .collect(),
-    })
+    Some((
+        name,
+        Selector {
+            arity: params.len(),
+            guards: proof.guards,
+            returns: proof
+                .returned
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, bits)| bits != 0)
+                .collect(),
+        },
+    ))
 }
 
 struct Proof<'a> {

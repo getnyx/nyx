@@ -987,6 +987,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub cpp_variadic_defaults: Option<std::sync::Arc<crate::cfg::CppVariadicDefaults>>,
+    /// C++ reference parameters declared in selected project headers.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cpp_reference_headers: Option<std::sync::Arc<crate::cfg::CppReferenceHeaders>>,
     /// Preprocessor declarations in headers selected by the current scan.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1046,6 +1050,7 @@ impl Config {
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
             "cpp_variadic_defaults": self.cpp_variadic_defaults.as_deref().map(|p| p.fingerprint()),
+            "cpp_reference_headers": self.cpp_reference_headers.as_deref().map(|p| p.fingerprint()),
             "callback_macro_headers": self.callback_macro_headers.as_deref().map(|p| p.fingerprint()),
             "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),

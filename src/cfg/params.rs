@@ -24,7 +24,10 @@ fn lookup_dto_class(class_name: &str) -> Option<TypeKind> {
 /// returns (`char *f(char *x)`, `FILE *f(...)`), parenthesized and attributed
 /// declarators wrap it in extra layers.  Returns `None` for other shapes.
 pub(super) fn c_function_declarator(func_node: Node<'_>) -> Option<Node<'_>> {
-    let mut d = func_node.child_by_field_name("declarator")?;
+    c_function_declarator_from(func_node.child_by_field_name("declarator")?)
+}
+
+pub(super) fn c_function_declarator_from(mut d: Node<'_>) -> Option<Node<'_>> {
     for _ in 0..16 {
         match d.fkind() {
             // The declarator that names the function holds its parameters.  A

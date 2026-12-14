@@ -384,8 +384,10 @@ pub(super) const SCHEMA: &str = r#"
 ///   and Rust helpers that escape HTML with a per-character loop.
 /// * `29` (`17` in dynamic builds), name C and C++ calls through a local
 ///   function pointer after the one function it can hold.
+/// * `30` (`18` in dynamic builds), record taint C++ functions leave on
+///   their reference parameters.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "17"
+    "18"
 } else {
-    "29"
+    "30"
 };

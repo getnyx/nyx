@@ -65,7 +65,7 @@ fn parameter_type(param: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-fn named_function<'tree, 'src>(
+pub(super) fn named_function<'tree, 'src>(
     item: Node<'tree>,
     source: &'src [u8],
 ) -> Option<(&'src str, Node<'tree>)> {
@@ -99,7 +99,7 @@ fn prototype(decl: Node<'_>, source: &[u8]) -> Option<(Prototype, usize)> {
 
 // Visit unconditional file-scope declarations, including a conventional
 // #ifndef/#define header guard. Other conditional declarations stay unknown.
-fn file_items<'a>(root: Node<'a>, source: &[u8]) -> Vec<Node<'a>> {
+pub(super) fn file_items<'a>(root: Node<'a>, source: &[u8]) -> Vec<Node<'a>> {
     let mut cursor = root.walk();
     let items: Vec<_> = root
         .named_children(&mut cursor)

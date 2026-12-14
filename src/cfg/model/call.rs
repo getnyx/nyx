@@ -72,6 +72,10 @@ pub struct PythonReturnedClosure {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
+    /// Call through a C++ function pointer declared in the enclosing function.
+    /// Its callee may already name the resolved target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpp_indirect_call: bool,
     /// Format position of a resolved va_list call whose output can carry input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c_va_format: Option<u8>,
@@ -230,6 +234,13 @@ pub struct CallMeta {
     /// into `p`.
     #[serde(default)]
     pub out_param_names: Vec<String>,
+    /// C++ only.  Positions of the arguments that are a plain variable name
+    /// and bind a reference to a modifiable object in a function of this
+    /// call's name and arity that the file declares (`void fill(std::string
+    /// &out);`): the call may write that variable.  Sorted; set after the
+    /// function bodies are built.
+    #[serde(default)]
+    pub reference_out_args: Vec<usize>,
     /// C / C++ only.  Names the arguments mention only inside an operand
     /// that is never evaluated (`sizeof(*p)`, `decltype(p)`): the call
     /// reads no value or memory through them.
