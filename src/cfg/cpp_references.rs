@@ -1083,7 +1083,7 @@ impl CppReferenceHeaders {
                 let mut accepted = signatures
                     .iter()
                     .filter(|(after, s)| *after <= info.ast.span.0 && s.accepts(arity))
-                    .map(|(_, s)| s);
+                    .map(|&(_, s)| s);
                 let Some(first) = accepted.next() else {
                     continue;
                 };
