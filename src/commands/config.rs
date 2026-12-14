@@ -295,13 +295,43 @@ fn read_local_config(path: &Path) -> NyxResult<Config> {
 /// Patch changed keys in the original document. Re-serializing Config would
 /// drop comments, fields unknown to this version, and explicit defaults.
 pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
-    use toml_edit::{DocumentMut, Item, TableLike};
+    use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-    fn patch(out: &mut dyn TableLike, before: &dyn TableLike, after: &dyn TableLike) {
-        for (key, _) in before.iter() {
-            if !after.contains_key(key) {
-                out.remove(key);
+    #[derive(Clone, Copy)]
+    enum Scope {
+        Config,
+        Profiles,
+        Nested,
+    }
+
+    impl Scope {
+        fn child(self, key: &str) -> Self {
+            if matches!(self, Self::Config) && key == "profiles" {
+                Self::Profiles
+            } else {
+                Self::Nested
             }
+        }
+    }
+
+    fn patch(out: &mut dyn TableLike, before: &dyn TableLike, after: &dyn TableLike, scope: Scope) {
+        let empty = Table::new();
+        for (key, value) in before.iter() {
+            if after.contains_key(key) {
+                continue;
+            }
+            if !matches!(scope, Scope::Profiles)
+                && let Some(previous) = value.as_table_like()
+                && let Some(target) = out.get_mut(key).and_then(Item::as_table_like_mut)
+            {
+                // A sparse table is absent when its last customized value
+                // returns to the default. Remove only previously changed keys.
+                patch(target, previous, &empty, scope.child(key));
+                if !target.is_empty() {
+                    continue;
+                }
+            }
+            out.remove(key);
         }
         for (key, value) in after.iter() {
             let previous = before.get(key);
@@ -311,9 +341,8 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
             ) {
                 // The source can contain explicit defaults or unknown keys
                 // even when its entire subtree is absent from the diff.
-                let empty = toml_edit::Table::new();
                 let old = previous.and_then(|t| t.as_table_like()).unwrap_or(&empty);
-                patch(target, old, new);
+                patch(target, old, new, scope.child(key));
             } else if !previous.is_some_and(|old| {
                 // Converting arrays of tables to inline values includes their
                 // contents and nested tables, unlike Item's display form.
@@ -343,7 +372,12 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
     };
     let before = document(&diff_from_defaults_toml(&editable(&old))?)?;
     let after = document(&diff_from_defaults_toml(&editable(config))?)?;
-    patch(edited.as_table_mut(), before.as_table(), after.as_table());
+    patch(
+        edited.as_table_mut(),
+        before.as_table(),
+        after.as_table(),
+        Scope::Config,
+    );
     let updated = edited.to_string();
     if original != updated {
         toml::from_str::<Config>(&updated).map_err(|e| e.to_string())?;
@@ -367,14 +401,23 @@ mod tests {
             "html_escape",
         )
         .unwrap();
+        add_rule(
+            dir.path(),
+            "javascript",
+            "escapeText",
+            "sanitizer",
+            "html_escape",
+        )
+        .unwrap();
 
         let content = fs::read_to_string(dir.path().join("nyx.local")).unwrap();
         let config: Config = toml::from_str(&content).unwrap();
         let js = config.analysis.languages.get("javascript").unwrap();
-        assert_eq!(js.rules.len(), 1);
+        assert_eq!(js.rules.len(), 2);
         assert_eq!(js.rules[0].matchers, vec!["escapeHtml"]);
         assert_eq!(js.rules[0].kind, RuleKind::Sanitizer);
         assert_eq!(js.rules[0].cap, CapName::HtmlEscape);
+        assert_eq!(js.rules[1].matchers, vec!["escapeText"]);
     }
 
     #[test]
@@ -476,6 +519,30 @@ keep_me = true
         let saved = read_local_config(&path).unwrap();
         assert_eq!(saved.profiles["review"].include_quality, Some(true));
         assert_eq!(saved.server.triage_sync, effective.server.triage_sync);
+    }
+
+    #[test]
+    fn resetting_the_last_server_setting_keeps_unrelated_keys_and_deletes_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let default = Config::default();
+        let original = format!(
+            "[server]\ntriage_sync = {}\nport = {} # explicit port\nfuture_key = true\n\
+             [profiles.retired]\nmode = 'ast'\nfuture_key = true\n",
+            !default.server.triage_sync, default.server.port
+        );
+        fs::write(&path, original).unwrap();
+        let mut effective = read_local_config(&path).unwrap();
+        effective.server.triage_sync = default.server.triage_sync;
+        effective.profiles.remove("retired");
+        save_local_config(&path, &effective).unwrap();
+
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("# explicit port\nfuture_key = true"));
+        assert!(!saved_text.contains("triage_sync"));
+        assert!(!saved_text.contains("retired"));
+        let saved = read_local_config(&path).unwrap();
+        assert_eq!(saved.server.triage_sync, default.server.triage_sync);
     }
 
     #[test]
