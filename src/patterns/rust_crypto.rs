@@ -7,6 +7,10 @@ use crate::rust_resolve::{lexical_module_path, lexical_scope_uses};
 use std::collections::BTreeSet;
 use tree_sitter::Node;
 
+#[path = "rust_weak_cipher.rs"]
+mod weak_cipher;
+pub(crate) use weak_cipher::{WEAK_CIPHER, uses_weak_cipher};
+
 pub(crate) const WEAK_RANDOM: Pattern = Pattern {
     id: "rs.crypto.insecure_random",
     description: "A non-cryptographic or weakly seeded RNG supplies security-sensitive material",
@@ -354,8 +358,23 @@ fn may_write(stmt: Node<'_>, name: &str, code: &[u8]) -> bool {
 }
 
 fn canonical_path(node: Node<'_>, code: &[u8]) -> Option<String> {
+    let path = match node.kind() {
+        "type_identifier" => spelling(node, code)?.to_owned(),
+        "scoped_type_identifier" => {
+            let name = name_field(node, "name", code)?;
+            match node.child_by_field_name("path") {
+                Some(parent) => format!("{}::{name}", lexical_module_path(parent, code)?),
+                None => format!("::{name}"),
+            }
+        }
+        _ => lexical_module_path(node, code)?,
+    };
+    resolve_path(node, path, code)
+}
+
+fn resolve_path(node: Node<'_>, mut path: String, code: &[u8]) -> Option<String> {
     let mut scope = node;
-    let mut path = lexical_module_path(node, code)?.replace("r#", "");
+    path = path.replace("r#", "");
     let mut seen = BTreeSet::new();
     let mut expansions = 0;
     loop {

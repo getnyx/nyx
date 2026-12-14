@@ -15,6 +15,7 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// code-quality signals specific to Rust.
 pub const PATTERNS: &[Pattern] = &[
     crypto::WEAK_RANDOM,
+    crypto::WEAK_CIPHER,
     // ── Tier A: Memory Safety (unsafe) ─────────────────────────────────
     Pattern {
         id: "rs.memory.transmute",

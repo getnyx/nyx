@@ -265,6 +265,13 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == crate::patterns::rust::crypto::WEAK_CIPHER.id
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::rust::crypto::uses_weak_cipher(call, self.bytes)
+            })
+        {
+            return None;
+        }
         // Go JWT rules: the query finds the call shape only; the jwt package is
         // resolved through the imports and the call judged in `go_jwt`.
         if crate::patterns::go_jwt::is_rule(meta.id)

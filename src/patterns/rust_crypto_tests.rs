@@ -100,3 +100,27 @@ fn mint() {
 "#;
     assert!(findings(WEAK_RANDOM, source, uses_weak_random).is_empty());
 }
+
+#[test]
+fn legacy_ciphers_use_the_resolved_algorithm() {
+    let source = r#"
+use cbc::Encryptor as Cbc;
+use des::TdesEde3 as Ede;
+fn encrypt(key: &[u8], iv: &[u8]) {
+    Cbc::<Ede>::new_from_slices(key, iv);
+    cbc::Encryptor::<blowfish::Blowfish>::new_from_slices(key, iv);
+    des::Des::new_from_slice(key);
+    ecb::Encryptor::<aes::Aes256>::new_from_slice(key);
+    Cbc::<aes::Aes256>::new_from_slices(key, iv);
+    aes_gcm::Aes256Gcm::new_from_slice(key);
+}
+mod nested {
+    mod des { pub struct Des; }
+    fn bind(key: &[u8]) { des::Des::new_from_slice(key); }
+}
+"#;
+    assert_eq!(
+        findings(WEAK_CIPHER, source, uses_weak_cipher),
+        [5, 6, 7, 8]
+    );
+}
