@@ -56,7 +56,11 @@ pub(super) fn relocated(
 // A normal module can resolve children under its stem. Crate roots and
 // mod.rs resolve them next to the source. A path attribute on an inline
 // module changes the base for declarations inside its body.
-fn module_paths(file: &Path, module: Node, bytes: &[u8]) -> Option<Vec<PathBuf>> {
+pub(in crate::ast) fn module_paths(
+    file: &Path,
+    module: Node,
+    bytes: &[u8],
+) -> Option<Vec<PathBuf>> {
     let mut dirs = vec![file.parent()?.to_owned(), file.with_extension("")];
     let mut modules: Vec<_> = std::iter::successors(Some(module), |n| n.parent())
         .filter(|n| n.kind() == "mod_item")

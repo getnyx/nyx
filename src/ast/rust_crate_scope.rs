@@ -2,6 +2,7 @@
 #[path = "rust_borrow_modules.rs"]
 mod borrow_modules;
 use crate::patterns::rust::{conditional_item, has_item_macro, name_field};
+pub(super) use borrow_modules::module_paths;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,7 @@ pub struct RustCrateScopes {
     #[serde(skip)]
     explicit_targets: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
+    auth_manifests: BTreeMap<PathBuf, AuthCargoManifest>,
     map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
@@ -170,17 +172,7 @@ impl RustCrateScopes {
         Some(())
     }
 
-    pub(crate) fn record(
-        &mut self,
-        scan_root: &Path,
-        file: &Path,
-        bytes: &[u8],
-        checked: &mut BTreeSet<PathBuf>,
-        parsed: Option<&tree_sitter::Tree>,
-    ) {
-        let Some(dir) = file.parent() else {
-            return;
-        };
+    fn record_manifests(&mut self, scan_root: &Path, dir: &Path, checked: &mut BTreeSet<PathBuf>) {
         for parent in dir.ancestors().take_while(|p| p.starts_with(scan_root)) {
             if !checked.insert(parent.to_owned()) {
                 break;
@@ -188,6 +180,13 @@ impl RustCrateScopes {
             let manifest = parent.join("Cargo.toml");
             if let Ok(meta) = manifest.symlink_metadata() {
                 let table = meta.is_file().then(|| cargo_manifest(&manifest)).flatten();
+                self.auth_manifests.insert(
+                    parent.to_owned(),
+                    table
+                        .as_ref()
+                        .map(AuthCargoManifest::new)
+                        .unwrap_or_default(),
+                );
                 if let Some(table) = &table {
                     self.explicit_targets
                         .extend(declared_target_paths(table).map(|path| parent.join(path)));
@@ -206,6 +205,36 @@ impl RustCrateScopes {
                 self.dependencies.insert(parent.to_path_buf(), blocked);
             }
         }
+    }
+
+    /// Manifest identity is independent of whether Rust includes can be resolved.
+    pub(crate) fn collect_auth_dependencies(scan_root: &Path, files: &[PathBuf]) -> Option<Self> {
+        let mut scopes = Self::default();
+        let mut checked = BTreeSet::new();
+        for file in files {
+            if crate::ast::lang_slug_for_path(file) == Some("rust")
+                && let Some(dir) = file.parent()
+            {
+                scopes.record_manifests(scan_root, dir, &mut checked);
+            }
+        }
+        scopes
+            .has_auth_dependency_names()
+            .then(|| scopes.retain_only_auth_dependencies())
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        scan_root: &Path,
+        file: &Path,
+        bytes: &[u8],
+        checked: &mut BTreeSet<PathBuf>,
+        parsed: Option<&tree_sitter::Tree>,
+    ) {
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        self.record_manifests(scan_root, dir, checked);
         let entrypoint = matches!(
             file.file_name().and_then(|n| n.to_str()),
             Some("main.rs" | "lib.rs")
@@ -316,6 +345,61 @@ impl RustCrateScopes {
             || !self.roots.is_empty()
             || self.dependencies.values().any(|deps| !deps.is_empty())
             || self.map_root_scopes.values().any(|standard| !standard)
+    }
+
+    pub(crate) fn has_auth_dependency_names(&self) -> bool {
+        self.auth_manifests
+            .values()
+            .any(|manifest| !manifest.deps.is_empty())
+    }
+
+    pub(crate) fn retain_only_auth_dependencies(self) -> Self {
+        Self {
+            auth_manifests: self.auth_manifests,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn auth_dependency_names(
+        &self,
+        file: &Path,
+    ) -> Option<BTreeMap<String, Option<String>>> {
+        let package = file
+            .ancestors()
+            .find(|dir| self.auth_manifests.contains_key(*dir))?;
+        let manifest = self.auth_manifests.get(package)?;
+        if manifest.deps.is_empty() {
+            return None;
+        }
+        let workspace = if let Some(workspace) = &manifest.workspace {
+            let workspace = package.join(workspace).canonicalize().ok();
+            workspace
+                .as_ref()
+                .and_then(|path| self.auth_manifests.get(path))
+        } else {
+            package.ancestors().find_map(|dir| {
+                self.auth_manifests
+                    .get(dir)
+                    .filter(|manifest| manifest.workspace_deps.is_some())
+            })
+        }
+        .and_then(|workspace| workspace.workspace_deps.as_ref());
+        Some(
+            manifest
+                .deps
+                .iter()
+                .map(|(alias, source)| {
+                    let package = match source {
+                        Some(AuthDependency::Package(package)) => Some(package.clone()),
+                        Some(AuthDependency::Workspace(key)) => {
+                            workspace.and_then(|deps| deps.get(key)).cloned()
+                        }
+                        None => None,
+                    };
+                    (alias.clone(), package)
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {
@@ -473,29 +557,140 @@ pub(super) fn cargo_target_entrypoint(file: &Path, package: &Path) -> bool {
         })
 }
 
-fn cargo_std_dependencies(manifest: &toml::Table) -> BTreeSet<String> {
+fn cargo_dependency_tables(manifest: &toml::Table) -> impl Iterator<Item = &toml::Table> {
     let targets = manifest
         .get("target")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
-    let mut blocked = BTreeSet::new();
-    for table in std::iter::once(manifest).chain(targets) {
-        for kind in [
+    std::iter::once(manifest).chain(targets).flat_map(|table| {
+        [
             "dependencies",
             "dev-dependencies",
             "build-dependencies",
             "dev_dependencies",
             "build_dependencies",
-        ] {
-            if let Some(deps) = table.get(kind).and_then(toml::Value::as_table) {
-                blocked.extend(
-                    deps.keys()
-                        .filter(|name| matches!(name.as_str(), "std" | "core"))
-                        .cloned(),
-                );
+        ]
+        .into_iter()
+        .filter_map(|kind| table.get(kind).and_then(toml::Value::as_table))
+    })
+}
+
+fn cargo_std_dependencies(manifest: &toml::Table) -> BTreeSet<String> {
+    cargo_dependency_tables(manifest)
+        .flat_map(|deps| deps.keys())
+        .filter(|name| matches!(name.as_str(), "std" | "core"))
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+enum AuthDependency {
+    Package(String),
+    Workspace(String),
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+struct AuthCargoManifest {
+    deps: BTreeMap<String, Option<AuthDependency>>,
+    workspace: Option<PathBuf>,
+    workspace_deps: Option<BTreeMap<String, String>>,
+}
+
+impl AuthCargoManifest {
+    fn new(manifest: &toml::Table) -> Self {
+        let modeled_crate = |name: &str| {
+            matches!(
+                name,
+                "std" | "bcrypt" | "argon2" | "pwhash" | "libpasta" | "tracing" | "log"
+            )
+        };
+        let mut deps = BTreeMap::new();
+        let mut relevant = BTreeSet::new();
+        for (name, spec) in cargo_dependency_tables(manifest).flatten() {
+            let alias = name.replace('-', "_");
+            let package = dependency_package(name, spec);
+            let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+            if inherited || modeled_crate(alias.as_str()) || modeled_crate(package) {
+                relevant.insert(alias.clone());
             }
+            let source = if inherited {
+                AuthDependency::Workspace(name.clone())
+            } else {
+                AuthDependency::Package(package.to_owned())
+            };
+            deps.entry(alias)
+                .and_modify(|current: &mut Option<AuthDependency>| {
+                    if current.as_ref() != Some(&source) {
+                        *current = None;
+                    }
+                })
+                .or_insert(Some(source));
+        }
+        deps.retain(|alias, _| relevant.contains(alias));
+        let workspace = manifest
+            .get("package")
+            .and_then(|p| p.get("workspace"))
+            .and_then(toml::Value::as_str)
+            .map(PathBuf::from);
+        let workspace_deps = manifest.get("workspace").map(|workspace| {
+            workspace
+                .get("dependencies")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flatten()
+                .map(|(name, spec)| (name.clone(), dependency_package(name, spec).to_owned()))
+                .collect()
+        });
+        Self {
+            deps,
+            workspace,
+            workspace_deps,
         }
     }
-    blocked
+}
+
+fn dependency_package<'a>(name: &'a str, spec: &'a toml::Value) -> &'a str {
+    spec.get("package")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod auth_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn auth_crate_names_follow_cargo_package_identity() {
+        let manifest = r#"
+            [dependencies]
+            bcrypt = { package = "site-policy", version = "1" }
+            password-service = { package = "bcrypt", version = "1" }
+            audit = { package = "site-audit", version = "1" }
+            log = { workspace = true }
+
+            [target.'cfg(unix)'.dependencies]
+            audit = { package = "tracing", version = "1" }
+
+            [workspace.dependencies]
+            log = { package = "site-log", version = "1" }
+        "#
+        .parse()
+        .unwrap();
+        let manifest = AuthCargoManifest::new(&manifest);
+        assert_eq!(
+            manifest.deps["bcrypt"],
+            Some(AuthDependency::Package("site-policy".into()))
+        );
+        assert_eq!(
+            manifest.deps["password_service"],
+            Some(AuthDependency::Package("bcrypt".into()))
+        );
+        assert_eq!(manifest.deps["audit"], None);
+        assert_eq!(
+            manifest.deps["log"],
+            Some(AuthDependency::Workspace("log".into()))
+        );
+        assert_eq!(manifest.workspace_deps.unwrap()["log"], "site-log");
+    }
 }

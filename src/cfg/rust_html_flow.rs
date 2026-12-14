@@ -1372,9 +1372,8 @@ fn parse_html_template(
     formals: Option<&[Option<&str>]>,
 ) -> Option<HtmlTemplate> {
     // Projected templates can repeat the same literal many times. Bound
-    // their expanded text and the number of contextual scans and clones.
+    // their expanded text before classifying the substitution.
     const MAX_RENDERER_BYTES: usize = 64 * 1024;
-    const MAX_RENDERER_HOLES: usize = 64;
     if !super::rust_request::unshadowed_format(mac, code)
         || !(static_macros || super::language::rust_returns::standard_name("format"))
     {
@@ -1490,7 +1489,9 @@ fn parse_html_template(
                     },
                     (None, Arg::Index(_), None) => return None,
                 };
-                if formals.is_some() && holes.len() == MAX_RENDERER_HOLES {
+                // Only judge a projected argument in fixed markup. An
+                // earlier argument can change the next one's HTML context.
+                if formals.is_some() && !holes.is_empty() {
                     return None;
                 }
                 holes.push((text.len(), operand));
@@ -2000,11 +2001,11 @@ mod tests {
     }
 
     #[test]
-    fn local_renderer_maps_contexts_to_argument_positions() {
+    fn local_renderer_maps_context_to_argument_position() {
         let templates = renderer_templates(
             r#"
-            fn caption(label: &str, url: String) -> String {
-                format!("<a href='{url}'>{label}</a>")
+            fn caption(_label: &str, url: String) -> String {
+                format!("<a href='{url}'>caption</a>")
             }
             fn render(label: &str, url: String) -> String {
                 let page = caption(label, url);
@@ -2016,16 +2017,10 @@ mod tests {
             templates,
             [HtmlTemplate {
                 is_renderer_result: true,
-                holes: vec![
-                    TemplateHole {
-                        operand: HoleOperand::Argument(1),
-                        need: Need::Url(b'\'')
-                    },
-                    TemplateHole {
-                        operand: HoleOperand::Argument(0),
-                        need: Need::Lt
-                    },
-                ],
+                holes: vec![TemplateHole {
+                    operand: HoleOperand::Argument(1),
+                    need: Need::Url(b'\''),
+                }],
             }]
         );
     }
@@ -2066,6 +2061,21 @@ mod tests {
             fn render(label: &str) -> String {{ let page = caption(label); page }}"
         );
         assert!(renderer_templates(&src).is_empty());
+    }
+
+    #[test]
+    fn local_renderer_does_not_assume_arguments_leave_markup_unchanged() {
+        let src = r#"
+            fn caption(prefix: &str, label: &str) -> String {
+                format!("<p>{prefix}{label}</span></p>")
+            }
+            fn render(label: &str) -> String {
+                let prefix = "<span title='x'>";
+                let page = caption(prefix, label);
+                page
+            }
+        "#;
+        assert!(renderer_templates(src).is_empty());
     }
 
     #[test]

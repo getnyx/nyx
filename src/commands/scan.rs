@@ -590,10 +590,18 @@ pub(crate) fn with_source_contracts(
         .then(|| crate::cfg::CallbackMacroHeaders::collect(files))
         .flatten();
     let (rust_includes, rust_crates) = crate::rust_resolve::rust_source_scopes(root, files)
-        .map(|(includes, crates)| (Some(includes), crates))
-        .unwrap_or_default();
+        .map_or_else(
+            || {
+                (
+                    None,
+                    crate::ast::RustCrateScopes::collect_auth_dependencies(root, files),
+                )
+            },
+            |(includes, crates)| (Some(includes), crates),
+        );
     if same_flask
         && rust_includes.is_none()
+        && rust_crates.is_none()
         && cfg.rust_include_paths.is_none()
         && cfg.rust_crate_scopes.is_none()
         && routes.is_none()

@@ -24,7 +24,7 @@ use super::helpers::node_str;
 use super::language::rust_returns::resolved_functions;
 use crate::rust_resolve::RustUseMap;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
 pub(crate) const JWT_UNVERIFIED_RULE: &str = "rs.authn.jwt_unverified";
@@ -82,7 +82,11 @@ impl Finding {
     }
 }
 
-pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Finding> {
+pub(super) fn collect(
+    root: Node,
+    code: &[u8],
+    packages: Option<&BTreeMap<String, Option<String>>>,
+) -> Vec<Finding> {
     if root.has_error() {
         return Vec::new();
     }
@@ -122,6 +126,7 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Finding> {
     let mut cx = Cx {
         code,
         root,
+        packages,
         plain,
         facts: HashMap::new(),
         splits: HashMap::new(),
@@ -252,6 +257,7 @@ enum Returns {
 struct Cx<'t, 'c> {
     code: &'c [u8],
     root: Node<'t>,
+    packages: Option<&'c BTreeMap<String, Option<String>>>,
     /// Same-file functions whose plain calls resolve to them.
     plain: HashMap<String, Node<'t>>,
     facts: HashMap<usize, Facts>,
@@ -1240,6 +1246,12 @@ impl<'t, 'c: 't> Cx<'t, 'c> {
                     return None;
                 }
                 if module {
+                    if !tail.is_empty()
+                        && let Some(package) = self.packages.and_then(|packages| packages.get(head))
+                    {
+                        let package = package.as_deref().filter(|name| *name != "std")?;
+                        return Some(format!("{package}::{tail}"));
+                    }
                     return Some(written.to_owned());
                 }
             }

@@ -708,3 +708,107 @@ fn password_helper_runs() {
         ),
     ]);
 }
+
+#[test]
+fn cargo_packages_with_modeled_aliases_keep_their_own_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        r#"
+[package]
+name = "site"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bcrypt = { package = "site-policy", path = "policy" }
+tracing = { package = "site-log", path = "log" }
+"#,
+    )
+    .unwrap();
+    for (folder, name, code) in [
+        (
+            "policy",
+            "site-policy",
+            r#"
+pub fn verify(scope: &str) -> Result<(), &'static str> {
+    if scope == "public" { Ok(()) } else { Err("restricted") }
+}
+"#,
+        ),
+        (
+            "log",
+            "site-log",
+            r#"
+#[macro_export]
+macro_rules! warn {
+    ($message:literal) => { return super::desk::DeskResponse::refuse($message) };
+}
+"#,
+        ),
+    ] {
+        let child = dir.path().join(folder);
+        std::fs::create_dir_all(child.join("src")).unwrap();
+        std::fs::write(
+            child.join("Cargo.toml"),
+            format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+        std::fs::write(child.join("src/lib.rs"), code).unwrap();
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        r#"
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+mod desk {
+    pub struct DeskRequest(pub String);
+    impl DeskRequest {
+        pub fn header(&self, _: &str) -> String { self.0.clone() }
+    }
+    pub struct DeskResponse(pub u16, pub &'static str);
+    impl DeskResponse {
+        pub fn done(body: &'static str) -> Self { Self(200, body) }
+        pub fn refuse(body: &'static str) -> Self { Self(403, body) }
+    }
+}
+mod routes;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("routes.rs"),
+        r#"
+fn check_permission(user: &str) -> bool { user == "staff" }
+pub fn panel(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !check_permission(&user) {
+        tracing::warn!("restricted");
+    }
+    super::desk::DeskResponse::done("staff panel")
+}
+"#,
+    )
+    .unwrap();
+    for unresolved_include in [false, true] {
+        if unresolved_include {
+            std::fs::write(
+                src.join("generated.rs"),
+                r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));"#,
+            )
+            .unwrap();
+        }
+        let diagnostics = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diag| !RULES.contains(&diag.id.as_str())),
+            "unresolved include: {unresolved_include}
+{diagnostics:#?}"
+        );
+    }
+}

@@ -218,9 +218,15 @@ pub(crate) fn rust_source_scopes(
     if uses_format_input {
         crate_scopes.collect_format_modules(files, &possible_macro_exports);
     }
-    let crates = ((uses_crate_scopes || uses_vector_arguments || uses_format_input)
-        && crate_scopes.has_bindings())
-    .then_some(crate_scopes);
+    let crates = if (uses_crate_scopes || uses_vector_arguments || uses_format_input)
+        && crate_scopes.has_bindings()
+    {
+        Some(crate_scopes)
+    } else {
+        crate_scopes
+            .has_auth_dependency_names()
+            .then(|| crate_scopes.retain_only_auth_dependencies())
+    };
     if included.is_empty() {
         return Some((included, crates));
     }
