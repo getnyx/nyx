@@ -389,7 +389,7 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
                                 .is_some_and(|pattern| pattern_binds(pattern, name, code))
                     }) =>
             {
-                return None;
+                return Some(Declared::Opaque);
             }
             "if_expression" | "while_expression" => {
                 if p.child_by_field_name("consequence")
@@ -593,6 +593,37 @@ mod tests {
     use super::*;
     use crate::cfg::{fast_kind, rust_native_calls};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn earlier_let_conditions_shadow_imports_in_the_same_chain() {
+        let src = br#"
+            use remote::normalize;
+            fn check(value: &str) {
+                if let Some(normalize) = local_callback() && normalize(value) {}
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let _kinds = fast_kind::install(&tree.language(), "rust");
+        let mut nodes = vec![tree.root_node()];
+        while let Some(node) = nodes.pop() {
+            if node.fkind() == "call_expression"
+                && let Some(callee) = node.child_by_field_name("function")
+                && callee.utf8_text(src) == Ok("normalize")
+            {
+                assert!(matches!(
+                    declaration(callee, "normalize", src),
+                    Some(Declared::Opaque)
+                ));
+                return;
+            }
+            nodes.extend(node.named_children(&mut node.walk()));
+        }
+        panic!("missing call in let chain");
+    }
 
     #[test]
     fn sqlite_connection_is_in_scope_after_matching_ok() {
