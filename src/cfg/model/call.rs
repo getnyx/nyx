@@ -311,7 +311,7 @@ pub struct CallMeta {
     /// code flag (`Command::new("sh").arg("-c").arg(&script)`).  Set after
     /// lowering by `rust_spawn::mark_whole_command_names`; other languages
     /// read the same fact from `arg_bare_names`
-    /// (see [`super::NodeInfo::runs_shell_text_whole`]).
+    /// (see `NodeInfo::runs_shell_text_whole`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub whole_command_names: Vec<String>,
     /// A typed Dockerode Container.exec interprets the Cmd command operand.
