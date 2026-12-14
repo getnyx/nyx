@@ -124,6 +124,7 @@ jobs:
       - name: Restore Java fixture dependencies
         if: matrix.shard == 2
         id: maven-fixture-cache
+        continue-on-error: true
         uses: actions/cache/restore@v6
         with:
           path: ~/.m2/repository
@@ -145,7 +146,8 @@ jobs:
           done
 
       - name: Save Java fixture dependencies
-        if: steps.maven-fixture-prefetch.outcome == 'success'
+        if: steps.maven-fixture-prefetch.outcome == 'success' && steps.maven-fixture-cache.outputs.cache-primary-key != ''
+        continue-on-error: true
         uses: actions/cache/save@v6
         with:
           path: ~/.m2/repository
