@@ -690,15 +690,17 @@ struct Signature {
     total: usize,
     variadic: bool,
     references: Vec<usize>,
+    indirect_references: Vec<usize>,
 }
 
 impl Signature {
-    fn from_parameters(list: Node<'_>, code: &[u8], include_indirect: bool) -> Self {
+    fn from_parameters(list: Node<'_>, code: &[u8]) -> Self {
         let mut sig = Self {
             required: 0,
             total: 0,
             variadic: false,
             references: Vec::new(),
+            indirect_references: Vec::new(),
         };
         for p in list.named_children(&mut list.walk()) {
             match p.fkind() {
@@ -711,10 +713,11 @@ impl Signature {
                     {
                         continue;
                     }
-                    if modifiable_reference_param(p)
-                        .is_some_and(|indirect| include_indirect || !indirect)
-                    {
+                    if let Some(indirect) = modifiable_reference_param(p) {
                         sig.references.push(sig.total);
+                        if indirect {
+                            sig.indirect_references.push(sig.total);
+                        }
                     }
                     if p.fkind() == "parameter_declaration" {
                         sig.required = sig.total + 1;
@@ -733,6 +736,10 @@ impl Signature {
 
     fn accepts(&self, args: usize) -> bool {
         args >= self.required && (self.variadic || args <= self.total)
+    }
+
+    fn supports_writeback(&self, pos: usize, existing: bool) -> bool {
+        self.references.contains(&pos) && (existing || !self.indirect_references.contains(&pos))
     }
 }
 
@@ -777,7 +784,7 @@ fn reference_signatures(
         if header_names.is_some_and(|names| !names.contains(name)) {
             continue;
         }
-        let sig = Signature::from_parameters(list, code, header_names.is_none());
+        let sig = Signature::from_parameters(list, code);
         if header_names.is_some() || !sig.references.is_empty() {
             out.entry(name.to_owned()).or_default().push(sig);
         }
@@ -1020,25 +1027,15 @@ impl CppReferenceHeaders {
                     by_name
                         .entry(name.to_owned())
                         .or_default()
-                        .push(Signature::from_parameters(params, &code, false));
+                        .push(Signature::from_parameters(params, &code));
                 }
             }
             if !by_name.is_empty() {
                 headers.insert(path.clone(), by_name);
             }
         }
-        // A header with only by-value parameters can still declare an
-        // overload of a reference signature in another included header.
-        let reference_names: BTreeSet<_> = headers
-            .values()
-            .flat_map(|by_name| by_name.iter())
-            .filter(|(_, signatures)| signatures.iter().any(|sig| !sig.references.is_empty()))
-            .map(|(name, _)| name.clone())
-            .collect();
-        headers.retain(|_, by_name| {
-            by_name.retain(|name, _| reference_names.contains(name));
-            !by_name.is_empty()
-        });
+        // A by-value header declaration can compete with a reference
+        // overload declared only in the caller's source file.
         (!headers.is_empty()).then_some(Self(headers))
     }
 
@@ -1102,10 +1099,17 @@ impl CppReferenceHeaders {
                     .references
                     .iter()
                     .copied()
-                    .filter(|&pos| plain_argument(info, pos).is_some())
+                    .filter(|&pos| {
+                        plain_argument(info, pos).is_some()
+                            && first.supports_writeback(
+                                pos,
+                                info.call.reference_out_args.contains(&pos),
+                            )
+                    })
                     .collect();
-                // Only add positions shared by the visible headers and the
-                // matching declarations in the caller's file.
+                // Every candidate must take the slot by modifiable reference.
+                // Stop inferring a local writeback when a header supplies a
+                // conflicting overload. Only local marks may track pointers.
                 for sig in accepted.chain(
                     local_signatures
                         .get(name)
@@ -1113,12 +1117,17 @@ impl CppReferenceHeaders {
                         .flatten()
                         .filter(|sig| sig.accepts(arity)),
                 ) {
-                    positions.retain(|pos| sig.references.contains(pos));
+                    positions.retain(|&pos| {
+                        sig.supports_writeback(pos, info.call.reference_out_args.contains(&pos))
+                    });
                 }
-                if positions.is_empty() {
-                    continue;
-                }
-                positions.append(&mut info.call.reference_out_args);
+                positions.extend(
+                    info.call
+                        .reference_out_args
+                        .iter()
+                        .copied()
+                        .filter(|pos| library_reference_args(name, arity).contains(pos)),
+                );
                 positions.sort_unstable();
                 positions.dedup();
                 info.call.reference_out_args = positions;

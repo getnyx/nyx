@@ -707,4 +707,27 @@ int run() {
             "{header}"
         );
     }
+
+    // A reference declared in the caller can also compete with a by-value
+    // overload declared only in a header.
+    let reverse = caller
+        .replace(
+            "#include \"inspect.hpp\"",
+            "struct Marker {};\nvoid inspect(Marker &);",
+        )
+        .replace("BY_VALUE_OVERLOAD", "#include \"value.hpp\"");
+    assert!(command_flow(&[
+        ("main.cpp", &reverse),
+        ("value.hpp", by_value)
+    ]));
+    assert!(!command_flow(&[
+        (
+            "main.cpp",
+            &reverse.replace(
+                "char *saved = cur;",
+                "char fixed[] = \"date\";\n    char *saved = fixed;"
+            )
+        ),
+        ("value.hpp", by_value),
+    ]));
 }
