@@ -712,7 +712,10 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             declared.insert(text(n, code));
         }
         match kind {
-            "gnu_asm_expression" | "asm_statement" => return FunctionTargets::new(),
+            // A statement fragment included in the function can assign the pointer.
+            "gnu_asm_expression" | "asm_statement" | "preproc_include" => {
+                return FunctionTargets::new();
+            }
             "identifier" => by_name.entry(text(n, code)).or_default().push(n),
             "function_definition" if n.id() != func.id() => {
                 if let Some(leaf) = n

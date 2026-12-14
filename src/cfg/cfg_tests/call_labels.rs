@@ -1410,6 +1410,11 @@ void f(char *s) {
             "c",
             "#de\\ \t\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
         ),
+        // Textually included statements can reassign the local pointer.
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n#include <callback.inc>\n h(s);\n}\n",
+        ),
         // Alternate directive spellings can conceal a substituted designator.
         (
             "c",
