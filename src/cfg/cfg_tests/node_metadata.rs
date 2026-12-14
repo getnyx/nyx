@@ -185,6 +185,7 @@ fn clone_preserves_all_sub_structs() {
             sink_reaching_uses: Some(vec!["a".into()]),
             kwargs: vec![("shell".into(), vec!["True".into()])],
             arg_string_literals: vec![Some("lit".into())],
+            arg_bool_literals: Vec::new(),
             arg_string_prefixes: vec![None],
             arg_bare_names: 0b1,
             arg_raw_string_mask: 0b10,
@@ -267,6 +268,7 @@ fn clone_preserves_all_sub_structs() {
             sink_reaching_uses: Some(vec!["a".into()]),
             kwargs: vec![("shell".into(), vec!["True".into()])],
             arg_string_literals: vec![Some("lit".into())],
+            arg_bool_literals: Vec::new(),
             arg_string_prefixes: vec![None],
             arg_const_names: vec![None, Some("PHP_URL_HOST".into())],
             arg_bare_names: 0b1,
@@ -487,6 +489,24 @@ fn cond_arith_eval_is_sound() {
         CondArith::Bin(BinOp::Mul, lit(i64::MAX), lit(2)).eval(&r86),
         None
     );
+    // A left shift that drops a bit or reaches the sign overflows too
+    // (`1 << 63` is a positive constant in Go).
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(1), lit(63)).eval(&r86),
+        None
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(3), lit(62)).eval(&r86),
+        None
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(-1), lit(63)).eval(&r86),
+        Some(CondVal::Int(i64::MIN))
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(5), lit(2)).eval(&r86),
+        Some(CondVal::Int(20))
+    );
 
     // Bare integer at the top level is not a branch condition → eval_bool None.
     assert_eq!(CondArith::Lit(1).eval_bool(&r86), None);
@@ -689,6 +709,7 @@ fn rust_fixed_program_argv_spawn_is_argv_only() {
         r#"let _ = Command::new("/usr/bin/ls").arg("-l").args([&e]).status();"#,
         r#"let _ = (Command::new("wc").arg(&e)).output();"#,
         r#"let _ = Command::new("ls").args(["-l", &e]).stdout(std::process::Stdio::piped()).output();"#,
+        r#"Command::new("cat").arg(&e).status().unwrap();"#,
     ] {
         assert!(rust_spawn_is_argv_only(body), "{body} should be argv only");
     }
@@ -702,6 +723,18 @@ fn rust_direct_echo_only_affects_output() {
             !rust_body_nodes(&body)
                 .iter()
                 .any(|n| has_sink(n, Cap::SHELL_ESCAPE))
+        );
+    }
+    // What the started process returns is not a command.
+    for body in [
+        r#"Command::new("echo").arg(&raw).status().unwrap();"#,
+        r#"let _ = (Command::new("echo").arg(&raw)).output().expect("echo");"#,
+    ] {
+        assert!(
+            !rust_body_nodes(body)
+                .iter()
+                .any(|n| has_sink(n, Cap::SHELL_ESCAPE)),
+            "{body}"
         );
     }
     // The nested dynamic program retains the containing node's command sink.

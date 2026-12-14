@@ -12,6 +12,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
     let mentions = |word: &[u8]| code.windows(word.len()).any(|chunk| chunk == word);
     let track_ldap_values = mentions(b"ldap") || mentions(b"search");
     let bindings = (track_ldap_values
+        || (crate::utils::analysis_options::adaptive_summaries() && mentions(b"from "))
         || [
             b"flask".as_slice(),
             b"make_response",
@@ -20,9 +21,15 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"elementpath",
             b"configparser",
             b"lxml",
+            b"slugify",
+            b"xml.sax",
+            b"xml.dom",
+            b"from xml import",
         ]
         .into_iter()
-        .any(mentions))
+        .any(mentions)
+        // Starlette and FastAPI request sessions (`python_session`).
+        || (mentions(b"session") && (mentions(b"starlette") || mentions(b"fastapi"))))
     .then(|| {
         let mut bindings = PythonBindings::build(root, code);
         bindings.track_ldap_values = track_ldap_values;
@@ -35,6 +42,11 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
         }
     }
     let _restore = Restore(BINDINGS.with(|active| active.replace(bindings)));
+    #[cfg(not(feature = "dynamic"))]
+    {
+        super::python_predicate::with_file(f)
+    }
+    #[cfg(feature = "dynamic")]
     f()
 }
 
@@ -51,6 +63,12 @@ pub(crate) struct PythonBindings {
     uses_attribute_setter: bool,
     has_non_ascii_identifiers: bool,
     pub(super) track_ldap_values: bool,
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) flask_parser_hooks: std::cell::OnceCell<super::python_flask_fields::ParserHooks>,
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) flask_views: RefCell<
+        std::collections::BTreeMap<usize, Option<std::sync::Arc<super::python_flask_fields::View>>>,
+    >,
 }
 
 struct Binding {
@@ -60,9 +78,12 @@ struct Binding {
 }
 
 enum BindingKind {
+    ModuleImport(String),
     Import(String),
     RelativeImport(String),
     Value(Span),
+    /// `name += value` and the other augmented assignments, by statement.
+    Update(Span),
     Iteration(Span),
     Parameter(Span),
     ModuleFunction(Span),
@@ -135,9 +156,13 @@ impl PythonBindings {
                         let position = iterable.map_or(left.end_byte(), |right| right.end_byte());
                         visit_assignment_targets(left, &mut |name| {
                             let kind = if left.kind() == "identifier" {
-                                iterable.map_or(BindingKind::Shadow, |right| {
-                                    BindingKind::Iteration(span(right))
-                                })
+                                match iterable {
+                                    Some(right) => BindingKind::Iteration(span(right)),
+                                    None if node.kind() == "augmented_assignment" => {
+                                        BindingKind::Update(span(node))
+                                    }
+                                    None => BindingKind::Shadow,
+                                }
                             } else {
                                 BindingKind::Shadow
                             };
@@ -166,9 +191,22 @@ impl PythonBindings {
                     } else {
                         ("alias", parent)
                     };
+                    // A walrus can run before a read spelled earlier in the
+                    // same statement (`f(x) if (x := g()) else None`), so it
+                    // binds from the start of that statement.
+                    let position = if node.kind() == "named_expression" {
+                        std::iter::successors(Some(node), |n| n.parent())
+                            .find(|n| {
+                                n.parent()
+                                    .is_none_or(|p| matches!(p.kind(), "block" | "module"))
+                            })
+                            .map_or(node.end_byte(), |statement| statement.start_byte())
+                    } else {
+                        node.end_byte()
+                    };
                     if let Some(target) = node.child_by_field_name(field) {
                         visit_assignment_targets(target, &mut |name| {
-                            index.record(context, name, node.end_byte(), BindingKind::Shadow, code);
+                            index.record(context, name, position, BindingKind::Shadow, code);
                         });
                     }
                 }
@@ -248,7 +286,7 @@ impl PythonBindings {
 
     /// A proof that depends on native methods can rule out visible
     /// attribute writes, including writes through aliases.
-    pub(super) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
+    pub(crate) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
         self.uses_attribute_setter
             || names
                 .iter()
@@ -357,7 +395,7 @@ impl PythonBindings {
         let expression = unparen(expression);
         match expression.kind() {
             "identifier" => match &self.resolve(expression, code)?.kind {
-                BindingKind::Import(path) => Some(path.clone()),
+                BindingKind::Import(path) | BindingKind::ModuleImport(path) => Some(path.clone()),
                 _ => None,
             },
             "attribute" => {
@@ -377,7 +415,7 @@ impl PythonBindings {
 
     /// Resolve an imported callable through a bounded chain of simple aliases.
     /// Package-relative targets retain their leading dots.
-    pub(super) fn qualify_imported_alias(&self, expression: Node, code: &[u8]) -> Option<String> {
+    pub(crate) fn qualify_imported_alias(&self, expression: Node, code: &[u8]) -> Option<String> {
         fn resolve(
             bindings: &PythonBindings,
             expression: Node,
@@ -403,7 +441,9 @@ impl PythonBindings {
                 return None;
             }
             match &bindings.resolve(expression, code)?.kind {
-                BindingKind::Import(path) | BindingKind::RelativeImport(path) => Some(path.clone()),
+                BindingKind::ModuleImport(path)
+                | BindingKind::Import(path)
+                | BindingKind::RelativeImport(path) => Some(path.clone()),
                 BindingKind::Value(span) => {
                     let value = node_at_span(expression, *span)?;
                     resolve(bindings, value, code, remaining - 1)
@@ -418,6 +458,49 @@ impl PythonBindings {
         resolve(self, expression, code, 8)
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn imported_callable(&self, mut expression: Node, code: &[u8]) -> Option<String> {
+        for _ in 0..8 {
+            expression = unparen(expression);
+            if expression.kind() == "attribute" {
+                let attr = expression
+                    .child_by_field_name("attribute")?
+                    .utf8_text(code)
+                    .ok()?;
+                if self.attributes_may_be_written(&[attr]) {
+                    return None;
+                }
+                return self.qualify_imported_alias(expression, code);
+            }
+            match &self.resolve(expression, code)?.kind {
+                BindingKind::Import(_) | BindingKind::RelativeImport(_) => {
+                    return self.qualify_imported_alias(expression, code);
+                }
+                BindingKind::Value(span) => expression = node_at_span(expression, *span)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn exported_function<'t>(&self, root: Node<'t>, name: &str) -> Option<Node<'t>> {
+        if self.has_non_ascii_identifiers || self.external_writes.contains(name) {
+            return None;
+        }
+        let bindings = self.scopes.get(&root.id())?;
+        if bindings.contains_key("*") {
+            return None;
+        }
+        let [binding] = bindings.get(name)?.as_slice() else {
+            return None;
+        };
+        let BindingKind::ModuleFunction(span) = binding.kind else {
+            return None;
+        };
+        node_at_span(root, span)
+    }
+
     /// A statically visible module-level function, with its original name.
     pub(super) fn qualify_module_function<'a>(
         &self,
@@ -430,7 +513,7 @@ impl PythonBindings {
             .ok()
     }
 
-    pub(super) fn module_function<'tree>(
+    pub(crate) fn module_function<'tree>(
         &self,
         expression: Node<'tree>,
         code: &[u8],
@@ -449,6 +532,39 @@ impl PythonBindings {
             expression = unparen(self.assigned_value(expression, code)?);
         }
         None
+    }
+
+    /// The module-level class definition a name refers to at this use.
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn module_class<'t>(&self, expression: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+        let expression = unparen(expression);
+        if expression.kind() != "identifier" || self.has_non_ascii_identifiers {
+            return None;
+        }
+        let binding = self.resolve(expression, code)?;
+        matches!(binding.kind, BindingKind::Shadow)
+            .then(|| class_ending_at(expression, binding.position))
+            .flatten()
+    }
+
+    /// The class or value bound to `name` by the only module-level binding of that name.
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn module_binding<'t>(&self, root: Node<'t>, name: &str) -> Option<Node<'t>> {
+        if self.has_non_ascii_identifiers || self.external_writes.contains(name) {
+            return None;
+        }
+        let bindings = self.scopes.get(&root.id())?;
+        if bindings.contains_key("*") {
+            return None;
+        }
+        let [binding] = bindings.get(name)?.as_slice() else {
+            return None;
+        };
+        match binding.kind {
+            BindingKind::Value(span) => node_at_span(root, span),
+            BindingKind::Shadow => class_ending_at(root, binding.position),
+            _ => None,
+        }
     }
 
     pub(super) fn may_write_nonlocal(&self, name: &str) -> bool {
@@ -478,6 +594,73 @@ impl PythonBindings {
             return None;
         }
         self.assigned_value(expression, code)
+    }
+
+    /// The augmented assignment (`name += value`) that last bound the name,
+    /// when it dominates the use the way [`Self::assigned_value`] requires.
+    pub(crate) fn updating_statement<'t>(
+        &self,
+        expression: Node<'t>,
+        code: &[u8],
+    ) -> Option<Node<'t>> {
+        let expression = unparen(expression);
+        if self.has_non_ascii_identifiers || expression.kind() != "identifier" {
+            return None;
+        }
+        let BindingKind::Update(span) = self.resolve(expression, code)?.kind else {
+            return None;
+        };
+        node_at_span(expression, span).filter(|node| node.kind() == "augmented_assignment")
+    }
+
+    /// Whether every write of this function local is a plain `name = value`
+    /// or `name op= value` statement outside any `try` or `with` statement,
+    /// so a control flow graph of the function sees each write and no
+    /// handled exception or suppressing context manager can skip one.
+    /// The graph has no nodes for the `else` clause of a `while` loop, so a
+    /// write there fails too.  Parameters, `global` and `nonlocal` names,
+    /// captures, loop targets, walrus and pattern bindings, imports,
+    /// deletions and unpacking fail.
+    pub(crate) fn local_writes_visible(&self, identifier: Node, code: &[u8]) -> bool {
+        self.local_bindings(identifier, code)
+            .is_some_and(|bindings| {
+                !bindings.is_empty()
+                    && bindings.iter().all(|binding| {
+                        let (BindingKind::Value(span) | BindingKind::Update(span)) = binding.kind
+                        else {
+                            return false;
+                        };
+                        node_at_span(identifier, span).is_some_and(|write| {
+                            std::iter::successors(write.parent(), |node| node.parent())
+                                .take_while(|node| node.kind() != "function_definition")
+                                .all(|node| {
+                                    !matches!(node.kind(), "try_statement" | "with_statement")
+                                        && !(node.kind() == "else_clause"
+                                            && node
+                                                .parent()
+                                                .is_some_and(|p| p.kind() == "while_statement"))
+                                })
+                        })
+                    })
+            })
+    }
+
+    /// Whether this function local is bound by one plain `name = value`
+    /// statement only, which [`Self::local_writes_visible`] accepts.  Every
+    /// SSA value of the name then comes from that one write.
+    pub(crate) fn local_written_once(&self, identifier: Node, code: &[u8]) -> bool {
+        self.local_writes_visible(identifier, code)
+            && self
+                .local_bindings(identifier, code)
+                .is_some_and(|bindings| {
+                    matches!(
+                        bindings,
+                        [Binding {
+                            kind: BindingKind::Value(_),
+                            ..
+                        }]
+                    )
+                })
     }
 
     pub(super) fn same_binding(&self, left: Node, right: Node, code: &[u8]) -> bool {
@@ -606,7 +789,7 @@ impl PythonBindings {
                     let module = path.split('.').next().unwrap_or(path);
                     self.imports.insert(module.to_owned());
                     let bound = if alias.is_some() { path } else { module };
-                    BindingKind::Import(bound.to_owned())
+                    BindingKind::ModuleImport(bound.to_owned())
                 }
             };
             self.record(
@@ -731,6 +914,21 @@ impl PythonBindings {
         }
         None
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn class_ending_at(node: Node, position: usize) -> Option<Node> {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let token = root.descendant_for_byte_range(position.checked_sub(1)?, position)?;
+    // A nested class (`class Meta`) can end at the same byte as the module-level class.
+    std::iter::successors(Some(token), |n| n.parent()).find(|n| {
+        n.kind() == "class_definition"
+            && n.end_byte() == position
+            && n.parent().is_some_and(|p| p.kind() == "module")
+    })
 }
 
 fn node_at_span(mut root: Node, (start, end): Span) -> Option<Node> {

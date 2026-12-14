@@ -22,8 +22,21 @@ pub mod surface;
 use crate::cli::{Commands, EngineProfile, IndexMode, ScanMode};
 use crate::errors::NyxResult;
 use crate::patterns::{Severity, SeverityFilter};
-use crate::utils::config::{AnalysisMode, Config};
+use crate::utils::config::{AnalysisMode, Config, ModelGapReport};
 use std::path::Path;
+
+const MODEL_GAPS_BASELINE_CONFLICT: &str =
+    "--model-gaps and --baseline-write require different output paths";
+
+fn same_output_path(a: &Path, b: &Path) -> bool {
+    // The files may not exist yet. Resolve their directories, using "." for
+    // the empty parent of a bare filename.
+    let resolve = |path: &Path| {
+        let directory = path.parent()?.join(".").canonicalize().ok()?;
+        Some(directory.join(path.file_name()?))
+    };
+    a == b || resolve(a).is_some_and(|path| Some(path) == resolve(b))
+}
 
 pub fn handle_command(
     command: Commands,
@@ -58,6 +71,7 @@ pub fn handle_command(
             profile,
             engine_profile,
             explain_engine,
+            model_gaps,
             all_targets,
             keep_nonprod_severity,
             quiet,
@@ -83,6 +97,8 @@ pub fn handle_command(
             no_abstract_interp,
             context_sensitive,
             no_context_sensitive,
+            adaptive_summaries,
+            no_adaptive_summaries,
             symex,
             no_symex,
             cross_file_symex,
@@ -192,6 +208,23 @@ pub fn handle_command(
                 ScanMode::Taint => config.scanner.mode = AnalysisMode::Taint,
             }
 
+            if model_gaps.is_some() && config.scanner.mode == AnalysisMode::Ast {
+                return Err(crate::errors::NyxError::Msg(
+                    "--model-gaps requires a call graph. Use --mode full, cfg or taint.".into(),
+                ));
+            }
+            if let (Some(report), Some(baseline)) = (&model_gaps, &baseline_write)
+                && same_output_path(report, Path::new(baseline))
+            {
+                return Err(crate::errors::NyxError::Msg(
+                    MODEL_GAPS_BASELINE_CONFLICT.into(),
+                ));
+            }
+            config.output.model_gaps = model_gaps.map(|path| ModelGapReport {
+                path,
+                written: Default::default(),
+            });
+
             if keep_nonprod_severity {
                 config.scanner.include_nonprod = true;
             }
@@ -266,6 +299,12 @@ pub fn handle_command(
             }
             if no_context_sensitive {
                 engine.context_sensitive = false;
+            }
+            if adaptive_summaries {
+                engine.adaptive_summaries = true;
+            }
+            if no_adaptive_summaries {
+                engine.adaptive_summaries = false;
             }
             if symex {
                 engine.symex.enabled = true;
@@ -634,6 +673,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "Context sensitivity",
         engine.context_sensitive,
         "--context-sensitive / NYX_CONTEXT_SENSITIVE (k=1)",
+    );
+    row_flag(
+        "Adaptive summaries",
+        engine.adaptive_summaries,
+        "--adaptive-summaries / NYX_ADAPTIVE_SUMMARIES",
     );
     row_flag(
         "Constraint solving",

@@ -49,13 +49,15 @@ pub use catalog::{
     CAP_RULE_REGISTRY, CapRuleMeta, RuleInfo, canonical_lang, cap_rule_meta, cap_to_name,
     custom_rule_id, enumerate_builtin_rules, parse_cap, rule_id, rule_id_for_caps,
 };
+pub(crate) use classifier::runtime_label;
 pub use classifier::{classify, classify_all};
 pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
 pub(crate) use go::{
-    GO_TEMPLATE_APIS, GoTemplateApi, binding_is_literal_string as go_binding_is_literal_string,
+    GO_TEMPLATE_APIS, GoTemplateApi, PURE_STRING_CALLS as GO_PURE_STRING_CALLS,
+    binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,
     bound_expression as go_bound_expression, composite_of_literals as go_composite_of_literals,
     database_method as go_database_method, declaration_binding as go_declaration_binding,

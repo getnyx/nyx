@@ -157,6 +157,10 @@ pub(super) struct ParsedSource<'a> {
     /// match of the Go insecure random rule.
     pub(super) go_rand: std::cell::OnceCell<crate::patterns::go_rand::GoRandIndex>,
     pub(super) go_fixed_ivs: std::cell::OnceCell<crate::patterns::go_cipher::FixedIvs>,
+    /// Go comparisons of a request credential that decide a rejection,
+    /// built on the first match of the Go credential comparison rule.
+    pub(super) go_credentials:
+        std::cell::OnceCell<crate::patterns::go_credential::GoCredentialIndex>,
     pub(super) go_imports_testing: std::cell::OnceCell<bool>,
     pub(super) rust_parsed_addresses: crate::patterns::rust::parsed_addresses::ParsedAddresses,
     pub(super) rust_bounds: crate::patterns::rust_bounds::RustBounds<'a>,
@@ -270,6 +274,7 @@ impl<'a> ParsedSource<'a> {
             python_bindings: std::cell::OnceCell::new(),
             go_rand: std::cell::OnceCell::new(),
             go_fixed_ivs: std::cell::OnceCell::new(),
+            go_credentials: std::cell::OnceCell::new(),
             go_imports_testing: std::cell::OnceCell::new(),
             go_fmt_receivers: Default::default(),
             rust_bounds: Default::default(),

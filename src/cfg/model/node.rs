@@ -131,6 +131,8 @@ pub enum PythonValue {
     /// Synthetic argument slot for the proven pathlib receiver expression.
     PathlibSink(usize),
     Ldap3Constructor,
+    #[cfg(not(feature = "dynamic"))]
+    Predicate(Box<super::super::python_predicate::Call>),
 }
 
 impl PythonValue {
@@ -152,6 +154,13 @@ pub struct PythonLdapSearch {
     pub ldap3_filter_arg: Option<usize>,
     pub python_ldap_filter_arg: Option<usize>,
     pub arguments_unknown: bool,
+}
+
+/// Start offsets of the two literal stores reaching a direct flag test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FlagAssignments {
+    pub true_at: usize,
+    pub false_at: usize,
 }
 
 /// Contiguous CFG node ranges emitted while lowering the two arms of an if.
@@ -185,6 +194,9 @@ pub struct NodeInfo {
     pub(crate) js_record_read: Option<Box<JsRecordRead>>,
     #[serde(skip)]
     pub(crate) js_record_operand: bool,
+    /// A bare call rooted in an unambiguous named import in this source file.
+    #[serde(skip)]
+    pub(crate) selector_direct_import: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,
@@ -206,6 +218,9 @@ pub struct NodeInfo {
     pub condition_vars: Vec<String>,
     /// For If nodes: whether the condition has a leading negation (`!` / `not`).
     pub condition_negated: bool,
+    /// Literal stores at the end of the immediately preceding if/else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) flag_assignments: Option<Box<FlagAssignments>>,
     /// Primitive string constrained to literal HTML-safe tokens by this condition.
     #[serde(default)]
     pub html_token_guard: Option<Box<str>>,
@@ -256,6 +271,12 @@ pub struct NodeInfo {
     /// for an explicit Return node.  The node keeps its own `StmtKind`.
     #[serde(default)]
     pub implicit_return: bool,
+    /// True for a sink node the builder adds for an effect no call in the
+    /// source performs, such as a web framework sending a handler's return
+    /// value as the response body.  Rules about the code as written (dead
+    /// code) skip it; taint analysis treats it like any other sink.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_sink: bool,
     /// True when this node's assignment stores into storage the body does
     /// not own as a plain local: through a pointer (`*out = v`), into a
     /// container element (`a[k] = v`, `$a[] = v`), or (C / C++ / Go / Java,
@@ -273,11 +294,13 @@ pub struct NodeInfo {
     /// returns; see [`PointerReads`].  `None` when it has none.
     #[serde(default)]
     pub pointer_reads: Option<Box<PointerReads>>,
-    /// Go: the variable this node defines has its address taken (`&p`) or is
-    /// assigned inside a nested function literal, so it can change without
-    /// an assignment the SSA form sees.  Abstract string facts that rest on
-    /// the exclusion of characters (`Trim`, `ReplaceAll`) are not trusted for
-    /// such a variable.
+    /// Go: the variable this node defines (or declares with `var` and no
+    /// value) has its address taken (`&p`) or is assigned inside a nested
+    /// function literal, so it can change without an assignment the SSA form
+    /// sees.  Abstract string facts that rest on the exclusion of characters
+    /// (`Trim`, `ReplaceAll`) are not trusted for such a variable, and the
+    /// unguarded-sink check does not read it as a constant through a
+    /// formatting call.
     #[serde(default)]
     pub aliased_def: bool,
     /// Rust: this node is the tail expression of an `if` or `match` arm and
@@ -287,7 +310,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
-    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    /// A literal-only Rust match arm yields the matched scalar or its string
+    /// view. A Go read of a fresh local map whose stores are all literals
+    /// yields one of them or the zero value, whatever the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure
@@ -404,6 +429,12 @@ pub struct NodeInfo {
     /// `:name`) AND the call has >= 2 arguments (the params array/tuple).
     /// Both CFG analysis and SSA taint suppress findings on such nodes.
     pub parameterized_query: bool,
+    /// Go only: a write to the handler's own `http.ResponseWriter` that
+    /// follows, on every path, a literal non-HTML `Content-Type` set before
+    /// the response was committed (see `cfg::go_response_media`).  The root
+    /// taint analysis and `cfg-unguarded-sink` drop the HTML sink here.
+    #[serde(default)]
+    pub non_html_response_write: bool,
     /// Same call shape as [`Self::parameterized_query`] (SQL_QUERY sink, query
     /// text plus a params argument, a placeholder in the text), but the query
     /// text is itself interpolated (`f"... {sort} LIMIT ?"`, Ruby
@@ -441,6 +472,28 @@ pub struct NodeInfo {
     /// Rust format of a trusted directory followed by one checked string operand.
     #[serde(default)]
     pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,
+    /// Rust `format!` with an HTML template: each substitution's operand and
+    /// what an escaper has to neutralise where it lands.
+    #[serde(skip)]
+    pub rust_html_template: Option<Box<crate::cfg::rust_html_flow::HtmlTemplate>>,
+    /// Rust chain of literal character rewrites (`replace`, per-character
+    /// maps) applied to one variable.
+    #[serde(skip)]
+    pub rust_escape_chain: Option<Box<crate::cfg::rust_html_flow::EscapeChain>>,
+    /// Rust `Type::ctor(text)` returned from a function declared to return
+    /// `Type`: an HTML body sink once the constructor is shown to store its
+    /// argument as the body.
+    #[serde(skip)]
+    pub rust_html_response_ctor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
+    /// Rust request read `recv.method(..)` on a formal that nothing in the
+    /// function rebinds: the formal's declared type and the method.
+    #[serde(skip)]
+    pub rust_source_accessor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
+    /// Rust node defining a local that the function also writes in place
+    /// (`push_str`, a `&mut` borrow, `write!`), which the definition alone
+    /// does not describe.
+    #[serde(skip)]
+    pub rust_text_mutated: bool,
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,
@@ -450,6 +503,19 @@ pub struct NodeInfo {
     /// A string-preserving constructor stores its argument as the response body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_stores_response_body: bool,
+    /// On a Rust entry, the parameter the function returns escaped for HTML
+    /// text and quoted attributes by a per-character loop.
+    #[serde(skip)]
+    pub rust_html_escaper_param: Option<String>,
+    /// A Rust method of an impl block returns a constant on every path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_returns_constant: bool,
+    /// Exact behavior of a keyed header or cookie getter or HTTP rejection constructor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,
+    /// Keyed header, cookie or query getter, or HTTP success or rejection constructor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_client_role: Option<crate::cfg::rust_client_auth::MethodRole>,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by
@@ -576,6 +642,19 @@ pub struct NodeInfo {
     /// inline `if !m[k] { return }`.  `None` everywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_lookup: Option<MembershipLookup>,
+    /// Go `If` node whose condition proves the host of a parsed URL is one of
+    /// a fixed set of literals (`!allowed[u.Hostname()]`, `u.Host == "a.b"`).
+    /// Set after the whole file is built (see `go_host_allowlist::mark`).
+    /// `None` everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_host_allowlist: Option<Box<GoHostAllowlist>>,
+    /// Go `If` node whose condition compares, in constant time, a code the
+    /// client sent with a keyed MAC the handler computed over one variable
+    /// (`if !hmac.Equal(sig, mac.Sum(nil)) { return }`).  Set after the
+    /// whole file is built (see `go_mac_verified::mark`).  `None` everywhere
+    /// else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_mac_verified: Option<Box<GoMacVerified>>,
 
     /// Rust: this `let` binds a boolean to a per-character allow-list over a
     /// plain variable (`let ok = name.chars().all(|c| ...)`), so a later
@@ -665,6 +744,34 @@ pub struct MatchGuardBindings {
     pub alias: Option<(String, String)>,
 }
 
+/// See [`NodeInfo::go_host_allowlist`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoHostAllowlist {
+    /// The variable holding the parsed URL (`u` in `u.Hostname()`).  Every
+    /// assignment to it in the enclosing function is a `url.Parse` call and
+    /// nothing there writes through it.
+    pub subject: String,
+    /// Whether the host is one of the literals on the true edge (`false`
+    /// for `!allowed[u.Host]` and `u.Host != "a.b"`).
+    pub holds_on_true: bool,
+}
+
+/// See [`NodeInfo::go_mac_verified`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoMacVerified {
+    /// The variable whose value the MAC covers (`target` in
+    /// `mac.Write([]byte(target))`).  Every mention of the name in the
+    /// enclosing function is that variable, and nothing takes its address or
+    /// assigns it from a closure.
+    pub value: String,
+    /// Byte span of the statement that writes the value into the MAC.
+    pub write_span: (usize, usize),
+    /// The variable holding the code the client sent.
+    pub client: String,
+    /// Whether the codes match on the true edge.
+    pub holds_on_true: bool,
+}
+
 /// A `map[key]` read whose presence result lands in `result_var`.  See
 /// [`NodeInfo::membership_lookup`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -687,6 +794,52 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    /// Whether a shell or process sink on this node receives `name` as a
+    /// whole command, program or interpreter script: an argument that is
+    /// exactly that name at a payload position (`os.system(cmd)`,
+    /// `exec.Command("sh", "-c", cmd)`), a payload element of a
+    /// `[<shell>, "-c", ..]` array, or a Rust spawn chain word recorded in
+    /// [`CallMeta::whole_command_names`].  A value with no shell
+    /// metacharacters still chooses the command there.
+    pub(crate) fn runs_shell_text_whole(&self, name: &str) -> bool {
+        let shell_label = self
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
+        let shell_gates = || {
+            self.call
+                .gate_filters
+                .iter()
+                .filter(|g| g.label_caps.contains(Cap::SHELL_ESCAPE))
+        };
+        if !shell_label && shell_gates().next().is_none() {
+            return false;
+        }
+        if self.call.whole_command_names.iter().any(|n| n == name) {
+            return true;
+        }
+        let bare_at = |i: usize| {
+            i < 64
+                && self.call.arg_bare_names & (1u64 << i) != 0
+                && self
+                    .call
+                    .arg_uses
+                    .get(i)
+                    .is_some_and(|uses| uses.len() == 1 && uses[0] == name)
+        };
+        let label_positions = shell_label
+            && match self.call.sink_payload_args.as_deref() {
+                Some(positions) => positions.iter().any(|&i| bare_at(i)),
+                None => (0..self.call.arg_uses.len()).any(bare_at),
+            };
+        label_positions
+            || shell_gates().any(|g| match g.destination_uses.as_deref() {
+                Some(names) => names.iter().any(|n| n == name),
+                None => g.payload_args.iter().any(|&i| bare_at(i)),
+            })
+    }
+
     pub(crate) fn arg_propagation(
         &self,
         lang: &str,

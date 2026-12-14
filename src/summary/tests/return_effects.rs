@@ -20,12 +20,14 @@ fn rpt(transform: TaintTransform, hash: u64, kt: u8, kf: u8) -> ReturnPathTransf
 fn cf4_return_path_transform_serde_round_trip() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
         param_to_sink_param: vec![],
         param_container_to_return: vec![],
         param_to_container_store: vec![],
+        reference_writes: Default::default(),
         return_type: None,
         return_abstract: None,
         java_constant_return_owner: None,
@@ -61,12 +63,14 @@ fn cf4_return_path_transform_serde_round_trip() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
         param_to_sink_param: vec![],
         param_container_to_return: vec![],
         param_to_container_store: vec![],
+        reference_writes: Default::default(),
         return_type: None,
         return_abstract: None,
         java_constant_return_owner: None,

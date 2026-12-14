@@ -1,7 +1,7 @@
 # container_taint_py — container-element taint regression
 
 ## Flow
-`items.append(os.environ["INPUT"])` stores a tainted string into a
+`items.append(input())` stores a tainted string into a
 list, then `subprocess.run(items[0], shell=True)` reads it back via
 subscript and sinks it.
 

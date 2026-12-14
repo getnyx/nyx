@@ -30,6 +30,7 @@ Nyx emits a dedicated ID for the capability classes listed below. Other taint fl
 | `taint-ldap-injection` | `ldap_injection` | High |
 | `taint-xpath-injection` | `xpath_injection` | High |
 | `taint-header-injection` | `header_injection` | High |
+| `taint-log-injection` | `log_injection` | Low |
 | `taint-open-redirect` | `open_redirect` | Medium |
 | `taint-template-injection` | `ssti` | High |
 | `taint-xxe` | `xxe` | High |
@@ -85,7 +86,7 @@ These structural findings have Low confidence, except `client_controlled_authori
 
 Each language ships a tree-sitter pattern registry. Structural match on the pattern, no dataflow. Some patterns also have a Tier B heuristic guard (e.g. SQL execute must receive a concatenation, not a literal) noted in the registry.
 
-The tables below are generated from `src/patterns/<lang>.rs` by [`tools/docgen`](https://github.com/nyx-sec/nyx/tree/master/tools/docgen). Run `cargo run --features docgen --bin nyx-docgen` after changing the registry to refresh them.
+The tables below are generated from `src/patterns/<lang>.rs` by [`tools/docgen`](https://github.com/getnyx/nyx/tree/master/tools/docgen). Run `cargo run --features docgen --bin nyx-docgen` after changing the registry to refresh them.
 
 In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow_cast` and `java.reflection.method_invoke`.
 
@@ -118,7 +119,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 16 patterns
+### Go: 19 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -128,11 +129,14 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.cmdi.exec_command` | High | A | High |
 | `go.transport.insecure_skip_verify` | High | A | High |
 | `go.auth.jwt_unpinned_algorithm` | Medium | B | Medium |
+| `go.authn.timing_unsafe_compare` | Medium | B | Medium |
+| `go.crypto.static_iv` | Medium | A | High |
 | `go.crypto.weak_cipher` | Medium | A | High |
 | `go.deser.gob_decode` | Medium | A | High |
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |
 | `go.sqli.query_concat` | Medium | B | Medium |
+| `go.transport.weak_tls_version` | Medium | A | High |
 | `go.config.insecure_cookie_httponly` | Low | A | Medium |
 | `go.config.insecure_cookie_secure` | Low | A | High |
 | `go.crypto.insecure_random` | Low | A | Medium |
@@ -241,15 +245,20 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rb.ssrf.open_uri` | Medium | A | High |
 | `rb.crypto.md5` | Low | A | Medium |
 
-### Rust: 13 patterns
+### Rust: 18 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
 | `rs.memory.copy_nonoverlapping` | High | A | High |
+| `rs.memory.dropped_box_borrow` | High | A | High |
 | `rs.memory.get_unchecked` | High | A | High |
+| `rs.memory.int_to_ptr` | High | A | Medium |
 | `rs.memory.mem_zeroed` | High | A | High |
+| `rs.memory.parsed_extent` | High | A | Medium |
 | `rs.memory.ptr_read` | High | A | High |
+| `rs.memory.raw_extent` | High | A | High |
 | `rs.memory.transmute` | High | A | High |
+| `rs.memory.uninit` | High | A | High |
 | `rs.quality.unsafe_block` | Medium | A | High |
 | `rs.quality.unsafe_fn` | Medium | A | High |
 | `rs.memory.mem_forget` | Low | A | High |
@@ -292,7 +301,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 
 ### EJS templates
 
-The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Medium severity and confidence. It skips template comments, partial includes, and recognized layout placeholders. [EJS rule](https://github.com/nyx-sec/nyx/blob/master/src/patterns/ejs.rs)
+The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Medium severity and confidence. It skips template comments, partial includes, and recognized layout placeholders. [EJS rule](https://github.com/getnyx/nyx/blob/master/src/patterns/ejs.rs)
 
 ## Capability list for custom rules
 
@@ -302,4 +311,4 @@ The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Me
 
 The CLI also accepts `data_exfiltration` for `data_exfil`, `ldapi` for `ldap_injection`, `xpathi` for `xpath_injection`, `crlf` and `response_splitting` for `header_injection`, `redirect` for `open_redirect`, `template_injection` for `ssti`, `proto_pollution` for `prototype_pollution`.
 
-Source for both the enum and the `to_cap` mapping: [`src/labels/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/mod.rs) (`Cap` and `CAP_RULE_REGISTRY`) and [`src/utils/config.rs`](https://github.com/nyx-sec/nyx/blob/master/src/utils/config.rs) (`CapName`).
+Source for both the enum and the `to_cap` mapping: [`src/labels/mod.rs`](https://github.com/getnyx/nyx/blob/master/src/labels/mod.rs) (`Cap` and `CAP_RULE_REGISTRY`) and [`src/utils/config.rs`](https://github.com/getnyx/nyx/blob/master/src/utils/config.rs) (`CapName`).

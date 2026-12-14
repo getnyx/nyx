@@ -33,6 +33,7 @@ pub fn parse_cap(s: &str) -> Option<Cap> {
         "nosql_query" => Some(Cap::NOSQL_QUERY),
         "prototype_pollution" | "proto_pollution" => Some(Cap::PROTOTYPE_POLLUTION),
         "trust_boundary" | "trustbound" => Some(Cap::TRUST_BOUNDARY),
+        "log_injection" => Some(Cap::LOG_INJECTION),
         "all" => Some(Cap::all()),
         _ => None,
     }
@@ -100,6 +101,7 @@ pub fn cap_to_name(cap: Cap) -> &'static str {
         Cap::NOSQL_QUERY => "nosql_query",
         Cap::PROTOTYPE_POLLUTION => "prototype_pollution",
         Cap::TRUST_BOUNDARY => "trust_boundary",
+        Cap::LOG_INJECTION => "log_injection",
         _ => "unknown",
     }
 }
@@ -338,6 +340,28 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
         emission_active: true,
     },
     CapRuleMeta {
+        cap: Cap::LOG_INJECTION,
+        rule_id: "taint-log-injection",
+        title: "Log Injection",
+        severity: crate::patterns::Severity::Low,
+        owasp_code: "A03",
+        owasp_label: "Injection",
+        description: "Request-controlled text reaches a plain-text log where line breaks can start another record.",
+        default_enabled: true,
+        emission_active: true,
+    },
+    CapRuleMeta {
+        cap: Cap::TRUST_BOUNDARY,
+        rule_id: "taint-trust-boundary",
+        title: "Untrusted session write",
+        severity: crate::patterns::Severity::Low,
+        owasp_code: "A04",
+        owasp_label: "Insecure Design",
+        description: "Request data selects a key or supplies an unvalidated value written to a server-side session.",
+        default_enabled: true,
+        emission_active: true,
+    },
+    CapRuleMeta {
         cap: Cap::NOSQL_QUERY,
         rule_id: "taint-nosql-injection",
         title: "NoSQL Query Injection",
@@ -357,19 +381,6 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
         owasp_label: "Security Misconfiguration",
         description: "Attacker-controlled key reaches an object property assignment that can mutate \
              `Object.prototype` (deep-merge / `__proto__` / dynamic subscript).",
-        default_enabled: true,
-        emission_active: true,
-    },
-    CapRuleMeta {
-        cap: Cap::TRUST_BOUNDARY,
-        rule_id: "taint-trust-boundary",
-        title: "Untrusted session write",
-        severity: crate::patterns::Severity::Low,
-        owasp_code: "A04",
-        owasp_label: "Insecure Design",
-        description: "Request data is stored in a server-side session without validation, so \
-             later code that reads the session as server-written state trusts a value the \
-             client chose.",
         default_enabled: true,
         emission_active: true,
     },

@@ -12,6 +12,9 @@ use std::{
 };
 use tree_sitter::Node;
 
+#[path = "go_response_body.rs"]
+pub(super) mod response_body;
+
 #[path = "go_decode_fields.rs"]
 mod decode_fields;
 
@@ -112,6 +115,7 @@ struct PackageBindings {
     collections: BTreeSet<String>,
     sessions: BTreeMap<String, Kind>,
     decoders: BTreeMap<String, decoder_helpers::Effect>,
+    http_client_factories: BTreeSet<String>,
     custom_json: BTreeSet<String>,
 }
 
@@ -123,6 +127,13 @@ pub struct MongoPackages {
     import_paths: BTreeMap<PathBuf, String>,
     module_roots: BTreeSet<PathBuf>,
     vendored: BTreeMap<PathBuf, vendor_imports::Packages>,
+    /// Package-level host allowlists and MAC keys no other file of their
+    /// package mentions, by canonical declaring file (see `go_host_allowlist`
+    /// and `go_mac_verified`).
+    sealed_names: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Per package directory, the predeclared names no file of the package
+    /// binds at its top level (see `go_constants`).
+    predeclared: BTreeMap<PathBuf, u8>,
 }
 
 // Within the source root, the closest go.mod owns a directory. Cache each
@@ -185,6 +196,26 @@ fn unconditional_go_filename(path: &Path) -> bool {
         .is_some_and(|(_, suffix)| BUILD_SUFFIXES.split_ascii_whitespace().any(|s| s == suffix))
 }
 
+/// Names the Go files of `dir` outside `read` spell at their top level
+/// (`go_constants::top_level_names`): files the scan skips still belong to
+/// the package.  `None` when one cannot be read.
+fn unread_top_level_names(dir: &Path, read: &BTreeSet<std::ffi::OsString>) -> Option<u8> {
+    let mut names = 0;
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "go") || read.contains(&entry.file_name()) {
+            continue;
+        }
+        let metadata = std::fs::metadata(&path).ok()?;
+        if metadata.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        names |= super::go_constants::top_level_names(&std::fs::read(&path).ok()?);
+    }
+    Some(names)
+}
+
 fn has_build_constraint(source: &str) -> bool {
     source
         .strip_prefix('\u{feff}')
@@ -207,12 +238,18 @@ impl MongoPackages {
         let mut alias_candidates = Vec::new();
         let mut selected_vendored = BTreeMap::new();
         let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut sealed_candidates = Vec::new();
+        // Per package directory: names its files spell at the top level, and
+        // the files already read.  `None` once a file cannot be read.
+        let mut top_level: BTreeMap<PathBuf, Option<(u8, BTreeSet<std::ffi::OsString>)>> =
+            BTreeMap::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
         {
             let mut vendored_source = None;
-            if let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok())
+            let package_dir = path.parent().and_then(|p| p.canonicalize().ok());
+            if let Some(dir) = package_dir.clone()
                 && dir.starts_with(&root_dir)
             {
                 go_import_path(&dir, &root_dir, &mut import_paths, &mut found.module_roots);
@@ -226,12 +263,48 @@ impl MongoPackages {
                     }
                 }
             }
-            let Ok(bytes) = std::fs::read(path) else {
+            let bytes = std::fs::read(path);
+            if let Some(dir) = package_dir {
+                let entry = top_level
+                    .entry(dir)
+                    .or_insert_with(|| Some(Default::default()));
+                let readable = match (&bytes, entry.as_mut(), path.file_name()) {
+                    (Ok(bytes), Some((names, read)), Some(name)) => {
+                        *names |= super::go_constants::top_level_names(bytes);
+                        read.insert(name.to_owned());
+                        true
+                    }
+                    _ => false,
+                };
+                if !readable {
+                    *entry = None;
+                }
+            }
+            let Ok(bytes) = bytes else {
                 continue;
             };
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
+            let host_sets = src.contains("\"net/url\"") && src.contains(".Host");
+            let mac_keys = src.contains("\"crypto/hmac\"");
+            if (host_sets || mac_keys)
+                && let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root)
+            {
+                let mut names = Vec::new();
+                if host_sets {
+                    names = super::go_host_allowlist::package_set_names(tree.root_node(), &bytes);
+                }
+                if mac_keys {
+                    names.extend(super::go_mac_verified::package_key_names(
+                        tree.root_node(),
+                        &bytes,
+                    ));
+                }
+                if !names.is_empty() {
+                    sealed_candidates.push((path.clone(), names));
+                }
+            }
             if src.contains("type") && src.contains('=') {
                 alias_candidates.push(path);
             }
@@ -243,6 +316,7 @@ impl MongoPackages {
             if !custom_json
                 && !(unconditional
                     && (src.contains(DRIVER) && src.contains("Collection")
+                        || src.contains("net/http") && src.contains("Client")
                         || src.contains(SESSIONS)
                         || src.contains("encoding/json") && src.contains("NewDecoder")))
             {
@@ -286,8 +360,9 @@ impl MongoPackages {
             } else {
                 BTreeMap::new()
             };
+            let factories = response_body::client_factories(node, &bytes, &im);
             let names = locals(node, &bytes, im);
-            if !names.is_empty() || !decoders.is_empty() {
+            if !names.is_empty() || !decoders.is_empty() || !factories.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
                 };
@@ -298,6 +373,7 @@ impl MongoPackages {
                     .entry(pkg.to_owned())
                     .or_default();
                 bindings.decoders.extend(decoders);
+                bindings.http_client_factories.extend(factories);
                 for (name, kind) in names {
                     if kind == Kind::Collection {
                         bindings.collections.insert(name.to_owned());
@@ -358,7 +434,31 @@ impl MongoPackages {
             &found.import_paths,
         );
         found.fixed_fields = fixed_fields::packages(root, files, &found, session_imports);
-        (!found.bindings.is_empty() || !found.module_roots.is_empty()).then_some(found)
+        found.sealed_names =
+            super::go_host_allowlist::sealed_package_sets(files, sealed_candidates);
+        found.predeclared = top_level
+            .into_iter()
+            .filter_map(|(dir, read)| {
+                let (names, read) = read?;
+                let names = names | unread_top_level_names(&dir, &read)?;
+                let free = super::go_constants::ALL & !names;
+                (free != 0).then_some((dir, free))
+            })
+            .collect();
+        (!found.bindings.is_empty()
+            || !found.module_roots.is_empty()
+            || !found.sealed_names.is_empty()
+            || !found.predeclared.is_empty())
+        .then_some(found)
+    }
+    /// The predeclared names (`go_constants`) that no file of the package
+    /// holding `path` binds at its top level; none when the package is
+    /// unknown.
+    pub(crate) fn unshadowed_predeclared(&self, path: &Path) -> u8 {
+        path.parent()
+            .and_then(|dir| dir.canonicalize().ok())
+            .and_then(|dir| self.predeclared.get(&dir).copied())
+            .unwrap_or(0)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
         crate::summary::deps::fp_value(&(
@@ -367,7 +467,18 @@ impl MongoPackages {
             &self.module_roots,
             &self.vendored,
             &self.fixed_fields,
+            &self.sealed_names,
+            &self.predeclared,
         ))
+    }
+    /// Whether the package-level host set or MAC key `name` declared in
+    /// `path` is mentioned by no other file of its package (see
+    /// `go_host_allowlist` and `go_mac_verified`).
+    pub(super) fn package_name_sealed(&self, path: &Path, name: &str) -> bool {
+        path.canonicalize()
+            .ok()
+            .and_then(|p| self.sealed_names.get(&p))
+            .is_some_and(|names| names.contains(name))
     }
     pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
         self.import_paths

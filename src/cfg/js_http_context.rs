@@ -95,6 +95,16 @@ pub(super) fn nest_common() -> bool {
     NEST_CONTROLLERS.with_borrow(|classes| classes.as_ref().is_none_or(|items| !items.local_common))
 }
 
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn nest_provides(class_start: usize, local: &str) -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| {
+        classes
+            .as_ref()
+            .and_then(|classes| classes.providers.get(&class_start))
+            .is_some_and(|tokens| tokens.contains(local))
+    })
+}
+
 pub(super) fn nest_express(class_start: usize) -> bool {
     NEST_CONTROLLERS.with_borrow(|classes| {
         classes
@@ -110,9 +120,8 @@ pub(crate) struct JsHttpRequestScope(
 );
 
 impl JsHttpRequestScope {
-    pub(crate) fn enter(project: Option<&JsHttpContracts>, path: &Path) -> Self {
-        let path = project.and_then(|_| path.canonicalize().ok());
-        let canonical = project.zip(path.as_ref());
+    pub(crate) fn enter(project: Option<&JsHttpContracts>, canonical_path: Option<&Path>) -> Self {
+        let canonical = project.zip(canonical_path);
         let contracts = canonical.and_then(|(p, file)| p.files.get(file)).cloned();
         let objects = canonical
             .and_then(|(p, file)| p.local_objects.get(file))

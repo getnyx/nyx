@@ -1,0 +1,51 @@
+{
+  "description": "Go requests and redirects whose parsed host is proven one of a fixed set of literal hosts: a package-level map or slice no file of the package writes, or an equality with a literal host",
+  "tags": [
+    "taint",
+    "ssrf",
+    "open_redirect",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        72
+      ],
+      "evidence_contains": [],
+      "notes": "the request goes to a listed host"
+    },
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        72
+      ],
+      "evidence_contains": [],
+      "notes": "the redirect goes to a listed host"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        72
+      ],
+      "evidence_contains": [],
+      "notes": "the host check guards the request and the redirect"
+    }
+  ]
+}

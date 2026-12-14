@@ -22,6 +22,7 @@ pub mod field_flow;
 pub mod lifetime;
 
 pub mod points_to;
+pub mod selector;
 pub mod ssa_summary;
 
 use crate::labels::Cap;
@@ -60,6 +61,10 @@ use std::hash::{Hash, Hasher};
 pub struct SinkSite {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file_rel: String,
+    /// Bytes preceding the filesystem path in a package-qualified namespace.
+    #[cfg_attr(feature = "dynamic", serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub package_prefix_len: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub line: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -75,6 +80,12 @@ pub struct SinkSite {
 }
 
 impl SinkSite {
+    pub(crate) fn diagnostic_path(&self) -> &str {
+        self.file_rel
+            .get(self.package_prefix_len as usize..)
+            .unwrap_or(&self.file_rel)
+    }
+
     /// Dedup key: two sites with the same `(file_rel, line, col, cap)`
     /// describe the same consumption and collapse on merge.  `from_chain`
     /// is intentionally excluded, the upgrade rule in [`union_sink_sites`]
@@ -88,6 +99,7 @@ impl SinkSite {
     pub fn cap_only(cap: Cap) -> Self {
         Self {
             file_rel: String::new(),
+            package_prefix_len: 0,
             line: 0,
             col: 0,
             snippet: String::new(),
@@ -108,6 +120,7 @@ pub struct SinkSiteLocator<'a> {
     pub tree: &'a tree_sitter::Tree,
     pub bytes: &'a [u8],
     pub file_rel: &'a str,
+    pub package_prefix_len: u32,
 }
 
 impl<'a> SinkSiteLocator<'a> {
@@ -124,6 +137,7 @@ impl<'a> SinkSiteLocator<'a> {
         let snippet = line_snippet(self.bytes, byte).unwrap_or_default();
         SinkSite {
             file_rel: self.file_rel.to_string(),
+            package_prefix_len: self.package_prefix_len,
             line: (point.row + 1) as u32,
             col: (point.column + 1) as u32,
             snippet,
@@ -510,6 +524,8 @@ pub struct FuncSummary {
 
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_predicate_signature: Option<Box<crate::cfg::python_predicate::Signature>>,
 
     // ── Taint behaviour ──────────────────────────────────────────────────
     // Stored as raw `u32` so serde doesn't need to know about `bitflags`.
@@ -1864,6 +1880,40 @@ impl GlobalSummaries {
         deps::note_named(
             || NamedRead::LangName(lang, name.to_string()),
             || deps::fp_keys(keys),
+        );
+        keys
+    }
+
+    /// Record the answer rather than every unrelated constructor and its body.
+    pub(crate) fn has_constructor(&self, lang: Lang, class: &str) -> bool {
+        let found = self
+            .by_lang_name
+            .get(lang, "__init__")
+            .iter()
+            .any(|key| key.container.rsplit("::").next() == Some(class));
+        deps::note_named(
+            || NamedRead::HasConstructor(lang, class.to_owned()),
+            || deps::fp_bool(found),
+        );
+        found
+    }
+
+    /// For callers that already require an exact arity. Overload resolution
+    /// that also considers variadic candidates must use the full index.
+    pub(crate) fn keys_with_arity(
+        &self,
+        lang: Lang,
+        name: &str,
+        arity: usize,
+    ) -> impl Iterator<Item = &FuncKey> {
+        let keys = self
+            .by_lang_name
+            .get(lang, name)
+            .iter()
+            .filter(move |key| key.arity == Some(arity));
+        deps::note_named(
+            || NamedRead::LangNameArity(lang, name.to_owned(), arity),
+            || deps::fp_keys(keys.clone()),
         );
         keys
     }
@@ -3717,6 +3767,12 @@ impl deps::DepOracle for GlobalSummaries {
     fn named_fp(&self, read: &NamedRead) -> Fp {
         match read {
             NamedRead::LangName(lang, name) => deps::fp_keys(self.by_lang_name.get(*lang, name)),
+            NamedRead::HasConstructor(lang, class) => {
+                deps::fp_bool(self.has_constructor(*lang, class))
+            }
+            NamedRead::LangNameArity(lang, name, arity) => {
+                deps::fp_keys(self.keys_with_arity(*lang, name, *arity))
+            }
             NamedRead::Qualified(lang, q) => deps::fp_keys(self.by_lang_qualified.get(*lang, q)),
             NamedRead::RustModule(module_path, name) => deps::fp_keys(
                 self.by_rust_module
@@ -3949,6 +4005,8 @@ pub(crate) fn synthesize_disambig(summary: &FuncSummary) -> u32 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     summary.param_count.hash(&mut h);
     summary.param_names.hash(&mut h);
+    #[cfg(not(feature = "dynamic"))]
+    summary.python_predicate_signature.hash(&mut h);
     summary.container.hash(&mut h);
     summary.kind.hash(&mut h);
     summary.file_path.hash(&mut h);

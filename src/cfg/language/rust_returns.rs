@@ -97,6 +97,25 @@ pub(in crate::cfg) fn mark_tail_returns(
     if body.kind() != "block" {
         return;
     }
+    if let Some(func) = body.parent().filter(|n| n.kind() == "function_item")
+        && let Some(entry) = g.node_weights_mut().next()
+    {
+        entry.rust_html_escaper_param =
+            super::super::rust_html_flow::loop_escaper_param(func, code);
+    }
+    // A request read the project implements itself (an inherent getter or
+    // an extension trait method) holds no request text when it returns a
+    // constant on every path.
+    if let Some(func) = body.parent().filter(|n| n.kind() == "function_item")
+        && func.parent().and_then(|p| p.parent()).is_some_and(|p| {
+            p.kind() == "impl_item"
+                && p.parent()
+                    .is_some_and(|outer| outer.kind() == "source_file")
+        })
+        && let Some(entry) = g.node_weights_mut().next()
+    {
+        entry.rust_returns_constant = returns_only(func, code, true);
+    }
     // Only inherent methods on a concrete, module-level impl can be
     // resolved by the formatted-path transfer's receiver-type lookup.
     if let Some(func) = body.parent().filter(|n| n.kind() == "function_item")
@@ -117,9 +136,29 @@ pub(in crate::cfg) fn mark_tail_returns(
             code,
             entry.declares_string_return,
         );
-        entry.rust_stores_response_body = entry.rust_forwards_text
-            && !entry.declares_string_return
-            && super::super::rust_returned_text::stores_response_body(func, code);
+        let response = if entry.rust_forwards_text && !entry.declares_string_return {
+            super::super::rust_returned_text::response_body(func, code)
+        } else {
+            None
+        };
+        entry.rust_stores_response_body = response
+            .as_ref()
+            .is_some_and(|r| !matches!(r.status, Some(204 | 205 | 304)));
+        if entry.rust_forwards_text {
+            let status = response.and_then(|r| r.status);
+            entry.rust_credential_role = super::super::rust_credential::method_role(
+                func,
+                code,
+                entry.declares_string_return,
+                status,
+            );
+            entry.rust_client_role = super::super::rust_client_auth::method_role(
+                func,
+                code,
+                entry.declares_string_return,
+                status,
+            );
+        }
     }
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {
@@ -437,6 +476,7 @@ pub(in crate::cfg) fn collect_standard_names(root: Node, code: &[u8]) {
                         | "std"
                         | "core"
                         | "to_string"
+                        | "to_owned"
                         | "into"
                 ))
             && (in_binding
@@ -589,6 +629,12 @@ fn is_constant_value(expr: Node, code: &[u8], string_result: bool) -> bool {
 /// in an import or definition. Closures and items nested in the body return from
 /// themselves and are not walked.
 fn returns_only_literals(func: Node, code: &[u8]) -> bool {
+    returns_only(func, code, false)
+}
+
+/// [`returns_only_literals`], also accepting `"text".to_owned()` values
+/// when `owned_literals` is set.
+fn returns_only(func: Node, code: &[u8], owned_literals: bool) -> bool {
     if func.kind() != "function_item" || func.has_error() {
         return false;
     }
@@ -596,8 +642,11 @@ fn returns_only_literals(func: Node, code: &[u8]) -> bool {
         return false;
     };
     let string_result = string_conversion_result(body, code);
-    let constant =
-        |v: Node| is_syntactic_literal(v, code) || is_constant_value(v, code, string_result);
+    let constant = |v: Node| {
+        is_syntactic_literal(v, code)
+            || is_constant_value(v, code, string_result)
+            || (owned_literals && owned_string_literal(v, code))
+    };
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {
         return false;
@@ -614,6 +663,23 @@ fn returns_only_literals(func: Node, code: &[u8]) -> bool {
         return false;
     }
     visible_returns(body, code, constant)
+}
+
+/// `"text".to_owned()`, an owned copy of a string literal.
+fn owned_string_literal(expr: Node, code: &[u8]) -> bool {
+    expr.kind() == "call_expression"
+        && expr
+            .child_by_field_name("arguments")
+            .is_some_and(|a| a.named_child_count() == 0)
+        && expr.child_by_field_name("function").is_some_and(|f| {
+            f.kind() == "field_expression"
+                && f.child_by_field_name("value")
+                    .is_some_and(|r| matches!(r.kind(), "string_literal" | "raw_string_literal"))
+                && f.child_by_field_name("field")
+                    .and_then(|m| m.utf8_text(code).ok())
+                    == Some("to_owned")
+        })
+        && standard_name("to_owned")
 }
 
 /// Branch tails do not account for an error propagated by `?` or an
@@ -714,31 +780,7 @@ pub(in crate::cfg) fn resolved_functions(
     for &f in &functions {
         // cfg can remove a declaration, and an attribute macro can replace
         // it. An outer binding may then be the one reached by a plain call.
-        let uncertain_item =
-            std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
-                .filter(|n| !n.is_extra())
-                .take_while(|n| n.kind() == "attribute_item")
-                .any(|item| {
-                    !matches!(
-                        item.named_child(0)
-                            .and_then(|a| a.named_child(0))
-                            .and_then(|n| n.utf8_text(code).ok()),
-                        Some(
-                            "inline"
-                                | "cold"
-                                | "must_use"
-                                | "doc"
-                                | "allow"
-                                | "warn"
-                                | "deny"
-                                | "forbid"
-                                | "expect"
-                                | "deprecated"
-                                | "track_caller"
-                        )
-                    )
-                });
-        if uncertain_item {
+        if crate::rust_resolve::has_uncertain_attribute(f, code) {
             continue;
         }
         let scope_ok = f.parent().is_some_and(|p| match p.kind() {

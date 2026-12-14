@@ -7,6 +7,18 @@ use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use std::collections::{HashMap, HashSet};
 
+/// Writing a Go diagnostic after a handled error does not consume a failed
+/// resource. Other operations on the same node keep it eligible.
+fn error_sensitive_sink(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
+    if lang != Lang::Go {
+        return is_sink(info);
+    }
+    info.taint.labels.iter().any(|label| {
+        matches!(label, crate::labels::DataLabel::Sink(caps)
+            if !caps.difference(crate::labels::Cap::LOG_INJECTION).is_empty())
+    })
+}
+
 /// Strict err-identifier match for cfg-error-fallthrough.
 ///
 /// The previous heuristic `lower.contains("err")` over-matched method
@@ -1463,7 +1475,7 @@ impl CfgAnalysis for IncompleteErrorHandling {
             let dangerous: Vec<NodeIndex> = post_sinks
                 .iter()
                 .copied()
-                .filter(|&s| is_sink(&ctx.cfg[s]))
+                .filter(|&s| error_sensitive_sink(ctx.lang, &ctx.cfg[s]))
                 .filter(|&s| !sink_payload_provably_constant(ctx, s))
                 .collect();
 
@@ -1607,7 +1619,7 @@ impl CfgAnalysis for IncompleteErrorHandling {
             let dangerous: Vec<NodeIndex> = post_sinks
                 .iter()
                 .copied()
-                .filter(|&s| is_sink(&ctx.cfg[s]))
+                .filter(|&s| error_sensitive_sink(ctx.lang, &ctx.cfg[s]))
                 .filter(|&s| !sink_payload_provably_constant(ctx, s))
                 .collect();
 

@@ -419,3 +419,137 @@ fn returned_record_separates_named_inputs() {
         assert_eq!(record_redirect_lines(ext, src), [10], "{ext}");
     }
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn indexed_request_member_names_the_read_in_the_static_report() {
+    let source = "function next(req, res) {\n  const key = req.query.view;\n  /* 🦊 */ const target = req.query[key];\n  return res.redirect(target);\n}\n";
+    let col = source.lines().nth(2).unwrap().find("req.query").unwrap() as u32 + 1;
+    for extension in ["js", "ts"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("route.{extension}"));
+        std::fs::write(&path, source).unwrap();
+        let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        let matching: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.id.starts_with("taint-open-redirect") && finding.line == 4)
+            .filter(|finding| {
+                finding
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.source.as_ref())
+                    .and_then(|s| s.snippet.as_deref())
+                    == Some("req.query")
+            })
+            .collect();
+        let [finding] = matching.as_slice() else {
+            panic!(
+                "{extension}: expected one redirect from the indexed read, got {}",
+                matching.len()
+            );
+        };
+        assert_eq!(finding.id, format!("taint-open-redirect (source 3:{col})"));
+        let evidence = finding.evidence.as_ref().unwrap();
+        let read = evidence.source.as_ref().unwrap();
+        assert_eq!(read.snippet.as_deref(), Some("req.query"));
+        assert_eq!((read.line, read.col), (3, col));
+        let [first, last] = evidence.flow_steps.as_slice() else {
+            panic!("{extension}: expected the member read and the redirect");
+        };
+        assert!(matches!(
+            first.kind,
+            nyx_scanner::evidence::FlowStepKind::Source
+        ));
+        assert_eq!(first.callee.as_deref(), Some("req.query"));
+        assert_eq!(
+            (first.file.as_str(), first.line, first.col),
+            (read.path.as_str(), read.line, read.col)
+        );
+        assert!(matches!(
+            last.kind,
+            nyx_scanner::evidence::FlowStepKind::Sink
+        ));
+        assert_eq!((first.step, last.step, last.line), (1, 2, 4));
+    }
+}
+
+#[cfg(all(unix, not(feature = "dynamic")))]
+#[test]
+fn cross_file_sink_uses_the_physical_path_in_a_package() {
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let root = tmp.path().canonicalize().expect("project root");
+    let subdir = root.join("routes::v2");
+    std::fs::create_dir(&subdir).unwrap();
+    let physical_sink = subdir.join("route.js");
+    let caller = root.join("handler.js");
+    std::fs::write(
+        &physical_sink,
+        "exports.forward = (res, dest) => res.redirect(dest);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &caller,
+        "const links = require('./routes::v2/route');\nexports.visit = function(req, res) {\n  const next = req.query.destination;\n  links.forward(res, next);\n};\n",
+    )
+    .unwrap();
+    for with_package in [false, true] {
+        if with_package {
+            std::fs::write(root.join("package.json"), r#"{"name":"@reader/links"}"#).unwrap();
+        }
+        let diags = scan_fixture_dir(&root, AnalysisMode::Full);
+        let matching = diags.iter().any(|d| {
+            let Some(evidence) = &d.evidence else {
+                return false;
+            };
+            d.id.starts_with("taint-open-redirect")
+                && Path::new(&d.path) == physical_sink
+                && d.line == 1
+                && evidence
+                    .flow_steps
+                    .last()
+                    .is_some_and(|step| Path::new(&step.file) == physical_sink)
+                && evidence
+                    .trace_file_hashes
+                    .contains_key(physical_sink.to_str().unwrap())
+                && evidence
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| Path::new(&s.path) == caller && s.line == 3)
+                && evidence
+                    .sink
+                    .as_ref()
+                    .is_some_and(|s| Path::new(&s.path) == physical_sink && s.line == 1)
+        });
+        assert!(
+            matching,
+            "missing source and physical sink, package={with_package}: {diags:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn recursive_property_writes_use_the_key_operand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"@review/records"}"#).unwrap();
+    let dir = root.join("test/tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("records.js");
+
+    for (key, expected) in [("0", false), ("record.key", true)] {
+        let source = format!(
+            "function fold(record) {{\n  const out = {{}};\n  out[{key}] = record.title;\n  if (record.next) return fold(record.next);\n  return out;\n}}\nexports.page = function(req, res) {{ return fold(req.query); }};\n"
+        );
+        std::fs::write(&file, source).unwrap();
+        let diags = scan_fixture_dir(&root, AnalysisMode::Full);
+        let found = diags.iter().any(|d| {
+            d.id.starts_with("taint-prototype-pollution")
+                && d.evidence
+                    .as_ref()
+                    .and_then(|e| e.source.as_ref())
+                    .is_some_and(|s| Path::new(&s.path) == file && s.line == 7)
+        });
+        assert_eq!(found, expected, "property key {key}: {diags:?}");
+    }
+}

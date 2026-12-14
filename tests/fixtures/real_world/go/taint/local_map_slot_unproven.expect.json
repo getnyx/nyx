@@ -1,0 +1,158 @@
+{
+  "description": "Reads of fresh local Go maps stay reported when a store the read may observe is not a literal or the map is reached another way",
+  "tags": [
+    "ast",
+    "sqli",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the read key holds the request value"
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "an alias stores the request value under the read key"
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        37,
+        37
+      ],
+      "evidence_contains": [],
+      "notes": "the store in the branch is not replayed"
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        47,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "a range loop stores request keys and values"
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        57,
+        57
+      ],
+      "evidence_contains": [],
+      "notes": "a closure stores the request value"
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        67,
+        67
+      ],
+      "evidence_contains": [],
+      "notes": "a request key may equal the read key"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the read key holds the request value"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "an alias stores the request value under the read key"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        37,
+        37
+      ],
+      "evidence_contains": [],
+      "notes": "the store in the branch is not replayed"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        67,
+        67
+      ],
+      "evidence_contains": [],
+      "notes": "a request key may equal the read key"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        76,
+        76
+      ],
+      "evidence_contains": [],
+      "notes": "one stored value is a request value"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        76,
+        76
+      ],
+      "evidence_contains": [],
+      "notes": "one stored value is a request value"
+    }
+  ]
+}

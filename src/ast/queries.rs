@@ -7,7 +7,7 @@ mod javascript;
 mod literals;
 mod php;
 mod python;
-mod python_code;
+pub(super) mod python_code;
 mod ruby;
 
 use super::paths::{is_test_file, is_test_support_path, is_test_suppressible_pattern};
@@ -185,8 +185,18 @@ impl ParsedSource<'_> {
         // string literals (`MessageDigest.getInstance("MD5")`,
         // `hashlib.md5(b"…")`) are weak regardless of caller-side
         // data flow.
-        if matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec") {
-            if python_code::arguments_are_constant(layer_a_node, self.bytes, self.python_bindings())
+        if python_code::is_payload_rule(meta.id) {
+            // The code, command or serialized data is proven constant.  The
+            // all-literal check below also covers module-level scalars;
+            // `eval` and `exec` keep their environment arguments in the proof.
+            if python_code::payload_is_constant(
+                meta.id,
+                layer_a_node,
+                self.bytes,
+                self.python_bindings(),
+                None,
+            ) || (!matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec")
+                && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug))
             {
                 return None;
             }
@@ -198,8 +208,8 @@ impl ParsedSource<'_> {
                     | PatternCategory::InsecureConfig
                     | PatternCategory::InsecureTransport
             )
-            // The raw pointer receiver supplies the address even when a write's value is literal.
-            && meta.id != "rs.memory.int_to_ptr"
+            // Pointer writes and vector length changes depend on the receiver's storage.
+            && !matches!(meta.id, "rs.memory.int_to_ptr" | "rs.memory.uninit")
             && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug)
         {
             return None;
@@ -294,11 +304,37 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go credential comparisons report only when one side is a request
+        // credential, the other a value the server holds, and the result
+        // decides a rejection (see `go_credential`).
+        if meta.id == crate::patterns::go_credential::RULE_ID
+            && !vuln_node.is_some_and(|cmp| {
+                self.go_credentials
+                    .get_or_init(|| {
+                        crate::patterns::go_credential::GoCredentialIndex::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(cmp)
+            })
+        {
+            return None;
+        }
         // Go cookie rules: the query finds a cookie construction or write;
         // `go_cookie` resolves the packages and judges the sent attributes.
         if crate::patterns::go_cookie::is_rule(meta.id)
             && !vuln_node
                 .is_some_and(|n| crate::patterns::go_cookie::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
+        // Go TLS rules: the query finds a config field; `go_tls` resolves the
+        // package, the constant value and whether a used config keeps it.
+        if crate::patterns::go_tls::is_rule(meta.id)
+            && !vuln_node.is_some_and(|n| {
+                crate::patterns::go_tls::confirms(meta.id, cap_node, n, self.bytes)
+            })
         {
             return None;
         }
@@ -633,6 +669,21 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.dropped_box_borrow"
+            && !(cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|files| !files.contains(self.path))
+                && vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::box_borrow::uses_dropped_box(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                    )
+                }))
+        {
+            return None;
+        }
         if meta.id == "rs.memory.int_to_ptr"
             && !(cfg
                 .rust_include_paths
@@ -657,7 +708,7 @@ impl ParsedSource<'_> {
                 .as_deref()
                 .is_some_and(|files| !files.contains(self.path))
                 || !vuln_node.is_some_and(|call| {
-                    crate::patterns::rust::oversized_array_slice(
+                    crate::patterns::rust::oversized_raw_slice(
                         call,
                         self.bytes,
                         cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
@@ -694,12 +745,14 @@ impl ParsedSource<'_> {
         {
             return None;
         }
-        if meta.id == "rs.memory.uninit"
-            && (!cfg
-                .rust_include_paths
-                .as_deref()
-                .is_some_and(|files| !files.contains(self.path))
-                || !vuln_node.is_some_and(|call| {
+        if meta.id == "rs.memory.uninit" {
+            severity = vuln_node
+                .filter(|_| {
+                    cfg.rust_include_paths
+                        .as_deref()
+                        .is_some_and(|files| !files.contains(self.path))
+                })
+                .and_then(|call| {
                     crate::patterns::rust::assumes_fresh_uninit(
                         call,
                         self.bytes,
@@ -707,8 +760,29 @@ impl ParsedSource<'_> {
                             .as_deref()
                             .map(|scopes| (scopes, self.path)),
                     )
-                }))
-        {
+                })?;
+        }
+        if meta.id == "rs.memory.parsed_extent" {
+            severity = vuln_node
+                .filter(|_| {
+                    cfg.rust_include_paths
+                        .as_deref()
+                        .is_some_and(|files| !files.contains(self.path))
+                })
+                .and_then(|call| {
+                    self.rust_parsed_addresses.unbounded_extent(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                        getter,
+                    )
+                })?;
+        }
+        // The two Rust memory proofs above can lower the severity below the
+        // threshold checked earlier.
+        if severity > cfg.scanner.min_severity {
             return None;
         }
         if meta.id == "rs.memory.transmute"

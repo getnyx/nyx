@@ -1,0 +1,50 @@
+{
+  "description": "Go host checks that prove nothing about the parsed host stay reported: a package-level set another function writes, a suffix test, and a URL rebuilt from its path after the check",
+  "tags": [
+    "taint",
+    "ssrf",
+    "open_redirect",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        24,
+        24
+      ],
+      "evidence_contains": [],
+      "notes": "Register adds request hosts to the set"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        36,
+        36
+      ],
+      "evidence_contains": [],
+      "notes": "a suffix test admits other hosts"
+    },
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        48,
+        48
+      ],
+      "evidence_contains": [],
+      "notes": "the redirect target is rebuilt from the path, which may hold another host"
+    }
+  ]
+}

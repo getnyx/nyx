@@ -4,7 +4,7 @@
 #include <ldap.h>
 
 int do_lookup(LDAP* ld) {
-    const char* user_filter = std::getenv("USER_FILTER");
+    char user_filter_line[256]; char* user_filter = fgets(user_filter_line, sizeof user_filter_line, stdin);
     LDAPMessage* res = nullptr;
     return ldap_search_ext_s(
         ld,

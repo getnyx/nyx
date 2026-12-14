@@ -7,8 +7,8 @@ async fn pass(s: String) -> String {
     s
 }
 
-pub async fn run() -> String {
-    let env = std::env::var("X").unwrap_or_default();
+pub async fn run(headers: &http::HeaderMap) -> String {
+    let env = headers.get("x").unwrap().to_str().map(str::to_string).unwrap_or_default();
     let fut1 = pass(env);
     let r1 = fut1.await;
     let fut2 = pass(r1);

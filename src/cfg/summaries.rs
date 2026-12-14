@@ -1,11 +1,17 @@
 use crate::cfg::*;
 
-/// A format sink consumes the format argument. The early body summary is
-/// available before SSA and must not attribute this capability to a buffer,
-/// output size or va_list passed alongside the format.
+/// Keep format strings and JavaScript property keys on their own argument in
+/// the early body summary. Other arguments can carry an unrelated value.
 pub(super) fn reads_sink_operand(info: &NodeInfo, lang: &str, caps: Cap, name: &str) -> bool {
-    if matches!(lang, "c" | "cpp")
-        && caps == Cap::FMT_STRING
+    let format = matches!(lang, "c" | "cpp") && caps == Cap::FMT_STRING;
+    let property_key = matches!(lang, "javascript" | "typescript" | "tsx")
+        && caps == Cap::PROTOTYPE_POLLUTION
+        && match info.call.callee.as_deref() {
+            Some("__index_set__") => !cfg!(feature = "dynamic"),
+            Some("__selected_property_write__") => true,
+            _ => false,
+        };
+    if (format || property_key)
         && let Some(positions) = info.call.sink_payload_args.as_deref()
         && !positions.is_empty()
         && info
@@ -175,6 +181,7 @@ pub(crate) fn export_summaries(
                 lang: lang.to_owned(),
                 param_count: local.param_count,
                 variadic_min_arity: key.variadic_min_arity,
+                python_predicate_signature: local.python_predicate_signature.clone(),
                 param_names: local.param_names.clone(),
                 source_caps: local.source_caps.bits(),
                 sanitizer_caps: local.sanitizer_caps.bits(),

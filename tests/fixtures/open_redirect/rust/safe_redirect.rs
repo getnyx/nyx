@@ -1,7 +1,7 @@
 // Safe: tainted value routed through `validate_redirect_url` allowlist
 // before being passed to `Redirect::to`.
 use axum::response::Redirect;
-use std::env;
+use http::HeaderMap;
 
 fn validate_redirect_url(raw: &str) -> String {
     if raw.starts_with('/') {
@@ -11,8 +11,8 @@ fn validate_redirect_url(raw: &str) -> String {
     }
 }
 
-fn bounce() -> Redirect {
-    let next = env::var("NEXT").unwrap_or_default();
+fn bounce(headers: &HeaderMap) -> Redirect {
+    let next = headers.get("next").unwrap().to_str().map(str::to_string).unwrap_or_default();
     let safe = validate_redirect_url(&next);
     Redirect::to(&safe)
 }

@@ -1,0 +1,24 @@
+{
+  "description": "fmt bound to another package is not the standard formatter",
+  "tags": [
+    "go",
+    "constant",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "line_range": [
+        14,
+        14
+      ],
+      "evidence_contains": [],
+      "notes": "the foreign Sprintf may return anything",
+      "must_match": true
+    }
+  ]
+}

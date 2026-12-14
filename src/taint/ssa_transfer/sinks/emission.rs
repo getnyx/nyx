@@ -257,6 +257,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         }
 
         let sink_info = resolve_sink_info(info, transfer);
+        #[cfg(not(feature = "dynamic"))]
+        if sink_info.caps.is_empty()
+            && matches!(
+                info.python_value,
+                Some(crate::cfg::PythonValue::Predicate(_))
+            )
+        {
+            continue;
+        }
         let mut sink_caps = sink_info.caps;
 
         // Nested-expression open-redirect confiner (CVE-2022-24776).  When the
@@ -824,6 +833,60 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         }
         if sink_caps.is_empty() {
             continue;
+        }
+
+        // Go response write after a literal non-HTML `Content-Type`
+        // (`cfg::go_response_media`).  The proof assumes the writer arrives
+        // uncommitted, as it does where net/http calls the handler, so only
+        // the root analysis of the body uses it.  Summaries and inline
+        // analysis keep the label: a caller may commit the response first.
+        if transfer.lang == Lang::Go
+            && info.non_html_response_write
+            && transfer.context_depth == 0
+            && !transfer.recording_summary
+            && sink_info.param_to_sink.is_empty()
+        {
+            sink_caps &= !Cap::HTML_ESCAPE;
+            if sink_caps.is_empty() {
+                continue;
+            }
+        }
+
+        // Rust: a body that a literal content type or `serde_json` proves
+        // is not HTML, and a response constructor whose body is not an
+        // HTML template with a substitution unsafe where it lands, or whose
+        // constructor is not shown to store the text as the body.
+        if transfer.lang == Lang::Rust && sink_caps.contains(Cap::HTML_ESCAPE) {
+            use crate::taint::ssa_transfer::flow::rust_html;
+            let keep = if info.non_html_response_write {
+                false
+            } else if let Some(ctor) = info.rust_html_response_ctor.as_deref() {
+                crate::cfg::rust_returned_text::constructor_stores_body(
+                    ctor,
+                    transfer.global_summaries,
+                    transfer.namespace,
+                ) && match &inst.op {
+                    SsaOp::Call { args, .. } => {
+                        args.first().is_some_and(|group| {
+                            group.iter().any(|v| {
+                                rust_html::payload_verdict(*v, cfg, ssa, transfer, &state)
+                                    == Some(rust_html::Verdict::Unsafe)
+                            })
+                        }) || rust_html::inline_verdict(inst, cfg, ssa, transfer, &state)
+                            == Some(rust_html::Verdict::Unsafe)
+                    }
+                    _ => false,
+                }
+            } else {
+                rust_html::inline_verdict(inst, cfg, ssa, transfer, &state)
+                    != Some(rust_html::Verdict::Safe)
+            };
+            if !keep {
+                sink_caps &= !Cap::HTML_ESCAPE;
+                if sink_caps.is_empty() {
+                    continue;
+                }
+            }
         }
 
         // Go same-request self-redirect suppression.

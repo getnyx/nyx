@@ -384,7 +384,11 @@ impl TypeKind {
             Self::DjangoQuerySet => Some("DjangoQuerySet"),
             Self::ActiveRecordRelation => Some("ActiveRecordRelation"),
             Self::GormDb => Some("GormDb"),
-            Self::SqlxDb => Some("SqlxDb"),
+            // The package-qualified prefix cannot name a source-level Go receiver.
+            // A package-qualified type is one receiver. The method separator
+            // follows that type, so generic receiver suffixes such as
+            // `db.QueryContext` cannot match inside the package/type name.
+            Self::SqlxDb => Some("github.com/jmoiron/sqlx#DB"),
             Self::HibernateSession => Some("HibernateSession"),
             Self::ProcessBuilder => Some("ProcessBuilder"),
             Self::Runtime => Some("Runtime"),
@@ -464,6 +468,18 @@ pub struct TypeFactResult {
 }
 
 impl crate::cfg::LiteralArmValue {
+    /// Sink classes a value spelled only by program literals cannot inject
+    /// into, whichever literal it is.
+    pub(crate) const SPELLING_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+        .union(crate::labels::Cap::SHELL_ESCAPE)
+        .union(crate::labels::Cap::CODE_EXEC)
+        .union(crate::labels::Cap::HTML_ESCAPE)
+        .union(crate::labels::Cap::FMT_STRING)
+        .union(crate::labels::Cap::LDAP_INJECTION)
+        .union(crate::labels::Cap::XPATH_INJECTION)
+        .union(crate::labels::Cap::HEADER_INJECTION)
+        .union(crate::labels::Cap::SSTI);
+
     /// A call-based arm projection is value preserving only on a known
     /// string. A source with no declared type can also be a custom receiver.
     pub(crate) fn supported_at(
@@ -726,6 +742,20 @@ pub(crate) fn constructor_is_value_wrapper(lang: Lang, class: &str) -> bool {
     }
 }
 
+/// `io.StringIO` / `io.BytesIO`, spelled through the module or imported by
+/// name (`from io import StringIO`).  A bare name bound to a project class,
+/// or a class defined in the file, is not an in-memory buffer.
+fn is_python_memory_buffer(callee: &str) -> bool {
+    let (head, rest) = callee.split_once('.').unwrap_or((callee, ""));
+    let qualified = match file_import_path(head) {
+        Some(module) if rest.is_empty() => module,
+        Some(module) => format!("{module}.{rest}"),
+        None if !rest.is_empty() => callee.to_owned(),
+        None => return false,
+    };
+    matches!(qualified.as_str(), "io.StringIO" | "io.BytesIO")
+}
+
 /// Infer a type from a constructor, factory, or allocator call.
 ///
 /// Maps known constructor/factory/allocator patterns to security-relevant
@@ -934,6 +964,10 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             } else if suffix == "open" && !callee.contains('.') {
                 // Bare `open()` is file I/O in Python
                 Some(TypeKind::FileHandle)
+            } else if is_python_memory_buffer(callee) {
+                // In-memory text and byte buffers: `write` appends to the
+                // value `getvalue()` returns, like a Java `StringBuilder`.
+                Some(TypeKind::StringBuilder)
             } else if callee == "Path"
                 || callee == "pathlib.Path"
                 || callee == "PurePath"
@@ -1031,13 +1065,6 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // `*gorm.DB`.  Tagging it as `GormDb` lets the type-qualified
                 // resolver rewrite `db.Raw(...)` → `GormDb.Raw` etc.
                 Some(TypeKind::GormDb)
-            } else if callee.starts_with("sqlx.")
-                && matches!(suffix, "Connect" | "MustConnect" | "Open" | "MustOpen")
-            {
-                // Phase 15 — sqlx: `sqlx.Connect("postgres", dsn)` returns
-                // `*sqlx.DB`; tagging it as `SqlxDb` lets `db.NamedExec(...)`
-                // / `db.NamedQuery(...)` rewrite to `SqlxDb.<method>`.
-                Some(TypeKind::SqlxDb)
             } else {
                 None
             }
@@ -2017,6 +2044,16 @@ fn operand_beside_numeric_call(
     })
 }
 
+/// A Go multi-result binding can emit one SSA instruction for each name at
+/// the same CFG node. The SQLx constructor proof belongs to its first result.
+fn instruction_decl_type(inst: &SsaInst, cfg: &Cfg) -> Option<TypeKind> {
+    let node = cfg.node_weight(inst.cfg_node)?;
+    if node.decl_type == Some(TypeKind::SqlxDb) && inst.var_name != node.taint.defines {
+        return None;
+    }
+    node.decl_type.clone()
+}
+
 /// Declared type of a Go binding that does not lower to a call:
 /// `var sb strings.Builder` (a `Nop`), `c := http.Client{}` (a `Const`),
 /// `c := &http.Client{Timeout: t}` (an `Assign` over the field values).
@@ -2031,7 +2068,7 @@ fn go_binding_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option
     {
         return None;
     }
-    cfg.node_weight(inst.cfg_node)?.decl_type.clone()
+    instruction_decl_type(inst, cfg)
 }
 
 /// Whether `inst` binds a Rust `let x: T = ...` whose annotation `T`, or a
@@ -2442,10 +2479,7 @@ pub fn analyze_types_with_param_types(
                         lang.and_then(|l| arg_aware_call_type(l, callee, args, consts))
                     {
                         TypeFact::from_kind(ty)
-                    } else if let Some(dt) = cfg
-                        .node_weight(inst.cfg_node)
-                        .and_then(|ni| ni.decl_type.clone())
-                    {
+                    } else if let Some(dt) = instruction_decl_type(inst, cfg) {
                         // A declared `let x: T = …` binding annotation is
                         // ground truth for the bound value's type — strictly
                         // more authoritative than the bare-`parse` → `Int`
@@ -3117,6 +3151,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let consts: ConstValues = [
@@ -3235,6 +3270,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let consts = ConstValues::default();
@@ -3555,6 +3591,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let consts = ConstValues::default();

@@ -347,6 +347,8 @@ bitflags! {
         /// is stored in server-side state that later code reads as trusted,
         /// such as a web session's values.
         const TRUST_BOUNDARY       = 1 << 21;
+        /// Request-controlled text can create a second record in a plain-text log.
+        const LOG_INJECTION        = 1 << 22;
         /// Request input controls MongoDB query structure.
         const NOSQL_QUERY = 1 << 23;
     }

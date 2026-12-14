@@ -10,7 +10,7 @@ use crate::labels::{Cap, DataLabel, LangAnalysisRules, RuntimeLabelRule, classif
 use petgraph::graph::NodeIndex;
 use tree_sitter::Node;
 
-fn named(node: Node) -> impl Iterator<Item = Node> {
+pub(super) fn named(node: Node) -> impl Iterator<Item = Node> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter(|child| !child.is_extra())
@@ -35,7 +35,12 @@ fn is_flask_router_type(path: &str) -> bool {
     )
 }
 
-fn route_receiver(receiver: Node, method: &str, code: &[u8], bindings: &PythonBindings) -> bool {
+pub(super) fn route_receiver(
+    receiver: Node,
+    method: &str,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> bool {
     if bindings
         .qualify_imported(receiver, code)
         .is_some_and(|path| {
@@ -586,6 +591,12 @@ pub(super) fn lower_return(
             && is_flask_view(ret, code, bindings)
             && !returns_checked_response(ret, expr, preds, graph, code)
         {
+            #[cfg(not(feature = "dynamic"))]
+            if super::python_flask_fields::returns_json_field(ret, expr, code, bindings)
+                || super::python_flask_fields::returns_json_body(ret, expr, code, bindings)
+            {
+                return;
+            }
             let extra = analysis_rules.map(|rules| rules.extra_labels.as_slice());
             payload.read_response(expr, code, bindings, extra);
         }
@@ -640,6 +651,7 @@ pub(super) fn lower_return(
             span: (ret.start_byte(), ret.end_byte()),
             enclosing_func,
         },
+        synthetic_sink: true,
         ..Default::default()
     });
     *call_ordinal += 1;

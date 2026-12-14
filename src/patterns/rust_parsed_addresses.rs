@@ -8,6 +8,9 @@ use std::{
 };
 use tree_sitter::Node;
 
+#[path = "rust_parsed_extent.rs"]
+mod extent;
+
 fn named(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     (0..node.named_child_count())
         .filter_map(move |i| node.named_child(i as u32))
@@ -258,6 +261,12 @@ pub(crate) struct ParsedAddresses(RefCell<HashMap<usize, Bindings>>);
 
 impl ParsedAddresses {
     fn binding<'a>(&self, ident: Node<'a>, bytes: &[u8]) -> Option<Node<'a>> {
+        self.declaration(ident, bytes)
+            .filter(|decl| !named(*decl).any(|v| v.kind() == "mutable_specifier"))
+    }
+
+    /// The local or parameter that `ident` names, mutable or not.
+    fn declaration<'a>(&self, ident: Node<'a>, bytes: &[u8]) -> Option<Node<'a>> {
         let name = ident.utf8_text(bytes).ok()?;
         let mut n = ident;
         let mut scopes = self.0.borrow_mut();
@@ -273,17 +282,13 @@ impl ParsedAddresses {
                     if let Some(defs) = bindings.declarations.get(name) {
                         let position = defs.partition_point(|(_, end)| *end <= n.start_byte());
                         if let Some((lo, hi)) = position.checked_sub(1).and_then(|i| defs.get(i)) {
-                            let decl = parent.descendant_for_byte_range(*lo, *hi)?;
-                            return (!named(decl).any(|v| v.kind() == "mutable_specifier"))
-                                .then_some(decl);
+                            return parent.descendant_for_byte_range(*lo, *hi);
                         }
                     }
                 }
                 "function_item" => {
-                    return named(parent.child_by_field_name("parameters")?).find(|p| {
-                        !named(*p).any(|n| n.kind() == "mutable_specifier")
-                            && name_field(*p, "pattern", bytes) == Some(name)
-                    });
+                    return named(parent.child_by_field_name("parameters")?)
+                        .find(|p| name_field(*p, "pattern", bytes) == Some(name));
                 }
                 "closure_expression" | "match_arm" | "for_expression" | "while_expression" => {
                     return None;

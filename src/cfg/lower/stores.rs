@@ -541,12 +541,21 @@ pub(in crate::cfg) fn mark_aliased_defines(g: &mut Cfg, func: Node, lang: &str, 
     }
     for idx in g.node_indices().collect::<Vec<_>>() {
         let info = &mut g[idx];
-        if info
-            .taint
-            .defines
-            .as_deref()
-            .is_some_and(|d| names.contains(d))
-        {
+        // `var name string` records the declared name as a use, and SSA
+        // binds the zero value to it at this node.
+        let declares = |info: &crate::cfg::NodeInfo| {
+            let (start, end) = info.ast.span;
+            let text = code.get(start..end).unwrap_or(&[]).trim_ascii_start();
+            text.strip_prefix(b"var").is_some_and(|rest| {
+                rest.first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+            }) && info.taint.uses.iter().any(|u| names.contains(u))
+        };
+        let aliased = match info.taint.defines.as_deref() {
+            Some(d) => names.contains(d),
+            None => declares(info),
+        };
+        if aliased {
             info.aliased_def = true;
         }
     }

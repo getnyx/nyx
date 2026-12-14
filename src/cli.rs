@@ -274,6 +274,10 @@ pub enum Commands {
         #[arg(long, help_heading = "Analysis")]
         explain_engine: bool,
 
+        /// Write unresolved function names ranked by distinct callers to a new JSON file.
+        #[arg(long, value_name = "PATH", help_heading = "Output")]
+        model_gaps: Option<std::path::PathBuf>,
+
         /// Scan all targets (alias for --mode full)
         #[arg(long, hide = true)]
         all_targets: bool,
@@ -394,6 +398,17 @@ pub enum Commands {
         /// Disable context-sensitive callee inlining
         #[arg(long, overrides_with = "context_sensitive", help_heading = "Engine")]
         no_context_sensitive: bool,
+
+        /// Refine return flows through pure selectors using caller arguments (default: on)
+        #[arg(
+            long,
+            overrides_with = "no_adaptive_summaries",
+            help_heading = "Engine"
+        )]
+        adaptive_summaries: bool,
+        /// Disable adaptive summaries for pure selectors
+        #[arg(long, overrides_with = "adaptive_summaries", help_heading = "Engine")]
+        no_adaptive_summaries: bool,
 
         /// Enable the symex pipeline (default: on)
         #[arg(long, overrides_with = "no_symex", help_heading = "Symex")]

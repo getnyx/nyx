@@ -791,6 +791,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let errs = check_structural_invariants(&body);
         assert!(
@@ -841,6 +842,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let errs = check_structural_invariants(&body);
         assert!(
@@ -894,6 +896,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let errs = check_structural_invariants(&body);
         assert!(
@@ -925,6 +928,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let errs = check_structural_invariants(&body);
         assert!(

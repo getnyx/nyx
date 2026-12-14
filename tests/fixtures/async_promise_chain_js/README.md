@@ -1,10 +1,10 @@
 # async_promise_chain_js — chained-receiver promise taint
 
 ## Intended flow
-A promise chain reads `process.env.PREFIX` inside the second `.then`
+A promise chain reads `req.query.PREFIX` inside the second `.then`
 callback, concatenates it with fetched text, and sinks the result via
 `child_process.exec` from the third callback.  The intended finding is
-`taint-unsanitised-flow` from the env source to the exec sink.
+`taint-unsanitised-flow` from the request source to the exec sink.
 
 ## Engine behaviour
 The engine now closes this gap.  The chained-receiver promise shape

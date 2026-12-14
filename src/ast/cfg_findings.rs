@@ -269,8 +269,25 @@ impl ParsedFile<'_> {
         } else {
             Some(&cross_package_imports)
         };
-        let taint_results = crate::taint::analyse_file_with_lowered(
+        #[cfg(not(feature = "dynamic"))]
+        let refined = super::rust_format_input::refined_bodies(
+            self,
+            cfg,
+            global_summaries,
+            &namespace,
+            scan_root,
+        );
+        let body_for_finding = |id| {
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(body) = refined.get(&id) {
+                return body;
+            }
+            self.file_cfg.body(id)
+        };
+        let mut taint_results = crate::taint::analyse_file_with_lowered(
             &self.file_cfg,
+            #[cfg(not(feature = "dynamic"))]
+            Some(&refined),
             self.local_summaries(),
             global_summaries,
             caller_lang,
@@ -285,13 +302,21 @@ impl ParsedFile<'_> {
             let inherited_format = std::cell::LazyCell::new(|| {
                 super::rust_format_scope::inherits_format(self.source.path, scan_root)
             });
+            // A response constructor's body is judged as a `format!` template,
+            // which a macro inherited from a parent module can replace.
+            taint_results.retain(|finding| {
+                body_for_finding(finding.body_id).graph[finding.sink]
+                    .rust_html_response_ctor
+                    .is_none()
+                    || !*inherited_format
+            });
             let consumed = std::cell::LazyCell::new(|| {
                 let mut sites = std::collections::HashSet::new();
                 for finding in &taint_results {
                     for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE, Cap::OPEN_REDIRECT] {
                         if finding.effective_sink_caps.contains(cap) {
                             let source = finding.source_span.unwrap_or_else(|| {
-                                self.file_cfg.body(finding.body_id).graph[finding.source]
+                                body_for_finding(finding.body_id).graph[finding.source]
                                     .classification_span()
                                     .0
                             });
@@ -301,24 +326,12 @@ impl ParsedFile<'_> {
                 }
                 sites
             });
-            for (body, candidate) in self
-                .file_cfg
-                .bodies
-                .iter()
-                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
-            {
-                // The candidate body has a single request read and one use of
-                // that value. Prefer a modeled sink of the same kind when it consumes that input.
-                if consumed.contains(&(
-                    body.meta.id,
-                    candidate.source,
-                    candidate.kind.capability().bits(),
-                )) || !candidate.confirmed(global_summaries, &namespace)
-                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
-                        && *inherited_format)
-                {
-                    continue;
-                }
+            let mut emit = |source_byte,
+                            sink_byte,
+                            sink_kind,
+                            id: &str,
+                            message: &str,
+                            severity: crate::patterns::Severity| {
                 let location = |offset, kind: &str| {
                     let point = byte_offset_to_point(&self.source.tree, offset);
                     SpanEvidence {
@@ -329,18 +342,18 @@ impl ParsedFile<'_> {
                         snippet: None,
                     }
                 };
-                let construction = location(candidate.construction, "construction");
+                let construction = location(sink_byte, sink_kind);
                 out.push(Diag {
                     path: construction.path.clone(),
                     line: construction.line as usize,
                     col: construction.col as usize,
-                    id: candidate.kind.id().to_owned(),
-                    severity: crate::patterns::Severity::Medium,
+                    id: id.to_owned(),
+                    severity,
                     category: FindingCategory::Security,
-                    message: Some(candidate.kind.message().to_owned()),
+                    message: Some(message.to_owned()),
                     confidence: Some(crate::evidence::Confidence::Medium),
                     evidence: Some(Evidence {
-                        source: Some(location(candidate.source, "source")),
+                        source: Some(location(source_byte, "source")),
                         sink: Some(construction),
                         ..Default::default()
                     }),
@@ -359,6 +372,78 @@ impl ParsedFile<'_> {
                     alternative_finding_ids: Vec::new(),
                     stable_hash: 0,
                 });
+            };
+            if let Some(globals) = global_summaries {
+                for candidate in &self.file_cfg.rust_credential_comparisons {
+                    if candidate.confirmed(globals, &namespace, self.source.path, scan_root)
+                        && (!candidate.uses_format || !*inherited_format)
+                    {
+                        let (id, message) = candidate.diagnostic();
+                        emit(
+                            candidate.source,
+                            candidate.comparison,
+                            "comparison",
+                            id,
+                            message,
+                            crate::patterns::Severity::Medium,
+                        );
+                    }
+                }
+                for decision in &self.file_cfg.rust_client_decisions {
+                    if let Some((id, message)) = decision.confirmed(globals, &namespace)
+                        && (!decision.uses_format || !*inherited_format)
+                    {
+                        emit(
+                            decision.source,
+                            decision.site,
+                            "comparison",
+                            id,
+                            &message,
+                            crate::patterns::Severity::High,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(feature = "dynamic"))]
+            for finding in &self.file_cfg.rust_unverified_auth {
+                let (id, message) = finding.diagnostic();
+                emit(
+                    finding.source,
+                    finding.sink,
+                    "decision",
+                    id,
+                    message,
+                    crate::patterns::Severity::Medium,
+                );
+            }
+            for (body, candidate) in self
+                .file_cfg
+                .bodies
+                .iter()
+                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
+            {
+                for &kind in candidate.kinds {
+                    // The candidate body has a single request read and one use of
+                    // that value. Prefer a modeled sink of the same kind when it consumes that input.
+                    if consumed.contains(&(
+                        body.meta.id,
+                        candidate.source,
+                        kind.capability().bits(),
+                    )) || !candidate.confirmed(kind, global_summaries, &namespace)
+                        || (kind != crate::cfg::rust_returned_text::TemplateKind::Sql
+                            && *inherited_format)
+                    {
+                        continue;
+                    }
+                    emit(
+                        candidate.source,
+                        candidate.construction,
+                        "construction",
+                        kind.id(),
+                        kind.message(),
+                        crate::patterns::Severity::Medium,
+                    );
+                }
             }
         }
         // Drain the path-safe-suppressed sink-span set published by the
@@ -384,7 +469,7 @@ impl ParsedFile<'_> {
 
         #[cfg(feature = "dynamic")]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &body_for_finding(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open
@@ -439,7 +524,7 @@ impl ParsedFile<'_> {
 
         #[cfg(not(feature = "dynamic"))]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &body_for_finding(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open
@@ -572,6 +657,7 @@ impl ParsedFile<'_> {
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
                 noreturn_functions: Some(&noreturn_functions),
+                tree: Some(&self.source.tree),
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.

@@ -474,6 +474,13 @@ pub struct InboxRequest { value: String }
 impl InboxRequest {
     pub fn param(&self, _: &str) -> String { self.value.clone() }
     pub fn header(&self, _: &str) -> String { String::new() }
+    pub fn cookie(&self, key: &str) -> String {
+        if key.is_empty() { String::new() } else { self.value.clone() }
+    }
+    pub fn query(&self, _: &str) -> String {
+        self.value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            .replace('"', "&quot;").replace('\'', "&#39;")
+    }
 }
 pub struct PageResponse { pub status: u16, pub body: String }
 impl PageResponse {
@@ -503,6 +510,14 @@ impl LabelResponse {
             "ok",
         ),
         ("literal", "header", "<div>{}</div>", "PageResponse", "ok"),
+        ("some_path", "cookie", "<div>{}</div>", "PageResponse", "ok"),
+        (
+            "escaped",
+            "query",
+            "<div title=\\\"{}\\\">x</div>",
+            "PageResponse",
+            "ok",
+        ),
         (
             "metadata",
             "param",
@@ -555,6 +570,18 @@ impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "lo
     )
     .unwrap();
     std::fs::write(
+        root.join("forwarded.rs"),
+        markup
+            .replace("super::web::InboxRequest", "actix_web::HttpRequest")
+            .replace("let value =", "let value: String =")
+            .replace("req.param(", "req.header(")
+            + r#"
+trait Header { fn header(&self, key: &str) -> String; }
+impl Header for actix_web::HttpRequest { fn header(&self, _: &str) -> String { self.query_string().to_owned() } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
         root.join("text.rs"),
         markup.replace("super::web::PageResponse", "TextResponse")
             + "\npub struct TextResponse { pub body: String }\nimpl TextResponse { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
@@ -592,9 +619,12 @@ mod inherited;"#,
     let mut config = common::test_config(AnalysisMode::Full);
     config.scanner.verify = false;
     let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
-    let actual: Vec<_> = diagnostics
+    // A modelled HTML sink on the same flow takes the finding over. A read
+    // the project implements itself is request text unless it returns a
+    // constant (`header`, the extension trait's `param`) or escapes it.
+    let mut actual: Vec<_> = diagnostics
         .iter()
-        .filter(|d| d.id == "rs.html.request_markup")
+        .filter(|d| d.id == "rs.html.request_markup" || html_taint(d))
         .map(|d| {
             let evidence = d.evidence.as_ref().unwrap();
             (
@@ -608,7 +638,335 @@ mod inherited;"#,
             )
         })
         .collect();
-    assert_eq!(actual, [("markup.rs", 2, 3)]);
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            ("forwarded.rs", 2, 4),
+            ("markup.rs", 2, 4),
+            ("some_path.rs", 2, 4)
+        ]
+    );
+}
+
+#[test]
+fn html_loop_escape_helpers_are_credited_only_when_every_character_is_handled() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    let helper = |start: &str, lt: bool| {
+        format!(
+            r#"
+fn entities(text: &str) -> String {{
+    let mut out = {start};
+    for c in text.chars() {{
+        match c {{
+            '&' => out.push_str("&amp;"),
+            {lt}'>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }}
+    }}
+    out
+}}
+"#,
+            lt = if lt {
+                "'<' => out.push_str(\"&lt;\"),\n            "
+            } else {
+                ""
+            }
+        )
+    };
+    let full = helper("String::with_capacity(text.len())", true);
+    let no_lt = helper("String::new()", false);
+    let prefixed = helper("text.to_string()", true);
+    // (file, helper, statements building `page`, reported)
+    let cases: &[(&str, &str, &str, bool)] = &[
+        (
+            "text",
+            &full,
+            r#"let page = format!("<p>{}</p>", entities(&value));"#,
+            false,
+        ),
+        (
+            "attribute",
+            &full,
+            "let safe = entities(&value);\nlet page = format!(\"<td title=\\\"{}\\\">x</td>\", safe);",
+            false,
+        ),
+        (
+            "partial",
+            &no_lt,
+            r#"let page = format!("<p>{}</p>", entities(&value));"#,
+            true,
+        ),
+        (
+            "partial_bound",
+            &no_lt,
+            "let safe = entities(&value);\nlet page = format!(\"<p>{}</p>\", safe);",
+            true,
+        ),
+        (
+            "prefixed",
+            &prefixed,
+            r#"let page = format!("<p>{}</p>", entities(&value));"#,
+            true,
+        ),
+        (
+            "appended",
+            &full,
+            "let mut safe = entities(&value);\nsafe.push_str(&value);\nlet page = format!(\"<p>{}</p>\", safe);",
+            true,
+        ),
+        (
+            "shadowed_inline",
+            &full,
+            "let entities = |s: &str| s.to_uppercase();\nlet page = format!(\"<p>{}</p>\", entities(&value));",
+            true,
+        ),
+        (
+            "shadowed",
+            &full,
+            "let entities = |s: &str| s.to_uppercase();\nlet safe = entities(&value);\nlet page = format!(\"<p>{}</p>\", safe);",
+            true,
+        ),
+    ];
+    for (name, helper, build, _) in cases {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!(
+                "fn render(req: &super::web::InboxRequest) -> super::web::PageResponse {{\nlet value = req.param(\"note\");\n{build}\nsuper::web::PageResponse::ok(&page)\n}}\n{helper}"
+            ),
+        )
+        .unwrap();
+    }
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| html_taint(d))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = cases
+        .iter()
+        .filter(|(_, _, _, reported)| *reported)
+        .map(|(name, _, _, _)| name.to_string())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+fn html_taint(d: &nyx_scanner::commands::scan::Diag) -> bool {
+    d.id.starts_with("taint-unsanitised-flow")
+        && d.evidence
+            .as_ref()
+            .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0)
+}
+
+#[test]
+fn returned_html_templates_report_every_markup_context() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+}
+pub fn escape(value: &str) -> String { value.replace('<', "&lt;") }
+"#,
+    )
+    .unwrap();
+    // (file, format arguments, reported rule ids)
+    // The response constructor is a modelled HTML sink, so the taint
+    // finding at the constructor replaces the construction finding.
+    let markup: &[&str] = &["taint-unsanitised-flow"];
+    let both: &[&str] = &["taint-unsanitised-flow", "rs.redirect.meta_refresh"];
+    let none: &[&str] = &[];
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "quoted_attribute",
+            r#""<a href='{}'>open</a>", value"#,
+            markup,
+        ),
+        (
+            "unquoted_attribute",
+            r#""<img alt=photo src={}>", value"#,
+            markup,
+        ),
+        ("escaped_quotes", r#""<input value=\"{}\">", value"#, markup),
+        (
+            "event_handler",
+            r#""<button onclick='save(\"{}\")'>Save</button>", value"#,
+            markup,
+        ),
+        (
+            "script",
+            r#""<script>const draft = \"{}\";</script>", value"#,
+            markup,
+        ),
+        (
+            "style",
+            r#""<style>p {{ color: {} }}</style>", value"#,
+            markup,
+        ),
+        (
+            "comment",
+            r#""<html><!-- note: {} --><body></body></html>", value"#,
+            markup,
+        ),
+        (
+            "attributed_text",
+            r#""<section class='note'>{}</section>", value"#,
+            markup,
+        ),
+        (
+            "svg_text",
+            r#""<svg><text x='4'>{}</text></svg>", value"#,
+            markup,
+        ),
+        (
+            "multiline",
+            "\n    \"<ul>\\n<li>{}</li>\\n</ul>\",\n    value\n",
+            markup,
+        ),
+        ("capture", r#""<em>{value}</em>""#, markup),
+        (
+            "raw_string",
+            r##"r#"<td title="{}">x</td>"#, value"##,
+            markup,
+        ),
+        (
+            "refresh",
+            r#""<meta http-equiv=\"refresh\" content=\"0;url={}\">", value"#,
+            both,
+        ),
+        (
+            "refresh_document",
+            r#""<html><head><meta http-equiv='refresh' content='0; url={}'></head></html>", value"#,
+            both,
+        ),
+        (
+            "refresh_fixed_path",
+            r#""<meta http-equiv='refresh' content='0; url=/notes/{}'>", value"#,
+            markup,
+        ),
+        (
+            "refresh_comment",
+            r#""<!-- <meta http-equiv=refresh content='0;url={}'> --><p>moved</p>", value"#,
+            markup,
+        ),
+        ("xml", r#""<note><body>{}</body></note>", value"#, none),
+        (
+            "soap",
+            r#""<soap:Envelope><soap:Body><p>{}</p></soap:Body></soap:Envelope>", value"#,
+            none,
+        ),
+        (
+            "xml_declaration",
+            r#""<?xml version=\"1.0\"?><p>{}</p>", value"#,
+            none,
+        ),
+        (
+            "feed",
+            r#""<item><title>{}</title><link>/n</link></item>", value"#,
+            none,
+        ),
+        ("json", r#""{{\"html\": \"<p>{}</p>\"}}", value"#, none),
+        ("comparison", r#""total < limit: {}", value"#, none),
+        ("location", r#""Location: {}", value"#, none),
+        (
+            "escaped",
+            r#""<p>{}</p>", super::web::escape(&value)"#,
+            none,
+        ),
+        (
+            "closed_set",
+            r#""<p>{}</p>", match value.as_str() { "open" => "open", _ => "closed" }"#,
+            none,
+        ),
+    ];
+    for (name, arguments, _) in cases {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!(
+                "fn render(req: &super::web::InboxRequest) -> super::web::PageResponse {{\nlet value = req.param(\"note\");\nlet page = format!({arguments});\nsuper::web::PageResponse::ok(&page)\n}}"
+            ),
+        )
+        .unwrap();
+    }
+    // The same document returned as a plain String is never served by this handler.
+    std::fs::write(
+        root.join("unserved.rs"),
+        "fn render(req: &super::web::InboxRequest) -> String {\nlet value = req.param(\"note\");\nlet page = format!(\"<a href='{}'>open</a>\", value);\npage\n}",
+    )
+    .unwrap();
+    std::fs::write(root.join("lib.rs"), "mod web;").unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| {
+            d.id == "rs.html.request_markup" || d.id == "rs.redirect.meta_refresh" || html_taint(d)
+        })
+        .map(|d| {
+            let evidence = d.evidence.as_ref().unwrap();
+            assert_eq!(evidence.source.as_ref().unwrap().line, 2);
+            (
+                std::path::Path::new(&d.path)
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                d.id.split(' ').next().unwrap().to_owned(),
+                d.line,
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = cases
+        .iter()
+        .flat_map(|(name, arguments, ids)| {
+            // The taint finding is at the constructor after the template.
+            let reply = 4 + arguments.matches('\n').count();
+            ids.iter().map(move |id| {
+                let line = if id.starts_with("taint") { reply } else { 3 };
+                ((*name).to_owned(), (*id).to_owned(), line)
+            })
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -1112,4 +1470,1666 @@ async fn browse(Query(params): Query<Catalog>, context: Data<Settings>) -> Reply
             .iter()
             .any(|d| d.id.starts_with("taint-open-redirect"))
     );
+}
+
+#[test]
+fn ordinary_credential_equality_requires_a_keyed_request_read_and_an_authentication_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("review.rs"), r#"
+use std::collections::HashMap;
+pub struct DeskRequest { pub headers: HashMap<String, String>, pub cookies: HashMap<String, String>, pub title: String }
+impl DeskRequest {
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn display(&self, _: &str) -> String { self.title.clone() }
+    pub fn pinned(&self, _: &str) -> String { self.headers.get("Display").cloned().unwrap_or_default() }
+}
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn close(msg: &str) -> Self { Self { status: 401, body: msg.to_owned() } }
+    pub fn done(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn empty(msg: &str) -> Self { Self { status: 204, body: msg.to_owned() } }
+}
+"#).unwrap();
+    for (name, getter, key, comparison, rejected) in [
+        (
+            "membership",
+            "header",
+            "Authorization",
+            "value == stored",
+            "close",
+        ),
+        (
+            "other_order",
+            "header",
+            "X-API-Key",
+            "stored == value",
+            "close",
+        ),
+        (
+            "language",
+            "header",
+            "Accept-Language",
+            "value == stored",
+            "close",
+        ),
+        (
+            "display",
+            "display",
+            "Authorization",
+            "value == stored",
+            "close",
+        ),
+        (
+            "fixed_field",
+            "pinned",
+            "Authorization",
+            "value == stored",
+            "close",
+        ),
+        (
+            "public_pages",
+            "header",
+            "Authorization",
+            "value == stored",
+            "done",
+        ),
+        (
+            "same_input",
+            "header",
+            "Authorization",
+            "value == value",
+            "close",
+        ),
+    ] {
+        let source = format!(
+            r#"
+fn configured() -> String {{ "sample-key-for-unit-test".to_string() }}
+pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskResponse {{
+    let value = request.{getter}("{key}");
+    let stored = configured();
+    if {comparison} {{ super::review::DeskResponse::done("ready") }}
+    else {{ super::review::DeskResponse::{rejected}("closed") }}
+}}
+"#
+        );
+        if name == "membership" {
+            let cookie = source.replace(
+                r#"header("Authorization")"#,
+                r#"cookie("__Host-authToken")"#,
+            );
+            let lookup = cookie
+                .replace("configured()", "configured(reference: &str)")
+                .replace(
+                    "let stored = configured(reference: &str);",
+                    "let stored = configured(&value);",
+                )
+                .replace(
+                    r#"{ "sample-key-for-unit-test""#,
+                    r#"{ let _ = reference; "sample-key-for-unit-test""#,
+                );
+            for (case, variant) in [
+                ("session_cookie", cookie.clone()),
+                ("fixed_lookup", lookup.clone()),
+                (
+                    "preference",
+                    cookie.replace("__Host-authToken", "displayMode"),
+                ),
+                (
+                    "token_flag",
+                    cookie.replace("__Host-authToken", "sessionTokenEnabled"),
+                ),
+                (
+                    "cookie_in_header",
+                    cookie.replace("request.cookie", "request.header"),
+                ),
+                (
+                    "header_in_cookie",
+                    cookie.replace("__Host-authToken", "X-Api-Key"),
+                ),
+                (
+                    "echoed_lookup",
+                    lookup.replace(
+                        r#"let _ = reference; "sample-key-for-unit-test".to_string()"#,
+                        "reference.to_string()",
+                    ),
+                ),
+                ("noncredential_body", cookie.replace("::close(", "::done(")),
+                (
+                    "wildcard_lookup",
+                    lookup
+                        .replace("configured(reference: &str)", "configured(_: &str)")
+                        .replace("let _ = reference; ", ""),
+                ),
+                (
+                    "computed_argument",
+                    lookup.replace("configured(&value)", "configured(value.trim())"),
+                ),
+                (
+                    "inline_lookup",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace("value == stored", "value == configured(&value)"),
+                ),
+                (
+                    "returning_argument",
+                    lookup
+                        .replace("let stored = configured(&value);", "")
+                        .replace(
+                            "value == stored",
+                            r#"value == configured({ return super::review::DeskResponse::done("early"); })"#,
+                        ),
+                ),
+                (
+                    "one_word_cookie",
+                    cookie.replace("__Host-authToken", "ACCESSTOKEN"),
+                ),
+            ] {
+                std::fs::write(dir.path().join(format!("{case}.rs")), variant).unwrap();
+            }
+            let success = r#"super::review::DeskResponse::done("ready")"#;
+            let wrapped = format!(
+                "fn finish() -> super::review::DeskResponse {{ {success} }}\n{}",
+                source.replace(success, "finish()")
+            );
+            for (case, text) in [
+                ("wrapped_success", wrapped),
+                ("no_content_success", source.replace(success, r#"super::review::DeskResponse::empty("")"#)),
+                (
+                    "wrapped_refusal",
+                    format!("fn decline() -> super::review::DeskResponse {{ super::review::DeskResponse::close(\"deny\") }}\n{}",
+                        source.replace(r#"super::review::DeskResponse::close("closed")"#, "decline()")),
+                ),
+                (
+                    "return_in_success_argument",
+                    source.replace(success, r#"super::review::DeskResponse::done({ return super::review::DeskResponse::close("denied"); })"#),
+                ),
+                (
+                    "scheme_only",
+                    source.replace("sample-key-for-unit-test", "Bearer"),
+                ),
+                (
+                    "unreachable_comparison",
+                    format!("fn stop() -> ! {{ loop {{}} }}\n{}", source.replace("let stored =", "let unused = stop(); let stored =")),
+                ),
+                (
+                    "raw_receiver_shadow",
+                    source.replace("let value =", "let r#request = &super::review::DeskRequest { headers: Default::default(), cookies: Default::default(), title: String::new() }; let value ="),
+                ),
+                (
+                    "both_reject",
+                    source.replace(success, r#"super::review::DeskResponse::close("other")"#),
+                ),
+                (
+                    "terminated",
+                    source.replace(
+                        "let stored = configured();",
+                        r#"let stored = { return super::review::DeskResponse::done("done"); };"#,
+                    ),
+                ),
+                (
+                    "missing_secret",
+                    source.replace("sample-key-for-unit-test", ""),
+                ),
+                (
+                    "other_read",
+                    source.replace(
+                        "let stored = configured();",
+                        r#"let stored = request.header("Display");"#,
+                    ),
+                ),
+                (
+                    "different_type",
+                    source.replace("value == stored", "value.len() == stored.len()"),
+                ),
+            ] {
+                std::fs::write(dir.path().join(format!("{case}.rs")), text).unwrap();
+            }
+        }
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let actual: BTreeSet<String> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "rs.authn.timing_unsafe_compare")
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        BTreeSet::from([
+            "membership".into(),
+            "other_order".into(),
+            "no_content_success".into(),
+            "session_cookie".into(),
+            "fixed_lookup".into(),
+            "wildcard_lookup".into(),
+            "computed_argument".into(),
+            "inline_lookup".into(),
+            "one_word_cookie".into(),
+            "wrapped_success".into(),
+            "wrapped_refusal".into()
+        ])
+    );
+}
+
+#[test]
+fn request_secrets_compared_with_ordinary_equality_decide_authentication() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gate.rs"), r#"
+use std::collections::HashMap;
+pub struct GateRequest { pub query: HashMap<String, String>, pub headers: HashMap<String, String>, pub cookies: HashMap<String, String>, pub raw: String }
+impl GateRequest {
+    pub fn query(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn body_text(&self) -> String { self.raw.clone() }
+}
+pub struct GateResponse { pub status: u16, pub body: String }
+impl GateResponse {
+    pub fn granted(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn refused(msg: &str) -> Self { Self { status: 403, body: msg.to_owned() } }
+    pub fn invalid(msg: &str) -> Self { Self { status: 400, body: msg.to_owned() } }
+}
+"#).unwrap();
+    let helpers = r#"
+fn issued_code(_: &str) -> String { "kitchen-door-7731".to_string() }
+fn derive_code(seed: &str, window: u64) -> String { format!("{seed}{window}") }
+fn clock_window() -> u64 { 4242 }
+fn sign(key: &str, text: &str) -> String { format!("{key}:{}", text.len()) }
+fn saved_password(account: &str) -> Option<String> { if account.is_empty() { None } else { Some(account.repeat(2)) } }
+fn known_pair() -> (String, String) { ("operator".to_string(), "lantern-oak".to_string()) }
+fn digest_of(text: &str) -> String { text.chars().rev().collect() }
+fn expected_for(request: &super::gate::GateRequest) -> String { request.body_text() }
+fn finish_reset(account: &str, fresh: &str) -> super::gate::GateResponse { let _ = fresh; super::gate::GateResponse::granted(&format!("reset {}", account)) }
+fn audited_reset(account: &str, fresh: &str) -> super::gate::GateResponse { let _ = audit(fresh); super::gate::GateResponse::granted(account) }
+fn audit(text: &str) -> usize { text.len() }
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
+"#;
+    let handler = |key: &str, setup: &str, branch: &str| {
+        format!(
+            r#"{helpers}
+pub fn serve(request: &super::gate::GateRequest) -> super::gate::GateResponse {{
+    let account = request.query("account");
+    let secret = request.{key};
+    {setup}
+    {branch}
+}}
+"#
+        )
+    };
+    let decide = |cond: &str| {
+        format!(
+            r#"if {cond} {{ super::gate::GateResponse::granted("open") }} else {{ super::gate::GateResponse::refused("closed") }}"#
+        )
+    };
+    let cases: Vec<(&str, String)> = vec![
+        // Reported: an incoming secret decides between success and rejection.
+        (
+            "reset_token",
+            handler(
+                r#"query("reset_token")"#,
+                "let expected = issued_code(&account);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "one_time_code",
+            handler(
+                r#"query("otp_code")"#,
+                "let seed = issued_code(&account); let expected = derive_code(&seed, clock_window());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let payload = request.body_text(); let expected = sign("hook-key", &payload);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "stored_password",
+            handler(
+                r#"query("password")"#,
+                "let stored = saved_password(&account).unwrap_or_default();",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "either_credential",
+            handler(
+                r#"query("password")"#,
+                "let (known_user, known_pass) = known_pair();",
+                r#"if account == known_user || secret == known_pass { return super::gate::GateResponse::granted("open"); }
+    super::gate::GateResponse::refused("closed")"#,
+            ),
+        ),
+        (
+            "mismatch_first",
+            handler(
+                r#"cookie("remember_token")"#,
+                "let stored = issued_code(&account);",
+                r#"if secret != stored { super::gate::GateResponse::refused("closed") } else { super::gate::GateResponse::granted("open") }"#,
+            ),
+        ),
+        (
+            "both_required",
+            handler(
+                r#"query("api_key")"#,
+                "let (known_user, known_key) = known_pair();",
+                &decide("account == known_user && secret == known_key"),
+            ),
+        ),
+        (
+            "wrapped_success",
+            handler(
+                r#"query("reset_token")"#,
+                r#"let fresh = request.query("fresh"); let expected = issued_code(&account);"#,
+                r#"if secret == expected { finish_reset(&account, &fresh) } else { super::gate::GateResponse::refused("closed") }"#,
+            ),
+        ),
+        // Silent: no secret, no server value, or no authentication decision.
+        (
+            "unproven_success",
+            handler(
+                r#"query("reset_token")"#,
+                r#"let fresh = request.query("fresh"); let expected = issued_code(&account);"#,
+                r#"if secret == expected { audited_reset(&account, &fresh) } else { super::gate::GateResponse::refused("closed") }"#,
+            ),
+        ),
+        (
+            "confirmation",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat");"#,
+                &decide("secret == again"),
+            ),
+        ),
+        (
+            "copied_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.trim().to_string();"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "later_shadow",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.clone(); let again = issued_code(&account);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "inline_read",
+            handler(
+                r#"query("password")"#,
+                "",
+                &decide(r#"secret == request.query("password_repeat")"#),
+            ),
+        ),
+        (
+            "whole_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(request);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "self_derived",
+            handler(
+                r#"query("password")"#,
+                "let expected = digest_of(&secret);",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "hashed_input",
+            handler(
+                r#"query("password")"#,
+                "let digest = digest_of(&secret); let stored = issued_code(&account);",
+                &decide("digest == stored"),
+            ),
+        ),
+        (
+            "identifier",
+            handler(
+                r#"query("account_id")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "hardware_address",
+            handler(
+                r#"query("mac")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "working_directory",
+            handler(
+                r#"query("pwd")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "forgery_token",
+            handler(
+                r#"header("X-CSRF-Token")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "page_token",
+            handler(
+                r#"query("next_page_token")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "length_check",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret.len() == stored.len()"),
+            ),
+        ),
+        (
+            "empty_check",
+            handler(r#"query("password")"#, "", &decide(r#"secret == """#)),
+        ),
+        (
+            "constant_time",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("constant_time_eq(secret.as_bytes(), stored.as_bytes())"),
+            ),
+        ),
+        (
+            "malformed_input",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                r#"if secret == stored { super::gate::GateResponse::granted("open") } else { super::gate::GateResponse::invalid("closed") }"#,
+            ),
+        ),
+        (
+            "rebound_by_tuple",
+            handler(
+                r#"query("password")"#,
+                "let (secret, stored) = known_pair();",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "unread_body",
+            handler(
+                "body_text()",
+                "let stored = issued_code(&account);",
+                &decide("secret == stored"),
+            ),
+        ),
+        (
+            "inline_body_signature",
+            handler(
+                r#"header("X-Signature-256")"#,
+                r#"let expected = sign("hook-key", &request.body_text());"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "reworked_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = again.replace(' ', "");"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "converted_input",
+            handler(
+                r#"query("password")"#,
+                r#"let again = request.query("password_repeat"); let expected = String::from(again);"#,
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "copied_request",
+            handler(
+                r#"query("password")"#,
+                "let expected = expected_for(&request.clone());",
+                &decide("secret == expected"),
+            ),
+        ),
+        (
+            "constant_operand",
+            handler(
+                r#"query("password")"#,
+                "let stored = issued_code(&account);",
+                &decide("secret == stored || true"),
+            ),
+        ),
+    ];
+    for (name, source) in &cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let files = |id: &str| -> BTreeSet<String> {
+        findings
+            .iter()
+            .filter(|d| d.id == id)
+            .map(|d| {
+                std::path::Path::new(&d.path)
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let actual = files("rs.authn.timing_unsafe_compare");
+    assert_eq!(
+        actual,
+        BTreeSet::from(
+            [
+                "reset_token",
+                "one_time_code",
+                "body_signature",
+                "inline_body_signature",
+                "stored_password",
+                "either_credential",
+                "mismatch_first",
+                "both_required",
+                "wrapped_success",
+            ]
+            .map(String::from)
+        )
+    );
+    // A constant operand decides the branch, which the denial check reports.
+    assert!(files("rs.auth.unreachable_denial").contains("constant_operand"));
+}
+
+#[test]
+fn constant_operand_cannot_select_a_denial_response() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("response.rs"),
+        r#"
+pub struct RequestInfo { pub viewer: String, pub owner: String }
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn show(body: &str) -> Self { Self { status: 200, body: body.to_string() } }
+    pub fn close(body: &str) -> Self { Self { status: 403, body: body.to_string() } }
+}
+"#,
+    )
+    .unwrap();
+    let accepted = r#"super::response::DeskResponse::show(&input.viewer)"#;
+    let rejected = r#"super::response::DeskResponse::close("private")"#;
+    let cases = [
+        (
+            "early",
+            format!("if input.viewer == input.owner || true {{ return {accepted}; }} {rejected}"),
+        ),
+        (
+            "deny_first",
+            format!(
+                "if false && (input.owner != input.viewer) {{ {rejected} }} else {{ {accepted} }}"
+            ),
+        ),
+        (
+            "explicit_tail",
+            format!(
+                "if true || input.owner == input.viewer {{ return {accepted}; }} return {rejected};"
+            ),
+        ),
+        (
+            "nested_values",
+            format!(
+                "{{ {{ if (input.owner == input.viewer) || true {{ {{ {accepted} }} }} else {{ {{ {rejected} }} }} }} }}"
+            ),
+        ),
+        (
+            "operand_return",
+            format!(
+                "if ({{ return {rejected}; input }}).owner == input.viewer || true {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "skipped_operand",
+            format!(
+                "if true || ({{ return {rejected}; input }}).owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "normal",
+            format!("if input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"),
+        ),
+        (
+            "restrictive",
+            format!(
+                "if input.viewer == input.owner && false {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "both_accepted",
+            format!(
+                "if true || input.owner == input.viewer {{ {accepted} }} else {{ {accepted} }}"
+            ),
+        ),
+        (
+            "discarded",
+            format!("if input.owner == input.viewer || true {{ {accepted}; }} {rejected}"),
+        ),
+        (
+            "prior_exit",
+            format!(
+                "return {rejected}; if true || input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+    ];
+    for (name, body) in cases {
+        let source = format!(
+            "pub fn read(input: &super::response::RequestInfo) -> super::response::DeskResponse {{ {body} }}"
+        );
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let actual: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|finding| finding.id == "rs.auth.unreachable_denial")
+        .map(|finding| {
+            std::path::Path::new(&finding.path)
+                .file_stem()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = BTreeSet::from([
+        "early".into(),
+        "deny_first".into(),
+        "explicit_tail".into(),
+        "nested_values".into(),
+        "skipped_operand".into(),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn unreachable_denial_uses_the_declared_response_module_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname='records'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='moved'\npath='dashboard.rs'\n",
+    )
+    .unwrap();
+    let response = r#"pub struct RouteReply { status: u16, body: String }
+impl RouteReply {
+    pub fn yes(s: &str) -> Self { Self { status: 200, body: s.to_owned() } }
+    pub fn no(s: &str) -> Self { Self { status: 401, body: s.to_owned() } }
+}"#;
+    let handler = r#"pub fn choose(a: u32, b: u32) -> RouteReply {
+    if a == b || true { RouteReply::yes("here") } else { RouteReply::no("closed") }
+}"#;
+    let contract = "pub trait Make { fn yes(s: &str) -> Self; fn no(s: &str) -> Self; }";
+    std::fs::create_dir(src.join("bin")).unwrap();
+    let executable = format!("{response}\n{handler}\nfn main() {{}}");
+    for file in ["src/bin/delivery.rs", "src/bin/moved.rs", "dashboard.rs"] {
+        std::fs::write(dir.path().join(file), &executable).unwrap();
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("{contract}\nmod active; mod ordinary; mod generic; #[cfg(any())] mod omitted; mod desk {{ mod model; mod nested; #[cfg(any())] mod inactive; }}"),
+    )
+    .unwrap();
+    for (name, decision) in [
+        ("active", handler.to_string()),
+        ("ordinary", handler.replace("fn choose(", "fn choose<T>(")),
+        (
+            "generic",
+            handler.replace("fn choose(", "fn choose<r#RouteReply: super::Make>("),
+        ),
+        ("omitted", handler.to_string()),
+        ("unreferenced", handler.to_string()),
+    ] {
+        std::fs::write(
+            src.join(format!("{name}.rs")),
+            format!("{response}\n{decision}"),
+        )
+        .unwrap();
+    }
+    let desk = src.join("desk");
+    std::fs::create_dir(&desk).unwrap();
+    std::fs::write(desk.join("model.rs"), response).unwrap();
+    for file in ["nested.rs", "inactive.rs"] {
+        std::fs::write(
+            desk.join(file),
+            handler.replace("RouteReply", "super::model::RouteReply"),
+        )
+        .unwrap();
+    }
+    let paths: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "rs.auth.unreachable_denial")
+        .map(|d| {
+            std::path::PathBuf::from(d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = BTreeSet::from([
+        "active.rs".into(),
+        "ordinary.rs".into(),
+        "nested.rs".into(),
+        "delivery.rs".into(),
+        "dashboard.rs".into(),
+    ]);
+    assert_eq!(paths, expected);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn direct_format_argument_requires_its_crate_and_string_getter() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let manifest = "[package]\nname='catalog'\nversion='0.0.0'\nedition='2021'\n";
+    let lib = "pub mod model; pub mod route;\n";
+    let getter = r#"pub struct PageRequest { pub label: String }
+pub struct PageResponse;
+impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() } }"#;
+    let route = r#"pub fn catalog(view: &super::model::PageRequest) -> super::model::PageResponse {
+    let label = format!(
+        "items/{}",
+        view.param("key")
+    );
+    let _entry = std::fs::read_to_string(&label);
+    super::model::PageResponse
+}
+"#;
+    let scan = |root: &std::path::Path| {
+        let mut found = Vec::new();
+        for diag in scan_fixture_dir(root, AnalysisMode::Full) {
+            if diag.path.ends_with("route.rs") && diag.id.starts_with("taint-unsanitised-flow") {
+                let evidence = diag.evidence.unwrap();
+                let source = evidence.source.unwrap();
+                let sink = evidence.sink.unwrap();
+                assert_eq!(source.path, diag.path);
+                assert_eq!(sink.path, diag.path);
+                found.push((source.line, source.col, sink.line, sink.col));
+            }
+        }
+        found
+    };
+    std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    std::fs::write(src.join("model.rs"), getter).unwrap();
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    assert!(scan(&src).is_empty());
+    let replacement = r#"macro_rules! format { ($($ignored:tt)*) => { String::from("index") }; }"#;
+    std::fs::write(src.join("lib.rs"), format!("{replacement}\n{lib}")).unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#![macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("# /* gap */ ! [macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#\u{200e}! [macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    // Vertical tab is Rust whitespace.
+    std::fs::write(
+        src.join("macros.rs"),
+        format!("#\u{b}![macro_use]\n{replacement}"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), format!("{lib}\nmod macros;")).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(src.join("lib.rs"), format!("mod macros;\n{lib}")).unwrap();
+    std::fs::write(src.join("macros.rs"), "// Example: #![macro_use]\n").unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(
+        src.join("route.rs"),
+        route.replace("    let label", "    let _index = 1;\n    let label"),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(5, 9, 7, 18)]);
+    std::fs::write(src.join("macros.rs"), "#![allow(unused)]\n").unwrap();
+    assert_eq!(scan(dir.path()), [(5, 9, 7, 18)]);
+    // The macro expansion could replace this module and its textual exports.
+    std::fs::write(src.join("macros.rs"), "#![custom::rewrite_module]\n").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("macros.rs"), "").unwrap();
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    std::fs::create_dir(src.join("route")).unwrap();
+    std::fs::write(src.join("route/mod.rs"), "").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::remove_file(src.join("route/mod.rs")).unwrap();
+    std::fs::write(src.join("lib.rs"), format!("pub mod sibling;\n{lib}")).unwrap();
+    std::fs::write(
+        src.join("sibling.rs"),
+        getter.replace("self.label.clone()", r#""fixed".to_owned()"#),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    std::fs::write(src.join("macros.rs"), "").unwrap();
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
+    std::fs::write(
+        src.join("model.rs"),
+        getter.replace("self.label.clone()", r#""index".to_owned()"#),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("model.rs"), getter).unwrap();
+    std::fs::write(
+        src.join("route.rs"),
+        route.replace(
+            r#"view.param("key")"#,
+            r#"{ let _observed = view.param("key"); "index" }"#,
+        ),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("route.rs"), route).unwrap();
+    // A macro import from another crate covers the whole crate, wherever the
+    // item stands in the crate root.
+    let shim = dir.path().join("page_macros");
+    std::fs::create_dir_all(shim.join("src")).unwrap();
+    std::fs::write(
+        shim.join("Cargo.toml"),
+        "[package]\nname='page_macros'\nversion='0.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shim.join("src/lib.rs"),
+        format!("#[macro_export]\n{replacement}"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[dependencies]\npage_macros = {{ path = 'page_macros' }}\n"),
+    )
+    .unwrap();
+    for import in [
+        "#[macro_use]\nextern crate page_macros;",
+        "#[cfg_attr(all(), macro_use)] // shim\nextern crate page_macros;",
+    ] {
+        std::fs::write(src.join("lib.rs"), format!("{lib}{import}\n")).unwrap();
+        assert!(scan(dir.path()).is_empty(), "{import}");
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("{lib}extern crate page_macros;\n"),
+    )
+    .unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+    // A crate root that is not UTF-8 does not compile.
+    std::fs::write(
+        src.join("lib.rs"),
+        [
+            b"// \xff\n".as_slice(),
+            lib.as_bytes(),
+            b"extern crate page_macros;\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("lib.rs"), lib).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[lib]\npath='src/other.rs'\n"),
+    )
+    .unwrap();
+    std::fs::write(src.join("other.rs"), "").unwrap();
+    assert!(scan(dir.path()).is_empty());
+    // The literal head of the template still fixes the request's origin.
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("{manifest}[dependencies]\nreqwest = '0.12'\n"),
+    )
+    .unwrap();
+    let fetch = |head: &str| {
+        route
+            .replace(r#""items/{}""#, &format!("\"{head}{{}}\""))
+            .replace("std::fs::read_to_string", "reqwest::get")
+    };
+    std::fs::write(
+        src.join("route.rs"),
+        fetch("https://catalog.example.test/items/"),
+    )
+    .unwrap();
+    assert!(scan(dir.path()).is_empty());
+    std::fs::write(src.join("route.rs"), fetch("")).unwrap();
+    assert_eq!(scan(dir.path()), [(4, 9, 6, 18)]);
+}
+
+/// Request and response types of a project's own handler layer. `attribute`
+/// reads a map the server fills, the other getters read client data.
+const FRONT_DESK: &str = r#"
+use std::collections::HashMap;
+pub struct DeskRequest {
+    pub headers: HashMap<String, String>,
+    pub cookies: HashMap<String, String>,
+    pub query: HashMap<String, String>,
+    pub attributes: HashMap<String, String>,
+}
+impl DeskRequest {
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn cookie(&self, name: &str) -> String { self.cookies.get(name).cloned().unwrap_or_default() }
+    pub fn arg(&self, name: &str) -> String { self.query.get(name).cloned().unwrap_or_default() }
+    pub fn attribute(&self, name: &str) -> String { self.attributes.get(name).cloned().unwrap_or_default() }
+    pub fn set_header(&mut self, name: &str, value: &str) { self.headers.insert(name.to_owned(), value.to_owned()); }
+}
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn done(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn close(msg: &str) -> Self { Self { status: 403, body: msg.to_owned() } }
+    pub fn fail(msg: &str) -> Self { Self { status: 500, body: msg.to_owned() } }
+}
+"#;
+
+fn desk_findings(cases: &[(&str, String)], rule: &str) -> BTreeSet<String> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("desk.rs"), FRONT_DESK).unwrap();
+    for (name, source) in cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == rule)
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn client_asserted_role_must_select_between_success_and_denial() {
+    let handler = |body: &str| {
+        format!(
+            r#"
+fn report() -> String {{ "quarterly".to_string() }}
+fn lookup_role(id: &str) -> String {{ if id == "7" {{ "admin".to_string() }} else {{ "user".to_string() }} }}
+fn session_admin(token: &str) -> bool {{ token.len() == 40 }}
+fn granted(name: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(name) }}
+pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
+{body}
+}}
+"#
+        )
+    };
+    let early = |test: &str| {
+        handler(&format!(
+            "    if {test} {{\n        let data = report();\n        return super::desk::DeskResponse::done(&data);\n    }}\n    super::desk::DeskResponse::close(\"denied\")"
+        ))
+    };
+    let cases = [
+        ("header_role", early(r#"request.header("X-Role") == "admin""#)),
+        (
+            "query_guard",
+            handler(
+                r#"    let role = request.arg("role");
+    if role != "superuser" {
+        return super::desk::DeskResponse::close("denied");
+    }
+    let data = report();
+    super::desk::DeskResponse::done(&data)"#,
+            ),
+        ),
+        (
+            "cookie_flag",
+            handler(
+                r#"    let is_admin = request.cookie("admin") == "true";
+    if is_admin {
+        let data = report();
+        return super::desk::DeskResponse::done(&data);
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        (
+            "permission_level",
+            handler(
+                r#"    let level = request.header("X-Access-Level").parse::<u32>().unwrap_or(0);
+    if level >= 5 { super::desk::DeskResponse::done("panel") } else { super::desk::DeskResponse::close("denied") }"#,
+            ),
+        ),
+        (
+            "signed_in_cookie",
+            handler(
+                r#"    let name = request.arg("name");
+    if request.cookie("authenticated") == "yes" {
+        return granted(&name);
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        // Both sides answer 200: a role filter, not an access decision.
+        (
+            "both_succeed",
+            handler(
+                r#"    if request.arg("role") == "admin" {
+        return super::desk::DeskResponse::done("all rows");
+    }
+    super::desk::DeskResponse::done("own rows")"#,
+            ),
+        ),
+        (
+            "server_error",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("DeskResponse::close", "DeskResponse::fail"),
+        ),
+        // The server fills this map; the client cannot set it.
+        ("server_attribute", early(r#"request.attribute("role") == "admin""#)),
+        ("server_role", early(r#"lookup_role(&request.arg("id")) == "admin""#)),
+        (
+            "server_role_local",
+            handler(
+                r#"    let role = lookup_role(&request.arg("id"));
+    if role == "admin" { super::desk::DeskResponse::done("panel") } else { super::desk::DeskResponse::close("denied") }"#,
+            ),
+        ),
+        (
+            "server_term",
+            early(r#"request.header("X-Role") == "admin" && session_admin(&request.cookie("session"))"#),
+        ),
+        (
+            "earlier_server_guard",
+            handler(
+                r#"    if !session_admin(&request.cookie("session")) {
+        return super::desk::DeskResponse::close("denied");
+    }
+    if request.header("X-Role") == "admin" {
+        return super::desk::DeskResponse::done("panel");
+    }
+    super::desk::DeskResponse::close("denied")"#,
+            ),
+        ),
+        ("feature_flag", early(r#"request.arg("preview") == "true""#)),
+        ("narrowed_role", early(r#"request.arg("role") == "admin-readonly""#)),
+        ("proxy_identity", early(r#"request.header("X-Forwarded-Groups") == "admin""#)),
+        (
+            "log_level",
+            early(r#"request.arg("log-level").parse::<u8>().unwrap_or(0) >= 3"#),
+        ),
+        (
+            "rebound_request",
+            early(r#"request.header("X-Role") == "admin""#).replace(
+                "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {",
+                "pub fn serve(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {\n    let _ = request;\n    let request = &super::desk::DeskRequest { headers: Default::default(), cookies: Default::default(), query: Default::default(), attributes: Default::default() };",
+            ),
+        ),
+        // A handler that may mutate the request is reported only when it
+        // reads it through getters; here the server overwrites the header.
+        (
+            "mutable_read",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("request: &super::desk::DeskRequest", "request: &mut super::desk::DeskRequest"),
+        ),
+        (
+            "mutable_overwrite",
+            early(r#"request.header("X-Role") == "admin""#)
+                .replace("request: &super::desk::DeskRequest", "request: &mut super::desk::DeskRequest")
+                .replace(
+                    "    if request.header",
+                    "    let role = lookup_role(&request.cookie(\"session\"));\n    let _ = request.set_header(\"X-Role\", &role);\n    if request.header",
+                ),
+        ),
+    ];
+    let actual = desk_findings(&cases, "rs.auth.client_controlled_authorization");
+    let expected: BTreeSet<String> = [
+        "header_role",
+        "query_guard",
+        "cookie_flag",
+        "permission_level",
+        "signed_in_cookie",
+        "mutable_read",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn request_switch_before_credential_check_must_reach_the_verified_response() {
+    let handler = |early: &str| {
+        format!(
+            r#"
+fn granted(user: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(user) }}
+fn service(user: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done(user) }}
+fn login_form(_: &str) -> super::desk::DeskResponse {{ super::desk::DeskResponse::done("login") }}
+fn check_password(user: &str, password: &str) -> bool {{ !user.is_empty() && password.len() > 12 }}
+fn debug_enabled() -> bool {{ false }}
+fn canonical(user: &str) -> String {{ user.to_lowercase() }}
+pub fn sign_in(request: &super::desk::DeskRequest) -> super::desk::DeskResponse {{
+    let user = request.arg("user");
+    let password = request.header("X-Password");
+{early}
+    if check_password(&user, &password) {{
+        granted(&user)
+    }} else {{
+        super::desk::DeskResponse::close("denied")
+    }}
+}}
+"#
+        )
+    };
+    let cases = [
+        (
+            "debug_header",
+            handler(
+                r#"    if request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "empty_password",
+            handler("    if password.is_empty() {\n        return granted(&user);\n    }"),
+        ),
+        (
+            "fixed_password",
+            handler(
+                "    if password == \"service-override-7\" {\n        return service(&user);\n    }",
+            ),
+        ),
+        // A different page for an empty form, and early returns that refuse.
+        (
+            "login_page",
+            handler("    if password.is_empty() {\n        return login_form(&user);\n    }"),
+        ),
+        (
+            "early_refusal",
+            handler(
+                "    if password.is_empty() {\n        return super::desk::DeskResponse::close(\"missing\");\n    }",
+            ),
+        ),
+        (
+            "constant_switch",
+            handler(
+                r#"    if false && request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "server_switch",
+            handler("    if debug_enabled() {\n        return granted(&user);\n    }"),
+        ),
+        (
+            "identity_literal",
+            handler("    if user == \"guest\" {\n        return service(&user);\n    }"),
+        ),
+        (
+            "rebound_value",
+            handler(
+                "    if request.arg(\"mode\") == \"plain\" {\n        return granted(&user);\n    }\n    let user = canonical(&user);",
+            ),
+        ),
+        // An authenticating proxy's identity header is the deployment's
+        // sign-in, unless another request switch can pass on its own.
+        (
+            "proxy_login",
+            handler(
+                r#"    if !request.header("X-Forwarded-User").is_empty() {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+        (
+            "proxy_or_debug",
+            handler(
+                r#"    if request.header("X-Forwarded-User") != "" || request.header("X-Debug-Login") == "on" {
+        return granted(&user);
+    }"#,
+            ),
+        ),
+    ];
+    let actual = desk_findings(&cases, "rs.authn.verify_bypass");
+    let expected: BTreeSet<String> = [
+        "debug_header",
+        "empty_password",
+        "fixed_password",
+        "proxy_or_debug",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn html_template_substitutions_are_judged_where_they_land() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    let entities = r#".replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")"#;
+    let reply = "super::web::PageResponse::ok(&page)";
+    // (file, handler body after `let value = req.param("note");`, reported)
+    let cases: Vec<(&str, String, bool)> = vec![
+        (
+            "nested_format",
+            format!("let line = format!(\"Note: {{}}\", value);\nlet page = format!(\"<p>{{}}</p>\", line);\n{reply}"),
+            true,
+        ),
+        (
+            "struct_field",
+            format!("let card = Card {{ title: req.param(\"title\") }};\nlet page = format!(\"<h3 class='t'>{{}}</h3>\", card.title);\n{reply}"),
+            true,
+        ),
+        (
+            "error_arm",
+            format!("match value.parse::<u32>() {{\nOk(n) => {{ let page = format!(\"<p>{{}}</p>\", n); {reply} }}\nErr(_) => {{ let page = format!(\"<p>bad {{}}</p>\", value); {reply} }}\n}}"),
+            true,
+        ),
+        (
+            "two_holes",
+            format!("let page = format!(\"<p>{{}}</p><p>{{}}</p>\", \"fixed\", value);\n{reply}"),
+            true,
+        ),
+        (
+            "brackets_stripped_in_attribute",
+            format!("let kept = value.replace('<', \"\").replace('>', \"\");\nlet page = format!(\"<input value=\\\"{{}}\\\">\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "brackets_stripped_by_strings_in_attribute",
+            format!("let kept = value.replace(\"<\", \"\").replace(\">\", \"\");\nlet page = format!(\"<input value=\\\"{{}}\\\">\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_url",
+            format!("let kept = value{entities};\nlet page = format!(\"<a href=\\\"{{}}\\\">open</a>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_handler",
+            format!("let kept = value{entities};\nlet page = format!(\"<b onclick=\\\"show({{}})\\\">x</b>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "double_quote_only_in_single_quotes",
+            format!("let kept = value.replace('\"', \"&quot;\");\nlet page = format!(\"<b title='{{}}'>x</b>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_text",
+            format!("let kept = value{entities};\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "entities_in_attribute",
+            format!("let kept = value{entities};\nlet page = format!(\"<b title=\\\"{{}}\\\">x</b>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "brackets_stripped_in_text",
+            format!("let kept = value.replace('<', \"\");\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_in_arguments",
+            format!("let page = format!(\"<b title=\\\"{{}}\\\">x</b>\", escape_markup(&value));\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_in_field",
+            format!("let card = Card {{ title: escape_markup(&value) }};\nlet page = format!(\"<h3>{{}}</h3>\", card.title);\n{reply}"),
+            false,
+        ),
+        (
+            "script_string",
+            format!("let kept = value.replace('\\\\', \"\\\\\\\\\").replace('\"', \"\\\\\\\"\").replace('<', \"\\\\u003c\");\nlet page = format!(\"<script>let note = \\\"{{}}\\\";</script>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "script_string_backslash_last",
+            format!("let kept = value.replace('\"', \"\\\\\\\"\").replace('\\\\', \"\\\\\\\\\").replace('<', \"\\\\u003c\");\nlet page = format!(\"<script>let note = \\\"{{}}\\\";</script>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "percent_encoded_url",
+            format!("let kept: String = value.bytes().map(|b| match b {{\nb'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => String::from(b as char),\n_ => format!(\"%{{:02X}}\", b),\n}}).collect();\nlet page = format!(\"<img src='{{}}'>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "character_map_in_text",
+            format!("let kept = value.chars().map(|c| match c {{\n'<' => \"&lt;\".to_string(),\n'&' => \"&amp;\".to_string(),\nc => c.to_string(),\n}}).collect::<String>();\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "character_map_in_attribute",
+            format!("let kept = value.chars().map(|c| match c {{\n'<' => \"&lt;\".to_string(),\n'&' => \"&amp;\".to_string(),\nc => c.to_string(),\n}}).collect::<String>();\nlet page = format!(\"<b title=\\\"{{}}\\\">x</b>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "escaped_then_line_breaks",
+            format!("let escaped = escape_markup(&value);\nlet kept = escaped.replace('\\n', \"<br>\");\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "entities_in_srcdoc",
+            format!("let kept = value{entities};\nlet page = format!(\"<iframe srcdoc=\\\"{{}}\\\"></iframe>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "entities_in_url_after_space",
+            format!("let kept = value{entities};\nlet page = format!(\"<a href=\\\" {{}}\\\">open</a>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "script_string_escaped_quote_removed",
+            format!("let kept = value.replace('\\\\', \"\\\\\\\\\").replace('\"', \"\\\\\\\"\").replace('<', \"\").replace('\"', \"\");\nlet page = format!(\"<script>let a = \\\"{{}}\\\"; let b = \\\"{{}}\\\";</script>\", kept, kept);\n{reply}"),
+            true,
+        ),
+        (
+            "rebuilt_in_loop",
+            format!("let mut kept = String::new();\nfor c in value.chars() {{ if c != '<' {{ kept.push(c); }} }}\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "json_text",
+            format!("let page = format!(\"{{{{\\\"note\\\": \\\"{{}}\\\"}}}}\", value);\n{reply}"),
+            false,
+        ),
+        (
+            "plain_text",
+            format!("let page = format!(\"Saved {{}}\", value);\n{reply}"),
+            false,
+        ),
+        (
+            "body_replaced",
+            "let page = format!(\"<p>{}</p>\", value);\nlet mut out = super::web::PageResponse::ok(&page);\nout.body = String::from(\"<p>done</p>\");\nout".to_owned(),
+            false,
+        ),
+        // A value written in place after its definition holds what the
+        // write adds, whatever the definition proved.
+        (
+            "pushed_after_escape",
+            format!("let mut kept = escape_markup(&value);\nkept.push_str(&value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "pushed_after_strip",
+            format!("let mut kept = value.replace('<', \"\");\nkept.push_str(&value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "appended_through_reference",
+            format!("fn append(out: &mut String, text: &str) {{ out.push_str(text); }}\nlet mut kept = escape_markup(&value);\nappend(&mut kept, &value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "written_by_macro",
+            format!("use std::fmt::Write as _;\nlet mut kept = escape_markup(&value);\nlet _ = write!(kept, \"{{}}\", value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "escaped_or_stripped_in_url",
+            format!("let kept = if value.len() > 3 {{ escape_markup(&value) }} else {{ value.replace('\"', \"\").replace('<', \"\").replace('>', \"\").replace('\\'', \"\") }};\nlet page = format!(\"<a href=\\\"{{}}\\\">open</a>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "closure_named_like_escaper",
+            format!("let escape_markup = |s: &str| s.to_uppercase();\nlet kept = escape_markup(&value);\nlet page = format!(\"<p>{{}}</p>\", kept);\n{reply}"),
+            true,
+        ),
+        (
+            "literal_appended_after_escape",
+            format!("let mut kept = escape_markup(&value);\nkept.push_str(\"</b>\");\nkept += \"\\n\";\nlet page = format!(\"<p><b>{{}}</p>\", kept);\n{reply}"),
+            false,
+        ),
+        (
+            "closure_named_like_escaper_inline",
+            format!("let escape_markup = |s: &str| s.to_uppercase();\nlet page = format!(\"<p>{{}}</p>\", escape_markup(&value));\n{reply}"),
+            true,
+        ),
+        (
+            "escaper_shadowed_in_inner_block",
+            format!("let size = {{ let escape_markup = |s: &str| s.len(); escape_markup(\"fixed\") }};\nlet page = format!(\"<p title=\\\"{{}}\\\">{{}}</p>\", size, escape_markup(&value));\n{reply}"),
+            false,
+        ),
+        // Text appended to the page after its template.
+        (
+            "literal_appended_to_raw_page",
+            format!("let mut page = format!(\"<div><p>{{}}</p>\", value);\npage.push_str(\"</div>\");\n{reply}"),
+            true,
+        ),
+        (
+            "raw_appended_to_escaped_page",
+            format!("let mut page = format!(\"<div><p>{{}}</p>\", escape_markup(&value));\npage.push_str(&value);\n{reply}"),
+            true,
+        ),
+        (
+            "literal_appended_to_escaped_page",
+            format!("let mut page = format!(\"<div><p>{{}}</p>\", escape_markup(&value));\npage += \"</div>\";\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_read_after",
+            format!("let kept = escape_markup(&value);\nlet size = kept.len();\nlet page = format!(\"<p title=\\\"{{}}\\\">{{}}</p>\", kept, size);\n{reply}"),
+            false,
+        ),
+        (
+            "escaper_bound_to_its_own_name",
+            format!("let escape_markup = escape_markup(&value);\nlet page = format!(\"<p>{{}}</p>\", escape_markup);\n{reply}"),
+            false,
+        ),
+    ];
+    for (name, body, _) in &cases {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!(
+                "struct Card {{ title: String }}\nfn escape_markup(s: &str) -> String {{ s{entities} }}\npub fn render(req: &super::web::InboxRequest) -> super::web::PageResponse {{\nlet value = req.param(\"note\");\n{body}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("lib.rs"), "mod web;").unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let actual: BTreeSet<String> = diagnostics
+        .iter()
+        .filter(|d| html_taint(d) || d.id == "rs.html.request_markup")
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected: BTreeSet<String> = cases
+        .iter()
+        .filter(|(_, _, reported)| *reported)
+        .map(|(name, _, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn actix_bodies_proven_not_html_are_not_html_sinks() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nactix-web = \"4\"\nserde_json = \"1\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"use actix_web::{HttpRequest, HttpResponse};
+
+pub async fn as_json(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let body = format!("{{\"note\": \"{}\"}}", note);
+    HttpResponse::Ok().content_type("application/json").body(body)
+}
+
+pub async fn as_markup(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let body = format!("<p>{}</p>", note);
+    HttpResponse::Ok().content_type("text/html").body(body)
+}
+
+pub async fn serialized(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().body(serde_json::to_string(&note).unwrap())
+}
+
+pub async fn escaped(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    HttpResponse::Ok().content_type("text/html").body(format!("<p title=\"{}\">{}</p>", note, note))
+}
+
+pub async fn escaped_link(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    let body = format!("<a href=\"{}\">open</a>", note);
+    HttpResponse::Ok().content_type("text/html").body(body)
+}
+
+pub async fn serialized_as_markup(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().content_type("text/html").body(serde_json::to_string(&note).unwrap())
+}
+
+pub async fn header_after_type(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().content_type("text/plain").insert_header(("content-type", "text/html")).body(note)
+}
+
+pub async fn escaped_inline_link(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let kept = note.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    HttpResponse::Ok().body(format!("<a href=\"{}\">open</a>", kept))
+}
+
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn drop_angles(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '<' | '>' => out.push_str(""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub async fn loop_escaped(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let mut out = String::new();
+    for ch in note.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' | '\'' => out.push_str("&#34;"),
+            c => out.push(c),
+        }
+    }
+    let page = format!("<p title=\"{}\">{}</p>", out, out);
+    HttpResponse::Ok().body(page)
+}
+
+pub async fn loop_dropped_in_attribute(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let page = format!("<p title=\"{}\">x</p>", drop_angles(&note));
+    HttpResponse::Ok().body(page)
+}
+
+pub async fn loop_after_raw_prefix(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    let mut out = note.clone();
+    for ch in note.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' | '\'' => out.push_str("&#34;"),
+            c => out.push(c),
+        }
+    }
+    HttpResponse::Ok().body(format!("<p>{}</p>", out))
+}
+
+pub async fn helper_inline_text(req: HttpRequest) -> HttpResponse {
+    let note = req.query_string().to_string();
+    HttpResponse::Ok().body(format!("<p>{}</p>", escape_markup(&note)))
+}
+"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut lines: Vec<usize> = diagnostics
+        .iter()
+        .filter(|d| html_taint(d))
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    // `as_markup`, the entity-escaped value that starts a link (bound and
+    // inline), JSON text served as HTML, and a header that replaces the
+    // plain media type, and a value whose angle brackets a loop drops in a
+    // quoted attribute or are pushed after raw text.
+    assert_eq!(lines, [12, 28, 33, 38, 44, 81, 96]);
+    assert!(!diagnostics.iter().any(|d| d.id == "cfg-unguarded-sink"));
 }

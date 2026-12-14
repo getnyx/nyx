@@ -1,0 +1,51 @@
+{
+  "description": "Go redirects and requests to a value the handler authenticated with an HMAC under a fixed non-empty key, compared in constant time with the code the client sent, the failing branch returning",
+  "tags": [
+    "taint",
+    "ssrf",
+    "open_redirect",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "the request goes to a URL the service signed"
+    },
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "the redirect goes to a link the service signed"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "the MAC check guards the request and the redirect"
+    }
+  ]
+}

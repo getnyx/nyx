@@ -91,6 +91,9 @@ pub(in crate::cfg) fn split_rmw_call(
                 next = node;
             }
             if let Some((mut write, arg)) = rust_string_mutation::writeback(ast) {
+                if let Some(cap) = crate::cfg::rust_html_flow::loop_escape_push_cap(ast, code) {
+                    write.taint.labels.push(DataLabel::Sanitizer(cap));
+                }
                 let destination = g[call_node].taint.defines.take();
                 if let Some(arg) = arg {
                     let function = g[call_node].ast.enclosing_func.clone();
@@ -200,6 +203,16 @@ pub(in crate::cfg) fn try_lower_subscript_write(
     };
     let lhs = assign_ast.child_by_field_name("left")?;
     if has_call_descendant(assign_ast, lang) {
+        return None;
+    }
+    // A Python session store stays one node that defines the session with
+    // the stored value, read by the sink `python_session` adds after it.
+    if lang == "python"
+        && crate::cfg::python_session::is_item_store((
+            assign_ast.start_byte(),
+            assign_ast.end_byte(),
+        ))
+    {
         return None;
     }
     let subscript_node = subscript_lhs_node(lhs, lang)?;
@@ -370,6 +383,33 @@ pub(in crate::cfg) fn pre_emit_sink_assignment_sources(
     ) else {
         return (effective_preds, names);
     };
+    if crate::pointer::is_enabled()
+        && let Some(key) =
+            crate::cfg::language::js_properties::selected_record::selection_key(assign, code)
+    {
+        let node = g.add_node(NodeInfo {
+            kind: StmtKind::Call,
+            call: CallMeta {
+                callee: Some("__selected_property_write__".into()),
+                arg_uses: vec![vec![key.to_owned()]],
+                sink_payload_args: Some(vec![0]),
+                ..Default::default()
+            },
+            taint: TaintMeta {
+                uses: vec![key.to_owned()],
+                labels: smallvec::smallvec![DataLabel::Sink(Cap::PROTOTYPE_POLLUTION)],
+                ..Default::default()
+            },
+            ast: AstMeta {
+                span: (lhs.start_byte(), lhs.end_byte()),
+                enclosing_func: enclosing_func.map(str::to_owned),
+            },
+            ..Default::default()
+        });
+        connect_all(g, &effective_preds, node, EdgeKind::Seq);
+        effective_preds.clear();
+        effective_preds.push(node);
+    }
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {
             None

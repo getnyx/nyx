@@ -151,6 +151,8 @@ pub(in crate::cfg) fn classify_gates_at_call(
     );
     if lang == "go" {
         matches.extend(crate::cfg::imports::go_websocket_gate(call));
+    } else if lang == "rust" {
+        matches.extend(crate::cfg::rust_response_sinks::gate(call, code));
     }
     matches
 }

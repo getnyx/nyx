@@ -1570,3 +1570,77 @@ fn object_keys_do_not_read_same_named_variables() {
         assert_eq!(paths, ["item.path"]);
     }
 }
+
+#[test]
+fn php_concatenation_keeps_only_string_operands() {
+    for (expression, reads_input) in [
+        ("($value ? 'visible' : 'hidden')", false),
+        ("($value ? $value : 'hidden')", true),
+        ("($value ? 'visible' : $value)", true),
+        ("($value ?: 'hidden')", true),
+        ("($value ? 'on' : 'off') . $value", true),
+        ("($value ? 'on' : 'off') . $copy", true),
+        ("$options['shade'] . ($value ? 'on' : 'off')", true),
+        ("($value ? 'on' : 'off') . label()", true),
+        ("Palette::label('key') . ($value ? 'on' : 'off')", true),
+        (r#"($value ? "visible" : "hidden")"#, false),
+        (r#"($value ? "tone {$palette['shade']}" : "hidden")"#, true),
+        ("$value . ($value ? 'on' : 'off')", true),
+        (r#"($value ? "note $value" : 'hidden')"#, true),
+        ("($flag ? 'visible' $value : 'hidden')", true),
+        ("(($flag ? 'visible' : 'hidden') $value)", true),
+    ] {
+        let code = format!(
+            "<?php\nfunction line($value) {{ $text = '[' . {expression} . ']'; echo $text; }}"
+        );
+        let nodes = rmw_all_nodes(
+            code.as_bytes(),
+            "php",
+            Language::from(tree_sitter_php::LANGUAGE_PHP),
+        );
+        let assignment = nodes
+            .iter()
+            .find(|node| node.taint.defines.as_deref() == Some("text"))
+            .unwrap();
+        assert_eq!(
+            assignment.taint.uses.iter().any(|s| s == "value"),
+            reads_input,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn cpp_calls_record_arguments_bound_to_modifiable_references() {
+    let src = br#"
+void fill(std::string &);
+void show(const std::string &s, std::string copy);
+void pick(char *&p, int n = 0);
+struct Reader { void next(std::string &dst); };
+void run(Reader &r) {
+    std::string a, b, c;
+    char *p = 0;
+    fill(a);
+    show(b, c);
+    pick(p);
+    pick(p, 1, 2);
+    r.next(c);
+    fill(a.data);
+}
+"#;
+    let file_cfg = parse_to_file_cfg(src, "cpp", Language::from(tree_sitter_cpp::LANGUAGE));
+    let marked = |callee: &str| -> Vec<Vec<usize>> {
+        file_cfg
+            .bodies
+            .iter()
+            .flat_map(|b| b.graph.node_weights())
+            .filter(|n| n.call.callee.as_deref() == Some(callee))
+            .map(|n| n.call.reference_out_args.clone())
+            .collect()
+    };
+    assert_eq!(marked("fill"), [vec![0], vec![]]);
+    assert_eq!(marked("show"), [Vec::<usize>::new()]);
+    // The second call passes more arguments than `pick` takes.
+    assert_eq!(marked("pick"), [vec![0], vec![]]);
+    assert_eq!(marked("r.next"), [vec![0]]);
+}

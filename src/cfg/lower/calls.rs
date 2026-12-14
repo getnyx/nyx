@@ -78,7 +78,22 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
     pred_edge: EdgeKind,
 ) -> Option<NodeIndex> {
     let nested_sinks = match lang {
+        "javascript" | "typescript" | "tsx" => {
+            crate::cfg::js_template_compilers::nested_calls(ast, lang)
+        }
+        #[cfg(feature = "dynamic")]
         "python" => python_pathlib::nested_path_sinks(ast, code),
+        #[cfg(not(feature = "dynamic"))]
+        "python" => {
+            let mut sinks = python_pathlib::nested_path_sinks(ast, code);
+            if let Some(call) = python_predicate::boolean_operand_sink(ast, code)
+                && !sinks.contains(&call)
+            {
+                sinks.push(call);
+            }
+            sinks
+        }
+
         "rust" => rust_fs::nested_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
         "go" => {
@@ -123,18 +138,20 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
                 continue;
             }
         }
-        let websocket_sources =
-            (lang == "go" && imports::go_websocket_gate(call).is_some()).then(|| {
-                emit_call_arg_sources(
-                    g,
-                    call,
-                    lang,
-                    code,
-                    enclosing_func,
-                    analysis_rules,
-                    last.as_ref().map_or(preds, std::slice::from_ref),
-                )
-            });
+        let nested_sources = ((lang == "go" && imports::go_websocket_gate(call).is_some())
+            || (matches!(lang, "javascript" | "typescript" | "tsx")
+                && crate::cfg::js_template_compilers::gate(call).is_some()))
+        .then(|| {
+            emit_call_arg_sources(
+                g,
+                call,
+                lang,
+                code,
+                enclosing_func,
+                analysis_rules,
+                last.as_ref().map_or(preds, std::slice::from_ref),
+            )
+        });
         let node = push_node(
             g,
             StmtKind::Call,
@@ -145,7 +162,7 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
             0,
             analysis_rules,
         );
-        if let Some((sources, bindings, uses_only)) = websocket_sources {
+        if let Some((sources, bindings, uses_only)) = nested_sources {
             apply_arg_source_bindings(g, node, &bindings, &uses_only);
             connect_all(g, &sources, node, EdgeKind::Seq);
         } else if let Some(previous) = last {
@@ -371,14 +388,28 @@ fn emit_call_arg_sources(
     }
 
     let pointer_on = crate::pointer::is_enabled();
+    let reader = lang == "go" && go_http::is_read_all(call_ast, code);
 
     for (pos, child) in children.iter().enumerate() {
-        let session_source = matches!(lang, "javascript" | "typescript" | "tsx")
-            .then(|| js_http_route_proof::session_fields::source_for(*child))
+        let js = matches!(lang, "javascript" | "typescript" | "tsx");
+        let h3_query = js
+            .then(|| js_http_route_proof::h3::source_for(*child))
             .flatten();
-        let src_label = session_source
+        let request_source = h3_query.or_else(|| {
+            js.then(|| js_http_route_proof::session_fields::source_for(*child))
+                .flatten()
+        });
+        let log_source = (lang == "go")
+            .then(|| crate::cfg::imports::go_log_source(call_ast, pos))
+            .flatten();
+        let member_label = request_source
+            .is_none()
+            .then(|| helpers::first_member_label_with_node(*child, lang, code, extra))
+            .flatten();
+        let src_label = request_source
             .map(|_| DataLabel::Source(Cap::all()))
-            .or_else(|| first_member_label(*child, lang, code, extra));
+            .or_else(|| member_label.map(|(label, _)| label))
+            .or_else(|| log_source.map(|_| DataLabel::Source(Cap::LOG_INJECTION)));
         #[cfg(not(feature = "dynamic"))]
         // Ruby `File.open(File.join(DIR, File.basename(params[:p])))`: the
         // source reaches the argument through a sanitizer call, which no
@@ -399,13 +430,28 @@ fn emit_call_arg_sources(
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
-            let span = (child.start_byte(), child.end_byte());
-            let member_text = if let Some((start, end)) = session_source {
+            let go_member = reader
+                || lang == "go"
+                    && member_label.is_some_and(|(_, member)| {
+                        crate::cfg::imports::go_aliased_request_selector(member)
+                    });
+            let source_member = member_label
+                .filter(|(_, member)| {
+                    go_member || js && helpers::js_callback_returned_member(*child) == Some(*member)
+                })
+                .map(|(_, member)| member);
+            let member_span = source_member.map(|n| (n.start_byte(), n.end_byte()));
+            let span = log_source
+                .or(member_span.filter(|_| go_member))
+                .unwrap_or_else(|| (child.start_byte(), child.end_byte()));
+            let member_text = if h3_query.is_some() {
+                Some(js_http_route_proof::h3::SOURCE.to_owned())
+            } else if let Some((start, end)) = request_source.or(log_source) {
                 std::str::from_utf8(&code[start..end])
                     .ok()
                     .map(str::to_owned)
             } else {
-                first_member_text(*child, code, true)
+                first_member_text(source_member.unwrap_or(*child), code, true)
             };
 
             let mut src_labels: SmallVec<[DataLabel; 2]> = SmallVec::new();
@@ -415,7 +461,7 @@ fn emit_call_arg_sources(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
-                    callee_span: session_source,
+                    callee_span: request_source.or(member_span).or(log_source),
                     ..Default::default()
                 },
                 taint: TaintMeta {

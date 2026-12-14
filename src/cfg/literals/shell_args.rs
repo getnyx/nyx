@@ -149,7 +149,54 @@ pub(in crate::cfg) fn extract_shell_array_payload_idents(
             }
         }
     }
+    // Python: the argv is a local list filled statement by statement
+    // (`argv = ["sh"]; argv.append("-c"); argv.append(cmd)`).  Any value it
+    // can hold at the call that has the shell-array shape makes the call a
+    // shell sink, as the literal would.  The gate reads the list itself:
+    // in a matching value every word up to the flag is a constant.
+    if out.is_empty()
+        && let Some(argv) = crate::cfg::python_argv::built_argv(call_node, code)
+        && built_argv_is_shell_command(&argv.values, code)
+    {
+        out.push(ShellArrayMatch {
+            arg_position: argv.position,
+            dockerode_command: false,
+            payload_idents: vec![argv.name],
+        });
+    }
     out
+}
+
+/// Whether a list built in place runs its payload through a shell.  The
+/// sink reads the taint of the whole list, so every element that is not a
+/// constant must sit after the command flag in a value with the shell
+/// shape.  A word that only reaches another program's argv
+/// (`argv += ["sh", "-c", script]` on one branch, `argv += ["git", "show",
+/// rev]` on the other) would otherwise taint the list and read as shell
+/// input.
+fn built_argv_is_shell_command(
+    values: &[Vec<crate::cfg::python_argv::ArgvElement>],
+    code: &[u8],
+) -> bool {
+    let mut payload_words: Vec<usize> = Vec::new();
+    for value in values {
+        let nodes: Vec<Node> = value.iter().map(|e| e.node).collect();
+        let Some((_, payload)) = shell_array_code(&nodes, code) else {
+            continue;
+        };
+        let flag_at = nodes.len() - payload.len() - 1;
+        if value[..=flag_at].iter().any(|e| e.opaque)
+            || shell_payload_idents(payload, code).is_none()
+        {
+            continue;
+        }
+        payload_words.extend(payload.iter().map(|n| n.id()));
+    }
+    !payload_words.is_empty()
+        && values.iter().flatten().all(|e| {
+            payload_words.contains(&e.node.id())
+                || (!e.opaque && const_string_value(e.node, code).is_some())
+        })
 }
 
 /// A directly imported Dockerode Container formal in a module-level function

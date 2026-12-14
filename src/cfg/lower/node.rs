@@ -17,7 +17,9 @@ use crate::cfg::expressions::numeric_values::{
     collect_format_macro_method_idents, collect_numeric_confined_value_idents,
 };
 use crate::cfg::expressions::strings::{lead_ident_of, template_prefix_of, url_operand_nodes};
-use crate::cfg::language::go::{go_writer_arg_is_non_response, go_writes_to_fresh_digest};
+use crate::cfg::language::go::{
+    go_std_extension_value, go_writer_arg_is_non_response, go_writes_to_fresh_digest,
+};
 use crate::cfg::language::java_types::{
     html_escape_only_sink_or_non_sink, java_empty_generic_map_constructor,
     java_statement_add_batch, java_veto_non_reflective_lookup,
@@ -92,7 +94,17 @@ pub(in crate::cfg) fn push_node<'a>(
         inner_text_span = Some(span);
     }
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
+    let h3_query = matches!(lang, "javascript" | "typescript" | "tsx")
+        .then(|| scope.and_then(js_http_route_proof::h3::source_for))
+        .flatten();
+    if let Some(span) = h3_query {
+        text = js_http_route_proof::h3::SOURCE.to_owned();
+        inner_text_span = Some(span);
+    }
     let mut labels = classify_all(lang, &text, extra);
+    if h3_query.is_some() {
+        labels.push(DataLabel::Source(Cap::all()));
+    }
     if rust_path_call.is_some() {
         labels.push(DataLabel::Sink(Cap::FILE_IO));
     }
@@ -127,6 +139,23 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         labels.push(label);
         text = format!("{source}.get");
+    }
+    // A slug call names one directory entry; the check reads the call `text` came from. The
+    // label covers the whole node, so the call must be its whole value.
+    if lang == "python"
+        && labels.is_empty()
+        && match inner_text_span {
+            Some((start, end)) => ast
+                .descendant_for_byte_range(start, end)
+                .filter(|c| c.start_byte() == start && c.end_byte() == end && c.fkind() == "call"),
+            None => scope.and_then(|node| find_call_node(node, lang)),
+        }
+        .is_some_and(|call| {
+            python_shapes::call_is_whole_value(call, ast)
+                && python_shapes::slug_path_component(call, code)
+        })
+    {
+        labels.push(DataLabel::Sanitizer(Cap::FILE_IO));
     }
 
     let django_html_write_payload = if lang == "python"
@@ -245,7 +274,7 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "python"
         && labels.is_empty()
         && let Some(HeaderExpr::Iterable(iterable)) = header
-        && let Some(source) = python_shapes::flask_request_key_source(iterable, code)
+        && let Some(source) = python_shapes::request_key_source(iterable, code)
         && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
     {
         labels.push(label);
@@ -697,6 +726,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // found inside the node rather than the node's own callee.
     let mut text_from_member_label = false;
     let mut member_sink_in_callback = false;
+    let mut callback_member = None;
 
     // For declarations/assignments whose RHS is a member expression (not a call),
     // try to classify the member expression text as a source.
@@ -740,7 +770,6 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         let hoisted_is_sink = matches!(found, DataLabel::Sink(_));
         let hoisted_is_source = matches!(found, DataLabel::Source(_));
-        labels.push(found);
         // When the hoisted label is a Sink contributed from inside a
         // callback-argument function literal (the `sequelize.transaction(async
         // (t) => { sequelize.query(`…`, opts) })` idiom), record the INNER sink
@@ -759,13 +788,25 @@ pub(in crate::cfg) fn push_node<'a>(
         // and that unrelated `'ok'` literal then masqueraded as a constant
         // payload and suppressed a real SSRF finding.
         if hoisted_is_sink {
-            member_sink_in_callback = matches!(lang, "javascript" | "typescript" | "tsx")
-                && std::iter::successors(member.parent(), |node| node.parent())
+            let callback = if crate::cfg::lower::stores::is_js_ts_lang(lang) {
+                std::iter::successors(member.parent(), |node| node.parent())
                     .take_while(|node| node.id() != ast.id())
-                    .any(|node| lookup_node(lang, node) == Kind::Function);
+                    .find(|node| lookup_node(lang, *node) == Kind::Function)
+            } else {
+                None
+            };
+            member_sink_in_callback = callback.is_some();
+            if let Some(callback) = callback {
+                callback_member = Some((callback, member, found));
+            }
             if let Some(inner) = first_callback_sink_call(ast, lang, code, extra) {
                 hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
             }
+        }
+        // The callback has its own CFG. Its sink consumes the callback's
+        // operands and must not consume the registration call's operands.
+        if !member_sink_in_callback {
+            labels.push(found);
         }
         // Update text so the callee name reflects the source.
         // Preserve the original callee in outer_callee so inter-procedural
@@ -779,8 +820,31 @@ pub(in crate::cfg) fn push_node<'a>(
         // and the synthetic `source_to_callback` emission recognise it.
         // The Source label still attaches, so the resolved-value taint
         // flows from the inner `Promise.resolve(req.body)`.
-        if !outer_is_promise_callback {
-            if let Some(member_text) = first_member_text(ast, code, hoisted_is_source) {
+        if !outer_is_promise_callback && !member_sink_in_callback {
+            let callback_source = hoisted_is_source
+                && crate::cfg::lower::stores::is_js_ts_lang(lang)
+                && scope
+                    .and_then(|root| find_call_node(root, lang))
+                    .and_then(|call| call.child_by_field_name("arguments"))
+                    .is_some_and(|args| {
+                        let mut cursor = args.walk();
+                        args.named_children(&mut cursor)
+                            .any(|arg| helpers::js_callback_returned_member(arg).is_some())
+                    });
+            // ReadAll transports its input. The selected member supplies the
+            // origin even when an earlier argument is a client response body.
+            let reader_source = lang == "go"
+                && hoisted_is_source
+                && (crate::cfg::imports::go_aliased_request_selector(member)
+                    || scope
+                        .and_then(|s| find_call_node(s, lang))
+                        .is_some_and(|c| go_http::is_read_all(c, code)));
+            let specific_source = callback_source || reader_source;
+            let text_node = if specific_source { member } else { ast };
+            if let Some(member_text) = first_member_text(text_node, code, hoisted_is_source) {
+                if specific_source {
+                    inner_text_span = Some((member.start_byte(), member.end_byte()));
+                }
                 if outer_callee.is_none() && text != member_text {
                     outer_callee = Some(text.clone());
                 }
@@ -1098,14 +1162,34 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload.or_else(|| {
-        (java_batch_sink
-            || java_xpath_call.is_some()
-            || express_end_html_sink
-            || sqlite_prepare_sink.is_some())
-        .then(|| vec![0])
-        .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
-    });
+    // Go plain-text log records: appends to a named log file, the standard
+    // logger and its writer. A definition or return whose whole value cannot
+    // carry a line break clears the capability.
+    let go_log_positions = if lang == "go" {
+        if crate::cfg::go_log::clean_definition(ast, code) {
+            labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
+        }
+        call_ast.and_then(|call| {
+            super::super::imports::go_log_payload(call).or_else(|| {
+                crate::cfg::go_log::payload(call, code).filter(|positions| !positions.is_empty())
+            })
+        })
+    } else {
+        None
+    };
+    if go_log_positions.is_some() {
+        labels.push(DataLabel::Sink(Cap::LOG_INJECTION));
+    }
+    let mut sink_payload_args = go_log_positions
+        .or(java_response_format_payload)
+        .or_else(|| {
+            (java_batch_sink
+                || java_xpath_call.is_some()
+                || express_end_html_sink
+                || sqlite_prepare_sink.is_some())
+            .then(|| vec![0])
+            .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
+        });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut c_va_format = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
@@ -1196,6 +1280,14 @@ pub(in crate::cfg) fn push_node<'a>(
                 function_field_text.unwrap_or_else(|| text.clone())
             };
             let mut matches = literals::classify_gates_at_call(lang, &gate_callee_text, cn, code);
+            // Nested compilers have their own CFG node. Renderer arguments
+            // belong to the outer invocation, even when both calls start at the same byte.
+            if matches!(lang, "javascript" | "typescript" | "tsx")
+                && let Some(compiler) = js_template_compilers::gate(cn)
+                && scope.and_then(|s| find_call_node(s, lang)) == Some(cn)
+            {
+                matches.push(compiler);
+            }
             if rust_path_call == Some(cn) {
                 matches.push(crate::labels::GateMatch {
                     label: DataLabel::Sink(Cap::FILE_IO),
@@ -1387,6 +1479,11 @@ pub(in crate::cfg) fn push_node<'a>(
                     {
                         continue;
                     }
+                    if member_sink_in_callback {
+                        // The gate uses this call's payload, independently
+                        // of any literal in the callback.
+                        hoisted_sink = None;
+                    }
                     if has_sink_label {
                         if !labels.contains(&gm.label) {
                             labels.push(gm.label);
@@ -1541,6 +1638,20 @@ pub(in crate::cfg) fn push_node<'a>(
                 }
             }
         }
+    }
+
+    // An opaque registration can supply its inputs to a callback parameter.
+    // Keep that possible flow when the registration has no sink of its own.
+    if let Some((callback, member, first)) = callback_member
+        && gate_filters.is_empty()
+        && !labels
+            .iter()
+            .any(|label| matches!(label, DataLabel::Sink(_)))
+        && let Some((sink, call)) =
+            helpers::js_callback_input_sink(callback, member, first, lang, code, extra)
+    {
+        labels.push(sink);
+        hoisted_sink = call.map(|node| Box::new(compute_hoisted_sink(node, lang, code)));
     }
 
     // A Go sink nested in an argument reads only its own payload arguments:
@@ -1809,7 +1920,10 @@ pub(in crate::cfg) fn push_node<'a>(
     if lang == "rust" && !labels.iter().any(|l| matches!(l, DataLabel::Sanitizer(_))) {
         if let Some(cn) = call_ast {
             if cn.fkind() == "call_expression" || cn.fkind() == "method_call_expression" {
-                if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code) {
+                if let Some(caps) = detect_rust_replace_chain_sanitizer(cn, code)
+                    .or_else(|| crate::cfg::rust_html_flow::entity_escape_cap(cn, code))
+                    .or_else(|| crate::cfg::rust_html_flow::loop_escape_push_cap(cn, code))
+                {
                     labels.push(DataLabel::Sanitizer(caps));
                 }
             }
@@ -1853,6 +1967,15 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sanitizer(Cap::TRUST_BOUNDARY));
     }
 
+    // Go `filepath.Ext` / `path.Ext` cannot carry a traversal (see
+    // `go_std_extension_call`).
+    if lang == "go"
+        && call_ast.is_some_and(|cn| go_std_extension_value(ast, cn, code))
+        && !labels.contains(&DataLabel::Sanitizer(Cap::FILE_IO))
+    {
+        labels.push(DataLabel::Sanitizer(Cap::FILE_IO));
+    }
+
     // Go `fmt.Fprint*` / `io.WriteString` into `os.Stderr` / `os.Stdout`
     // or into a formal declared as a byte writer that is not a response
     // (`out io.Writer`, `buf *bytes.Buffer`) is a log, stream or buffer
@@ -1869,6 +1992,7 @@ pub(in crate::cfg) fn push_node<'a>(
             crate::ssa::type_facts::is_go_writer_sink_callee(&text)
                 && go_writer_arg_is_non_response(cn, code)
                 || go_writes_to_fresh_digest(cn, code)
+                || crate::cfg::go_log::writes_log_stream(cn, code)
         })
     {
         for label in labels.iter_mut() {
@@ -2082,6 +2206,16 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         labels.push(san);
     }
+    // `session.setdefault(k, v)` and `session.update(..)` write their
+    // arguments into a server-side session; the call reads nothing back
+    // worth a Source label.
+    if lang == "python"
+        && let Some(cn) = call_ast
+        && python_session::is_write_call((cn.start_byte(), cn.end_byte()))
+    {
+        labels.retain(|label| !matches!(label, DataLabel::Source(_)));
+        labels.push(DataLabel::Sink(Cap::TRUST_BOUNDARY));
+    }
 
     if lang == "python" && python_flask_html::assignment_reads_constant_element(ast, code) {
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
@@ -2102,6 +2236,12 @@ pub(in crate::cfg) fn push_node<'a>(
             }
         }
         labels.retain(|label| !matches!(label, DataLabel::Sink(caps) if caps.is_empty()));
+    }
+
+    if lang == "python"
+        && let Some(call) = call_ast
+    {
+        python_xml_entities::adjust_xxe_sink(call, code, &mut labels);
     }
 
     // Shape-based sanitizer synthesis for Ruby ActiveRecord query methods.
@@ -2385,20 +2525,40 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.retain(|l| !matches!(l, DataLabel::Source(_)));
     }
 
-    let java_list_literal = if lang == "java"
+    let collection_literal = if matches!(lang, "java" | "rust")
         && labels.is_empty()
-        && defines.is_some()
+        && let Some(name) = defines.as_deref()
         && extra_defines.is_empty()
         && rmw.is_none()
     {
-        java_literal_lists::assignment_reads_literal(ast, code)
+        if lang == "rust" {
+            crate::cfg::rust_fixed_map_slots::binding_reads_literal(ast, name, code)
+        } else {
+            java_literal_lists::assignment_reads_literal(ast, code)
+        }
     } else {
         None
     };
+    // Go `x := m[k]` from a fresh local map whose reachable stores are all
+    // literals. A literal key reads no input. Go keeps `x := "lit"`
+    // non-constant, so no literal text is recorded either.
+    let go_map_read = if lang == "go"
+        && labels.is_empty()
+        && let Some(name) = defines.as_deref()
+        && extra_defines.is_empty()
+        && rmw.is_none()
+    {
+        crate::cfg::go_fixed_map_slots::binding_read(ast, name, code)
+    } else {
+        None
+    };
+    if go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Slot) {
+        uses.clear();
+    }
     // Preserve literal text for constant assignments and returns. The SSA
     // constant operation also exposes the literal to collection analysis.
-    let const_text = if let Some(literal) = java_list_literal {
-        // This definition observes one literal slot. The list and all its
+    let const_text = if let Some(literal) = collection_literal {
+        // This definition observes one literal slot. The collection and all its
         // writes retain their existing data flow.
         uses.clear();
         Some(literal.to_owned())
@@ -2432,6 +2592,32 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         text = ident;
         inner_text_span = Some(ident_span);
+        header_call_propagates = true;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let python_predicate =
+        if lang == "python" && labels.is_empty() && matches!(kind, StmtKind::If | StmtKind::Loop) {
+            match header {
+                Some(HeaderExpr::Condition(condition)) => {
+                    super::super::python_predicate::bound(condition, code)
+                }
+                None if kind == StmtKind::If => super::super::python_predicate::bound(ast, code),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    #[cfg(not(feature = "dynamic"))]
+    if let Some(predicate) = &python_predicate {
+        text = match &predicate.call.target {
+            super::super::python_predicate::Target::Local(name, _) => name.to_string(),
+            super::super::python_predicate::Target::Import(path) => {
+                path.rsplit('.').next().unwrap_or(path).to_owned()
+            }
+        };
+        inner_text_span = Some((predicate.node.start_byte(), predicate.node.end_byte()));
+        call_ast = Some(predicate.node);
         header_call_propagates = true;
     }
 
@@ -2478,7 +2664,7 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    let mut callee = (java_list_literal.is_none()
+    let mut callee = (collection_literal.is_none()
         && (kind == StmtKind::Call
             || !labels.is_empty()
             || header_call_propagates
@@ -2487,17 +2673,32 @@ pub(in crate::cfg) fn push_node<'a>(
             || python_imported_method.is_some()
             || python_config_access.is_some()))
     .then(|| text.clone());
-    // C / C++ `cmp(a, b)` where `cmp` is a function-pointer variable or
-    // parameter of the enclosing function.  The name stands for whatever the
-    // pointer holds, so it must not resolve to an unrelated function that
-    // happens to share the name in this or another file.
-    if labels.is_empty()
+    // C / C++ `cmp(a, b)` or `(*cmp)(a, b)` where `cmp` is a function-pointer
+    // variable or parameter of the enclosing function.  The name stands for
+    // whatever the pointer holds, so it must not resolve to an unrelated
+    // function that happens to share the name in this or another file.  It
+    // names the function the pointer holds when that function is proven.
+    let mut cpp_indirect_call = false;
+    if let Some(cn) = call_ast
         && matches!(lang, "c" | "cpp")
-        && let Some(c) = callee.as_deref()
-        && let Some(cn) = call_ast
-        && helpers::c_callee_is_local_pointer(cn, c, code)
     {
-        callee = Some(format!("(*{c})"));
+        if labels.is_empty() {
+            callee = callee.map(|c| {
+                let (target, indirect) =
+                    super::super::c_function_pointers::spelled_callee(cn, c, lang, code);
+                cpp_indirect_call = lang == "cpp" && indirect;
+                target
+            });
+        } else if lang == "cpp" {
+            cpp_indirect_call = cn
+                .child_by_field_name("function")
+                .and_then(|function| function.utf8_text(code).ok())
+                .is_some_and(|spelling| {
+                    super::super::c_function_pointers::proven_labeled_cpp_callback(
+                        cn, spelling, code,
+                    )
+                });
+        }
     }
     // A Go call the label rules know only through an import alias
     // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
@@ -2606,6 +2807,11 @@ pub(in crate::cfg) fn push_node<'a>(
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     } = condition_facts(ast, lang, code);
+    let flag_assignments = null_check
+        .as_ref()
+        .filter(|test| test.direct)
+        .and_then(|test| literals::flag_assignments(ast, &test.var, lang, code))
+        .map(Box::new);
 
     // Detect parameterized SQL queries: arg 0 is a string literal with
     // placeholder patterns ($1, ?, %s, :name) and >= 2 args present.
@@ -2716,6 +2922,33 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    #[cfg(not(feature = "dynamic"))]
+    let python_value = if let Some(predicate) = python_predicate {
+        arg_uses = predicate.arg_uses;
+        Some(PythonValue::Predicate(Box::new(predicate.call)))
+    } else {
+        python_value
+    };
+    // Only the first compiler argument is template source. A later spread
+    // leaves that position intact. Static member names are not variable reads.
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && let Some(call) = call_ast
+        && js_template_compilers::gate(call).is_some()
+        && let Some(args) = call.child_by_field_name("arguments")
+        && let Some(source) = args
+            .named_children(&mut args.walk())
+            .find(|n| !n.is_extra())
+    {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        literals::collect_js_payload_names(source, code, &mut names, &mut paths);
+        paths.extend(names);
+        if let Some(first) = arg_uses.first_mut() {
+            *first = paths;
+        } else {
+            arg_uses.push(paths);
+        }
+    }
     if arg_uses.is_empty()
         && let Some(value) = django_html_write_payload
     {
@@ -2780,6 +3013,15 @@ pub(in crate::cfg) fn push_node<'a>(
         Vec::new()
     };
 
+    let arg_bool_literals = if (2..=8).contains(&arg_uses.len())
+        && crate::utils::analysis_options::adaptive_summaries()
+    {
+        call_ast
+            .map(|c| literals::selector_arguments(c, lang, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let arg_bare_names = call_ast.map(extract_arg_bare_name_mask).unwrap_or(0);
     let (arg_projection_mask, out_param_names) = if matches!(lang, "c" | "cpp") {
         call_ast
@@ -3201,7 +3443,13 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    let decl_type = path_binding_type.or_else(|| extract_decl_type(ast, lang, code));
+    let decl_type = path_binding_type
+        .or_else(|| {
+            (lang == "go")
+                .then(|| params::go_sqlx_result(ast, defines.as_deref(), code))
+                .flatten()
+        })
+        .or_else(|| extract_decl_type(ast, lang, code));
     // `let p = format!("/srv/{}", name);`, `let q = &p;`: the argv-word
     // facts of an immutable Rust binding (see `rust_spawn`).
     let (rust_dash_free_binding, rust_copy_binding) = if lang == "rust" {
@@ -3267,6 +3515,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3282,11 +3531,13 @@ pub(in crate::cfg) fn push_node<'a>(
             kwargs,
             kw_arg_positions,
             arg_string_literals,
+            arg_bool_literals,
             arg_string_prefixes,
             arg_bare_names,
             arg_raw_string_mask,
             arg_projection_mask,
             out_param_names,
+            reference_out_args: Vec::new(),
             unevaluated_names,
             destination_uses,
             gate_filters,
@@ -3296,6 +3547,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3305,6 +3557,7 @@ pub(in crate::cfg) fn push_node<'a>(
             nested_calls,
             constant_call_uses: Vec::new(),
             rust_collection,
+            cpp_container: None,
             receiver_decl_type,
             go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
@@ -3326,6 +3579,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         js_record_read: None,
         js_record_operand: false,
+        selector_direct_import: false,
         bson_structure: None,
         bson_decode_destination: None,
         python_value,
@@ -3338,6 +3592,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_idents: return_escapes.idents,
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
+        synthetic_sink: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
@@ -3347,7 +3602,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3368,6 +3625,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3377,9 +3635,18 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        rust_html_template: None,
+        rust_escape_chain: None,
+        rust_html_response_ctor: None,
+        rust_source_accessor: None,
+        rust_text_mutated: false,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
+        rust_returns_constant: false,
+        rust_html_escaper_param: None,
+        rust_credential_role: None,
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3402,12 +3669,15 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        go_host_allowlist: None,
+        go_mac_verified: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
             None
         },
         match_guard_alias: None,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
@@ -3426,6 +3696,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3441,6 +3712,7 @@ pub(in crate::cfg) fn push_node<'a>(
             kwargs,
             kw_arg_positions,
             arg_string_literals,
+            arg_bool_literals,
             arg_string_prefixes,
             arg_const_names,
             arg_bare_names,
@@ -3448,6 +3720,7 @@ pub(in crate::cfg) fn push_node<'a>(
             php_filter_args,
             arg_projection_mask,
             out_param_names,
+            reference_out_args: Vec::new(),
             unevaluated_names,
             arg_zero_literal_mask,
             destination_uses,
@@ -3458,6 +3731,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            whole_command_names: Vec::new(),
             dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
@@ -3467,6 +3741,7 @@ pub(in crate::cfg) fn push_node<'a>(
             nested_calls,
             constant_call_uses: Vec::new(),
             rust_collection,
+            cpp_container: None,
             receiver_decl_type,
             go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
@@ -3489,6 +3764,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         js_record_read: None,
         js_record_operand: false,
+        selector_direct_import: false,
         bson_structure: None,
         bson_decode_destination: None,
         python_value,
@@ -3503,6 +3779,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_idents: return_escapes.idents,
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
+        synthetic_sink: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
@@ -3512,7 +3789,9 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
-        literal_arm_value: None,
+        // A key outside the program's literals still picks one of them.
+        literal_arm_value: (go_map_read == Some(crate::cfg::go_fixed_map_slots::MapRead::Choice))
+            .then_some(LiteralArmValue::Scalar),
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3534,6 +3813,7 @@ pub(in crate::cfg) fn push_node<'a>(
             && java_getconnection_receiver_is_borrowed(ast, code),
         in_defer: false,
         parameterized_query,
+        non_html_response_write: false,
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
@@ -3543,9 +3823,18 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        rust_html_template: None,
+        rust_escape_chain: None,
+        rust_html_response_ctor: None,
+        rust_source_accessor: None,
+        rust_text_mutated: false,
         declares_string_return: false,
         rust_forwards_text: false,
         rust_stores_response_body: false,
+        rust_returns_constant: false,
+        rust_html_escaper_param: None,
+        rust_credential_role: None,
+        rust_client_role: None,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3568,12 +3857,15 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        go_host_allowlist: None,
+        go_mac_verified: None,
         charset_binding: if lang == "rust" {
             rust_charset_binding(ast, code)
         } else {
             None
         },
         match_guard_alias: None,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {

@@ -1278,6 +1278,9 @@ pub(in crate::cfg) fn build_sub<'a>(
                     connect_all(&mut fn_graph, &[idx], fn_exit, EdgeKind::Seq);
                 }
             }
+            if lang == "cpp" {
+                cpp_references::resolve_local_aliases(&mut fn_graph, ast, code);
+            }
 
             // ── 4) Light-weight dataflow on the body graph ────────────────────
             let mut var_taint = HashMap::<String, Cap>::new();
@@ -1474,10 +1477,17 @@ pub(in crate::cfg) fn build_sub<'a>(
                         BodyKind::NamedFunction
                     },
                     name: if is_anon { None } else { Some(fn_name.clone()) },
+                    // Before `params` takes the names.
+                    out_reference_params: if lang == "cpp" {
+                        cpp_references::out_reference_params(ast, code, &param_names)
+                    } else {
+                        Vec::new()
+                    },
                     params: param_names,
                     param_types,
                     param_destructured_fields,
                     param_count,
+                    local_event_callback: false,
                     span: (ast.start_byte(), ast.end_byte()),
                     parent_body_id: Some(current_body_id),
                     func_key: Some(body_func_key),
@@ -1918,7 +1928,10 @@ pub(in crate::cfg) fn build_sub<'a>(
                 preds,
             );
             let effective_preds = if kind == StmtKind::Call
-                && matches!(lang, "java" | "go" | "rust")
+                && matches!(
+                    lang,
+                    "java" | "go" | "rust" | "javascript" | "typescript" | "tsx"
+                )
                 && let Some(last) = pre_emit_nested_sinks(
                     g,
                     ast,

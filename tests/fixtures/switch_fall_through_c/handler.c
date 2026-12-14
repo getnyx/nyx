@@ -15,7 +15,7 @@
  */
 
 void run_mode(int mode) {
-    char *user = getenv("USER_CMD");
+    char user_line[256]; char *user = fgets(user_line, sizeof user_line, stdin);
     char buf[256];
 
     switch (mode) {

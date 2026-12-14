@@ -5,7 +5,7 @@ import subprocess
 # `dry_run` is the constant False, so the else branch runs; `quiet` is the
 # constant True, so `not quiet` never holds.
 def run():
-    cmd = os.environ.get("USER_COMMAND")
+    cmd = input()
     dry_run = False
     if dry_run:
         return

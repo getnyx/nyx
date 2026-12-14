@@ -27,6 +27,7 @@ use crate::abstract_interp::extent::{LengthFact, NulRange, Stored, Unit};
 use crate::cfg::{
     CStringLiteral, Cfg, EdgeKind, c_char_literal, c_define_string_literal, c_string_literal,
 };
+use crate::symbol::Lang;
 use petgraph::Direction;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
@@ -152,6 +153,7 @@ struct Event<'t> {
 
 /// The solved pass of one object.
 struct Solved<'t> {
+    object: Node<'t>,
     width: Width,
     /// Effects by CFG node, in evaluation order.
     events: HashMap<NodeIndex, Vec<Event<'t>>>,
@@ -163,6 +165,7 @@ struct Solved<'t> {
 #[derive(Clone, Copy)]
 pub(super) struct Scope<'a, 't, 'c> {
     pub syn: &'a FnSyntax<'t, 'c>,
+    pub lang: Lang,
     pub cfg: &'a Cfg,
     pub entry: NodeIndex,
     pub root: Node<'t>,
@@ -200,6 +203,8 @@ pub(super) struct FileNames<'t, 'c> {
 
 /// String length facts of one function body, solved per object on demand.
 pub(super) struct Lengths<'a, 't, 'c> {
+    /// AST roots of if arms excluded from the CFG used for this proof.
+    pub(super) inactive: HashSet<usize>,
     code: &'c [u8],
     /// The body has a lambda, which can capture any local by reference.
     has_lambda: bool,
@@ -244,6 +249,11 @@ fn reads_only(name: &str) -> bool {
             | "atoll"
             | "atof"
     )
+}
+
+/// Calls whose pointer arguments the length solver can keep tracking.
+pub(super) fn models_pointer_arguments(name: &str) -> bool {
+    reads_only(name) || name == "free" || writes_arg(name).is_some()
 }
 
 /// Library functions writing through one pointer argument: its position,
@@ -369,11 +379,89 @@ fn enclosing_statement(n: Node) -> Option<Node> {
     None
 }
 
+impl<'t, 'c> FileNames<'t, 'c> {
+    /// One pass over the file: declared type names, macro names and the
+    /// identifiers macro bodies use.
+    pub(super) fn collect(root: Node<'t>, code: &'c [u8]) -> Self {
+        let text = |n: Node| -> &'c str { n.utf8_text(code).unwrap_or("") };
+        let mut out = FileNames::default();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let declared = match n.kind() {
+                "type_definition" => {
+                    let mut cursor = n.walk();
+                    for name in n.children_by_field_name("declarator", &mut cursor) {
+                        out.declared_types.insert(text(name));
+                    }
+                    None
+                }
+                "alias_declaration" | "class_specifier" | "struct_specifier"
+                | "union_specifier" | "enum_specifier" => n.child_by_field_name("name"),
+                _ => None,
+            };
+            if let Some(name) = declared {
+                out.declared_types.insert(text(name));
+            }
+            if !out.possible_wide_binding
+                && n.child_count() == 0
+                && matches!(text(n), "wcscpy" | "wcscat" | "std")
+            {
+                // A direct call site cannot declare its callee. Any other
+                // occurrence merits ordinary lexical lookup.
+                let mut callee = n;
+                while let Some(parent) = callee
+                    .parent()
+                    .filter(|p| p.kind() == "qualified_identifier")
+                {
+                    callee = parent;
+                }
+                out.possible_wide_binding = !callee.parent().is_some_and(|p| {
+                    p.kind() == "call_expression"
+                        && p.child_by_field_name("function") == Some(callee)
+                });
+            }
+            if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
+                if let Some(id) = n.child_by_field_name("name") {
+                    out.possible_wide_binding |= matches!(text(id), "wcscpy" | "wcscat" | "std");
+                    out.directives.entry(text(id)).or_default().push(n);
+                }
+                if let Some(v) = n.child_by_field_name("value") {
+                    out.words.extend(
+                        text(v)
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|w| !w.is_empty()),
+                    );
+                }
+                continue;
+            }
+            if n.kind() == "preproc_call"
+                && n.child_by_field_name("directive")
+                    .is_some_and(|d| text(d) == "#undef")
+                && let Some(id) = n.child_by_field_name("argument")
+            {
+                out.directives.entry(text(id).trim()).or_default().push(n);
+            }
+            let mut cursor = n.walk();
+            stack.extend(n.named_children(&mut cursor));
+        }
+        for directives in out.directives.values_mut() {
+            directives.sort_unstable_by_key(|n| n.start_byte());
+        }
+        out
+    }
+
+    /// Whether a macro of the file is named `name` or its body uses it.
+    pub(super) fn macro_mentions(&self, name: &str) -> bool {
+        self.directives.contains_key(name) || self.words.contains(name)
+    }
+}
+
 impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
     pub(super) fn new(
         body: Node<'t>,
         code: &'c [u8],
         macros: &'a OnceCell<FileNames<'t, 'c>>,
+        inactive: HashSet<usize>,
     ) -> Self {
         let mut has_lambda = false;
         let mut stack = vec![body];
@@ -386,6 +474,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             stack.extend(n.named_children(&mut cursor));
         }
         Lengths {
+            inactive,
             code,
             has_lambda,
             idents: OnceCell::new(),
@@ -406,6 +495,9 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             let mut out: HashMap<&'c str, Vec<Node<'t>>> = HashMap::new();
             let mut stack = vec![body];
             while let Some(n) = stack.pop() {
+                if self.inactive.contains(&n.id()) {
+                    continue;
+                }
                 if n.kind() == "identifier" {
                     out.entry(self.text(n)).or_default().push(n);
                 }
@@ -419,76 +511,8 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
     /// Identifiers macro bodies of the file use.  A macro naming a local
     /// can write it where the function body shows no write.
     fn macros(&self, root: Node<'t>) -> &FileNames<'t, 'c> {
-        self.macros.get_or_init(|| {
-            let mut out = FileNames::default();
-            let mut stack = vec![root];
-            while let Some(n) = stack.pop() {
-                let declared = match n.kind() {
-                    "type_definition" => {
-                        let mut cursor = n.walk();
-                        for name in n.children_by_field_name("declarator", &mut cursor) {
-                            out.declared_types.insert(self.text(name));
-                        }
-                        None
-                    }
-                    "alias_declaration" | "class_specifier" | "struct_specifier"
-                    | "union_specifier" | "enum_specifier" => n.child_by_field_name("name"),
-                    _ => None,
-                };
-                if let Some(name) = declared {
-                    out.declared_types.insert(self.text(name));
-                }
-                if !out.possible_wide_binding
-                    && n.child_count() == 0
-                    && matches!(self.text(n), "wcscpy" | "wcscat" | "std")
-                {
-                    // A direct call site cannot declare its callee. Any other
-                    // occurrence merits ordinary lexical lookup.
-                    let mut callee = n;
-                    while let Some(parent) = callee
-                        .parent()
-                        .filter(|p| p.kind() == "qualified_identifier")
-                    {
-                        callee = parent;
-                    }
-                    out.possible_wide_binding = !callee.parent().is_some_and(|p| {
-                        p.kind() == "call_expression"
-                            && p.child_by_field_name("function") == Some(callee)
-                    });
-                }
-                if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
-                    if let Some(id) = n.child_by_field_name("name") {
-                        out.possible_wide_binding |=
-                            matches!(self.text(id), "wcscpy" | "wcscat" | "std");
-                        out.directives.entry(self.text(id)).or_default().push(n);
-                    }
-                    if let Some(v) = n.child_by_field_name("value") {
-                        out.words.extend(
-                            self.text(v)
-                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .filter(|w| !w.is_empty()),
-                        );
-                    }
-                    continue;
-                }
-                if n.kind() == "preproc_call"
-                    && n.child_by_field_name("directive")
-                        .is_some_and(|d| self.text(d) == "#undef")
-                    && let Some(id) = n.child_by_field_name("argument")
-                {
-                    out.directives
-                        .entry(self.text(id).trim())
-                        .or_default()
-                        .push(n);
-                }
-                let mut cursor = n.walk();
-                stack.extend(n.named_children(&mut cursor));
-            }
-            for directives in out.directives.values_mut() {
-                directives.sort_unstable_by_key(|n| n.start_byte());
-            }
-            out
-        })
+        self.macros
+            .get_or_init(|| FileNames::collect(root, self.code))
     }
 
     /// Whether compilation can include the directive on a path reaching the
@@ -660,6 +684,14 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         if solved.width != width {
             return None;
         }
+        if sc.syn.literal_paths
+            && matches!(solved.object.kind(), "init_declarator" | "array_declarator")
+        {
+            let block = solved.object.parent()?.parent()?;
+            if block.kind() != "compound_statement" || !is_ancestor(block, e) {
+                return None;
+            }
+        }
         let node = node_covering(sc.cfg, e)?;
         let mut state = solved.entry.get(node.index())?.clone();
         for ev in solved.events.get(&node).map_or(&[][..], Vec::as_slice) {
@@ -672,6 +704,22 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             }
         }
         Some(state)
+    }
+
+    /// Each solved alias class has exactly one array or allocation.
+    pub(super) fn distinct_objects(
+        &self,
+        sc: Scope<'_, 't, 'c>,
+        left: Node<'t>,
+        right: Node<'t>,
+    ) -> bool {
+        let object = |arg: Node<'t>| {
+            let id = strip(arg);
+            self.solve(sc, sc.syn.lookup(self.text(id), id)?)
+        };
+        object(left)
+            .zip(object(right))
+            .is_some_and(|(a, b)| !Rc::ptr_eq(&a, &b))
     }
 
     fn solve(&self, sc: Scope<'_, 't, 'c>, decl: LocalDecl<'t>) -> Option<Rc<Solved<'t>>> {
@@ -848,7 +896,10 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
                 if matches!(
                     op,
                     Some("==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||")
-                ) {
+                ) && (!sc.syn.literal_paths
+                    || sc.lang != Lang::Cpp
+                    || sc.syn.builtin_operand(p, sc.root, self, 0))
+                {
                     Role::Read
                 } else {
                     escape
@@ -856,7 +907,18 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             }
             "unary_expression" => Role::Read,
             "conditional_expression" if is("condition") => Role::Read,
-            "comma_expression" if is("left") => Role::Read,
+            "comma_expression" if is("left") => {
+                if sc.syn.literal_paths
+                    && sc.lang == Lang::Cpp
+                    && !p
+                        .child_by_field_name("right")
+                        .is_some_and(|r| sc.syn.builtin_operand(r, sc.root, self, 0))
+                {
+                    escape
+                } else {
+                    Role::Read
+                }
+            }
             "sizeof_expression"
             | "alignof_expression"
             | "decltype"
@@ -905,7 +967,15 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         match p.kind() {
             "assignment_expression" if is("left") => {
                 let op = p.child_by_field_name("operator").map(|o| self.text(o));
-                let value = match (op, p.child_by_field_name("right")) {
+                let rhs = p.child_by_field_name("right");
+                if sc.syn.literal_paths
+                    && sc.lang == Lang::Cpp
+                    && op != Some("=")
+                    && !rhs.is_some_and(|r| sc.syn.builtin_operand(r, sc.root, self, 0))
+                {
+                    return Role::Effect(p, Effect::Escape);
+                }
+                let value = match (op, rhs) {
                     (Some("="), Some(r)) => stored_value(r, self.code),
                     _ => Stored::Unknown,
                 };
@@ -920,6 +990,17 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             {
                 Role::Effect(p, Effect::Escape)
             }
+            // A C++ element is an lvalue. A reference, an overloaded operator
+            // or a conditional lvalue can expose it to a later write.
+            _ if sc.syn.literal_paths && sc.lang == Lang::Cpp => match p.kind() {
+                "condition_clause"
+                | "unary_expression"
+                | "sizeof_expression"
+                | "alignof_expression"
+                | "expression_statement" => Role::Read,
+                "binary_expression" if sc.syn.builtin_operand(p, sc.root, self, 0) => Role::Read,
+                _ => Role::Effect(p, Effect::Escape),
+            },
             _ => Role::Read,
         }
     }
@@ -938,7 +1019,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         };
         // An upper case spelling is a macro of unknown body.
         if name.bytes().any(|b| b.is_ascii_uppercase())
-            || !(reads_only(name) || name == "free" || writes_arg(name).is_some())
+            || !models_pointer_arguments(name)
             || !self.library_call(sc.root, call, name)
         {
             return escape;
@@ -947,11 +1028,37 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         let Some(pos) = args.iter().position(|a| a.id() == arg.id()) else {
             return escape;
         };
+        // A variadic pointer can be the output of a %n conversion.
+        if sc.syn.literal_paths {
+            let format = match name {
+                "printf" | "wprintf" => Some(0),
+                "fprintf" | "fwprintf" | "sprintf" => Some(1),
+                // The legacy swprintf signature omits the size argument.
+                "swprintf" if !args.get(1).is_some_and(|size| sc.syn.eval(*size).is_some()) => {
+                    Some(1)
+                }
+                "snprintf" | "swprintf" => Some(2),
+                _ => None,
+            };
+            if let Some(format) = format.filter(|f| pos > *f) {
+                let fmt = args[format];
+                if fmt.kind() != "string_literal" || self.text(fmt).contains(['n', '\\']) {
+                    return Role::Effect(call, Effect::Kill);
+                }
+            }
+        }
         if reads_only(name) {
             return Role::Read;
         }
         if name == "free" {
-            return Role::Effect(call, Effect::Kill);
+            // A proof that relies on the object's lifetime cannot restore it
+            // with a subsequent write.
+            let effect = if sc.syn.literal_paths {
+                Effect::Escape
+            } else {
+                Effect::Kill
+            };
+            return Role::Effect(call, effect);
         }
         match writes_arg(name) {
             Some(w) if w == pos => {
@@ -1296,6 +1403,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         Some((
             keys,
             Solved {
+                object: roots[0],
                 width,
                 events,
                 entry,

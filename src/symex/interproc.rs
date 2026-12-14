@@ -1720,6 +1720,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let opt = crate::ssa::optimize_ssa(&mut ssa, &cfg, Some(Lang::Go));
         CalleeSsaBody {

@@ -19,7 +19,7 @@ fn children(n: Node) -> impl DoubleEndedIterator<Item = Node> {
         .into_iter()
 }
 
-fn const_binding(n: Node) -> Option<(Node, Node)> {
+pub(super) fn const_binding(n: Node) -> Option<(Node, Node)> {
     if n.fkind() != "lexical_declaration" || n.child_by_field_name("kind")?.fkind() != "const" {
         return None;
     }
@@ -59,7 +59,7 @@ pub(super) fn property_name<'c>(key: Node, code: &'c [u8]) -> Option<&'c str> {
     }
 }
 
-fn simple_getter<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(&'c str, Node<'t>)> {
+pub(super) fn simple_getter<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(&'c str, Node<'t>)> {
     if node.fkind() != "method_definition" || node.child(0)?.fkind() != "get" {
         return None;
     }

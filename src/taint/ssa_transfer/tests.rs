@@ -88,6 +88,7 @@ mod cross_file_tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             opt: crate::ssa::OptimizeResult {
                 const_values: crate::ssa::const_prop::ConstValues::default(),
@@ -842,6 +843,7 @@ mod primary_sink_location_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -862,6 +864,7 @@ mod primary_sink_location_tests {
         // the callee at "other.rs":42:10.
         let site = SinkSite {
             file_rel: "other.rs".into(),
+            package_prefix_len: 0,
             line: 42,
             col: 10,
             snippet: "Command::new(cmd).status()".into(),
@@ -980,6 +983,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let cfg: Cfg = Graph::new();
@@ -1120,6 +1124,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let cfg: Cfg = Graph::new();
         let interner = SymbolInterner::new();
@@ -1279,6 +1284,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -1724,6 +1730,64 @@ mod goto_succ_propagation_tests {
     }
 
     #[test]
+    fn shell_rejection_clears_only_the_full_set_and_never_a_whole_command() {
+        use crate::labels::Cap;
+        use crate::state::lattice::Lattice;
+        use crate::state::symbol::SymbolInterner;
+        use crate::taint::path_state::shell_metachars_rejected;
+        let caps = Cap::SHELL_ESCAPE | Cap::SQL_QUERY;
+        let ssa = ssa_body_with_named_value("host");
+        let mut interner = SymbolInterner::new();
+        interner.intern("host");
+        let vars = ["host".to_string()];
+        let apply = |st: &mut SsaTaintState, text: &str, runs_whole: bool| {
+            super::super::apply_shell_rejection(
+                st,
+                &vars,
+                shell_metachars_rejected(text),
+                crate::taint::path_state::is_dash_prefix_rejection(text),
+                &interner,
+                &ssa,
+                None,
+                |_| runs_whole,
+            )
+        };
+        let caps_of = |st: &SsaTaintState| st.get(SsaValue(0)).map(|t| t.caps);
+        let first = "host.contains(';') || host.contains('&') || host.contains('|')";
+        let rest = "host.contains('$') || host.contains('`') || host.contains('\\n') \
+                    || host.contains('>') || host.contains('<')";
+
+        // Part of the set leaves `$(..)`, backticks and newlines open.
+        let mut st = tainted_state_with_abstract(caps);
+        apply(&mut st, first, false);
+        assert_eq!(caps_of(&st), Some(caps));
+
+        // The two rejections together cover it; only the shell cap goes.
+        apply(&mut st, rest, false);
+        assert_eq!(caps_of(&st), Some(Cap::SQL_QUERY));
+
+        // A whole command or script keeps its taint under any denylist.
+        let mut st = tainted_state_with_abstract(caps);
+        apply(&mut st, first, true);
+        apply(&mut st, rest, true);
+        assert_eq!(caps_of(&st), Some(caps));
+
+        // The dash-prefix argv check keeps its own credit.
+        let mut st = tainted_state_with_abstract(caps);
+        apply(&mut st, "host[0] == '-'", true);
+        assert_eq!(caps_of(&st), Some(Cap::SQL_QUERY));
+
+        // Facts from two paths meet by intersection.
+        let mut a = tainted_state_with_abstract(caps);
+        apply(&mut a, first, false);
+        let mut b = tainted_state_with_abstract(caps);
+        apply(&mut b, rest, false);
+        let mut joined = a.join(&b);
+        apply(&mut joined, rest, false);
+        assert_eq!(caps_of(&joined), Some(caps));
+    }
+
+    #[test]
     fn path_rejection_single_axis_validates_nothing() {
         // `if (name.includes("..")) return; db.query("..." + name)`: a path
         // shape check says nothing about SQL / shell / HTML and, on one axis
@@ -2027,6 +2091,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -2154,6 +2219,7 @@ mod receiver_candidates_field_proj_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -2242,6 +2308,7 @@ mod receiver_candidates_field_proj_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let cands =
             super::super::receiver_candidates_for_type_lookup(SsaValue(0), Some(&body), Lang::Go);
@@ -2316,6 +2383,7 @@ mod receiver_candidates_field_proj_tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let cands =
             super::super::receiver_candidates_for_type_lookup(SsaValue(2), Some(&body), Lang::Rust);
@@ -2355,6 +2423,7 @@ mod fanout_merge_tests {
         #[cfg(feature = "dynamic")]
         {
             ResolvedSummary {
+                selector: None,
                 source_caps: Cap::empty(),
                 sanitizer_caps: Cap::empty(),
                 sink_caps: Cap::empty(),
@@ -2365,6 +2434,7 @@ mod fanout_merge_tests {
                 propagating_params: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -2382,6 +2452,7 @@ mod fanout_merge_tests {
         #[cfg(not(feature = "dynamic"))]
         {
             ResolvedSummary {
+                selector: None,
                 source_caps: Cap::empty(),
                 sanitizer_caps: Cap::empty(),
                 sink_caps: Cap::empty(),
@@ -2392,6 +2463,7 @@ mod fanout_merge_tests {
                 propagating_params: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -2493,6 +2565,7 @@ mod fanout_merge_tests {
     fn merge_param_to_sink_sites_dedups() {
         let shared = SinkSite {
             file_rel: "src/lib.rs".into(),
+            package_prefix_len: 0,
             line: 10,
             col: 5,
             snippet: "exec(q)".into(),
@@ -2501,6 +2574,7 @@ mod fanout_merge_tests {
         };
         let unique_a = SinkSite {
             file_rel: "src/a.rs".into(),
+            package_prefix_len: 0,
             line: 20,
             col: 3,
             snippet: "do_a(q)".into(),
@@ -2509,6 +2583,7 @@ mod fanout_merge_tests {
         };
         let unique_b = SinkSite {
             file_rel: "src/b.rs".into(),
+            package_prefix_len: 0,
             line: 30,
             col: 7,
             snippet: "do_b(q)".into(),
@@ -2770,6 +2845,7 @@ mod field_write_tests {
             field_writes,
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (body, cache_id)
     }
@@ -3215,6 +3291,7 @@ mod field_write_tests {
             },
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let pf = crate::pointer::analyse_body(&body, crate::cfg::BodyId(0));
         // v0 is Const → empty pt, the hook should not insert anything.
@@ -3543,6 +3620,7 @@ mod container_elem_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         // Run pointer analysis first to confirm the result of `shift()`
@@ -3684,6 +3762,7 @@ mod container_elem_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let pf = crate::pointer::analyse_body(&body, crate::cfg::BodyId(7));
@@ -3878,6 +3957,7 @@ mod container_elem_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let interner = SymbolInterner::new();
@@ -4051,6 +4131,7 @@ mod cross_call_field_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let pf = crate::pointer::analyse_body(&body, crate::cfg::BodyId(7));
         (body, cache_id, pf)
@@ -4426,6 +4507,7 @@ mod field_taint_origin_cap_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (body, cache_id, cfg, n_proj)
     }
@@ -4799,6 +4881,7 @@ mod pointer_lattice_worklist_tests {
             field_writes,
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let mut interner = SymbolInterner::new();
@@ -5071,6 +5154,7 @@ mod distinct_summary_sink_caps_tests {
     fn site(line: u32, cap: Cap) -> SinkSite {
         SinkSite {
             file_rel: "Fetcher.java".to_string(),
+            package_prefix_len: 0,
             line,
             col: 9,
             snippet: String::new(),

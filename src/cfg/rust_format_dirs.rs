@@ -217,7 +217,15 @@ pub(super) fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
     if recv.kind() != "identifier" {
         return None;
     }
-    let decl = init.parent()?;
+    formal_accessor(init.parent()?, recv, method, code)
+}
+
+pub(super) fn formal_accessor(
+    decl: Node,
+    recv: Node,
+    method: &str,
+    code: &[u8],
+) -> Option<StringAccessor> {
     let block = decl.parent()?;
     let func = block.parent()?;
     if block.kind() != "block"
@@ -226,26 +234,40 @@ pub(super) fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
     {
         return None;
     }
-    let name = node_str(recv, code)?;
+    let spelling = |n: Node| node_str(n, code).map(|s| s.trim_start_matches("r#"));
+    let name = spelling(recv)?;
     // Only an unshadowed formal in the outer function block has the type on
     // the signature. Pattern bindings and statement macros can hide it.
     for stmt in std::iter::successors(decl.prev_named_sibling(), |s| s.prev_named_sibling()) {
         match stmt.kind() {
             "let_declaration"
-                if stmt.child_by_field_name("pattern").is_some_and(|p| {
-                    p.kind() == "identifier" && node_str(p, code) != Some(name)
-                }) => {}
+                if stmt
+                    .child_by_field_name("pattern")
+                    .is_some_and(|p| p.kind() == "identifier" && spelling(p) != Some(name)) => {}
             _ if stmt.is_extra() => {}
             _ => return None,
         }
     }
+    formal_type_accessor(func, name, method, code)
+}
+
+/// The declared type of the formal `name` of the module-level function
+/// `func`, as the receiver of `method`.
+pub(super) fn formal_type_accessor(
+    func: Node,
+    name: &str,
+    method: &str,
+    code: &[u8],
+) -> Option<StringAccessor> {
+    if func.kind() != "function_item" || func.parent().is_none_or(|p| p.kind() != "source_file") {
+        return None;
+    }
+    let spelling = |n: Node| node_str(n, code).map(|s| s.trim_start_matches("r#"));
     let params = func.child_by_field_name("parameters")?;
     let mut cursor = params.walk();
-    let param = params.named_children(&mut cursor).find(|p| {
-        p.child_by_field_name("pattern")
-            .and_then(|n| node_str(n, code))
-            == Some(name)
-    })?;
+    let param = params
+        .named_children(&mut cursor)
+        .find(|p| p.child_by_field_name("pattern").and_then(spelling) == Some(name))?;
     let ty = param.child_by_field_name("type")?;
     let ty = if ty.kind() == "reference_type" {
         ty.child_by_field_name("type")?
@@ -288,18 +310,23 @@ pub(crate) fn accessor_forwards_string(
     globals: &crate::summary::GlobalSummaries,
     namespace: &str,
 ) -> bool {
-    method_key(accessor, globals, namespace).is_some_and(|key| {
-        globals
-            .get(key)
-            .is_some_and(|s| s.param_names.first().is_some_and(|p| p == "self"))
-            && globals
-                .get_ssa(key)
-                .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
-            && globals
-                .get_body_shape(key)
-                .and_then(|body| body.node_meta.get(&0))
-                .is_some_and(|entry| entry.info.rust_forwards_text)
-    })
+    method_key(accessor, globals, namespace).is_some_and(|key| forwards_string(globals, key))
+}
+
+pub(crate) fn forwards_string(
+    globals: &crate::summary::GlobalSummaries,
+    key: &crate::symbol::FuncKey,
+) -> bool {
+    globals
+        .get(key)
+        .is_some_and(|s| s.param_names.first().is_some_and(|p| p == "self"))
+        && globals
+            .get_ssa(key)
+            .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
+        && globals
+            .get_body_shape(key)
+            .and_then(|body| body.node_meta.get(&0))
+            .is_some_and(|entry| entry.info.rust_forwards_text)
 }
 
 pub(super) fn method_key<'a>(

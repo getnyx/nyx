@@ -16,6 +16,7 @@
     clippy::too_many_arguments,
     clippy::unnecessary_map_or
 )]
+mod adaptive;
 mod call_text;
 mod events;
 #[cfg(not(feature = "dynamic"))]
@@ -72,6 +73,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+pub(super) use summary_extract::extract_ssa_func_summary_with_constants;
 pub(crate) use summary_extract::{MAX_PROBE_PARAMS, detect_path_confined_return};
 pub use summary_extract::{extract_ssa_func_summary, extract_ssa_func_summary_full};
 
@@ -90,6 +92,8 @@ use branch::path_safety::apply_path_fact_branch_narrowing;
 use branch::path_safety::apply_path_fact_branch_narrowing_with_aliases;
 #[cfg(test)]
 use branch::successors::apply_branch_predicates;
+#[cfg(test)]
+use branch::successors::apply_shell_rejection;
 use branch::successors::compute_succ_states;
 #[cfg(test)]
 use branch::validation::null_check_true_branch_is_success;
@@ -452,6 +456,8 @@ mod namespace_qualifier_authority_tests {
             sanitizer_caps: Cap::empty(),
             sink_caps: Cap::empty(),
             param_count: arity,
+            #[cfg(not(feature = "dynamic"))]
+            python_predicate_signature: None,
             param_names: Vec::new(),
             propagating_params: Vec::new(),
             tainted_sink_params: Vec::new(),

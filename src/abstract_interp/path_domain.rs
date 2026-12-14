@@ -1601,8 +1601,10 @@ fn rust_call_name_before(text: &str) -> &str {
         end = end.strip_suffix("::").unwrap_or(end);
     }
     let start = end
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
-        .map_or(0, |at| at + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
     end[start..].trim_start_matches(':')
 }
 
@@ -2389,6 +2391,15 @@ fn longest_common_prefix(a: &str, b: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rust_call_name_before_skips_a_multibyte_char() {
+        assert_eq!(
+            rust_call_name_before("\u{280}std::fs::read"),
+            "std::fs::read"
+        );
+        assert_eq!(rust_call_name_before("\u{280}"), "");
+    }
+
     use super::*;
 
     // ── LCP helper ──────────────────────────────────────────────────────

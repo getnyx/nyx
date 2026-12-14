@@ -47,6 +47,7 @@ pub(in crate::cfg) fn spawn_argv_use(
     extra: Option<&[RuntimeLabelRule]>,
 ) -> Option<ArgvUse> {
     let mut calls: Vec<Node> = Vec::new();
+    let mut macros = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if n.fkind() == "closure_expression" && n.id() != root.id() {
@@ -54,6 +55,8 @@ pub(in crate::cfg) fn spawn_argv_use(
         }
         if n.fkind() == "call_expression" {
             calls.push(n);
+        } else if n.fkind() == "macro_invocation" {
+            macros.push(n);
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
@@ -61,22 +64,72 @@ pub(in crate::cfg) fn spawn_argv_use(
     let mut usage = ArgvUse::NoCommandInput;
     let mut chain_ids = rustc_hash::FxHashSet::default();
     let mut has_fixed_choice = false;
+    let mut has_vector = false;
     for &call in &calls {
-        let Some(program) = command_new_program(call, code) else {
+        let Some((constructor, program)) = command_new_program(call, code) else {
             if is_command_new(call, code) {
                 return None;
             }
             continue;
         };
-        if !is_argv_only_program(&program) {
+        let (ids, fixed_choice, vector) = started_chain(call, code)?;
+        if vector
+            && !matches!(
+                constructor,
+                "Command" | "std::process::Command" | "::std::process::Command"
+            )
+        {
             return None;
         }
-        let (ids, fixed_choice) = started_chain(call, code)?;
+        has_vector |= vector;
+        // uptime also accepts a file operand on some platforms. Only its
+        // entirely fixed argument lists qualify here.
+        if !(is_argv_only_program(&program)
+            || vector
+                && matches!(
+                    program.as_str(),
+                    "uptime" | "/bin/uptime" | "/usr/bin/uptime"
+                ))
+        {
+            return None;
+        }
         has_fixed_choice |= fixed_choice;
         if !is_output_only_program(&program) && !fixed_choice {
             usage = ArgvUse::CheckOptions;
         }
         chain_ids.extend(ids);
+    }
+    if has_vector
+        && macros.into_iter().any(|m| {
+            // Only the two lists already inspected by started_chain may conceal
+            // expressions in token trees. A sibling stream argument is separate.
+            let Some(block) = m.parent().filter(|n| n.fkind() == "block") else {
+                return true;
+            };
+            let Some(branch) = block.parent().and_then(|p| {
+                if p.fkind() == "else_clause" {
+                    p.parent()
+                } else {
+                    Some(p)
+                }
+            }) else {
+                return true;
+            };
+            branch.fkind() != "if_expression"
+                || !branch
+                    .parent()
+                    .filter(|n| n.fkind() == "arguments")
+                    .and_then(|a| a.parent())
+                    .is_some_and(|c| {
+                        chain_ids.contains(&c.id())
+                            && c.child_by_field_name("function")
+                                .and_then(|f| f.child_by_field_name("field"))
+                                .and_then(|m| node_str(m, code))
+                                == Some("args")
+                    })
+        })
+    {
+        return None;
     }
     if chain_ids.is_empty() {
         return None;
@@ -88,6 +141,18 @@ pub(in crate::cfg) fn spawn_argv_use(
         let Some(function) = call.child_by_field_name("function") else {
             return false;
         };
+        // A method on what a proven chain returns (`.status().unwrap()`,
+        // `.output().expect(..)`) works on the exit status or the output.
+        // Only the start call can be such a receiver: any other method on a
+        // chain call is part of the chain or fails it.
+        if function.fkind() == "field_expression"
+            && function
+                .child_by_field_name("value")
+                .map(strip_parens)
+                .is_some_and(|receiver| chain_ids.contains(&receiver.id()))
+        {
+            return true;
+        }
         // An aliased constructor may also start a process in the selector
         // or a sibling stream argument. Its receiver is outside this chain.
         if has_fixed_choice
@@ -105,6 +170,156 @@ pub(in crate::cfg) fn spawn_argv_use(
         })
     });
     all_proven.then_some(usage)
+}
+
+/// Record [`crate::cfg::CallMeta::whole_command_names`] on the shell sink
+/// nodes of a Rust file: the names a `Command` chain in the node's statement
+/// runs whole, as its program or as the word after a code flag of the
+/// program (`sh -c`, `bash -lc`, `python -c`).  A program literal with
+/// escapes is read as a shell.  Closures are bodies of their own.
+pub(in crate::cfg) fn mark_whole_command_names(
+    bodies: &mut [crate::cfg::BodyCfg],
+    root: Node,
+    code: &[u8],
+) {
+    for body in bodies.iter_mut() {
+        for info in body.graph.node_weights_mut() {
+            if !info
+                .taint
+                .labels
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+            {
+                continue;
+            }
+            let (start, end) = info.ast.span;
+            let Some(stmt) = root.descendant_for_byte_range(start, end) else {
+                continue;
+            };
+            info.call.whole_command_names = whole_command_names(stmt, code);
+        }
+    }
+}
+
+fn whole_command_names(stmt: Node, code: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![stmt];
+    while let Some(n) = stack.pop() {
+        if n.fkind() == "closure_expression" && n.id() != stmt.id() {
+            continue;
+        }
+        if n.fkind() == "call_expression" && is_command_new(n, code) {
+            chain_whole_words(n, code, &mut out);
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whole words of the chain that starts at `new_call`.
+fn chain_whole_words(new_call: Node, code: &[u8], out: &mut Vec<String>) {
+    let Some(program_arg) = new_call
+        .child_by_field_name("arguments")
+        .and_then(only_child)
+    else {
+        return;
+    };
+    if let Some(name) = whole_name(program_arg, code, 0) {
+        out.push(name);
+        return;
+    }
+    let program = match command_new_program(new_call, code) {
+        Some((_, program)) => program,
+        None if program_arg.fkind() == "string_literal" => "sh".to_string(),
+        None => return,
+    };
+    let mut after_code_flag = false;
+    let mut cur = new_call;
+    while let Some(parent) = cur.parent() {
+        if parent.fkind() == "parenthesized_expression" {
+            cur = parent;
+            continue;
+        }
+        if parent.fkind() != "field_expression"
+            || parent.child_by_field_name("value").map(|v| v.id()) != Some(cur.id())
+        {
+            return;
+        }
+        let Some(call) = parent.parent().filter(|c| {
+            c.fkind() == "call_expression"
+                && c.child_by_field_name("function").map(|f| f.id()) == Some(parent.id())
+        }) else {
+            return;
+        };
+        let method = parent
+            .child_by_field_name("field")
+            .and_then(|f| node_str(f, code));
+        let args = call.child_by_field_name("arguments").and_then(only_child);
+        let words: Vec<Node> = match (method, args) {
+            (Some("arg"), Some(word)) => vec![word],
+            (Some("args"), Some(list)) => {
+                let list = if list.fkind() == "reference_expression" {
+                    list.child_by_field_name("value").unwrap_or(list)
+                } else {
+                    list
+                };
+                if list.fkind() == "array_expression" {
+                    let mut cursor = list.walk();
+                    list.named_children(&mut cursor)
+                        .filter(|n| !n.is_extra())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        for word in words {
+            if after_code_flag && let Some(name) = whole_name(word, code, 0) {
+                out.push(name);
+            }
+            after_code_flag = plain_string_literal(word, code)
+                .is_some_and(|flag| crate::labels::is_code_flag(&program, &flag));
+        }
+        cur = call;
+    }
+}
+
+/// The name an argument passes whole: `x`, `&x`, `x.as_str()`, `&x[..]`
+/// is not one.
+fn whole_name(expr: Node, code: &[u8], depth: u32) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match expr.fkind() {
+        "identifier" => node_str(expr, code).map(str::to_string),
+        "reference_expression" | "parenthesized_expression" => {
+            let inner = expr
+                .child_by_field_name("value")
+                .or_else(|| only_child(expr))?;
+            whole_name(inner, code, depth + 1)
+        }
+        "call_expression" => {
+            let function = expr.child_by_field_name("function")?;
+            let method = function
+                .child_by_field_name("field")
+                .and_then(|f| node_str(f, code))?;
+            if !matches!(
+                method,
+                "as_str" | "as_ref" | "clone" | "to_owned" | "to_string" | "as_os_str"
+            ) || expr
+                .child_by_field_name("arguments")
+                .is_some_and(|a| a.named_child_count() != 0)
+            {
+                return None;
+            }
+            whole_name(function.child_by_field_name("value")?, code, depth + 1)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn is_output_only_program(program: &str) -> bool {
@@ -140,14 +355,15 @@ fn is_command_new(call: Node, code: &[u8]) -> bool {
 
 /// The program of a `Command::new("<program>")` call whose only argument is
 /// a string literal without escapes (`"\x73h"` is `sh`).
-fn command_new_program(call: Node, code: &[u8]) -> Option<String> {
+fn command_new_program<'a>(call: Node, code: &'a [u8]) -> Option<(&'a str, String)> {
     if !is_command_new(call, code) {
         return None;
     }
     let ty = call
         .child_by_field_name("function")?
         .child_by_field_name("path")?;
-    if !crate::cfg::rust_std_names::command_type(node_str(ty, code)?) {
+    let ty = node_str(ty, code)?;
+    if !crate::cfg::rust_std_names::command_type(ty) {
         return None;
     }
     let args = call.child_by_field_name("arguments")?;
@@ -159,7 +375,7 @@ fn command_new_program(call: Node, code: &[u8]) -> Option<String> {
     let [lit] = named.as_slice() else {
         return None;
     };
-    plain_string_literal(*lit, code)
+    Some((ty, plain_string_literal(*lit, code)?))
 }
 
 /// Value of a Rust string literal that holds no escape sequence.
@@ -182,7 +398,8 @@ fn plain_string_literal(lit: Node, code: &[u8]) -> Option<String> {
 /// starts the process, or `None` when the chain calls anything else before
 /// the start or does not start the process in this expression (it is bound
 /// to a variable or passed on).
-fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
+fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool, bool)> {
+    let mut has_vector = false;
     let mut has_choice = false;
     let mut all_fixed = true;
     let mut ids = vec![new_call.id()];
@@ -203,7 +420,7 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
                 })?;
                 ids.push(call.id());
                 if START_METHODS.contains(&method) {
-                    return (!has_choice || all_fixed).then_some((ids, has_choice));
+                    return (!has_choice || all_fixed).then_some((ids, has_choice, has_vector));
                 }
                 if !ARGV_METHODS.contains(&method) {
                     return None;
@@ -211,10 +428,13 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
                 if matches!(method, "arg" | "args") {
                     let arg = only_child(call.child_by_field_name("arguments")?)?;
                     if matches!(arg.fkind(), "if_expression" | "match_expression") {
-                        if !crate::cfg::rust_std_names::fixed_command_methods_available()
-                            || !fixed_choice_words(arg, method == "args")
-                        {
-                            return None;
+                        let fixed = crate::cfg::rust_std_names::fixed_command_methods_available()
+                            && fixed_choice_words(arg, method == "args");
+                        if !fixed {
+                            if method != "args" || !fixed_vector_choice(arg, code) {
+                                return None;
+                            }
+                            has_vector = true;
                         }
                         has_choice = true;
                     } else {
@@ -229,6 +449,16 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
             _ => return None,
         }
     }
+}
+
+fn strip_parens(mut node: Node) -> Node {
+    while node.fkind() == "parenthesized_expression" {
+        match only_child(node) {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
 }
 
 fn only_child(node: Node) -> Option<Node> {
@@ -265,6 +495,102 @@ fn fixed_choice_words(expr: Node, array: bool) -> bool {
     }
     crate::cfg::language::rust_value_branch::value_tails(expr).is_some_and(|tails| {
         !tails.is_empty() && tails.into_iter().all(|tail| literal_words(tail, array))
+    })
+}
+
+/// Direct vector literals in both arms of an if. An immutable local word
+/// can select between authored literals without passing request text to argv.
+fn fixed_vector_choice(expr: Node, code: &[u8]) -> bool {
+    if expr.fkind() != "if_expression" || !crate::cfg::rust_std_names::standard_vector_arguments() {
+        return false;
+    }
+    let Some(condition) = expr.child_by_field_name("condition") else {
+        return false;
+    };
+    let mut pending = vec![condition];
+    while let Some(n) = pending.pop() {
+        if matches!(
+            n.fkind(),
+            "macro_invocation" | "closure_expression" | "let_condition" | "let_chain" | "block"
+        ) {
+            return false;
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    let Some(yes) = expr.child_by_field_name("consequence").and_then(only_child) else {
+        return false;
+    };
+    let Some(no) = expr
+        .child_by_field_name("alternative")
+        .and_then(only_child)
+        .filter(|n| n.fkind() == "block")
+        .and_then(only_child)
+    else {
+        return false;
+    };
+    [yes, no].into_iter().all(|v| {
+        if v.fkind() != "macro_invocation"
+            || v.child_by_field_name("macro")
+                .and_then(|m| node_str(m, code))
+                != Some("vec")
+        {
+            return false;
+        }
+        let Some(tokens) = v
+            .named_children(&mut v.walk())
+            .find(|n| n.fkind() == "token_tree")
+        else {
+            return false;
+        };
+        let mut cursor = tokens.walk();
+        let mut words = tokens.children(&mut cursor).filter(|n| !n.is_extra());
+        if words.next().is_none_or(|n| n.fkind() != "[") {
+            return false;
+        }
+        let mut need_word = true;
+        for tok in words {
+            match tok.fkind() {
+                "]" => return true,
+                "," if !need_word => need_word = true,
+                "string_literal" | "raw_string_literal" if need_word => need_word = false,
+                "identifier" if need_word && preceding_literal_choice(expr, tok, code) => {
+                    need_word = false
+                }
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
+fn preceding_literal_choice(expr: Node, word: Node, code: &[u8]) -> bool {
+    // A pattern between the outer let and this vector can bind a different word.
+    let mut stmt = expr;
+    loop {
+        let Some(parent) = stmt.parent() else {
+            return false;
+        };
+        match parent.fkind() {
+            "block" => break,
+            "arguments"
+            | "call_expression"
+            | "field_expression"
+            | "parenthesized_expression"
+            | "expression_statement"
+            | "let_declaration" => stmt = parent,
+            _ => return false,
+        }
+    }
+    let Some(decl) = std::iter::successors(stmt.prev_named_sibling(), |n| n.prev_named_sibling())
+        .find(|n| !n.is_extra())
+        .filter(|n| n.fkind() == "let_declaration" && n.child_by_field_name("type").is_none())
+    else {
+        return false;
+    };
+    immutable_let_value(decl, code, node_str(word, code)).is_some_and(|v| {
+        literal_words(v, false)
+            || (matches!(v.fkind(), "if_expression" | "match_expression")
+                && fixed_choice_words(v, false))
     })
 }
 

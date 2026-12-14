@@ -3,7 +3,7 @@
 use super::preparation::Preparation;
 use super::source::ParsedSource;
 use crate::auth_analysis;
-use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg_with_mongo, export_summaries};
+use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg_with_project_scope, export_summaries};
 use crate::cfg_analysis;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
@@ -14,8 +14,17 @@ use crate::symbol::Lang;
 use crate::utils::Config;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Path-dependent lookups used while building a JS or TS file.
+#[derive(Clone, Default)]
+pub(super) struct JsContext {
+    pub(super) contract_path: Option<PathBuf>,
+    pub(super) decorator_metadata: bool,
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) provider_metadata: Option<bool>,
+}
 
 /// Level 2: adds CFG graph, summaries, lang rules on top of ParsedSource.
 pub(super) struct ParsedFile<'a> {
@@ -23,6 +32,7 @@ pub(super) struct ParsedFile<'a> {
     pub(super) file_cfg: std::sync::Arc<FileCfg>,
     pub(super) lang_rules: LangAnalysisRules,
     pub(super) has_lang_rules: bool,
+    pub(super) js_context: JsContext,
     /// Per-body SSA + const-prop + type-fact cache, lazily populated on first
     /// request and indexed by `BodyId.0`.  Was being recomputed 2-3× per body
     /// across `run_cfg_analyses_with_lowered` (cfg analyses + state analyses)
@@ -30,6 +40,9 @@ pub(super) struct ParsedFile<'a> {
     /// `build_body_const_facts` accounted for 13.6% of wall-clock and a
     /// single-pass cache collapses that to ~4.5%.
     pub(super) body_const_facts_cache: OnceCell<Vec<Option<cfg_analysis::BodyConstFacts>>>,
+    /// File-scope integer facts of a C or C++ file, shared by every string
+    /// copy proof in the file.
+    pub(super) c_file_constants: OnceCell<cfg_analysis::buffers::FileConstants>,
 }
 
 impl<'a> ParsedFile<'a> {
@@ -40,7 +53,7 @@ impl<'a> ParsedFile<'a> {
         scan_root: Option<&Path>,
         preparation: Preparation<'_>,
     ) -> NyxResult<Option<Self>> {
-        if let Some(parsed) = preparation.load(bytes, path, scan_root) {
+        if let Some(parsed) = preparation.load(bytes, path, cfg, scan_root) {
             return Ok(Some(parsed));
         }
         Ok(ParsedSource::try_new(bytes, path, scan_root)?
@@ -48,13 +61,15 @@ impl<'a> ParsedFile<'a> {
     }
 
     pub(super) fn from_source(source: ParsedSource<'a>, cfg: &Config) -> Self {
-        let (file_cfg, lang_rules, has_lang_rules) = Self::build_file_cfg(&source, cfg);
+        let (file_cfg, lang_rules, has_lang_rules, js_context) = Self::build_file_cfg(&source, cfg);
         Self {
             source,
             file_cfg: std::sync::Arc::new(file_cfg),
             lang_rules,
             has_lang_rules,
+            js_context,
             body_const_facts_cache: OnceCell::new(),
+            c_file_constants: OnceCell::new(),
         }
     }
 
@@ -62,7 +77,7 @@ impl<'a> ParsedFile<'a> {
     pub(super) fn build_file_cfg(
         source: &ParsedSource<'_>,
         cfg: &Config,
-    ) -> (FileCfg, LangAnalysisRules, bool) {
+    ) -> (FileCfg, LangAnalysisRules, bool, JsContext) {
         let mut lang_rules = build_lang_rules(cfg, source.lang_slug);
         // Single-file scans rarely have a nearby package.json, so the
         // project-level `FrameworkContext` misses frameworks the file
@@ -107,21 +122,62 @@ impl<'a> ParsedFile<'a> {
         let _go_key_scope = (source.lang_slug == "go").then(|| {
             crate::cfg::go_private_keys::Scope::enter(cfg.go_private_keys.as_deref(), source.path)
         });
+        #[cfg(not(feature = "dynamic"))]
+        let _flask_registrations = crate::cfg::FlaskRegistrationScope::enter(
+            cfg.flask_registrations.as_deref(),
+            source.path,
+        );
+        let contracts = cfg.js_http_contracts.as_deref();
+        let contract_path = contracts.and_then(|_| source.path.canonicalize().ok());
         let _http_request_scope =
-            crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
-        let mut file_cfg = build_cfg_with_mongo(
+            crate::cfg::JsHttpRequestScope::enter(contracts, contract_path.as_deref());
+        #[cfg(not(feature = "dynamic"))]
+        let mut provider_metadata = None;
+        // Included files inherit their caller's traits. An external crate or Cargo
+        // dependency can also shadow the standard library in a child module.
+        let standard_map_scope = source.lang_slug == "rust"
+            && cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(source.path))
+            && cfg
+                .rust_crate_scopes
+                .as_ref()
+                .is_none_or(|scopes| scopes.standard_map_scope(source.path));
+        let mut file_cfg = build_cfg_with_project_scope(
             &source.tree,
             source.bytes,
             source.lang_slug,
             &source.file_path_str,
             rules_ref,
             cfg.go_mongo_packages.as_deref(),
+            crate::cfg::CfgProjectScope {
+                rust: crate::cfg::RustProjectScope {
+                    standard_maps: standard_map_scope,
+                    standard_vectors: standard_map_scope
+                        && cfg
+                            .rust_crate_scopes
+                            .as_ref()
+                            .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
+                },
+                callback_macro_headers: cfg.callback_macro_headers.as_ref(),
+            },
         );
 
         if source.lang_slug == "cpp"
             && let Some(defaults) = &cfg.cpp_variadic_defaults
         {
             defaults.apply(source.path, source.bytes, &mut file_cfg);
+        }
+        if source.lang_slug == "cpp"
+            && let Some(headers) = &cfg.cpp_reference_headers
+        {
+            headers.apply(
+                source.path,
+                source.tree.root_node(),
+                source.bytes,
+                &mut file_cfg,
+            );
         }
 
         // Phase 04: when the scan paths produced a project ModuleGraph,
@@ -140,12 +196,38 @@ impl<'a> ParsedFile<'a> {
                 source.lang_slug,
             );
             if !bindings.is_empty() {
+                #[cfg(not(feature = "dynamic"))]
+                if matches!(source.lang_slug, "typescript" | "tsx")
+                    && bindings.iter().any(|b| {
+                        matches!(
+                            b.source_module.as_str(),
+                            "@nestjs/typeorm" | "@nestjs/common"
+                        )
+                    })
+                {
+                    let emit = graph.emits_provider_metadata(source.path);
+                    provider_metadata = Some(emit);
+                    crate::cfg::ts_repository::mark(
+                        &mut file_cfg.bodies,
+                        &source.tree,
+                        source.lang_slug,
+                        source.bytes,
+                        &bindings,
+                        emit,
+                    );
+                }
                 graph.record_imports_for_file(source.path.to_path_buf(), bindings.clone());
                 file_cfg.resolved_imports = bindings;
             }
         }
 
-        (file_cfg, lang_rules, has_lang_rules)
+        let js_context = JsContext {
+            contract_path,
+            decorator_metadata,
+            #[cfg(not(feature = "dynamic"))]
+            provider_metadata,
+        };
+        (file_cfg, lang_rules, has_lang_rules, js_context)
     }
 
     /// Per-body const-fact cache, computed once on first request and shared
@@ -332,7 +414,7 @@ impl<'a> ParsedFile<'a> {
     ) {
         let caller_lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::Rust);
         let scan_root_str = scan_root.map(|p| p.to_string_lossy());
-        let namespace = crate::symbol::namespace_with_package(
+        let (namespace, package_prefix_len) = crate::symbol::namespace_with_path_offset(
             &self.source.file_path_str,
             scan_root_str.as_deref(),
             module_graph,
@@ -345,6 +427,11 @@ impl<'a> ParsedFile<'a> {
             tree: &self.source.tree,
             bytes: self.source.bytes,
             file_rel: &namespace,
+            package_prefix_len: if cfg!(feature = "dynamic") {
+                0
+            } else {
+                package_prefix_len
+            },
         };
         let (summaries, bodies) = crate::taint::extract_ssa_artifacts_from_file_cfg(
             &self.file_cfg,
@@ -401,7 +488,7 @@ impl<'a> ParsedFile<'a> {
     ) {
         let caller_lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::Rust);
         let scan_root_str = scan_root.map(|p| p.to_string_lossy());
-        let namespace = crate::symbol::namespace_with_package(
+        let (namespace, package_prefix_len) = crate::symbol::namespace_with_path_offset(
             &self.source.file_path_str,
             scan_root_str.as_deref(),
             module_graph,
@@ -410,6 +497,11 @@ impl<'a> ParsedFile<'a> {
             tree: &self.source.tree,
             bytes: self.source.bytes,
             file_rel: &namespace,
+            package_prefix_len: if cfg!(feature = "dynamic") {
+                0
+            } else {
+                package_prefix_len
+            },
         };
         crate::taint::lower_all_functions_from_bodies(
             &self.file_cfg,

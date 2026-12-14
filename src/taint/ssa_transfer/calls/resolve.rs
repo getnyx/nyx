@@ -449,7 +449,23 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
     );
 
     #[cfg(not(feature = "dynamic"))]
-    let result = {
+    let result = if transfer.lang == Lang::TypeScript
+        && let Some(local) = decl.class
+    {
+        imported_provider_method(transfer, local, callee, arity_hint)
+            .map(Rc::new)
+            .or_else(|| {
+                resolve_callee_uncached(
+                    transfer,
+                    callee,
+                    caller_func,
+                    call_ordinal,
+                    arity_hint,
+                    receiver_type,
+                    None,
+                )
+            })
+    } else {
         // The name-based result does not depend on `dispatch`.  A dispatching
         // lookup (sink detection) takes it through the memo entry of the plain
         // lookup of the same call, which the transfer of that call shares, so
@@ -515,6 +531,35 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
         }
     });
     result
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Nest's module registration fixes the provider token. Restrict method
+/// lookup to the class in the file that supplies the controller's import.
+fn imported_provider_method(
+    transfer: &SsaTaintTransfer,
+    local: &str,
+    callee: &str,
+    arity: Option<usize>,
+) -> Option<ResolvedSummary> {
+    let globals = transfer.global_summaries?;
+    let imports = transfer.cross_package_imports.or_else(|| {
+        globals
+            .get_cross_package_imports(transfer.namespace)
+            .map(|map| map.as_ref())
+    })?;
+    let provider = imports.get(local)?;
+    let mut methods = globals
+        .ssa_keys_by_qualified(provider.lang, &provider.namespace, callee_leaf_name(callee))
+        .iter()
+        .filter(|key| key.container == provider.name && key.accepts_arity(arity));
+    let key = methods.next()?;
+    if methods.next().is_some() {
+        return None;
+    }
+    globals
+        .get_ssa(key)
+        .map(|s| convert_ssa_to_resolved_for_caller(s, Some(transfer.namespace)))
 }
 
 fn resolve_callee_uncached(
@@ -589,6 +634,7 @@ fn resolve_callee_steps(
             // Try local summaries (already FuncKey-keyed)
             if let Some(ls) = transfer.local_summaries.get(real_key) {
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps: ls.source_caps,
                     sanitizer_caps: ls.sanitizer_caps,
                     sink_caps: ls.sink_caps,
@@ -603,6 +649,7 @@ fn resolve_callee_steps(
                     param_to_return_strip: vec![],
                     param_container_to_return: vec![],
                     param_to_container_store: vec![],
+                    reference_writes: Default::default(),
                     return_type: None,
                     return_abstract: None,
                     source_to_callback: vec![],
@@ -671,6 +718,7 @@ fn resolve_callee_steps(
                     }
                 }
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps,
                     sanitizer_caps,
                     sink_caps,
@@ -681,6 +729,7 @@ fn resolve_callee_steps(
                     param_to_return_strip: vec![],
                     param_container_to_return: vec![],
                     param_to_container_store: vec![],
+                    reference_writes: Default::default(),
                     return_type: None,
                     return_abstract: None,
                     source_to_callback: vec![],
@@ -917,6 +966,7 @@ fn resolve_callee_steps(
     if let Some(key) = resolve_local_func_key_query(transfer.local_summaries, &build_query()) {
         if let Some(ls) = transfer.local_summaries.get(&key) {
             return Some(ResolvedSummary {
+                selector: None,
                 source_caps: ls.source_caps,
                 sanitizer_caps: ls.sanitizer_caps,
                 sink_caps: ls.sink_caps,
@@ -931,6 +981,7 @@ fn resolve_callee_steps(
                 param_to_return_strip: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -973,6 +1024,7 @@ fn resolve_callee_steps(
     if let Some(gs) = transfer.global_summaries {
         let widened = gs.resolve_callee_widened(&build_query());
         let convert = |fs: &crate::summary::FuncSummary| ResolvedSummary {
+            selector: None,
             source_caps: fs.source_caps(),
             sanitizer_caps: fs.sanitizer_caps(),
             sink_caps: fs.sink_caps(),
@@ -990,6 +1042,7 @@ fn resolve_callee_steps(
             param_to_return_strip: vec![],
             param_container_to_return: vec![],
             param_to_container_store: vec![],
+            reference_writes: Default::default(),
             return_type: None,
             return_abstract: None,
             source_to_callback: vec![],
@@ -1046,6 +1099,7 @@ fn resolve_callee_steps(
             && let Some(fs) = gs.get_for_interop(&edge.to)
         {
             return Some(ResolvedSummary {
+                selector: None,
                 source_caps: fs.source_caps(),
                 sanitizer_caps: fs.sanitizer_caps(),
                 sink_caps: fs.sink_caps(),
@@ -1060,6 +1114,7 @@ fn resolve_callee_steps(
                 param_to_return_strip: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -1115,6 +1170,7 @@ fn resolve_callee_steps(
             // Try local summaries (already FuncKey-keyed)
             if let Some(ls) = transfer.local_summaries.get(real_key) {
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps: ls.source_caps,
                     sanitizer_caps: ls.sanitizer_caps,
                     sink_caps: ls.sink_caps,
@@ -1129,6 +1185,7 @@ fn resolve_callee_steps(
                     param_to_return_strip: vec![],
                     param_container_to_return: vec![],
                     param_to_container_store: vec![],
+                    reference_writes: Default::default(),
                     return_type: None,
                     return_abstract: None,
                     source_to_callback: vec![],
@@ -1199,6 +1256,7 @@ fn resolve_callee_steps(
                     }
                 }
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps,
                     sanitizer_caps,
                     sink_caps,
@@ -1209,6 +1267,7 @@ fn resolve_callee_steps(
                     param_to_return_strip: vec![],
                     param_container_to_return: vec![],
                     param_to_container_store: vec![],
+                    reference_writes: Default::default(),
                     return_type: None,
                     return_abstract: None,
                     source_to_callback: vec![],
@@ -1469,10 +1528,23 @@ fn resolve_callee_steps(
     // same qualified-first policy as the global resolver.
     if let Some(key) = local_key.as_ref() {
         if let Some(ls) = transfer.local_summaries.get(key) {
+            // A recursive call cannot establish its own property-key flow.
+            // The direct write supplies parameter evidence during SSA extraction.
+            let sink_caps = if transfer.recording_summary
+                && matches!(transfer.lang, Lang::JavaScript | Lang::TypeScript)
+                && callee == caller_func
+                && key.name == caller_func
+                && ls.tainted_sink_params.is_empty()
+            {
+                ls.sink_caps - Cap::PROTOTYPE_POLLUTION
+            } else {
+                ls.sink_caps
+            };
             let mut resolved = ResolvedSummary {
+                selector: None,
                 source_caps: ls.source_caps,
                 sanitizer_caps: ls.sanitizer_caps,
-                sink_caps: ls.sink_caps,
+                sink_caps,
                 param_to_sink: ls
                     .tainted_sink_params
                     .iter()
@@ -1484,6 +1556,7 @@ fn resolve_callee_steps(
                 param_to_return_strip: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -1581,6 +1654,7 @@ fn resolve_callee_steps(
             && let Some(fs) = gs.get_for_interop(&edge.to)
         {
             return Some(ResolvedSummary {
+                selector: None,
                 source_caps: fs.source_caps(),
                 sanitizer_caps: fs.sanitizer_caps(),
                 sink_caps: fs.sink_caps(),
@@ -1595,6 +1669,7 @@ fn resolve_callee_steps(
                 param_to_return_strip: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],

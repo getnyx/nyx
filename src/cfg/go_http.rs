@@ -292,7 +292,7 @@ fn writer_parameter<'t>(mut name: Node<'t>, parameters: Node, code: &'t [u8]) ->
     None
 }
 
-fn is_writer_type<'t>(mut ty: Node<'t>, code: &'t [u8]) -> Option<()> {
+pub(super) fn is_writer_type<'t>(mut ty: Node<'t>, code: &'t [u8]) -> Option<()> {
     for _ in 0..MAX_DEPTH {
         match ty.fkind() {
             "qualified_type" => {
@@ -362,6 +362,13 @@ fn status_is<'t>(
         }
     }
     false
+}
+
+pub(crate) fn is_read_all(call: Node, code: &[u8]) -> bool {
+    selector_call(call, code).is_some_and(|(q, method)| {
+        method == "ReadAll"
+            && go_import_at(q, code).is_some_and(|i| matches!(i.path.as_str(), "io" | "io/ioutil"))
+    })
 }
 
 pub(super) fn selector_call<'n, 'c>(call: Node<'n>, code: &'c [u8]) -> Option<(Node<'n>, &'c str)> {

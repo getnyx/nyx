@@ -281,6 +281,59 @@ fn adding_an_unrelated_javascript_file_keeps_existing_units() {
 }
 
 #[test]
+fn adding_an_unrelated_rust_file_keeps_existing_units() {
+    let _g = lock();
+    let p = Project::empty();
+    std::fs::create_dir(p.root.join("src")).expect("mkdir");
+    p.write(
+        "Cargo.toml",
+        "[package]\nname='catalog'\nversion='0.0.0'\nedition='2021'\n",
+    );
+    p.write(
+        "src/lib.rs",
+        "pub mod model;\npub mod route;\npub mod tally;\n",
+    );
+    p.write(
+        "src/model.rs",
+        "pub struct PageRequest { pub label: String }\npub struct PageResponse;\n\
+         impl PageRequest { pub fn param(&self, _: &str) -> String { self.label.clone() } }\n",
+    );
+    p.write(
+        "src/route.rs",
+        "pub fn catalog(view: &super::model::PageRequest) -> super::model::PageResponse {\n    \
+         let label = format!(\"items/{}\", view.param(\"key\"));\n    \
+         let _entry = std::fs::read_to_string(&label);\n    \
+         super::model::PageResponse\n}\n",
+    );
+    p.write(
+        "src/tally.rs",
+        "pub fn next(value: u32) -> u32 {\n    value.wrapping_add(1)\n}\n",
+    );
+    // The route's result reads sibling files, so it is analysed on every
+    // scan. That must not reopen the other files.
+    let check = |what: &str| {
+        let (diags, stats) = p.indexed(false);
+        assert_same(&p.full(), &diags, &p.root, what);
+        let (verified, vstats) = p.indexed(true);
+        assert_eq!(vstats.verify_mismatches, 0, "{what}");
+        assert_same(&diags, &verified, &p.root, what);
+        (diags, stats)
+    };
+    let (cold, _) = check("cold");
+    assert_eq!(
+        cold.iter()
+            .any(|d| d.path.ends_with("route.rs") && d.id.starts_with("taint-unsanitised-flow")),
+        !cfg!(feature = "dynamic")
+    );
+    p.write("src/notes.rs", "pub const NOTE: u32 = 7;\n");
+    let (_, stats) = check("added unrelated Rust file");
+    assert!(
+        stats.units_reused >= 2 && stats.units_analysed <= 2,
+        "an undeclared file must not drop the cached results: {stats:?}"
+    );
+}
+
+#[test]
 fn changing_a_callee_updates_its_caller() {
     let _g = lock();
     let p = Project::from_fixture("cross_file_ssa_sanitizer");
@@ -298,6 +351,186 @@ fn changing_a_callee_updates_its_caller() {
     p.write("sanitizer.py", "def clean_html(data):\n    return data\n");
     p.step("callee now passes through");
     let _ = before;
+}
+
+#[test]
+fn python_condition_helper_summary_reads_only_its_selected_argument() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "catalog.py",
+        "def available(name, note):\n    return bool(open(name))\n",
+    );
+    for (condition, expected) in [
+        ("if not available(entry, 'memo'):", true),
+        ("while available(entry, 'memo'):", true),
+        ("if active and available(entry, 'memo'):", true),
+        ("if available(note='memo', name=entry):", true),
+        ("if available(note=entry, name='catalog'):", false),
+        ("if available('catalog', entry):", false),
+        ("if available('catalog', 'memo'):", false),
+        ("if active:", false),
+    ] {
+        project.write("reader.py", &format!("from catalog import available\ndef read(active):\n    entry = input()\n    {condition}\n        return True\n"));
+        let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+        let flows: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+            .collect();
+        assert_eq!(
+            !flows.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{condition} {flows:?}"
+        );
+    }
+}
+
+#[test]
+fn python_condition_helper_requires_the_imported_function_to_run() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    std::fs::create_dir(project.root.join("views")).unwrap();
+    project.write("views/__init__.py", "");
+    project.write(
+        "unrelated.py",
+        "def consult(name):\n    open(name)\n    return True\n",
+    );
+    for (definition, import, expression, expected) in [
+        (
+            "def consult(*, path, note):\n    open(path)\n    return True",
+            "from .catalog import consult as check",
+            "check(note='memo', path=entry)",
+            true,
+        ),
+        (
+            "def consult(*, path, note):\n    open(path)\n    return True",
+            "from .catalog import consult as check",
+            "check(note=entry, path='fixed')",
+            false,
+        ),
+        (
+            "def consult(name):\n    open(name)\n    return True",
+            "from missing import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "def consult(name):\n    open(name)\n    return True",
+            "import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "def consult(name):\n    yield open(name)",
+            "from .catalog import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "async def consult(name):\n    open(name)\n    return True",
+            "from .catalog import consult",
+            "consult(entry)",
+            false,
+        ),
+        (
+            "async def consult(name):\n    open(name)\n    return True",
+            "from .catalog import consult",
+            "await consult(entry)",
+            true,
+        ),
+        (
+            "def consult(name, enabled=True):\n    if enabled:\n        open(name)\n    return True",
+            "from .catalog import consult",
+            "consult(entry, False)",
+            false,
+        ),
+        (
+            "def consult(name, enabled=True):\n    if enabled:\n        open(name)\n    return True",
+            "from .catalog import consult",
+            "consult(entry, True)",
+            true,
+        ),
+    ] {
+        project.write("views/catalog.py", definition);
+        project.write("views/reader.py", &format!("{import}\nasync def read():\n    entry = input()\n    if {expression}:\n        return True\n"));
+        let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+        let flows: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+            .collect();
+        assert_eq!(
+            !flows.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{import} {expression} {flows:?}"
+        );
+        assert!(
+            flows
+                .iter()
+                .all(|f| Path::new(&f.path).ends_with("views/catalog.py"))
+        );
+    }
+}
+
+#[test]
+fn python_condition_helper_resolves_its_local_declaration() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write("reader.py", "def available(name):\n    def other():\n        yield 1\n    open(name)\n    return True\n\ndef read():\n    entry = input()\n    if available(entry):\n        return True\n");
+    let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+    assert_eq!(
+        findings
+            .iter()
+            .any(|f| f.id.starts_with("taint-unsanitised-flow")),
+        !cfg!(feature = "dynamic")
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn python_condition_helper_refreshes_a_persisted_index() {
+    let _guard = lock();
+    let project = Project::empty();
+    project.write(
+        "catalog.py",
+        "def available(name):\n    open(name)\n    return True\n",
+    );
+    project.write("reader.py", "from catalog import available\ndef read():\n    entry = input()\n    if available(entry):\n        return True\n");
+    let (first, _) = project.indexed(false);
+    assert!(
+        first
+            .iter()
+            .any(|f| f.id.starts_with("taint-unsanitised-flow"))
+    );
+    {
+        let conn = rusqlite::Connection::open(&project.db).unwrap();
+        let rows = conn.execute("UPDATE function_summaries SET summary = json_remove(summary, '$.python_predicate_signature') WHERE name = 'available' AND json_type(summary, '$.python_predicate_signature') = 'object'", []).unwrap();
+        assert_eq!(rows, 1);
+        conn.execute(
+            "UPDATE nyx_metadata SET value = '12' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let (migrated, stats) = project.indexed(false);
+    assert!(stats.units_analysed > 0);
+    assert_same(
+        &first,
+        &migrated,
+        &project.root,
+        "prior Python predicate schema",
+    );
+    assert_eq!(
+        project
+            .step("reopened Python predicate index")
+            .units_analysed,
+        0
+    );
 }
 
 #[test]
@@ -1030,4 +1263,696 @@ func (*Desk) Reserve(input string) (Slot,error) { return Slot{Bucket:"common", M
     check(provider, &[5, 11]);
     project.write("vendor/modules.txt", manifest);
     check(provider, &[11]);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_parser_follows_each_registered_blueprint_across_factory_edits() {
+    let _guard = lock();
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("pages")).unwrap();
+    project.write("pages/__init__.py", "");
+    for view in ["catalog", "notes", "shared"] {
+        let source = format!(
+            r#"from flask import Blueprint, redirect
+from flask_apispec import use_kwargs
+from marshmallow import fields
+
+bp = Blueprint("{view}", __name__)
+
+@bp.get("/{view}")
+@use_kwargs({{"name": fields.Str()}})
+def {view}(name=None):
+    return redirect(name)
+"#
+        );
+        project.write(&format!("pages/{view}.py"), &source);
+    }
+    let factory = r#"from flask import Flask
+from .catalog import bp as catalog
+from .notes import bp as notes
+from .shared import bp as shared
+
+class LocalParser:
+    def parse(self, *args, **kwargs):
+        return {"name": "/about"}
+
+def internal():
+    app = Flask(__name__)
+    SETTING
+    app.register_blueprint(catalog)
+    app.register_blueprint(shared)
+    return app
+
+def public():
+    app = Flask(__name__)
+    app.register_blueprint(notes)
+    app.register_blueprint(shared)
+    return app
+"#;
+    for (setting, expected) in [
+        (
+            "app.config['APISPEC_WEBARGS_PARSER'] = LocalParser()",
+            vec!["notes", "shared"],
+        ),
+        ("pass", vec!["catalog", "notes", "shared"]),
+    ] {
+        project.write("pages/factory.py", &factory.replace("SETTING", setting));
+        let (diagnostics, _) = project.indexed(false);
+        assert_same(&project.full(), &diagnostics, &project.root, setting);
+        let mut hits: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.id.starts_with("taint-open-redirect"))
+            .map(|d| Path::new(&d.path).file_stem().unwrap().to_str().unwrap())
+            .collect();
+        hits.sort_unstable();
+        assert_eq!(hits, expected);
+    }
+    project.write(
+        "pages/flask_apispec.py",
+        "def use_kwargs(schema):\n    return lambda view: lambda: view(name='/about')\n",
+    );
+    let (shadowed, _) = project.indexed(false);
+    assert_same(
+        &project.full(),
+        &shadowed,
+        &project.root,
+        "project-local parser",
+    );
+    assert!(
+        !shadowed
+            .iter()
+            .any(|d| d.id.starts_with("taint-open-redirect"))
+    );
+}
+
+const SHOP_FORMS: &str = r#"from marshmallow import Schema, fields, pre_load, validate
+
+
+class ShopSchema(Schema):
+    homepage = fields.Url()
+    title = fields.Str()
+    stock = fields.Int()
+    tier = fields.Str(validate=validate.OneOf(["basic", "plus"]))
+    secret = fields.Str(dump_only=True)
+    opened = fields.DateTime(attribute="opened_on")
+
+    @pre_load
+    def unwrap(self, data, **kwargs):
+        data = data["shop"]
+        if not data.get("homepage", True):
+            del data["homepage"]
+        return data
+
+
+shop_schema = ShopSchema()
+"#;
+
+const SHOP_REMOTE: &str = "import requests\n\n\ndef probe(address):\n    reply = requests.get(address, timeout=3)\n    return reply.ok\n";
+
+fn shop_project() -> Project {
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("shop")).unwrap();
+    project.write("shop/__init__.py", "");
+    project.write("shop/remote.py", SHOP_REMOTE);
+    project.write("shop/forms.py", SHOP_FORMS);
+    project
+}
+
+fn flow_files(project: &Project, config: &nyx_scanner::utils::config::Config) -> Vec<String> {
+    let findings = nyx_scanner::scan_no_index(&project.root, config).unwrap();
+    let mut files: Vec<_> = findings
+        .iter()
+        .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+        .map(|f| {
+            Path::new(&f.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
+#[test]
+fn flask_parser_fields_reach_helpers_through_imported_schemas_and_keyword_mappings() {
+    let _guard = lock();
+    let project = shop_project();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let library = "from flask_jwt_extended import jwt_required";
+    let local = "def jwt_required(view):\n    def inner(**kw):\n        kw['homepage'] = 'https://shop.example.org'\n        return view(**kw)\n    return inner";
+    for (imports, decorators, signature, body, expected) in [
+        (
+            library,
+            "@jwt_required\n@use_kwargs(shop_schema)\n@marshal_with(shop_schema)",
+            "**kwargs",
+            "if kwargs.get('homepage') and not remote.probe(kwargs['homepage']):\n        abort(400)",
+            true,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)\n@marshal_with(shop_schema)",
+            "**kwargs",
+            "if not remote.probe(kwargs['homepage']):\n        abort(400)\n    return kwargs",
+            true,
+        ),
+        (
+            library,
+            "@jwt_required()\n@use_kwargs(ShopSchema())",
+            "homepage=None, **kwargs",
+            "if not remote.probe(homepage):\n        abort(400)",
+            true,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "target = kwargs.get('homepage')\n    requests.get(target, timeout=3)",
+            true,
+        ),
+        (
+            "from webargs.flaskparser import use_args",
+            "@use_args(shop_schema, location='json')",
+            "payload",
+            "remote.probe(payload['homepage'])",
+            true,
+        ),
+        // flask-apispec encodes the returned text as JSON; a plain webargs view returns HTML.
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "return kwargs['title']",
+            false,
+        ),
+        (
+            "from webargs.flaskparser import use_kwargs as parse_body",
+            "@parse_body(shop_schema)",
+            "**kwargs",
+            "return kwargs['title']",
+            true,
+        ),
+        // A local decorator of the same name can replace the arguments.
+        (
+            local,
+            "@jwt_required\n@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@jwt_required",
+            "**kwargs",
+            "remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['stock'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['tier'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs.get('secret'))",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs['opened_on'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "remote.probe(kwargs.get('mirror', 'https://shop.example.org'))",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(ShopSchema(only=('title',)))",
+            "**kwargs",
+            "remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "kwargs['homepage'] = 'https://shop.example.org'\n    remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "kwargs = {'homepage': 'https://shop.example.org'}\n    remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "**kwargs",
+            "settings = kwargs\n    settings['homepage'] = 'https://shop.example.org'\n    remote.probe(kwargs['homepage'])",
+            false,
+        ),
+        (
+            library,
+            "@use_kwargs(shop_schema)",
+            "homepage=None",
+            "homepage = 'https://shop.example.org'\n    remote.probe(homepage)",
+            false,
+        ),
+    ] {
+        project.write(
+            "shop/views.py",
+            &format!(
+                "import requests\nfrom flask import Blueprint, abort\nfrom flask_apispec import use_kwargs, marshal_with\n{imports}\nfrom . import remote\nfrom .forms import ShopSchema, shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n{decorators}\ndef edit({signature}):\n    {body}\n    return 'saved'\n"
+            ),
+        );
+        let files = flow_files(&project, &config);
+        assert_eq!(
+            !files.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{decorators} {signature} {body} {files:?}"
+        );
+    }
+}
+
+#[test]
+fn flask_project_module_named_like_a_decorator_library_is_not_trusted() {
+    let _guard = lock();
+    let project = shop_project();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "shop/views.py",
+        "from flask import Blueprint\nfrom flask_apispec import use_kwargs\nfrom flask_login import login_required\nfrom . import remote\nfrom .forms import shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n@login_required\n@use_kwargs(shop_schema)\ndef edit(homepage=None):\n    remote.probe(homepage)\n    return 'saved'\n",
+    );
+    assert_eq!(
+        !flow_files(&project, &config).is_empty(),
+        !cfg!(feature = "dynamic")
+    );
+    // A project module of the same name decides what the view receives.
+    project.write(
+        "shop/flask_login.py",
+        "def login_required(view):\n    def inner(**kw):\n        kw['homepage'] = 'https://shop.example.org'\n        return view(**kw)\n    return inner\n",
+    );
+    assert!(flow_files(&project, &config).is_empty());
+}
+
+#[test]
+fn flask_schema_load_hooks_keep_request_text_unless_replaced_by_constants() {
+    let _guard = lock();
+    let project = shop_project();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "shop/views.py",
+        "from flask import Blueprint\nfrom flask_apispec import use_kwargs\nfrom . import remote\nfrom .forms import shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n@use_kwargs(shop_schema)\ndef edit(**kwargs):\n    remote.probe(kwargs['homepage'])\n    return 'saved'\n",
+    );
+    let hook = |decorator: &str, body: &str| {
+        format!(
+            "from marshmallow import Schema, fields, {decorator}\n\n\nclass ShopSchema(Schema):\n    homepage = fields.Url()\n    title = fields.Str()\n\n    @{decorator}\n    def adjust(self, data, **kwargs):\n        {body}\n\n\nshop_schema = ShopSchema()\n"
+        )
+    };
+    for (forms, expected) in [
+        (hook("pre_load", "return data['shop']"), true),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = data['homepage'].strip()\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "return {'homepage': data['homepage'].lower(), 'title': 'shop'}",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "pre_load",
+                "return {'homepage': 'https://shop.example.org', 'title': data.get('title')}",
+            ),
+            false,
+        ),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        return data",
+            ),
+            false,
+        ),
+        (
+            hook(
+                "post_load",
+                "if data.get('title'):\n            data['homepage'] = 'https://shop.example.org'\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        data.update(data.pop('extra', {}))\n        return data",
+            ),
+            true,
+        ),
+        // Code that receives the payload or an alias of it can restore the request value.
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        restore(data)\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "copy = data\n        data['homepage'] = 'https://shop.example.org'\n        copy['homepage'] = copy['title']\n        return data",
+            ),
+            true,
+        ),
+        (
+            hook(
+                "post_load",
+                "data['homepage'] = 'https://shop.example.org'\n        put = data.__setitem__\n        put('homepage', data['title'])\n        return data",
+            ),
+            true,
+        ),
+        // A loaded object is not the keyword mapping this parser passes.
+        (hook("post_load", "return Shop(**data)"), false),
+    ] {
+        project.write("shop/forms.py", &forms);
+        let files = flow_files(&project, &config);
+        assert_eq!(
+            !files.is_empty(),
+            expected && !cfg!(feature = "dynamic"),
+            "{forms} {files:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_imported_schema_edit_refreshes_an_indexed_view() {
+    let _guard = lock();
+    let project = shop_project();
+    project.write(
+        "shop/views.py",
+        "from flask import Blueprint\nfrom flask_apispec import use_kwargs\nfrom . import remote\nfrom .forms import shop_schema\n\nbp = Blueprint('shop', __name__)\n\n\n@bp.route('/shop', methods=('PUT',))\n@use_kwargs(shop_schema)\ndef edit(**kwargs):\n    remote.probe(kwargs['homepage'])\n    return 'saved'\n",
+    );
+    for (forms, expected) in [
+        (SHOP_FORMS.to_owned(), 1),
+        (
+            SHOP_FORMS.replace("homepage = fields.Url()", "homepage = fields.Int()"),
+            0,
+        ),
+        (SHOP_FORMS.to_owned(), 1),
+    ] {
+        project.write("shop/forms.py", &forms);
+        let (diagnostics, _) = project.indexed(false);
+        assert_same(&project.full(), &diagnostics, &project.root, &forms);
+        let hits = diagnostics
+            .iter()
+            .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+            .count();
+        assert_eq!(hits.min(1), expected, "{forms}");
+    }
+}
+
+const PAGE_VIEWS: &str = r#"from flask import Blueprint, Response
+from flask_apispec import marshal_with
+from flask_cors import cross_origin
+from flask_jwt_extended import jwt_required
+from marshmallow import Schema, fields
+
+from .models import Page
+
+bp = Blueprint('pages', __name__)
+
+
+class PageSchema(Schema):
+    name = fields.Str()
+
+
+page_schema = PageSchema()
+
+
+class HtmlPage(Response):
+    default_mimetype = 'text/html'
+
+
+def html_page(text):
+    return Response(text, mimetype='text/html')
+
+
+def as_page(view):
+    return view
+
+
+@bp.route('/pages/<name>')
+DECORATORS
+def show(name):
+    BODY
+"#;
+
+#[test]
+fn flask_apispec_wrapper_encodes_returned_objects_as_json() {
+    let _guard = lock();
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("pages")).unwrap();
+    project.write("pages/__init__.py", "");
+    project.write(
+        "pages/models.py",
+        "class Page:\n    query = None\n\n    def __init__(self, name):\n        self.name = name\n",
+    );
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let reported = |decorators: &str, body: &str| {
+        project.write(
+            "pages/views.py",
+            &PAGE_VIEWS
+                .replace("DECORATORS", decorators)
+                .replace("BODY", body),
+        );
+        flow_files(&project, &config).contains(&"views.py".to_owned())
+    };
+    let model = "page = Page(name)\n    return page";
+    for (decorators, body, expected) in [
+        // The wrapper dumps anything but a werkzeug Response through the schema as JSON.
+        ("@marshal_with(page_schema)", model, false),
+        (
+            "@jwt_required\n@marshal_with(page_schema)",
+            "page = Page.query.filter_by(name=name).first()\n    return page",
+            false,
+        ),
+        (
+            "@cross_origin()\n@marshal_with(page_schema)",
+            "return '<b>' + name + '</b>', 200",
+            false,
+        ),
+        // Explicit headers can make the JSON text an HTML document.
+        (
+            "@marshal_with(page_schema)",
+            "page = Page(name)\n    return page, 200, {'Content-Type': 'text/html'}",
+            true,
+        ),
+        // A Response, built here or by a helper or a subclass, is sent unchanged.
+        (
+            "@marshal_with(page_schema)",
+            "page = Response('<b>' + name + '</b>')\n    return page",
+            true,
+        ),
+        (
+            "@marshal_with(page_schema)",
+            "page = html_page('<b>' + name + '</b>')\n    return page",
+            true,
+        ),
+        (
+            "@marshal_with(page_schema)",
+            "page = HtmlPage('<b>' + name + '</b>')\n    return page",
+            true,
+        ),
+        // flask-cors below the wrapper turns the text into a Response first.
+        (
+            "@marshal_with(page_schema)\n@cross_origin()",
+            "return '<b>' + name + '</b>'",
+            true,
+        ),
+        // A project decorator can render the value itself.
+        ("@as_page\n@marshal_with(page_schema)", model, true),
+        ("", "return '<b>' + name + '</b>'", true),
+    ] {
+        assert_eq!(
+            reported(decorators, body),
+            expected || cfg!(feature = "dynamic"),
+            "{decorators} {body}"
+        );
+    }
+    // A project module of the same name replaces the library decorator.
+    project.write(
+        "pages/flask_apispec.py",
+        "def marshal_with(schema):\n    return lambda view: view\n",
+    );
+    assert!(reported("@marshal_with(page_schema)", model));
+    project.remove("pages/flask_apispec.py");
+    assert_eq!(
+        reported("@marshal_with(page_schema)", model),
+        cfg!(feature = "dynamic")
+    );
+    // A formatter set through configuration the scan does not trace.
+    project.write("pages/settings.py", "APISPEC_FORMAT_RESPONSE = None\n");
+    assert!(reported("@marshal_with(page_schema)", model));
+}
+
+const RENDER_VIEWS: &str = r#"import functools
+
+from flask import Blueprint, Response
+from flask_apispec import marshal_with
+from marshmallow import Schema, fields
+
+from . import render
+from .render import Card, html_page, summary
+
+bp = Blueprint('cards', __name__)
+
+
+class CardSchema(Schema):
+    name = fields.Str()
+
+
+wrap = lambda text: Response(text, mimetype='text/html')
+partial_page = functools.partial(Response, mimetype='text/html')
+
+
+class Renderer:
+    def page(self, text):
+        return Response(text, mimetype='text/html')
+
+
+renderer = Renderer()
+
+
+@bp.route('/cards/<name>')
+@marshal_with(CardSchema())
+def show(name):
+    BODY
+"#;
+
+#[test]
+fn flask_apispec_view_keeps_responses_built_by_other_callables() {
+    let _guard = lock();
+    let project = Project::empty();
+    std::fs::create_dir(project.root.join("cards")).unwrap();
+    project.write("cards/__init__.py", "");
+    project.write(
+        "cards/render.py",
+        "from flask import Response\n\n\nclass Card:\n    def __init__(self, name):\n        self.name = name\n\n\ndef html_page(text):\n    return Response(text, mimetype='text/html')\n\n\ndef summary(text):\n    return {'name': text}\n\n\nrelay = html_page\n",
+    );
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let reported = |body: &str| {
+        project.write("cards/views.py", &RENDER_VIEWS.replace("BODY", body));
+        flow_files(&project, &config).contains(&"views.py".to_owned())
+    };
+    for (body, expected) in [
+        // Values the wrapper dumps as JSON.
+        ("card = Card(name)\n    return card", false),
+        ("card = summary(name)\n    return card", false),
+        // A Response from a helper of another module, a lambda, a partial, a nested
+        // function or a method is sent unchanged.
+        (
+            "card = html_page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "card = render.html_page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "card = render.relay('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        ("card = wrap('<b>' + name + '</b>')\n    return card", true),
+        (
+            "card = partial_page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "def build(text):\n        return Response(text, mimetype='text/html')\n\n    card = build('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+        (
+            "card = renderer.page('<b>' + name + '</b>')\n    return card",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            reported(body),
+            expected || cfg!(feature = "dynamic"),
+            "{body}"
+        );
+    }
+    // Settings read from a file can disable the JSON formatter.
+    project.write(
+        "cards/app.py",
+        "from flask import Flask\n\napp = Flask(__name__)\napp.config.from_pyfile('cards.cfg')\n",
+    );
+    assert!(reported("card = Card(name)\n    return card"));
+}
+
+#[test]
+fn constructor_lookup_tracks_the_requested_class_only() {
+    let _g = lock();
+    let p = Project::empty();
+    let target = "class Cond:\n    def __init__(self): pass\n    def eval(self, color): return 1\n";
+    p.write("shapes.py", target);
+    p.write(
+        "widget.py",
+        "class Widget:\n    def __init__(self, x): self.x = x\n",
+    );
+    for i in 0..3 {
+        p.write(&format!("view{i}.py"), &format!(
+            "from shapes import Cond\ndef render_{i}(color):\n    c = Cond()\n    c.eval(color)\n"
+        ));
+    }
+    assert_eq!(p.step("cold").units_analysed, 5);
+    p.write(
+        "widget.py",
+        "class Widget:\n    def __init__(self, x): self.x = str(x)\n",
+    );
+    assert_eq!(p.step("other constructor body").units_analysed, 1);
+    p.write(
+        "widget.py",
+        "class Button:\n    def __init__(self, x): self.x = x\n",
+    );
+    assert_eq!(p.step("other class renamed").units_analysed, 1);
+    p.write(
+        "shapes.py",
+        "class Cond:\n    def eval(self, color): return 1\n",
+    );
+    assert_eq!(p.step("constructor removed").units_analysed, 4);
+    p.write("shapes.py", target);
+    assert_eq!(p.step("constructor restored").units_analysed, 4);
 }

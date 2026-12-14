@@ -1,9 +1,9 @@
 # closure_capture_ts — regression guard
 
 ## Intended flow
-`makeHandler` captures `process.env.USER_INPUT` in a closure and returns
+`makeHandler` captures `req.query.USER_INPUT` in a closure and returns
 a typed arrow function that sinks it via `child_process.exec`.  The
-expected finding is `taint-unsanitised-flow` from the env source to the
+expected finding is `taint-unsanitised-flow` from the request source to the
 exec sink.
 
 ## Status

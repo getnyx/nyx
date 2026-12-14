@@ -86,6 +86,126 @@ pub(super) fn resolve_file_rel(
     }
 }
 
+/// A JavaScript request member can be classified on its declaration while the
+/// trace starts at the enclosing function's entry. Locate that exact member.
+fn request_member_source_byte(
+    lang: Lang,
+    finding: &crate::taint::Finding,
+    cfg: &crate::cfg::Cfg,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<usize> {
+    if cfg!(feature = "dynamic") || !matches!(lang, Lang::JavaScript | Lang::TypeScript) {
+        return None;
+    }
+    let [first, read, ..] = finding.flow_steps.as_slice() else {
+        return None;
+    };
+    let entry = cfg.node_weight(first.cfg_node)?;
+    let origin = cfg.node_weight(finding.source)?;
+    let callee = origin.call.callee.as_deref()?;
+    if entry.kind != crate::cfg::StmtKind::Entry
+        || !matches!(first.op_kind, crate::evidence::FlowStepKind::Source)
+        || first.var_name.as_deref() != Some(callee)
+        || read.cfg_node != finding.source
+        || !matches!(read.op_kind, crate::evidence::FlowStepKind::Call)
+        || finding.source == finding.sink
+        || entry.ast.enclosing_func.as_ref()? != origin.ast.enclosing_func.as_ref()?
+        || !origin
+            .taint
+            .labels
+            .iter()
+            .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
+    {
+        return None;
+    }
+    // Hoisting can retain an entire declaration as the classification span.
+    // Only its evaluated value can supply the member named by the finding.
+    let (start, end) = origin.classification_span();
+    let mut expr = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    loop {
+        expr = match expr.kind() {
+            "member_expression" if expr.utf8_text(src).ok()? == callee => {
+                return Some(expr.start_byte());
+            }
+            "lexical_declaration" | "variable_declaration" | "parenthesized_expression"
+                if expr.named_child_count() == 1 =>
+            {
+                expr.named_child(0)?
+            }
+            "variable_declarator" => expr.child_by_field_name("value")?,
+            "subscript_expression" => expr.child_by_field_name("object")?,
+            _ => return None,
+        };
+    }
+}
+
+/// A reader can use a previously bound response beside an inbound stream.
+/// The trace may visit that binding before the classified source operand.
+fn go_reader_source(
+    finding: &crate::taint::Finding,
+    cfg: &crate::cfg::Cfg,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<(usize, usize)> {
+    let origin = cfg.node_weight(finding.source)?;
+    let name = origin.call.callee.as_deref()?;
+    let (start, end) = origin.call.callee_span?;
+    let member = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    if member.kind() != "selector_expression"
+        || member.utf8_text(src).ok()? != name
+        || !std::iter::successors(member.parent(), |n| n.parent())
+            .take_while(|n| {
+                !matches!(
+                    n.kind(),
+                    "func_literal" | "function_declaration" | "method_declaration"
+                )
+            })
+            .any(|n| crate::cfg::go_http::is_read_all(n, src))
+    {
+        return None;
+    }
+    let index = finding.flow_steps.iter().position(|step| {
+        cfg.node_weight(step.cfg_node).is_some_and(|info| {
+            info.call.callee_span == Some((start, end)) && info.call.callee.as_deref() == Some(name)
+        })
+    })?;
+    Some((start, index))
+}
+
+/// A summarised call can be both the sink and the carrier of a nested source.
+/// Its selector span belongs to the source. The surrounding callee owns the sink.
+fn go_outer_sink_byte(
+    info: &crate::cfg::NodeInfo,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<usize> {
+    let outer = info.call.outer_callee.as_deref()?;
+    let (start, end) = info.call.callee_span?;
+    let member = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    if member.kind() != "selector_expression"
+        || member.utf8_text(src).ok() != info.call.callee.as_deref()
+    {
+        return None;
+    }
+    std::iter::successors(member.parent(), |n| n.parent())
+        .take_while(|n| n.start_byte() >= info.ast.span.0 && n.end_byte() <= info.ast.span.1)
+        .find_map(|n| {
+            let args = n.child_by_field_name("arguments")?;
+            let function = n.child_by_field_name("function")?;
+            (args.start_byte() <= start
+                && end <= args.end_byte()
+                && function.utf8_text(src).ok()? == outer)
+                .then(|| function.start_byte())
+        })
+}
+
 /// Build a [`Diag`] from a taint [`Finding`], the CFG that produced it,
 /// the parsed tree (for byte→line/col conversion) and the file path.
 ///
@@ -102,7 +222,11 @@ pub(super) fn build_taint_diag(
     scan_root: Option<&Path>,
     lang: Lang,
 ) -> Option<Diag> {
-    let call_site_byte = cfg_graph[finding.sink].classification_span().0;
+    let sink_info = &cfg_graph[finding.sink];
+    let outer_sink = (lang == Lang::Go)
+        .then(|| go_outer_sink_byte(sink_info, tree, src))
+        .flatten();
+    let call_site_byte = outer_sink.unwrap_or_else(|| sink_info.classification_span().0);
     let call_site_point = byte_offset_to_point(tree, call_site_byte);
     // `finding.source` should be a NodeIndex valid in this body's CFG, but
     // cross-body / cross-file inline analysis has historically leaked
@@ -128,7 +252,13 @@ pub(super) fn build_taint_diag(
         .or(finding.source_span)
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
-    let source_point = byte_offset_to_point(tree, source_byte);
+    let member_source = if lang == Lang::Go {
+        go_reader_source(finding, cfg_graph, tree, src)
+    } else {
+        request_member_source_byte(lang, finding, cfg_graph, tree, src).map(|byte| (byte, 1))
+    };
+    let member_source_byte = member_source.map(|(byte, _)| byte);
+    let source_point = byte_offset_to_point(tree, member_source_byte.unwrap_or(source_byte));
 
     // Prefer the source CFG node's callee string when it's a call expression
     // (e.g. `os.getenv("X")`). For property-access sources like
@@ -266,12 +396,22 @@ pub(super) fn build_taint_diag(
     // really the Call, reclassify it and append a synthetic Sink step
     // pointing at the callee-internal dangerous instruction so analysts
     // see both the call site and the final sink in the trace.
-    let mut flow_steps: Vec<FlowStep> = finding
-        .flow_steps
+    // The entry seed and its immediately following member read describe one
+    // source. Display the read once and retain the remaining operations.
+    let raw_steps = &finding.flow_steps[member_source.map_or(0, |(_, skip)| skip)..];
+    let mut flow_steps: Vec<FlowStep> = raw_steps
         .iter()
         .enumerate()
         .map(|(i, raw)| {
-            let step_byte = cfg_graph[raw.cfg_node].classification_span().0;
+            let member_read = member_source_byte.filter(|_| i == 0);
+            let step_byte = member_read
+                .or_else(|| {
+                    outer_sink.filter(|_| {
+                        raw.cfg_node == finding.sink
+                            && matches!(raw.op_kind, crate::evidence::FlowStepKind::Sink)
+                    })
+                })
+                .unwrap_or_else(|| cfg_graph[raw.cfg_node].classification_span().0);
             let point = byte_offset_to_point(tree, step_byte);
             let snippet = extract_line_snippet(src, step_byte);
             let info = &cfg_graph[raw.cfg_node];
@@ -305,6 +445,11 @@ pub(super) fn build_taint_diag(
                     .and_then(|node| node.utf8_text(src).ok())
                     .map(str::to_owned);
                 (function, crate::evidence::FlowStepKind::Source)
+            } else if member_read.is_some() {
+                (
+                    info.ast.enclosing_func.clone(),
+                    crate::evidence::FlowStepKind::Source,
+                )
             } else {
                 (info.ast.enclosing_func.clone(), raw.op_kind.clone())
             };
@@ -433,6 +578,26 @@ pub(super) fn build_taint_diag(
         }
     }
 
+    // A Go log record is forged by request input. Stored, file and
+    // configuration values are not, and a flow that also reaches another sink
+    // class reports that class through its own rule.
+    if lang == Lang::Go
+        && effective_caps.contains(crate::labels::Cap::LOG_INJECTION)
+        && (effective_caps != crate::labels::Cap::LOG_INJECTION
+            || matches!(
+                finding.source_kind,
+                crate::labels::SourceKind::EnvironmentConfig
+                    | crate::labels::SourceKind::FileSystem
+                    | crate::labels::SourceKind::Database
+                    | crate::labels::SourceKind::CaughtException
+            ))
+    {
+        effective_caps.remove(crate::labels::Cap::LOG_INJECTION);
+        if effective_caps.is_empty() {
+            return None;
+        }
+    }
+
     // DATA_EXFIL routing.
     //
     // Multi-gate dispatch (JS / Go) emits one event per cap, so by this
@@ -534,6 +699,7 @@ pub(super) fn build_taint_diag(
         crate::labels::Cap::PROTOTYPE_POLLUTION,
         crate::labels::Cap::TRUST_BOUNDARY,
         crate::labels::Cap::NOSQL_QUERY,
+        crate::labels::Cap::LOG_INJECTION,
     ]
     .iter()
     .find(|c| effective_caps.contains(**c))
@@ -615,6 +781,7 @@ pub(super) fn build_taint_diag(
         crate::labels::Cap::PROTOTYPE_POLLUTION,
         crate::labels::Cap::TRUST_BOUNDARY,
         crate::labels::Cap::NOSQL_QUERY,
+        crate::labels::Cap::LOG_INJECTION,
     ]
     .iter()
     .find(|c| effective_caps.contains(**c))

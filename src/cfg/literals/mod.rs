@@ -14,7 +14,7 @@ mod pointer_reads;
 mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
-mod rust_encoded_maps;
+pub(in crate::cfg) mod rust_encoded_maps;
 mod rust_macros;
 pub(super) mod rust_paths;
 mod shell_args;
@@ -25,7 +25,7 @@ pub(super) use argument_shapes::{
     extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
     extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
     extract_c_arg_shapes, extract_c_unevaluated_names, js_positional_arity,
-    python_positional_arity,
+    python_positional_arity, selector_arguments,
 };
 #[cfg(not(feature = "dynamic"))]
 pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};
@@ -38,21 +38,22 @@ pub(crate) use constant_values::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
 };
 pub(super) use constant_values::{
-    extract_literal_rhs, has_only_literal_args, is_syntactic_literal,
+    extract_literal_rhs, flag_assignments, has_only_literal_args, is_syntactic_literal,
     literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
-    destination_field_reading_source, extract_destination_field_pairs,
+    collect_js_payload_names, destination_field_reading_source, extract_destination_field_pairs,
     extract_destination_kwarg_pairs,
 };
 pub(super) use go_context::go_leading_arg_is_context;
+pub(super) use javascript_args::js_local_initializer;
 pub(super) use javascript_args::{
     is_object_create_null_call, js_arg_is_prototype_object, js_arg_is_string_valued,
     js_arg_is_structured_condition,
 };
 pub(in crate::cfg) use js_string_values::{
-    is_unshadowed_string, js_has_single_read, js_known_string_receiver,
+    is_unshadowed_string, js_binding_reads_match, js_has_single_read, js_known_string_receiver,
 };
 pub(super) use named_args::{
     extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,

@@ -2,7 +2,7 @@
 
 Thank you for your interest in improving Nyx.
 
-User-facing documentation lives at [nyxsec.dev/docs/nyx](https://nyxsec.dev/docs/nyx/); the source for those pages is in [`docs/`](docs/).
+User-facing documentation lives at [getnyx.io/docs/nyx](https://getnyx.io/docs/nyx); the source for those pages is in [`docs/`](docs/).
 
 Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
@@ -34,7 +34,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 ### Building
 
 ```bash
-git clone https://github.com/nyx-sec/nyx.git
+git clone https://github.com/getnyx/nyx.git
 cd nyx
 (cd frontend && npm ci && npm run build)  # Build the UI embedded by nyx serve
 
@@ -353,7 +353,7 @@ First-time contributors are welcome. If you are unsure where to start, open an i
 
 ## Bug Reports
 
-Please [open an issue](https://github.com/nyx-sec/nyx/issues) for:
+Please [open an issue](https://github.com/getnyx/nyx/issues) for:
 
 - Crashes or panics: include the backtrace (`RUST_BACKTRACE=1 nyx scan .`)
 - False positives: include the minimal code snippet, rule ID, and Nyx version

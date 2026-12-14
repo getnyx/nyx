@@ -690,6 +690,24 @@ app.get('/probe', (req, res) => {
 }
 
 #[test]
+fn direct_gate_keeps_its_payload_separate_from_the_callback() {
+    let src = br#"const http = require('http');
+function fetchPage(target, res) {
+  http.get(target, () => { res.send('done'); });
+}"#;
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file = parse_to_file_cfg(src, "javascript", ts_lang);
+    let nodes = file_cfg_nodes(&file);
+    let request = nodes
+        .iter()
+        .find(|node| node.call.callee.as_deref() == Some("http.get"))
+        .expect("request call");
+    assert!(request.taint.labels.contains(&DataLabel::Sink(Cap::SSRF)));
+    assert!(request.call.hoisted_sink.is_none());
+    assert_eq!(request.call.sink_payload_args.as_deref(), Some(&[0][..]));
+}
+
+#[test]
 fn js_sink_assignment_member_source_is_pre_emitted() {
     let src = b"function f() {\n\
                   const el = document.getElementById('a');\n\
@@ -1175,6 +1193,348 @@ fn c_call_through_a_local_function_pointer_has_no_function_callee() {
     assert!(local.iter().any(|c| c == "(*pick)"), "{local:?}");
     let global = callees_of(b"int g(const char *s) { return cmp(s, s); }\n");
     assert!(global.iter().any(|c| c == "cmp"), "{global:?}");
+}
+
+#[test]
+fn c_call_through_a_proven_local_function_pointer_names_its_target() {
+    // A local pointer whose every definition is one function designator of a
+    // function in the file, with the call's arity, calls that function.  Any
+    // other way the pointer could change keeps the call unresolved.
+    let callees_of = |src: &str, lang: &str| -> Vec<String> {
+        let ts_lang = if lang == "cpp" {
+            Language::from(tree_sitter_cpp::LANGUAGE)
+        } else {
+            Language::from(tree_sitter_c::LANGUAGE)
+        };
+        let file_cfg = parse_to_file_cfg(src.as_bytes(), lang, ts_lang);
+        file_cfg
+            .bodies
+            .iter()
+            .flat_map(|b| {
+                b.graph
+                    .node_indices()
+                    .filter_map(|i| b.graph[i].call.callee.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let head = "static void run(char *s) { (void)s; }\nstatic void other(char *s) { (void)s; }\nvoid reg(void (**slot)(char *));\nvoid use(void (*f)(char *));\n";
+    let proven = [
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        (
+            "c",
+            "void f(char *s) {\n static void (*h)(char *) = &run;\n if (h != 0) (*h)(s);\n}\n",
+        ),
+        (
+            "c",
+            "typedef void (*fn_t)(char *);\nvoid f(char *s) {\n fn_t h = run;\n while (*s) { h = &run; s++; }\n if (h) h(s);\n}\n",
+        ),
+        ("cpp", "void f(char *s) {\n auto h = &run;\n h(s);\n}\n"),
+        (
+            "cpp",
+            "namespace n {\nstatic void sink(char *s) { (void)s; }\nvoid f(char *s) {\n void (*h)(char *) = sink;\n h(s);\n}\n}\n",
+        ),
+        (
+            "c",
+            "static void logv(char *f, ...) { (void)f; }\nvoid f(char *s) {\n void (*h)(char *, ...) = logv;\n h(s, s);\n}\n",
+        ),
+    ];
+    for (lang, body) in proven {
+        let src = format!("{head}{body}");
+        let callees = callees_of(&src, lang);
+        let target = ["sink", "logv"]
+            .into_iter()
+            .find(|t| body.contains(&format!("= {t};")))
+            .unwrap_or("run");
+        assert!(
+            callees.iter().any(|c| c == target) && !callees.iter().any(|c| c == "(*h)"),
+            "{body}: {callees:?}"
+        );
+    }
+    let compound = format!(
+        "{head}void f(char *s) {{ void (*first)(char *) = run, (*second)(char *) = other; first(s); second(s); }}"
+    );
+    let callees = callees_of(&compound, "c");
+    assert!(callees.iter().any(|c| c == "run"), "{callees:?}");
+    assert!(callees.iter().any(|c| c == "other"), "{callees:?}");
+
+    let builtin = format!(
+        "{head}namespace n {{ void f(char *s) {{ auto h = &run; if (h != nullptr) {{ if (h && (true)) h(s); }} }} }}"
+    );
+    let callees = callees_of(&builtin, "cpp");
+    assert!(callees.iter().any(|c| c == "run"), "{callees:?}");
+    assert!(!callees.iter().any(|c| c == "(*h)"), "{callees:?}");
+
+    for (operator, pointer_first) in [("==", true), ("!=", false), ("&&", true), ("||", false)] {
+        let (parameters, operands) = if pointer_first {
+            ("void (*&slot)(char *), Gate", format!("h {operator} gate"))
+        } else {
+            ("Gate, void (*&slot)(char *)", format!("gate {operator} h"))
+        };
+        let src = format!(
+            "{head}struct Gate {{}}; bool operator{operator}({parameters}) {{ slot = other; return true; }}
+             void test(char *s, Gate gate) {{ auto h = &run; if ({operands}) h(s); }}"
+        );
+        let callees = callees_of(&src, "cpp");
+        assert!(
+            callees.iter().any(|c| c == "(*h)"),
+            "{operator}: {callees:?}"
+        );
+        assert!(
+            !callees.iter().any(|c| c == "run"),
+            "{operator}: {callees:?}"
+        );
+    }
+
+    for lang in ["c", "cpp"] {
+        for (declarations, invocation) in [
+            ("#define LOCAL void (*run)(char *) = other\n", "LOCAL"),
+            (
+                "#define LOCAL(name) void (*name)(char *) = other\n",
+                "LOCAL(run)",
+            ),
+            (
+                "#define LOCAL(name) void (*name)(char *) = other\n#define BIND LOCAL\n",
+                "BIND(run)",
+            ),
+        ] {
+            let src = format!(
+                "{head}{declarations}void f(char *s) {{ {invocation}; void (*h)(char *) = run; h(s); }}"
+            );
+            let callees = callees_of(&src, lang);
+            assert!(
+                callees.iter().any(|c| c == "(*h)"),
+                "{lang} {invocation}: {callees:?}"
+            );
+            assert!(
+                !callees.iter().any(|c| c == "run"),
+                "{lang} {invocation}: {callees:?}"
+            );
+        }
+
+        let src = format!(
+            "{head}#define DISCARD(x) ((void)(x))\nvoid f(char *s) {{ DISCARD(s); void (*h)(char *) = run; h(s); }}"
+        );
+        let callees = callees_of(&src, lang);
+        assert!(callees.iter().any(|c| c == "run"), "{lang}: {callees:?}");
+    }
+
+    let refused = [
+        // two targets
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n if (*s) h = other;\n h(s);\n}\n",
+        ),
+        // address taken
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n reg(&h);\n h(s);\n}\n",
+        ),
+        // passed on
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n use(h);\n h(s);\n}\n",
+        ),
+        // arity differs
+        (
+            "c",
+            "void f(char *s) {\n void (*h)() = run;\n h(s, s);\n}\n",
+        ),
+        // fewer arguments than the variadic target names
+        (
+            "c",
+            "static void logv(char *f, char *g, ...) { (void)f; (void)g; }\nvoid f(char *s) {\n void (*h)() = logv;\n h(s);\n}\n",
+        ),
+        // not a designator
+        (
+            "c",
+            "void (*pick(void))(char *);\nvoid f(char *s) {\n void (*h)(char *) = pick();\n h(s);\n}\n",
+        ),
+        // a cast
+        (
+            "c",
+            "void f(char *s, void *p) {\n void (*h)(char *) = (void (*)(char *))p;\n h(s);\n}\n",
+        ),
+        // a macro body names the pointer
+        (
+            "c",
+            "#define RESET() (h = other)\nvoid f(char *s) {\n void (*h)(char *) = run;\n RESET();\n h(s);\n}\n",
+        ),
+        // The function designator itself can expand to a different target.
+        (
+            "c",
+            "#define run other
+void f(char *s) {
+ void (*h)(char *) = &run;
+ h(s);
+}
+",
+        ),
+        // Preprocessor directives inside a function still expand at later uses.
+        (
+            "c",
+            "void f(char *s) {
+ void (*h)(char *) = run;
+#define CHANGE() (h = other)
+ CHANGE();
+ h(s);
+}
+",
+        ),
+        (
+            "c",
+            "void configure(void) {
+#define run other
+}
+void f(char *s) {
+ void (*h)(char *) = run;
+ h(s);
+}
+",
+        ),
+        // GNU extended identifiers do not match the ordinary macro-token scan.
+        (
+            "c",
+            "#define RESET() (cb$1 = other)\nvoid f(char *s) {\n void (*cb$1)(char *) = run;\n RESET();\n cb$1(s);\n}\n",
+        ),
+        // A physical line splice can hide a macro directive from the parser.
+        (
+            "c",
+            "#de\\\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        // A compiler can accept horizontal whitespace before the spliced newline.
+        (
+            "c",
+            "#de\\ \t\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        // Textually included statements can reassign the local pointer.
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n#include <callback.inc>\n h(s);\n}\n",
+        ),
+        // Alternate directive spellings can conceal a substituted designator.
+        (
+            "c",
+            "%:define run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        (
+            "c",
+            "??=define run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        (
+            "cpp",
+            "#/**/define run other\nvoid f(char *s) {\n auto h = &run;\n h(s);\n}\n",
+        ),
+        // Token paste can write a pointer without spelling its name.
+        (
+            "c",
+            "void f(char *s) {\n void (*cb)(char *) = run;\n#define SET(a,b) (a##b = other)\n SET(c,b);\n cb(s);\n}\n",
+        ),
+        (
+            "c",
+            "#define JOIN(a,b) a##b\n#define RESET() (JOIN(c,b) = other)\nvoid f(char *s) {\n void (*cb)(char *) = run;\n RESET();\n cb(s);\n}\n",
+        ),
+        // A block-local import can change the entity named by an assignment.
+        (
+            "cpp",
+            "namespace imported { void run(char *); }
+void f(char *s) {
+ auto h = &run;
+ { using ::imported::run; h = &run; }
+ h(s);
+}
+",
+        ),
+        // An import can also shadow the pointer at the call.
+        (
+            "cpp",
+            "namespace imported { void h(char *); }
+void f(char *s) {
+ auto h = &run;
+ { using imported::h; h(s); }
+}
+",
+        ),
+        // A numeric user-defined literal can produce a class operand.
+        (
+            "cpp",
+            "struct Gate {}; Gate operator\"\"_gate(unsigned long long);\n\
+             bool operator==(void (*&slot)(char *), Gate) { slot = other; return true; }\n\
+             void f(char *s) { auto h = &run; if (h == 0_gate) h(s); }\n",
+        ),
+        // The pointer type selects the templated overload.
+        (
+            "cpp",
+            "template <class T> void run(T *);
+void f(char *s) {
+ void (*h)(const char *) = run;
+ h(s);
+}
+",
+        ),
+        // The template parameter hides the file's function.
+        (
+            "cpp",
+            "template <auto run> void f(char *s) {
+ auto h = run;
+ h(s);
+}
+",
+        ),
+        // a static local starts as a null pointer
+        (
+            "c",
+            "void f(char *s) {\n static void (*h)(char *);\n h = run;\n h(s);\n}\n",
+        ),
+        // the designator is a parameter, not the file's function
+        (
+            "c",
+            "void f(char *s, void (*run)(char *)) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        // the call is outside the block that declares the pointer
+        (
+            "c",
+            "void f(char *s) {\n { void (*h)(char *) = run; (void)s; }\n h(s);\n}\n",
+        ),
+        // updated through an array element of pointers
+        (
+            "c",
+            "void f(char *s) {\n void (*h)(char *) = run;\n void (**a[1])(char *) = { &h };\n *a[0] = other;\n h(s);\n}\n",
+        ),
+        // C++ object type may be a class with operator()
+        (
+            "cpp",
+            "struct Fn { Fn(void (*)(char *)); void operator()(char *); };\nvoid f(char *s) {\n Fn h = run;\n h(s);\n}\n",
+        ),
+        // C++ reference binding can write the pointer
+        (
+            "cpp",
+            "void f(char *s) {\n void (*h)(char *) = run;\n auto &r = h;\n r = other;\n h(s);\n}\n",
+        ),
+        // the first call reads a file-scope pointer of the same name
+        (
+            "c",
+            "void (*h)(char *) = other;\nvoid f(char *s) {\n h(s);\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        // a GNU nested function hides the file's function of the same name
+        (
+            "c",
+            "void f(char *s) {\n void run(char *t) { (void)t; }\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+    ];
+    for (lang, body) in refused {
+        let src = format!("{head}{body}");
+        let callees = callees_of(&src, lang);
+        assert!(
+            !callees
+                .iter()
+                .any(|c| ["run", "other", "logv"].contains(&c.as_str())),
+            "{body}: {callees:?}"
+        );
+    }
 }
 
 /// A block argument (`&blk`) is not a positional argument, so it must not

@@ -6,8 +6,10 @@
 [![crates.io](https://img.shields.io/crates/v/nyx-scanner.svg)](https://crates.io/crates/nyx-scanner)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
-[![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
+[![CI](https://img.shields.io/github/actions/workflow/status/getnyx/nyx/ci.yml?branch=master)](https://github.com/getnyx/nyx/actions)
+[![Docs](https://img.shields.io/badge/docs-getnyx.io%2Fdocs%2Fnyx-blue)](https://getnyx.io/docs/nyx)
+
+[Website](https://getnyx.io) · [Docs](https://getnyx.io/docs/nyx) · [Benchmarks](https://benchmark.getnyx.io) · [Live demo](https://demo.getnyx.io)
 
 English · [简体中文](./README.zh-CN.md)
 </div>
@@ -25,7 +27,7 @@ You can also teach Nyx about project-specific functions. For example, a custom r
 
 ## Quick start
 
-Download a [prebuilt release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS, or Windows and add it to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can install the binary for you.
+Download a [prebuilt release binary](https://github.com/getnyx/nyx/releases) for Linux, macOS, or Windows and add it to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can install the binary for you.
 
 ```sh
 cargo binstall nyx-scanner
@@ -143,5 +145,7 @@ Nyx follows calls within a supported language. Paths that cross a language bound
 The core analysis engine is predominantly human-written. The project uses AI assistance for selected refactors, boilerplate, the frontend, documentation and test fixtures. Maintainers review changes and audit fixtures before merging.
 
 </details>
+
+Created and maintained by Eli Peter. Copyright © 2025–2026 Eli Peter.
 
 Nyx is licensed under the GNU General Public License v3.0 or later. Distributors who enable the optional `smt` feature should include the MIT license for the bundled Z3 library. [License](LICENSE) · [Third-party notices](THIRDPARTY-LICENSES.html)

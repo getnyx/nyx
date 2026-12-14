@@ -109,6 +109,7 @@ pub(in crate::cfg) fn try_lower_spring_redirect_return(
             span,
             enclosing_func: enclosing_func.map(|s| s.to_string()),
         },
+        synthetic_sink: true,
         ..Default::default()
     });
     connect_all(g, preds, n, EdgeKind::Seq);
@@ -379,6 +380,7 @@ pub(in crate::cfg) fn try_lower_spring_html_return(
             span: (ast.start_byte(), ast.end_byte()),
             enclosing_func: enclosing_func.map(|s| s.to_string()),
         },
+        synthetic_sink: true,
         ..Default::default()
     });
     connect_all(g, &preds, n, EdgeKind::Seq);

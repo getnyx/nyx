@@ -4,6 +4,6 @@
 #include <stdlib.h>
 
 xmlXPathObjectPtr do_lookup(xmlXPathContextPtr ctx) {
-    char *user_expr = getenv("USER_EXPR");
+    char user_expr_line[256]; char *user_expr = fgets(user_expr_line, sizeof user_expr_line, stdin);
     return xmlXPathEvalExpression((xmlChar *)user_expr, ctx);
 }

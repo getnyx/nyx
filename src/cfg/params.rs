@@ -24,7 +24,10 @@ fn lookup_dto_class(class_name: &str) -> Option<TypeKind> {
 /// returns (`char *f(char *x)`, `FILE *f(...)`), parenthesized and attributed
 /// declarators wrap it in extra layers.  Returns `None` for other shapes.
 pub(super) fn c_function_declarator(func_node: Node<'_>) -> Option<Node<'_>> {
-    let mut d = func_node.child_by_field_name("declarator")?;
+    c_function_declarator_from(func_node.child_by_field_name("declarator")?)
+}
+
+pub(super) fn c_function_declarator_from(mut d: Node<'_>) -> Option<Node<'_>> {
     for _ in 0..16 {
         match d.fkind() {
             // The declarator that names the function holds its parameters.  A
@@ -1009,6 +1012,68 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
 pub(super) enum GoDatabaseHandle {
     Queries(TypeKind),
     Prepared,
+}
+
+/// The direct value of an import-resolved sqlx database constructor. The
+/// package name alone is insufficient because a local can shadow the import.
+pub(in crate::cfg) fn go_sqlx_result(
+    mut node: Node,
+    defines: Option<&str>,
+    code: &[u8],
+) -> Option<TypeKind> {
+    let name = defines.filter(|name| *name != "_")?;
+    if !super::imports::go_imports_database_driver() {
+        return None;
+    }
+    loop {
+        node = match node.fkind() {
+            "call_expression" => break,
+            "short_var_declaration" | "assignment_statement" => {
+                node.child_by_field_name("right")?
+            }
+            "var_spec" => node.child_by_field_name("value")?,
+            "expression_list"
+            | "return_statement"
+            | "parenthesized_expression"
+            | "var_declaration"
+            | "expression_statement" => super::go_http::only_child(node)?,
+            _ => return None,
+        };
+    }
+    let (package, method) = super::go_http::selector_call(node, code)?;
+    if package.fkind() != "identifier"
+        || !matches!(
+            method,
+            "Connect" | "MustConnect" | "Open" | "MustOpen" | "NewDb" | "ConnectContext"
+        )
+    {
+        return None;
+    }
+    // The error returned by Open, Connect or ConnectContext is a separate
+    // Go value. Only the local which receives position zero is a database.
+    let mut bound = node;
+    while let Some(parent) = bound.parent() {
+        if !matches!(
+            parent.fkind(),
+            "expression_list" | "parenthesized_expression"
+        ) {
+            break;
+        }
+        bound = parent;
+    }
+    let (_, result) = crate::labels::go_bound_expression(bound.parent()?, name, code)?;
+    if result.is_some_and(|index| index != 0) {
+        return None;
+    }
+    let name = node_str(package, code)?;
+    if !matches!(
+        super::imports::go_database_type(name, "DB"),
+        Some(GoDatabaseHandle::Queries(TypeKind::SqlxDb))
+    ) || super::imports::go_database_local_binding(package, name, code).is_some()
+    {
+        return None;
+    }
+    Some(TypeKind::SqlxDb)
 }
 
 /// A concrete SQL handle bound at the receiver, including a local copy whose

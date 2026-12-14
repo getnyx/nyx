@@ -30,8 +30,11 @@ mod paths;
 pub(crate) mod preparation;
 mod queries;
 mod rust_crate_scope;
+#[cfg(not(feature = "dynamic"))]
+mod rust_format_input;
 mod rust_format_scope;
 pub use rust_crate_scope::RustCrateScopes;
+pub(crate) use rust_format_scope::{file_module_overridden, unambiguous_response_module};
 mod scan;
 mod source;
 mod summaries;
@@ -59,6 +62,16 @@ pub use source::{extensions_for_lang, lang_slug_for_path, take_last_parse_timeou
 pub(crate) fn go_package_tree(bytes: &[u8], path: &std::path::Path) -> Option<tree_sitter::Tree> {
     let source = source::ParsedSource::try_new(bytes, path, None).ok()??;
     (source.lang_slug == "go").then_some(source.tree)
+}
+
+#[cfg(not(feature = "dynamic"))]
+pub(crate) fn python_registration_tree(
+    bytes: &[u8],
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> Option<tree_sitter::Tree> {
+    let source = source::ParsedSource::try_new(bytes, path, Some(root)).ok()??;
+    (source.lang_slug == "python").then_some(source.tree)
 }
 
 pub(crate) fn go_declaration_tree(

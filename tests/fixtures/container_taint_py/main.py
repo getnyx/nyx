@@ -8,5 +8,5 @@ import os
 import subprocess
 
 items = []
-items.append(os.environ["INPUT"])
+items.append(input())
 subprocess.run(items[0], shell=True)
