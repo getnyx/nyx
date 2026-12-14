@@ -227,3 +227,47 @@ pub(super) fn unmodeled_include(node: Node<'_>, source: &[u8]) -> bool {
             )
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn ambiguous_project_angle_header_leaves_callbacks_unresolved() {
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("callback.h");
+        let other = root.path().join("other/callback.h");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        fs::write(&local, "#define LOCAL() observe()\n").unwrap();
+        fs::write(&other, "#define COMPETING() observe()\n").unwrap();
+        let headers = CallbackMacroHeaders::collect(&[local, other]).unwrap();
+        let caller = root.path().join("caller.c");
+        assert!(
+            headers
+                .visit_headers(&caller, &[Include::Angle("callback.h".into())], |_| {})
+                .is_none()
+        );
+        let mut names = Vec::new();
+        headers
+            .visit_headers(&caller, &[Include::Quoted("callback.h".into())], |header| {
+                names.extend(header.macros.iter().map(|(name, _)| name.clone()));
+            })
+            .unwrap();
+        assert_eq!(names, ["LOCAL"]);
+    }
+
+    #[test]
+    fn include_next_in_a_project_header_leaves_callbacks_unresolved() {
+        let root = tempfile::tempdir().unwrap();
+        let wrapper = root.path().join("callback.h");
+        fs::write(&wrapper, "#include_next <callback.h>\n").unwrap();
+        let headers = CallbackMacroHeaders::collect(&[wrapper]).unwrap();
+        let caller = root.path().join("caller.c");
+        assert!(
+            headers
+                .visit_headers(&caller, &[Include::Quoted("callback.h".into())], |_| {})
+                .is_none()
+        );
+    }
+}
