@@ -142,6 +142,12 @@ impl Scan {
             });
         }
     }
+
+    fn builtin_pointer<'a>(&self, name: &str, point: usize, code: &'a [u8]) -> Option<&'a str> {
+        let decls = self.decls.get(name).filter(|decls| decls.len() <= 16)?;
+        let (start, end) = visible(decls, point)?.pointer_type?;
+        std::str::from_utf8(code.get(start..end)?).ok()
+    }
 }
 
 /// The pointee type of a simple, unqualified pointer or pointer reference.
@@ -168,12 +174,19 @@ fn builtin_pointer_type<'a>(decl: Node<'a>, mut d: Node<'a>) -> Option<Node<'a>>
     {
         return None;
     }
-    let name = d.child_by_field_name("declarator")?;
-    matches!(
-        name.fkind(),
-        "identifier" | "reference_declarator" | "abstract_reference_declarator"
-    )
-    .then_some(ty)
+    match d.child_by_field_name("declarator") {
+        None if d.fkind() == "abstract_pointer_declarator" => Some(ty),
+        Some(name) if name.fkind() == "identifier" => Some(ty),
+        Some(name)
+            if matches!(
+                name.fkind(),
+                "reference_declarator" | "abstract_reference_declarator"
+            ) =>
+        {
+            Some(ty)
+        }
+        _ => None,
+    }
 }
 
 fn scan(func: Node<'_>, code: &[u8]) -> Scan {
@@ -680,8 +693,77 @@ pub(super) fn out_reference_params(
     out
 }
 
-/// A function the file declares with at least one reference parameter to a
-/// modifiable object.
+/// A formal we can rank against a plain built-in pointer lvalue in a
+/// one-argument call. Other includes conversions to scalars and known
+/// class types, which rank below an exact pointer binding.
+#[derive(Debug, serde::Serialize)]
+enum PointerFormal {
+    BuiltinPointer(String),
+    Other,
+}
+
+fn is_nominal_type(ty: Node<'_>) -> bool {
+    matches!(
+        ty.fkind(),
+        "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+    )
+}
+
+fn file_nominal_types<'a>(root: Node<'_>, code: &'a [u8]) -> BTreeMap<&'a str, usize> {
+    let mut names = BTreeMap::new();
+    for item in super::cpp_variadic_defaults::file_items(root, code) {
+        let ty = item.child_by_field_name("type").unwrap_or(item);
+        if is_nominal_type(ty)
+            && let Some(name) = ty
+                .child_by_field_name("name")
+                .filter(|name| name.fkind() == "type_identifier")
+            && let Some(text) = node_str(name, code)
+        {
+            names.entry(text).or_insert(name.end_byte());
+        }
+    }
+    names
+}
+
+fn pointer_formal(
+    param: Node<'_>,
+    code: &[u8],
+    nominal_types: &BTreeMap<&str, usize>,
+) -> Option<PointerFormal> {
+    let declarator = param.child_by_field_name("declarator");
+    if let Some(declarator) = declarator
+        && let Some(pointee) = builtin_pointer_type(param, declarator)
+    {
+        if declarator
+            .child_by_field_name("declarator")
+            .and_then(|d| d.child(0))
+            .is_some_and(|token| token.kind() == "&&")
+        {
+            return Some(PointerFormal::Other);
+        }
+        return Some(PointerFormal::BuiltinPointer(
+            node_str(pointee, code)?.to_owned(),
+        ));
+    }
+    if declarator.is_some_and(|d| {
+        !matches!(
+            d.fkind(),
+            "identifier" | "reference_declarator" | "abstract_reference_declarator"
+        )
+    }) {
+        return None;
+    }
+    let ty = param.child_by_field_name("type")?;
+    (is_nominal_type(ty)
+        || ty.fkind() == "primitive_type"
+        || (ty.fkind() == "type_identifier"
+            && node_str(ty, code)
+                .and_then(|name| nominal_types.get(name))
+                .is_some_and(|&after| after <= ty.start_byte())))
+    .then_some(PointerFormal::Other)
+}
+
+/// A function declaration's arity and the effects of its reference parameters.
 #[derive(Debug, serde::Serialize)]
 struct Signature {
     /// Arguments a call must pass (parameters without a default).
@@ -691,16 +773,24 @@ struct Signature {
     variadic: bool,
     references: Vec<usize>,
     indirect_references: Vec<usize>,
+    single_pointer_formal: Option<PointerFormal>,
+    after: usize,
 }
 
 impl Signature {
-    fn from_parameters(list: Node<'_>, code: &[u8]) -> Self {
+    fn from_parameters(
+        list: Node<'_>,
+        code: &[u8],
+        nominal_types: Option<&BTreeMap<&str, usize>>,
+    ) -> Self {
         let mut sig = Self {
             required: 0,
             total: 0,
             variadic: false,
             references: Vec::new(),
             indirect_references: Vec::new(),
+            single_pointer_formal: None,
+            after: list.end_byte(),
         };
         for p in list.named_children(&mut list.walk()) {
             match p.fkind() {
@@ -731,6 +821,16 @@ impl Signature {
         if list.children(&mut list.walk()).any(|c| c.kind() == "...") {
             sig.variadic = true;
         }
+        if let Some(nominal_types) = nominal_types
+            && sig.required == 1
+            && sig.total == 1
+            && !sig.variadic
+            && let Some(param) = list
+                .named_children(&mut list.walk())
+                .find(|n| !n.is_extra())
+        {
+            sig.single_pointer_formal = pointer_formal(param, code, nominal_types);
+        }
         sig
     }
 
@@ -738,8 +838,8 @@ impl Signature {
         args >= self.required && (self.variadic || args <= self.total)
     }
 
-    fn supports_writeback(&self, pos: usize, existing: bool) -> bool {
-        self.references.contains(&pos) && (existing || !self.indirect_references.contains(&pos))
+    fn value_reference(&self, pos: usize) -> bool {
+        self.references.contains(&pos) && !self.indirect_references.contains(&pos)
     }
 }
 
@@ -768,6 +868,7 @@ fn reference_signatures(
     header_names: Option<&BTreeSet<&str>>,
 ) -> BTreeMap<String, Vec<Signature>> {
     let mut out: BTreeMap<String, Vec<Signature>> = BTreeMap::new();
+    let nominal_types = header_names.map(|_| file_nominal_types(root, code));
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         stack.extend(n.named_children(&mut n.walk()));
@@ -784,7 +885,11 @@ fn reference_signatures(
         if header_names.is_some_and(|names| !names.contains(name)) {
             continue;
         }
-        let sig = Signature::from_parameters(list, code);
+        let direct = n.parent().is_some_and(|item| {
+            matches!(item.fkind(), "declaration" | "function_definition")
+                && item.parent() == Some(root)
+        });
+        let sig = Signature::from_parameters(list, code, nominal_types.as_ref().filter(|_| direct));
         if header_names.is_some() || !sig.references.is_empty() {
             out.entry(name.to_owned()).or_default().push(sig);
         }
@@ -950,11 +1055,8 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             .all(|(arg, (formal, _))| {
                 arg.fkind() == "identifier"
                     && node_str(arg, code)
-                        .and_then(|name| scan.decls.get(name))
-                        .filter(|decls| decls.len() <= 16)
-                        .and_then(|decls| visible(decls, arg.start_byte()))
-                        .and_then(|decl| decl.pointer_type)
-                        .and_then(|(start, end)| code.get(start..end))
+                        .and_then(|name| scan.builtin_pointer(name, arg.start_byte(), code))
+                        .map(str::as_bytes)
                         == Some(*formal)
             })
         {
@@ -965,6 +1067,72 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
         .into_iter()
         .filter_map(|(name, offset)| (!shadowed.contains(name)).then_some(offset))
         .collect()
+}
+
+/// The actual type of a plain pointer in a direct, one-argument call.
+/// Use the original argument AST, since CFG naming can rewrite a local
+/// reference to its referent or give a shadowed name a scoped key.
+fn direct_pointer_argument<'a>(
+    func: Node<'_>,
+    info: &NodeInfo,
+    bindings: &mut Option<Scan>,
+    code: &'a [u8],
+) -> Option<&'a str> {
+    let (start, end) = info.ast.span;
+    let statement = func.descendant_for_byte_range(start, end)?;
+    let call = match statement.fkind() {
+        "call_expression" => statement,
+        "expression_statement" => statement
+            .named_children(&mut statement.walk())
+            .find(|n| !n.is_extra())?,
+        _ => return None,
+    };
+    if call.fkind() != "call_expression" {
+        return None;
+    }
+    let callee = call
+        .child_by_field_name("function")
+        .filter(|n| n.fkind() == "identifier")?;
+    let callee_name = node_str(callee, code)?;
+    if info.call.callee.as_deref() != Some(callee_name) {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let arg = args.next().filter(|n| n.fkind() == "identifier")?;
+    if args.next().is_some() {
+        return None;
+    }
+    let bindings = bindings.get_or_insert_with(|| scan(func, code));
+    if bindings
+        .decls
+        .get(callee_name)
+        .is_some_and(|decls| visible(decls, callee.start_byte()).is_some())
+    {
+        return None;
+    }
+    bindings.builtin_pointer(node_str(arg, code)?, arg.start_byte(), code)
+}
+
+/// Exact pointer bindings outrank known other types. Typedefs and other
+/// unmodeled formals may conceal another exact match, so leave those calls
+/// undecided. Equal-rank matches must agree on whether they bind a reference.
+fn exact_pointer_writeback(pointee: &str, candidates: &[&Signature]) -> Option<bool> {
+    let mut reference = None;
+    for signature in candidates {
+        match signature.single_pointer_formal.as_ref()? {
+            PointerFormal::BuiltinPointer(ty) if ty == pointee => {
+                let writes = signature.references.contains(&0);
+                if reference.is_some_and(|was| was != writes) {
+                    return None;
+                }
+                reference = Some(writes);
+            }
+            _ => {}
+        }
+    }
+    reference
 }
 
 /// Reference signatures declared in the scanned headers. Only a preceding,
@@ -1004,6 +1172,7 @@ impl CppReferenceHeaders {
             let Some(tree) = parser.parse(&code, None) else {
                 continue;
             };
+            let nominal_types = file_nominal_types(tree.root_node(), &code);
             let mut by_name: BTreeMap<String, Vec<Signature>> = BTreeMap::new();
             for item in file_items(tree.root_node(), &code) {
                 if !matches!(item.kind(), "declaration" | "function_definition") || item.has_error()
@@ -1027,7 +1196,11 @@ impl CppReferenceHeaders {
                     by_name
                         .entry(name.to_owned())
                         .or_default()
-                        .push(Signature::from_parameters(params, &code));
+                        .push(Signature::from_parameters(
+                            params,
+                            &code,
+                            Some(&nominal_types),
+                        ));
                 }
             }
             if !by_name.is_empty() {
@@ -1077,6 +1250,10 @@ impl CppReferenceHeaders {
             }) {
                 continue;
             }
+            let func = root
+                .descendant_for_byte_range(body.meta.span.0, body.meta.span.1)
+                .filter(|node| node.fkind() == "function_definition" && !node.has_error());
+            let mut bindings = None;
             for info in body.graph.node_weights_mut() {
                 if info.call.outer_callee.is_some() || info.call.receiver.is_some() {
                     continue;
@@ -1095,42 +1272,51 @@ impl CppReferenceHeaders {
                 let Some(first) = accepted.next() else {
                     continue;
                 };
-                let mut positions: Vec<usize> = first
+                let candidates: Vec<_> = std::iter::once(first)
+                    .chain(accepted)
+                    .chain(
+                        local_signatures
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .filter(|sig| sig.accepts(arity) && sig.after <= info.ast.span.0),
+                    )
+                    .collect();
+                if info.call.reference_out_args.is_empty()
+                    && candidates.iter().all(|sig| sig.references.is_empty())
+                {
+                    continue;
+                }
+                if arity == 1
+                    && plain_argument(info, 0).is_some()
+                    && let Some(func) = func
+                    && let Some(pointee) = direct_pointer_argument(func, info, &mut bindings, code)
+                {
+                    if exact_pointer_writeback(pointee, &candidates) == Some(false)
+                        && !library_reference_args(name, arity).contains(&0)
+                    {
+                        info.call.reference_out_args.retain(|&pos| pos != 0);
+                    }
+                    continue;
+                }
+
+                // A header can add a value-object writeback where all
+                // declarations agree. Leave existing local marks alone
+                // where argument types and overload selection are unknown.
+                let mut added: Vec<usize> = first
                     .references
                     .iter()
                     .copied()
                     .filter(|&pos| {
                         plain_argument(info, pos).is_some()
-                            && first.supports_writeback(
-                                pos,
-                                info.call.reference_out_args.contains(&pos),
-                            )
+                            && candidates.iter().all(|sig| sig.value_reference(pos))
                     })
                     .collect();
-                // Every candidate must take the slot by modifiable reference.
-                // Stop inferring a local writeback when a header supplies a
-                // conflicting overload. Only local marks may track pointers.
-                for sig in accepted.chain(
-                    local_signatures
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .filter(|sig| sig.accepts(arity)),
-                ) {
-                    positions.retain(|&pos| {
-                        sig.supports_writeback(pos, info.call.reference_out_args.contains(&pos))
-                    });
+                if !added.is_empty() {
+                    info.call.reference_out_args.append(&mut added);
+                    info.call.reference_out_args.sort_unstable();
+                    info.call.reference_out_args.dedup();
                 }
-                positions.extend(
-                    info.call
-                        .reference_out_args
-                        .iter()
-                        .copied()
-                        .filter(|pos| library_reference_args(name, arity).contains(pos)),
-                );
-                positions.sort_unstable();
-                positions.dedup();
-                info.call.reference_out_args = positions;
             }
         }
     }

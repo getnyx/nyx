@@ -731,3 +731,38 @@ int run() {
         ("value.hpp", by_value),
     ]));
 }
+
+#[test]
+fn header_overload_keeps_an_exact_pointer_reference_writeback() {
+    let caller = r#"#include <stdio.h>
+#include <stdlib.h>
+#include "overload.hpp"
+static void take_line(char *&slot) {
+    slot = (char *)malloc(64);
+    if (slot == NULL) exit(1);
+    if (fgets(slot, 64, stdin) == NULL) slot[0] = '\0';
+}
+int run() {
+    char fixed[] = "uptime";
+    char *cur = fixed;
+    char *old = cur;
+    take_line(cur);
+    int rc = system(SINK_ARG);
+    free(cur);
+    return rc;
+}
+"#;
+    for marker in ["struct Marker {};", "struct Marker { Marker(char *); };"] {
+        let header = format!("#pragma once\n{marker}\nvoid take_line(Marker);\n");
+        for (sink_arg, expected) in [("old", false), ("cur", true)] {
+            assert_eq!(
+                command_flow(&[
+                    ("main.cpp", &caller.replace("SINK_ARG", sink_arg)),
+                    ("overload.hpp", &header),
+                ]),
+                expected,
+                "{marker}: {sink_arg}"
+            );
+        }
+    }
+}
