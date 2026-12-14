@@ -124,3 +124,31 @@ mod nested {
         [5, 6, 7, 8]
     );
 }
+
+#[test]
+fn raw_aes_reports_independent_blocks_and_preserves_chained_modes() {
+    let source = r#"
+use aes::Aes128 as Aes;
+fn encrypt(input: &mut [u8], key: &[u8]) {
+    if let Ok(cipher) = Aes::new_from_slice(key) {
+        for block in input.chunks_exact_mut(16) {
+            cipher.encrypt_block(block.try_into().expect("one AES block"));
+        }
+    }
+    let cipher = aes::Aes256::new_from_slice(key).unwrap();
+    for block in input.chunks_exact_mut(16) {
+        cipher.encrypt_block(generic_array::GenericArray::from_mut_slice(block));
+    }
+    for block in input.chunks_exact_mut(16) {
+        chain_block(block);
+        cipher.encrypt_block(block.try_into().unwrap());
+    }
+    if let Ok(cipher) = custom::Aes::new_from_slice(key) {
+        for block in input.chunks_exact_mut(16) {
+            cipher.encrypt_block(block.try_into().unwrap());
+        }
+    }
+}
+"#;
+    assert_eq!(findings(WEAK_CIPHER, source, uses_weak_cipher), [6, 11]);
+}

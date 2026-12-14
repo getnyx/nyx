@@ -321,12 +321,26 @@ fn local_declaration<'tree>(site: Node<'tree>, name: &str, code: &[u8]) -> Optio
             && scope
                 .child_by_field_name("pattern")
                 .is_some_and(|p| pattern_binds(p, name, code)))
+            || (matches!(scope.kind(), "if_expression" | "while_expression")
+                && scope
+                    .child_by_field_name("condition")
+                    .is_some_and(|n| condition_binds(n, name, code)))
         {
             return None;
         }
         here = scope;
     }
     None
+}
+
+fn condition_binds(condition: Node<'_>, name: &str, code: &[u8]) -> bool {
+    match condition.kind() {
+        "let_condition" => condition
+            .child_by_field_name("pattern")
+            .is_some_and(|p| pattern_binds(p, name, code)),
+        "let_chain" => children(condition).any(|p| condition_binds(p, name, code)),
+        _ => false,
+    }
 }
 
 fn may_write(stmt: Node<'_>, name: &str, code: &[u8]) -> bool {
