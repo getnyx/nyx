@@ -67,6 +67,7 @@ fn selector_returns_follow_caller_arguments_and_indexed_edits() {
     let cfg = config();
     enable(true);
     all_languages(&cfg);
+    mutable_guards(&cfg);
     let fresh = || observations(scan_no_index(&root, &cfg).unwrap());
     let indexed = || {
         observations(
@@ -178,6 +179,18 @@ def trial():
     fs::write(&palette, helper.replace("if a", "if not a")).unwrap();
     assert_eq!(indexed(), BTreeSet::from([6]));
     assert_eq!(indexed(), fresh());
+    // A same-name helper in palette is unrelated to the re-export.
+    fs::write(&palette, helper).unwrap();
+    let wrapper = root.join("wrapper.py");
+    let elsewhere = root.join("elsewhere.py");
+    fs::write(&elsewhere, "def other(a,x,y): return x\n").unwrap();
+    fs::write(&wrapper, "from elsewhere import other as choose\n").unwrap();
+    let reader_code = fs::read_to_string(&reader).unwrap();
+    fs::write(&reader, reader_code.replace("from palette", "from wrapper")).unwrap();
+    assert_eq!(fresh(), BTreeSet::from([6, 8]));
+    assert_eq!(indexed(), fresh());
+    fs::remove_file(wrapper).unwrap();
+    fs::remove_file(elsewhere).unwrap();
     fs::remove_file(palette).unwrap();
     fs::remove_file(reader).unwrap();
 
@@ -205,8 +218,9 @@ def trial(p):
     observe(c)
 "#;
     fs::write(root.join("colors.py"), py).unwrap();
-    // Unknown Python objects may have a stateful __bool__ method.
-    assert_eq!(fresh(), BTreeSet::from([18, 22]));
+    // Unknown objects can override __bool__, and named flags can be
+    // mutated through closures. Neither is proof of a fixed result.
+    assert_eq!(fresh(), BTreeSet::from([18, 20, 22]));
     // Even a capped recursive batch can use the local selector's exact return edges.
     let cycle = py.split("def trial").next().unwrap().to_owned()
         + r#"def trial(p):
@@ -411,4 +425,80 @@ observe($second);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// The first assignment is visible in the caller's SSA. The mutation is not.
+fn mutable_guards(cfg: &Config) {
+    for (ext, code) in [
+        (
+            "js",
+            r#"function choose(a, x, y) { if (a) return x; return y; }
+function trial() {
+    const x = paint();
+    const y = 'grey';
+    let f = false;
+    function flip() { f = true; }
+    flip();
+    const value = choose(f, x, y);
+    observe(value);
+}"#,
+        ),
+        (
+            "py",
+            r#"def choose(a, x, y):
+    if a: return x
+    return y
+
+def trial():
+    x = paint()
+    y = 'grey'
+    f = False
+    def flip():
+        nonlocal f
+        f = True
+    flip()
+    value = choose(f, x, y)
+    observe(value)"#,
+        ),
+        (
+            "rs",
+            r#"fn choose(a: bool, x: String, y: String) -> String { if a { return x; } return y; }
+fn trial() {
+    let x = paint();
+    let y = String::new();
+    let mut f = false;
+    let alias = &mut f;
+    *alias = true;
+    let value = choose(f, x, y);
+    observe(value);
+}"#,
+        ),
+        (
+            "php",
+            r#"<?php
+function choose($a, $x, $y) { if ($a) return $x; return $y; }
+function flip(&$flag) { $flag = true; }
+function trial() {
+    $x = paint();
+    $y = 'grey';
+    $f = false;
+    flip($f);
+    $value = choose($f, $x, $y);
+    observe($value);
+}"#,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(format!("colors.{ext}")), code).unwrap();
+        let line = code
+            .lines()
+            .position(|line| line.contains("observe("))
+            .unwrap()
+            + 1;
+        assert_eq!(
+            observations(scan_no_index(root.path(), cfg).unwrap()),
+            BTreeSet::from([line]),
+            "{ext}"
+        );
+    }
 }

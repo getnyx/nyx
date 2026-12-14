@@ -33,11 +33,13 @@ pub(crate) fn extract(
         tested: [0; 3],
         returned: [0; 64],
     };
-    proof.signature(function)?;
+    let (name, list) = declaration(function, lang)?;
+    proof.signature(function, list)?;
     let remaining = proof.walk(function.child_by_field_name("body")?, u8::MAX, 32)?;
     if remaining != 0 || proof.guards.is_empty() {
         return None;
     }
+    stable_binding(locator, name, lang)?;
     Some(Selector {
         arity: params.len(),
         guards: proof.guards,
@@ -86,7 +88,7 @@ fn c_declarator(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn parameters(function: Node<'_>, lang: Lang) -> Option<Node<'_>> {
+fn declaration(function: Node<'_>, lang: Lang) -> Option<(Node<'_>, Node<'_>)> {
     let parent = function.parent()?;
     match (lang, function.kind(), parent.kind()) {
         (Lang::Python, "function_definition", "module") if function.child(0)?.kind() == "def" => {}
@@ -127,17 +129,69 @@ fn parameters(function: Node<'_>, lang: Lang) -> Option<Node<'_>> {
         }
         (Lang::C | Lang::Cpp, "function_definition", "translation_unit") => {
             let d = c_declarator(function.child_by_field_name("declarator")?)?;
-            if d.kind() != "function_declarator"
-                || d.child_by_field_name("declarator")?.kind() != "identifier"
-            {
+            let name = d.child_by_field_name("declarator")?;
+            if d.kind() != "function_declarator" || name.kind() != "identifier" {
                 return None;
             }
-            return d.child_by_field_name("parameters");
+            return Some((name, d.child_by_field_name("parameters")?));
         }
         _ => return None,
     }
-    function.child_by_field_name("name")?;
-    function.child_by_field_name("parameters")
+    Some((
+        function.child_by_field_name("name")?,
+        function.child_by_field_name("parameters")?,
+    ))
+}
+
+/// Check only occurrences of a proven selector's name. A bare identifier
+/// outside a direct call could be a binding, even in a nested scope.
+fn stable_binding(locator: &SinkSiteLocator<'_>, name: Node<'_>, lang: Lang) -> Option<()> {
+    if !matches!(
+        lang,
+        Lang::JavaScript | Lang::TypeScript | Lang::Python | Lang::C | Lang::Cpp
+    ) {
+        return Some(());
+    }
+    let source = std::str::from_utf8(locator.bytes).ok()?;
+    let root = locator.tree.root_node();
+    if lang == Lang::Python
+        && source.match_indices('*').any(|(i, _)| {
+            root.named_descendant_for_byte_range(i, i + 1)
+                .is_some_and(|n| n.kind() == "wildcard_import")
+        })
+    {
+        return None;
+    }
+    let word = source.get(name.byte_range())?;
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (start, _) in source.match_indices(word) {
+        let end = start + word.len();
+        if start == name.start_byte()
+            || source[..start].ends_with(ident)
+            || source[end..].starts_with(ident)
+        {
+            continue;
+        }
+        let node = root.named_descendant_for_byte_range(start, end)?;
+        if node.byte_range() != (start..end)
+            || !matches!(
+                node.kind(),
+                "identifier"
+                    | "shorthand_property_identifier_pattern"
+                    | "type_identifier"
+                    | "property_identifier"
+            )
+        {
+            continue;
+        }
+        let parent = node.parent()?;
+        if !matches!(parent.kind(), "call" | "call_expression")
+            || parent.child_by_field_name("function") != Some(node)
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 impl Proof<'_> {
@@ -184,8 +238,7 @@ impl Proof<'_> {
 
     /// Validate flattened formal positions against their original binding
     /// syntax. Defaults, rest arguments and destructuring change that mapping.
-    fn signature(&mut self, function: Node<'_>) -> Option<()> {
-        let list = parameters(function, self.lang)?;
+    fn signature(&mut self, function: Node<'_>, list: Node<'_>) -> Option<()> {
         if matches!(self.lang, Lang::C | Lang::Cpp) {
             self.plain_c_type(function)?;
         }
@@ -351,5 +404,72 @@ impl Proof<'_> {
             }
             _ => None,
         }
+    }
+}
+
+#[test]
+fn selector_requires_an_unambiguous_declaration() {
+    let js = "function pick(a,x,y){if(a) return x; return y;}";
+    let py = "def pick(a,x,y):\n    if a: return x\n    return y";
+    let c = "int pick(int a,int x,int y){if(a) return x; return y;}";
+    for (lang, decl, tail, accepted) in [
+        (Lang::Python, py, "pick = other", false),
+        (Lang::Python, py, "from helpers import other as pick", false),
+        (Lang::Python, py, "from helpers import *", false),
+        (
+            Lang::Python,
+            py,
+            "def reset():\n    global pick\n    pick = other",
+            false,
+        ),
+        (
+            Lang::Python,
+            py,
+            "picked = pick(False, x, y) # pick = other",
+            true,
+        ),
+        (
+            Lang::JavaScript,
+            js,
+            "function reset(){ pick = other; }",
+            false,
+        ),
+        (Lang::JavaScript, js, "({pick} = helpers);", false),
+        (Lang::TypeScript, js, "pick = other;", false),
+        (
+            Lang::JavaScript,
+            js,
+            "const picked = pick(true, x, y);",
+            true,
+        ),
+        (Lang::C, c, "#define pick other", false),
+        (Lang::Cpp, c, "#define pick(a,x,y) (x)", false),
+        (Lang::Cpp, c, "#define picked other", true),
+    ] {
+        let grammar = match lang {
+            Lang::Python => tree_sitter_python::LANGUAGE,
+            Lang::JavaScript => tree_sitter_javascript::LANGUAGE,
+            Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            Lang::C => tree_sitter_c::LANGUAGE,
+            Lang::Cpp => tree_sitter_cpp::LANGUAGE,
+            _ => unreachable!(),
+        };
+        let code = format!("{decl}\n{tail}\n");
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar.into()).unwrap();
+        let tree = parser.parse(&code, None).unwrap();
+        assert!(!tree.root_node().has_error(), "{code}");
+        let locator = SinkSiteLocator {
+            tree: &tree,
+            bytes: code.as_bytes(),
+            file_rel: "test",
+            package_prefix_len: 0,
+        };
+        let params = ["a", "x", "y"].map(String::from);
+        assert_eq!(
+            extract(&locator, (0, decl.len()), &params, lang).is_some(),
+            accepted,
+            "{code}"
+        );
     }
 }

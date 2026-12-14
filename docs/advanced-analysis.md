@@ -111,7 +111,10 @@ keeps both possible flows.
 **Limitations.** Nyx must resolve a direct call to a single helper with
 two to eight positional parameters. The helper can test up to three
 distinct parameters and must return a parameter directly on every path.
-Calls or mutations inside the helper prevent this refinement.
+Calls or mutations inside the helper prevent this refinement. A named
+variable initialized with a literal can still change through an alias.
+Nyx uses literals passed directly at the call and requires a matching
+import for cross-file calls.
 
 To disable it, run `nyx scan --no-adaptive-summaries` or set
 `adaptive_summaries = false` under `[analysis.engine]`. Library callers

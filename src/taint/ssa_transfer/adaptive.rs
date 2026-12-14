@@ -59,26 +59,45 @@ fn unique_target(
         }
         return key.kind == FuncKind::Function && key.container.is_empty();
     }
-    if transfer.recording_summary || transfer.lang == Lang::Java {
+    if transfer.recording_summary || transfer.context_depth != 0 {
         return false;
     }
     let Some(gs) = transfer.global_summaries else {
         return false;
     };
-    let key = transfer
-        .cross_package_imports
-        .and_then(|m| m.get(name))
-        .cloned()
-        .or_else(|| {
-            gs.resolve_callee_key_unique(
-                name,
-                transfer.lang,
-                transfer.namespace,
-                Some(selector.arity),
-            )
-        });
+    // A unique bare name may be unrelated to a re-export or alias.
+    // Match the resolved definition to a direct import from this file.
+    let key = gs.resolve_callee_key_unique(
+        name,
+        transfer.lang,
+        transfer.namespace,
+        Some(selector.arity),
+    );
     key.is_some_and(|key| {
-        key.lang == transfer.lang
+        let imported = if transfer.lang == Lang::Python {
+            crate::ssa::type_facts::file_import_path(name).is_some_and(|path| {
+                let Some((module, symbol)) = path.rsplit_once('.') else {
+                    return false;
+                };
+                !module.starts_with('.')
+                    && symbol == name
+                    && key
+                        .namespace
+                        .strip_suffix(".py")
+                        .is_some_and(|source| source.split('/').eq(module.split('.')))
+            })
+        } else {
+            transfer
+                .cross_package_imports
+                .and_then(|m| m.get(name))
+                .is_some_and(|target| {
+                    target.lang == key.lang
+                        && target.namespace == key.namespace
+                        && target.name == key.name
+                })
+        };
+        imported
+            && key.lang == transfer.lang
             && key.kind == FuncKind::Function
             && key.container.is_empty()
             && key.variadic_min_arity.is_none()
