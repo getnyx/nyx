@@ -1,5 +1,5 @@
 {
-  "description": "Request data stored in a server-side session (CWE-501): gorilla Values map writes on sessions typed by import, store signature and echo-contrib, gin-contrib Set and scs Put",
+  "description": "Request data stored in a server-side session (CWE-501): gorilla Values map writes on sessions typed by import, typed package store and echo-contrib, gin-contrib Set and scs Put",
   "tags": [
     "taint",
     "trust_boundary"
@@ -31,7 +31,7 @@
         28
       ],
       "evidence_contains": [],
-      "notes": "query value stored in a session from a store in another file, typed by the Get(r, name) signature"
+      "notes": "query value stored in a session returned by a typed package store"
     },
     {
       "rule_id": "taint-trust-boundary",

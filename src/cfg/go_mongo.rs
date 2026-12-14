@@ -7,7 +7,7 @@ use crate::labels::{Cap, DataLabel};
 use petgraph::graph::NodeIndex;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use tree_sitter::Node;
@@ -108,6 +108,41 @@ fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<(&'a str,
                 .then_some((name, kind))
         })
         .collect()
+}
+
+/// Package variables whose declaration proves a Gorilla store type.
+pub(super) fn gorilla_stores(
+    root: Node,
+    code: &[u8],
+    path: &Path,
+    packages: Option<&MongoPackages>,
+    imports: &[super::imports::GoImport],
+) -> HashSet<String> {
+    if !code.windows(6).any(|bytes| bytes == b"Values") {
+        return Default::default();
+    }
+    let mut stores: HashSet<_> = pkg(root, code)
+        .and_then(|name| packages?.bindings(path, name))
+        .into_iter()
+        .flat_map(|bindings| bindings.sessions.iter())
+        .filter(|(_, kind)| **kind == Kind::SessionStore)
+        .map(|(name, _)| name.clone())
+        .collect();
+    // A single-file scan has no package index. An in-file declaration
+    // still proves the variable's Go type in that build.
+    if imports.iter().any(|import| import.path == SESSIONS) {
+        let imports = import_bindings(
+            imports.to_vec(),
+            packages.and_then(|p| p.vendored_imports(path)),
+        );
+        stores.extend(
+            locals(root, code, imports)
+                .into_iter()
+                .filter(|(_, kind)| *kind == Kind::SessionStore)
+                .map(|(name, _)| name.to_owned()),
+        );
+    }
+    stores
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -1508,7 +1543,7 @@ pub(super) fn annotate(
                         .is_some_and(|s| s.ends_with(".Decode"))
                 })
             });
-    let method_names: std::collections::HashSet<String> = summaries
+    let method_names: HashSet<String> = summaries
         .keys()
         .filter(|key| !key.container.is_empty())
         .map(|key| key.name.clone())

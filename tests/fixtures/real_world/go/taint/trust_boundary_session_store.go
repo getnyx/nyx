@@ -21,7 +21,7 @@ func setRole(w http.ResponseWriter, r *http.Request) {
 
 func setTheme(w http.ResponseWriter, r *http.Request) {
 	theme := r.URL.Query().Get("theme")
-	sess, err := SessionStore.Get(r, "prefs")
+	sess, err := store.Get(r, "prefs")
 	if err != nil {
 		return
 	}
@@ -31,7 +31,7 @@ func setTheme(w http.ResponseWriter, r *http.Request) {
 
 func setKey(w http.ResponseWriter, r *http.Request) {
 	key := r.FormValue("key")
-	sess, _ := SessionStore.Get(r, "prefs")
+	sess, _ := store.Get(r, "prefs")
 	sess.Values[key] = true
 	sess.Save(r, w)
 }

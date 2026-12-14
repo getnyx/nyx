@@ -23,12 +23,10 @@
 //! The same inference types server-side web sessions, whose stores are sinks
 //! for request data (CWE-501): a gorilla `*sessions.Session` (also what
 //! echo-contrib's `session.Get` returns), a gin-contrib `sessions.Session` and
-//! an alexedwards/scs `*scs.SessionManager`.  A gorilla session usually comes
-//! from a store declared in another file, through the `sessions.Store`
-//! interface, so the result of `Get` or `New` called with the handler's
-//! request and a name, bound as `(session, err)`, is typed by that method
-//! signature whatever the receiver is.  Archive and SSH values are static
-//! builds only; sessions are typed in every build.
+//! an alexedwards/scs `*scs.SessionManager`. A Gorilla session can come from
+//! a typed store declared in the same package, including in a sibling file.
+//! Archive and SSH values are static builds only. Sessions are typed in
+//! every build.
 
 use super::text_of;
 use crate::cfg::fast_kind::FastKind;
@@ -166,11 +164,15 @@ enum Binding<'a> {
 /// `(name, prefix)` for every name in `func_node` bound only to a modelled
 /// archive entry, tar header, SSH request or web session.  Empty when the
 /// file imports none of the modelled packages and the function stores into
-/// no `.Values` map (the gorilla session typed by the `Store` signature).
+/// no session values from a typed package store.
 pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(String, &'static str)> {
     let pk = match file_packages(func_node, code) {
         Some(pk) => pk,
-        None if may_store_session_values(func_node, code) => Packages::default(),
+        None if super::imports::go_package_has_session_stores()
+            && may_store_session_values(func_node, code) =>
+        {
+            Packages::default()
+        }
         None => return Vec::new(),
     };
     let mut bindings: HashMap<String, Vec<Binding<'_>>> = HashMap::new();
@@ -239,7 +241,7 @@ pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(Stri
 /// store into a gorilla session's `Values` map.
 fn may_store_session_values(func_node: Node<'_>, code: &[u8]) -> bool {
     code.get(func_node.start_byte()..func_node.end_byte())
-        .is_some_and(|src| src.windows(8).any(|w| w == b".Values["))
+        .is_some_and(|src| src.windows(6).any(|w| w == b"Values"))
 }
 
 fn collect_formals<'a>(
@@ -517,7 +519,7 @@ fn call_result(
     let operand = func.child_by_field_name("operand")?;
     let method = text_of(func.child_by_field_name("field")?, code)?;
     if idx == 0
-        && let Some(ty) = session_result(call, operand, &method, env, bindings, pk, code)
+        && let Some(ty) = session_result(operand, &method, env, bindings, pk, code)
     {
         return Some(ty);
     }
@@ -564,10 +566,8 @@ fn call_result(
 /// `NewFilesystemStore` and a session from its `Get` / `New`, a session from
 /// `sessions.GetRegistry(r).Get(store, name)` or echo-contrib
 /// `session.Get(name, c)`, a gin-contrib session from `sessions.Default(c)`,
-/// an scs manager from `scs.New()`, and a gorilla session from any receiver
-/// whose `Get` / `New` has the `sessions.Store` signature.
+/// or an scs manager from `scs.New()`.
 fn session_result(
-    call: Node<'_>,
     operand: Node<'_>,
     method: &str,
     env: &HashMap<&str, PeerType>,
@@ -578,6 +578,9 @@ fn session_result(
     let store_method = matches!(method, "Get" | "New");
     if operand.fkind() == "identifier" {
         let recv = text_of(operand, code)?;
+        if store_method && is_package_store(operand, &recv, code) {
+            return Some(PeerType::GorillaSession);
+        }
         if !bindings.contains_key(&recv) {
             let ty = if Packages::is(&pk.gorilla_sessions, &recv) {
                 matches!(method, "NewCookieStore" | "NewFilesystemStore")
@@ -616,169 +619,22 @@ fn session_result(
     {
         return Some(PeerType::GorillaSession);
     }
-    (store_method
-        && has_store_signature(call, bindings, code)
-        && !local_values_result(operand, method, bindings, code))
-    .then_some(PeerType::GorillaSession)
+    None
 }
 
-/// A same-file method signature can refute the fallback store shape. A local
-/// struct's own Values map cannot be the embedded gorilla Session.Values.
-fn local_values_result(
-    operand: Node,
-    method: &str,
-    bindings: &HashMap<String, Vec<Binding<'_>>>,
-    code: &[u8],
-) -> bool {
-    let Some(name) = text_of(operand, code) else {
-        return false;
-    };
-    let Some([Binding::Declared(receiver)]) = bindings.get(&name).map(Vec::as_slice) else {
-        return false;
-    };
-    let receiver = receiver.trim_start_matches('*');
-    if receiver.contains('.') {
-        return false;
-    }
-    let Some(root) = std::iter::successors(Some(operand), |n| n.parent()).last() else {
-        return false;
-    };
-    if root.named_child_count() > 256 || root.end_byte() - root.start_byte() > 64 * 1024 {
-        return false;
-    }
-    let base = |t: Node| t.utf8_text(code).ok().map(|s| s.trim_start_matches('*'));
-    let mut cursor = root.walk();
-    let Some(result) = root
-        .named_children(&mut cursor)
-        .filter(|d| {
-            d.fkind() == "method_declaration"
-                && d.child_by_field_name("name")
-                    .is_some_and(|n| n.utf8_text(code) == Ok(method))
-        })
-        .find_map(|d| {
-            let rec = d
-                .child_by_field_name("receiver")?
-                .named_child(0)?
-                .child_by_field_name("type")?;
-            if base(rec) != Some(receiver) {
-                return None;
-            }
-            let results = d.child_by_field_name("result")?;
-            if results.fkind() != "parameter_list" || results.named_child_count() != 2 {
-                return None;
-            }
-            base(results.named_child(0)?.child_by_field_name("type")?)
-        })
-    else {
-        return false;
-    };
-    let mut cursor = root.walk();
-    root.named_children(&mut cursor)
-        .filter(|d| d.fkind() == "type_declaration")
-        .any(|decl| {
-            decl.named_children(&mut decl.walk()).any(|spec| {
-                let Some(fields) = spec
-                    .child_by_field_name("type")
-                    .filter(|t| t.fkind() == "struct_type")
-                    .and_then(|t| t.named_child(0))
-                else {
-                    return false;
-                };
-                spec.child_by_field_name("name")
-                    .is_some_and(|n| n.utf8_text(code) == Ok(result))
-                    && fields.named_children(&mut fields.walk()).any(|field| {
-                        field
-                            .child_by_field_name("type")
-                            .is_some_and(|t| t.fkind() == "map_type")
-                            && field
-                                .children_by_field_name("name", &mut field.walk())
-                                .any(|n| n.utf8_text(code) == Ok("Values"))
-                    })
-            })
-        })
-}
-
-/// True for a call shaped like gorilla's `sessions.Store` methods,
-/// `Get(r *http.Request, name string) (*Session, error)`: two arguments, the
-/// first the handler's request, and its two results bound to two names.
-fn has_store_signature(
-    call: Node<'_>,
-    bindings: &HashMap<String, Vec<Binding<'_>>>,
-    code: &[u8],
-) -> bool {
-    let Some(args) = call.child_by_field_name("arguments") else {
-        return false;
-    };
-    let args: Vec<Node<'_>> = {
-        let mut w = args.walk();
-        args.named_children(&mut w).collect()
-    };
-    args.len() == 2 && is_request_expr(args[0], bindings, code) && bound_to_two_names(call)
-}
-
-/// `r` for a formal declared `*http.Request`, `c.Request` for a gin context
-/// formal, `c.Request()` for an echo context formal.
-fn is_request_expr(e: Node<'_>, bindings: &HashMap<String, Vec<Binding<'_>>>, code: &[u8]) -> bool {
-    let declared_as = |ident: Node<'_>, prefix: &str| {
-        ident.fkind() == "identifier"
-            && text_of(ident, code)
-                .and_then(|n| bindings.get(&n))
-                .is_some_and(|binds| {
-                    !binds.is_empty()
-                        && binds.iter().all(|b| {
-                            matches!(b, Binding::Declared(t)
-                                if crate::labels::go_request_receiver_prefix(t) == Some(prefix))
-                        })
-                })
-    };
-    let field_of = |sel: Node<'_>, prefix: &str| {
-        sel.fkind() == "selector_expression"
-            && sel
-                .child_by_field_name("field")
-                .and_then(|f| text_of(f, code))
-                .as_deref()
-                == Some("Request")
-            && sel
-                .child_by_field_name("operand")
-                .is_some_and(|o| declared_as(o, prefix))
-    };
-    match e.fkind() {
-        "identifier" => declared_as(e, "Request"),
-        "selector_expression" => field_of(e, "GinContext"),
-        "call_expression" => e
-            .child_by_field_name("function")
-            .is_some_and(|f| field_of(f, "EchoContext")),
-        _ => false,
-    }
-}
-
-/// True when `call` is the only value of a declaration or assignment with
-/// exactly two targets (`s, err := ...`, `var s, err = ...`).
-fn bound_to_two_names(call: Node<'_>) -> bool {
-    let Some(list) = call.parent().filter(|p| p.fkind() == "expression_list") else {
-        return false;
-    };
-    if list.named_child_count() != 1 {
-        return false;
-    }
-    let Some(stmt) = list.parent() else {
-        return false;
-    };
-    match stmt.fkind() {
-        "short_var_declaration" | "assignment_statement" => stmt
-            .child_by_field_name("left")
-            .is_some_and(|l| l.named_child_count() == 2),
-        "var_spec" => {
-            let mut w = stmt.walk();
-            stmt.children_by_field_name("name", &mut w).count() == 2
-        }
-        _ => false,
-    }
+fn is_package_store(node: Node, name: &str, code: &[u8]) -> bool {
+    super::imports::go_package_session_store(name)
+        && !crate::labels::go_name_bound_locally(node, name, code)
 }
 
 fn expr_type(e: Node<'_>, env: &HashMap<&str, PeerType>, code: &[u8]) -> Option<PeerType> {
     match e.fkind() {
-        "identifier" => env.get(text_of(e, code)?.as_str()).copied(),
+        "identifier" => {
+            let name = text_of(e, code)?;
+            env.get(name.as_str())
+                .copied()
+                .or_else(|| is_package_store(e, &name, code).then_some(PeerType::GorillaStore))
+        }
         "parenthesized_expression" => expr_type(e.named_child(0)?, env, code),
         // `r.File[i]`
         "index_expression" => {
