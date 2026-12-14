@@ -17,6 +17,7 @@ pub mod rules;
 pub mod scan;
 #[cfg(feature = "serve")]
 pub mod serve;
+pub mod severity_assess;
 pub mod surface;
 
 use crate::cli::{Commands, EngineProfile, IndexMode, ScanMode};
@@ -62,6 +63,7 @@ pub fn handle_command(
     };
 
     match command {
+        Commands::SeverityAssess(args) => severity_assess::execute(args)?,
         Commands::Scan {
             path,
             index,

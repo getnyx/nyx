@@ -6,8 +6,9 @@
 //! [`Commands::is_structured_output`], [`Commands::is_serve`], and
 //! [`Commands::is_informational`].
 
-use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "nyx")]
@@ -35,6 +36,7 @@ impl Commands {
                 !explain_engine && self.effective_format(config) != OutputFormat::Console
             }
             Commands::Surface { format, .. } => *format != SurfaceFormat::Text,
+            Commands::SeverityAssess(_) => true,
             Commands::Rules {
                 action: RulesAction::List { json, .. },
             } => *json,
@@ -226,9 +228,35 @@ impl std::fmt::Display for EngineProfile {
     }
 }
 
+#[derive(Args)]
+pub struct SeverityAssessArgs {
+    /// Saved output from nyx scan --format json
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Defense evidence and existing group adjudications for this scan
+    #[arg(long, required_unless_present = "digest", conflicts_with = "digest")]
+    pub evidence: Option<PathBuf>,
+    /// Locally fitted severity model exported as JSON
+    #[arg(long, required_unless_present_any = ["digest", "training_family"],
+          conflicts_with_all = ["digest", "training_family"])]
+    pub model: Option<PathBuf>,
+    /// Export reviewed training examples for this incident family
+    #[arg(long, conflicts_with = "digest")]
+    pub training_family: Option<String>,
+    /// Minimum predicted probability required to apply a change
+    #[arg(long, default_value_t = 0.8)]
+    pub threshold: f64,
+    /// Print the report's BLAKE3 digest for the evidence file
+    #[arg(long)]
+    pub digest: bool,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
+    /// Apply a local neural model to a frozen scan and supporting evidence
+    SeverityAssess(SeverityAssessArgs),
+
     /// Scan a project and report findings
     Scan {
         /// Path to scan (defaults to current directory)
