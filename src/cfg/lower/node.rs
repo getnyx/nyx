@@ -2671,12 +2671,27 @@ pub(in crate::cfg) fn push_node<'a>(
     // whatever the pointer holds, so it must not resolve to an unrelated
     // function that happens to share the name in this or another file.  It
     // names the function the pointer holds when that function is proven.
-    if labels.is_empty()
+    let mut cpp_indirect_call = false;
+    if let Some(cn) = call_ast
         && matches!(lang, "c" | "cpp")
-        && let Some(cn) = call_ast
     {
-        callee =
-            callee.map(|c| super::super::c_function_pointers::spelled_callee(cn, c, lang, code));
+        if labels.is_empty() {
+            callee = callee.map(|c| {
+                let (target, indirect) =
+                    super::super::c_function_pointers::spelled_callee(cn, c, lang, code);
+                cpp_indirect_call = lang == "cpp" && indirect;
+                target
+            });
+        } else if lang == "cpp" {
+            cpp_indirect_call = cn
+                .child_by_field_name("function")
+                .and_then(|function| function.utf8_text(code).ok())
+                .is_some_and(|spelling| {
+                    super::super::c_function_pointers::proven_labeled_cpp_callback(
+                        cn, spelling, code,
+                    )
+                });
+        }
     }
     // A Go call the label rules know only through an import alias
     // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
@@ -3488,6 +3503,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3509,6 +3525,7 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_raw_string_mask,
             arg_projection_mask,
             out_param_names,
+            reference_out_args: Vec::new(),
             unevaluated_names,
             destination_uses,
             gate_filters,
@@ -3666,6 +3683,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3689,6 +3707,7 @@ pub(in crate::cfg) fn push_node<'a>(
             php_filter_args,
             arg_projection_mask,
             out_param_names,
+            reference_out_args: Vec::new(),
             unevaluated_names,
             arg_zero_literal_mask,
             destination_uses,

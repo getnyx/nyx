@@ -88,6 +88,7 @@ mod cross_file_tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             opt: crate::ssa::OptimizeResult {
                 const_values: crate::ssa::const_prop::ConstValues::default(),
@@ -842,6 +843,7 @@ mod primary_sink_location_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -981,6 +983,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let cfg: Cfg = Graph::new();
@@ -1121,6 +1124,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let cfg: Cfg = Graph::new();
         let interner = SymbolInterner::new();
@@ -1280,6 +1284,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -2086,6 +2091,7 @@ mod goto_succ_propagation_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -2213,6 +2219,7 @@ mod receiver_candidates_field_proj_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -2301,6 +2308,7 @@ mod receiver_candidates_field_proj_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let cands =
             super::super::receiver_candidates_for_type_lookup(SsaValue(0), Some(&body), Lang::Go);
@@ -2375,6 +2383,7 @@ mod receiver_candidates_field_proj_tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let cands =
             super::super::receiver_candidates_for_type_lookup(SsaValue(2), Some(&body), Lang::Rust);
@@ -2425,6 +2434,7 @@ mod fanout_merge_tests {
                 propagating_params: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -2453,6 +2463,7 @@ mod fanout_merge_tests {
                 propagating_params: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 source_to_callback: vec![],
@@ -2834,6 +2845,7 @@ mod field_write_tests {
             field_writes,
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (body, cache_id)
     }
@@ -3279,6 +3291,7 @@ mod field_write_tests {
             },
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let pf = crate::pointer::analyse_body(&body, crate::cfg::BodyId(0));
         // v0 is Const → empty pt, the hook should not insert anything.
@@ -3607,6 +3620,7 @@ mod container_elem_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         // Run pointer analysis first to confirm the result of `shift()`
@@ -3748,6 +3762,7 @@ mod container_elem_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let pf = crate::pointer::analyse_body(&body, crate::cfg::BodyId(7));
@@ -3942,6 +3957,7 @@ mod container_elem_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let interner = SymbolInterner::new();
@@ -4115,6 +4131,7 @@ mod cross_call_field_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let pf = crate::pointer::analyse_body(&body, crate::cfg::BodyId(7));
         (body, cache_id, pf)
@@ -4490,6 +4507,7 @@ mod field_taint_origin_cap_tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (body, cache_id, cfg, n_proj)
     }
@@ -4863,6 +4881,7 @@ mod pointer_lattice_worklist_tests {
             field_writes,
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let mut interner = SymbolInterner::new();

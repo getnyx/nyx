@@ -703,6 +703,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             }
         }
     }
@@ -920,6 +921,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let facts = analyse_body(&body, body_id());
         assert!(facts.is_trivial());
