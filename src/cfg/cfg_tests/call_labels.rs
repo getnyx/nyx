@@ -1405,6 +1405,19 @@ void f(char *s) {
             "c",
             "#de\\\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
         ),
+        // Alternate directive spellings can conceal a substituted designator.
+        (
+            "c",
+            "%:define run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        (
+            "c",
+            "??=define run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
+        (
+            "cpp",
+            "#/**/define run other\nvoid f(char *s) {\n auto h = &run;\n h(s);\n}\n",
+        ),
         // Token paste can write a pointer without spelling its name.
         (
             "c",

@@ -309,12 +309,7 @@ fn macro_tokens(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
-    // Splicing can hide a directive or change the spelling of a token before
-    // macro expansion. These facts are derived from the unspliced source.
-    if code
-        .split_inclusive(|&byte| byte == b'\n')
-        .any(|line| line.ends_with(b"\\\n") || line.ends_with(b"\\\r\n"))
-    {
+    if super::c_identifier_macros::unsupported_translation(root, code, &[], true) {
         return FileFacts::default();
     }
     let mut facts = FileFacts::default();
