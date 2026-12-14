@@ -1,0 +1,30 @@
+[package]
+name = "nyx-summary-experiment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "probe"
+path = "probe.rs"
+
+[dependencies]
+nyx-scanner = { path = "../..", default-features = false }
+serde_json = "1"
+tempfile = "3"
+
+[[bin]]
+name = "census"
+path = "census.rs"
+
+[[bin]]
+name = "pool"
+path = "pool.rs"
+
+[[bin]]
+name = "checked_pool"
+path = "checked_pool.rs"
+
+[[bin]]
+name = "contract_rank"
+path = "contract_rank.rs"

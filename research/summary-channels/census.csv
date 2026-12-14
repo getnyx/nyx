@@ -1,0 +1,4 @@
+root,files,skipped_files,named_bodies,failed_lowerings,branch,formal_bool_test,also_multi_return,three_tests_eight_returns,calls,two_bare,repeated,over_eight,max_arity
+src,730,0,15373,0,5265,95,49,0,74571,5716,263,72,19
+frontend/src,159,0,502,0,219,42,37,0,1864,90,3,0,7
+scripts,8,0,67,0,49,5,1,0,391,40,2,0,7
