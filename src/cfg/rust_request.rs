@@ -641,6 +641,32 @@ pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
     })
 }
 
+/// A tuple has no inherent `into_response` method. Axum supplies it through
+/// a trait that must be in the function's module scope.
+pub(super) fn axum_into_response_in_scope(function: Node) -> bool {
+    FILE_SCOPE.with_borrow(|scope| {
+        let uses = scope.handler_uses(function);
+        !scope.own_items.contains("axum")
+            && (uses.aliases.iter().any(|(alias, path)| {
+                path == "axum::response::IntoResponse" && !scope.conditional_uses.contains(alias)
+            }) || uses.wildcards.iter().any(|path| path == "axum::response"))
+    })
+}
+
+pub(super) fn content_type_header(function: Node, name: &str) -> bool {
+    FILE_SCOPE.with_borrow(|scope| {
+        resolves_to(
+            scope,
+            scope.handler_uses(function),
+            name,
+            &[
+                "axum::http::header::CONTENT_TYPE",
+                "http::header::CONTENT_TYPE",
+            ],
+        )
+    })
+}
+
 pub(super) fn is_handler_response_type(function: Node, text: &str) -> bool {
     has_http_type_name(
         function,

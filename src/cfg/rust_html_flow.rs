@@ -410,7 +410,12 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 body_sink
             };
             // A template written inline as the body is judged at the sink.
-            if sink && let Some(mac) = inline_template(value, &callee, code) {
+            if sink
+                && let Some(mac) = axum_html_tuple_body(value, code)
+                    .and_then(statement_value)
+                    .filter(|body| body.kind() == "macro_invocation")
+                    .or_else(|| inline_template(value, &callee, code))
+            {
                 let static_macros =
                     *static_macros.get_or_insert_with(|| only_static_macros(root, code));
                 info.rust_html_template = html_template(mac, code, static_macros)
@@ -933,6 +938,71 @@ fn mutated_locals(func: Node, code: &[u8]) -> HashSet<String> {
         stack.extend(n.named_children(&mut cursor).map(|c| (c, opaque)));
     }
     names
+}
+
+/// A headers array and body returned through Axum's `IntoResponse`. The
+/// array overrides the body's content type, and only the body is rendered.
+pub(in crate::cfg) fn axum_html_tuple_body<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let method = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "field_expression")?;
+    let args = call.child_by_field_name("arguments")?;
+    if super::helpers::node_str(method.child_by_field_name("field")?, code) != Some("into_response")
+        || args
+            .named_children(&mut args.walk())
+            .any(|arg| !arg.is_extra())
+    {
+        return None;
+    }
+    let tuple = method.child_by_field_name("value")?;
+    if tuple.kind() != "tuple_expression" {
+        return None;
+    }
+    let function = returned_from(call)?;
+    if !super::rust_request::axum_into_response_in_scope(function) {
+        return None;
+    }
+    let mut cursor = tuple.walk();
+    let mut parts = tuple.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let headers = parts.next().filter(|n| n.kind() == "array_expression")?;
+    let body = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut content_type = None;
+    for pair in headers
+        .named_children(&mut headers.walk())
+        .filter(|n| !n.is_extra())
+    {
+        if pair.kind() != "tuple_expression" {
+            return None;
+        }
+        let mut cursor = pair.walk();
+        let mut fields = pair.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let name = fields.next()?;
+        let value = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let is_content_type = if let Some(name) = literal_text(name, code) {
+            name.eq_ignore_ascii_case("content-type")
+        } else if let Some(name) = super::helpers::node_str(name, code)
+            && super::rust_request::content_type_header(function, name)
+        {
+            true
+        } else {
+            // An unknown header name can override a prior Content-Type.
+            return None;
+        };
+        if is_content_type {
+            content_type = literal_text(value, code);
+        }
+    }
+    let media = content_type?;
+    let essence = media.split(';').next()?.trim();
+    (essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml"))
+    .then_some(body)
 }
 
 /// The `format!` that is the single argument of the sink call `call`, whose
@@ -2024,6 +2094,47 @@ mod tests {
             .filter(|node| node.call.callee.as_deref() != Some("format"))
             .filter_map(|node| node.rust_html_template.as_deref().cloned())
             .collect()
+    }
+
+    #[test]
+    fn axum_tuple_sink_checks_only_the_html_body() {
+        let src = r#"
+            use axum::response::IntoResponse;
+            fn html(title: &str, detail: &str) -> impl IntoResponse {
+                return ([ ("x-title", title), ("Content-Type", "text/html; charset=utf-8") ],
+                        format!("<p>{}</p>", detail)).into_response();
+            }
+            fn plain(detail: &str) -> impl IntoResponse {
+                ([ ("content-type", "text/html"), ("content-type", "text/plain") ],
+                    detail.to_owned()).into_response()
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_rust::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "response.rs", None);
+        let sinks: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|info| {
+                info.taint
+                    .labels
+                    .contains(&DataLabel::Sink(Cap::HTML_ESCAPE))
+            })
+            .collect();
+        let [sink] = sinks.as_slice() else {
+            panic!(
+                "expected just the HTML response body sink, got {}",
+                sinks.len()
+            );
+        };
+        let operands = sink.call.sink_reaching_uses.as_ref().unwrap();
+        assert!(operands.iter().any(|name| name == "detail"));
+        assert!(!operands.iter().any(|name| name == "title"));
+        assert!(sink.rust_html_template.is_some());
     }
 
     #[test]

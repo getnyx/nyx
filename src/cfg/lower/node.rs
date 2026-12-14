@@ -1153,6 +1153,22 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sink(Cap::DESERIALIZE));
     }
 
+    let axum_html_body = if lang == "rust" && kind == StmtKind::Call {
+        call_ast.and_then(|call| rust_html_flow::axum_html_tuple_body(call, code))
+    } else {
+        None
+    };
+    if let Some(body) = axum_html_body {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        collect_idents_with_paths(body, code, &mut names, &mut paths);
+        paths.extend(names);
+        sink_reaching_uses = Some(paths);
+        if !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+            labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+        }
+    }
+
     // Gated sinks: argument-sensitive classification (e.g., setAttribute).
     // Runs for any node containing a classifiable call, regardless of StmtKind.
     //
@@ -2785,7 +2801,8 @@ pub(in crate::cfg) fn push_node<'a>(
         || java_xpath_call.is_some()
         || xpath_gate_labelled
         || pathlib_operand.is_some()
-        || go_template_inputs.is_some())
+        || go_template_inputs.is_some()
+        || axum_html_body.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
@@ -2797,6 +2814,11 @@ pub(in crate::cfg) fn push_node<'a>(
         && let Some(tree) = nested_calls.as_mut()
     {
         tree.sink_inputs = spans.to_vec();
+    }
+    if let Some(body) = axum_html_body
+        && let Some(tree) = nested_calls.as_mut()
+    {
+        tree.sink_inputs.push((body.start_byte(), body.end_byte()));
     }
 
     let ConditionFacts {
@@ -3133,6 +3155,7 @@ pub(in crate::cfg) fn push_node<'a>(
         && !rust_call_rebound
         && pathlib_operand.is_none()
         && go_template_inputs.is_none()
+        && axum_html_body.is_none()
     {
         call_ast
             .map(|cn| has_only_literal_args(cn, code))
