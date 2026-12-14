@@ -55,9 +55,16 @@ With the index, a rescan only re-analyses what changed. Pass 1 skips files whose
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-f, --format <FMT>` | `console` | Output format: `console`, `json`, or `sarif` |
+| `--model-gaps <PATH>` | off | Write a separate JSON list of potential missing function models to a new file |
 | `--quiet` | off | Suppress status messages (stderr), including the Preview-tier banner for C/C++ scans |
 | `--no-rank` | off | Disable attack-surface ranking |
 | `--no-state` | off | Disable state-model analysis (resource lifecycle + auth state). Overrides `scanner.enable_state_analysis` |
+
+### Missing function models
+
+`nyx scan . --model-gaps models.json` groups unresolved names by language and ranks them by distinct calling functions, then by distinct files. A name called ten times by one function counts as one caller. Each row contains `language`, `callee`, `callers` and `files`.
+
+The report omits ambiguous calls and models Nyx can recognize by name. Some models depend on imports or argument values and may still appear. The report requires a new output path and a mode that builds the call graph (`full`, `cfg` or `taint`).
 
 ### Profiles
 

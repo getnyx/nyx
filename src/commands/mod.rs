@@ -58,6 +58,7 @@ pub fn handle_command(
             profile,
             engine_profile,
             explain_engine,
+            model_gaps,
             all_targets,
             keep_nonprod_severity,
             quiet,
@@ -193,6 +194,13 @@ pub fn handle_command(
                 ScanMode::Cfg => config.scanner.mode = AnalysisMode::Cfg,
                 ScanMode::Taint => config.scanner.mode = AnalysisMode::Taint,
             }
+
+            if model_gaps.is_some() && config.scanner.mode == AnalysisMode::Ast {
+                return Err(crate::errors::NyxError::Msg(
+                    "--model-gaps requires a call graph. Use --mode full, cfg or taint.".into(),
+                ));
+            }
+            config.output.model_gaps = model_gaps;
 
             if keep_nonprod_severity {
                 config.scanner.include_nonprod = true;

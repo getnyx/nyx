@@ -197,3 +197,49 @@ fn feedback_reports_success_only_after_saving_the_record() {
         .stderr(predicate::str::contains("could not save feedback"))
         .stderr(predicate::str::contains("Feedback saved").not());
 }
+
+#[test]
+fn model_gaps_rank_callers_on_fresh_and_cached_scans() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("a.py"),
+        "def red(x):\n    blend(x)\n    blend(x)\n    tint(x)\n",
+    )
+    .unwrap();
+    fs::write(root.join("b.py"), "def blue(x):\n    blend(x)\n").unwrap();
+
+    for (i, mode) in ["off", "auto", "auto"].iter().enumerate() {
+        let report = home.path().join(format!("models-{i}.json"));
+        let assert = nyx(home.path())
+            .arg("scan")
+            .arg(&root)
+            .args(["--index", mode, "--format", "json", "--model-gaps"])
+            .arg(&report)
+            .assert()
+            .success();
+        let output: serde_json::Value =
+            serde_json::from_slice(&assert.get_output().stdout).unwrap();
+        assert!(output.get("findings").is_some());
+        let rows: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(
+            rows,
+            serde_json::json!([
+                {"language":"python", "callee":"blend", "callers":2, "files":2},
+                {"language":"python", "callee":"tint", "callers":1, "files":1}
+            ])
+        );
+    }
+    let occupied = home.path().join("occupied.json");
+    fs::write(&occupied, "keep").unwrap();
+    nyx(home.path())
+        .arg("scan")
+        .arg(&root)
+        .arg("--model-gaps")
+        .arg(&occupied)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot write"));
+    assert_eq!(fs::read_to_string(occupied).unwrap(), "keep");
+}
