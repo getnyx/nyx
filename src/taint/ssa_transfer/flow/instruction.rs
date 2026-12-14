@@ -1140,6 +1140,7 @@ fn transfer_inst_value(
 
     if transfer.lang == Lang::Rust {
         rust_rooted_format_path(inst, info, state, ssa, transfer);
+        super::rust_html::transfer_template(inst, info, cfg, ssa, transfer, state);
     }
 }
 

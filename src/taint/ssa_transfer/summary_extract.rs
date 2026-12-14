@@ -3201,6 +3201,30 @@ pub fn extract_ssa_func_summary_full(
         }
     }
 
+    // A Rust helper whose body is a per-character escaping loop over one
+    // parameter returns that parameter escaped for HTML text and quoted
+    // attributes. The probe reads the result from the accumulator's
+    // contents, where the escape on each append does not show.
+    if lang == Lang::Rust
+        && let Some(name) = cfg
+            .node_weights()
+            .find_map(|n| n.rust_html_escaper_param.as_deref())
+        && let Some(idx) = formal_param_names.and_then(|names| names.iter().position(|n| n == name))
+    {
+        for (i, transform) in param_to_return.iter_mut() {
+            if *i == idx {
+                match transform {
+                    TaintTransform::StripBits(bits) => *bits |= Cap::HTML_ESCAPE,
+                    TaintTransform::Identity => {
+                        *transform = TaintTransform::StripBits(Cap::HTML_ESCAPE);
+                    }
+                    TaintTransform::AddBits(_) => {}
+                }
+            }
+        }
+        param_return_paths.retain(|(i, _)| *i != idx);
+    }
+
     // A caller names the helper's source after the helper, which says nothing
     // about how sensitive the value is.  When every origin the helper returns
     // is plain user input, which the `DATA_EXFIL` sensitivity gate never

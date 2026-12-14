@@ -61,6 +61,7 @@ fn parse_and_analyse_body<A: CfgAnalysis>(
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -126,6 +127,7 @@ fn parse_and_run_all(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<CfgFi
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -196,6 +198,7 @@ fn parse_and_run_all_with_taint(
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -350,6 +353,7 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -1353,6 +1357,7 @@ fn unguarded_sink_file(
             module_constants: Some(&module_constants),
             module_constant_collections: Some(&module_constant_collections),
             noreturn_functions: None,
+            tree: None,
         };
         for f in guards::UnguardedSink.run(&ctx) {
             let line = src[..f.span.0].iter().filter(|&&b| b == b'\n').count() + 1;
@@ -3490,6 +3495,7 @@ fn config_sanitizer_suppresses_unguarded_sink() {
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -4088,6 +4094,7 @@ fn cfg_only_no_taint_produces_low_severity() {
         module_constants: None,
         module_constant_collections: None,
         noreturn_functions: None,
+        tree: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -5557,6 +5564,7 @@ fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -
             module_constants: None,
             module_constant_collections: None,
             noreturn_functions: Some(&noreturn_functions),
+            tree: None,
         };
         #[cfg(not(feature = "dynamic"))]
         let ctx = AnalysisContext {
