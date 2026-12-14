@@ -133,13 +133,16 @@ impl<'a> ParsedFile<'a> {
             &source.file_path_str,
             rules_ref,
             cfg.go_mongo_packages.as_deref(),
-            crate::cfg::RustProjectScope {
-                standard_maps: standard_map_scope,
-                standard_vectors: standard_map_scope
-                    && cfg
-                        .rust_crate_scopes
-                        .as_ref()
-                        .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
+            crate::cfg::CfgProjectScope {
+                rust: crate::cfg::RustProjectScope {
+                    standard_maps: standard_map_scope,
+                    standard_vectors: standard_map_scope
+                        && cfg
+                            .rust_crate_scopes
+                            .as_ref()
+                            .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
+                },
+                callback_macro_headers: cfg.callback_macro_headers.as_ref(),
             },
         );
 
