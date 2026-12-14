@@ -153,6 +153,7 @@ pub(in crate::cfg) fn classify_gates_at_call(
         matches.extend(crate::cfg::imports::go_websocket_gate(call));
     } else if lang == "rust" {
         matches.extend(crate::cfg::rust_response_sinks::gate(call, code));
+        matches.extend(crate::cfg::rust_reqwest::destination_gate(call, code));
     }
     matches
 }
@@ -352,10 +353,20 @@ pub(in crate::cfg) fn find_chained_gated_sink_call<'a>(
             }
         }
         // Descend to the receiver call, if any.
-        let object = function
+        let mut object = function
             .child_by_field_name("object")
             .or_else(|| function.child_by_field_name("value"))
             .or_else(|| function.child_by_field_name("operand"));
+        while lang == "rust"
+            && let Some(wrapper) = object.filter(|n| {
+                matches!(
+                    n.fkind(),
+                    "await_expression" | "try_expression" | "parenthesized_expression"
+                )
+            })
+        {
+            object = wrapper.named_child(0);
+        }
         match object {
             Some(o) if matches!(lookup_node(lang, o), Kind::CallFn | Kind::CallMethod) => {
                 cur = o;
