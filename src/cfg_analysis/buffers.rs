@@ -21,12 +21,12 @@
 //! The same facts answer the opposite question for `strcpy(dst, src)` and
 //! `strcat(dst, src)`: when the length of `src`, plus the terminator and for
 //! `strcat` the length already in `dst`, is proven on every path to fit the
-//! smallest object `dst` can point to, the copy fits ([`string_copy_fits`]).
+//! smallest object `dst` can point to, the copy fits (`string_copy_fits`).
 //!
 //! The opposite end is checked too: a pointer moved below the start of a
 //! local array or a fresh allocation by a constant (`p = buf - 8`) and then
 //! written through by a counted loop, a store or a copy that starts at its
-//! destination is reported as an underwrite ([`offsets`]), when the offset
+//! destination is reported as an underwrite (`offsets`), when the offset
 //! is negative on every path to the write.  Branches whose conditions are
 //! constant are pruned first, as for the string copy proof.
 //!
