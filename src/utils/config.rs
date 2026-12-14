@@ -608,11 +608,50 @@ pub struct ConfigLabelRule {
     pub case_sensitive: bool,
 }
 
+/// Describe which explicit argument positions can contribute to the return value
+/// of an otherwise unmodeled call.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionModel {
+    pub function: String,
+    pub returns_from: Vec<usize>,
+}
+
+pub(super) fn validate_models(lang: &str, models: &[FunctionModel]) -> Result<(), String> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    if crate::symbol::Lang::from_slug(lang).is_none_or(|value| value.as_str() != lang) {
+        return Err(format!("expected a supported language slug, got {lang:?}"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for model in models {
+        let name = model.function.as_str();
+        if !crate::labels::is_qualified_call_name(name) || !names.insert(name) {
+            return Err(format!("expected a unique function name, got {name:?}"));
+        }
+        let mut positions = std::collections::HashSet::new();
+        if model.returns_from.is_empty()
+            || !model
+                .returns_from
+                .iter()
+                .all(|position| positions.insert(position))
+        {
+            return Err(format!(
+                "{name:?} needs a nonempty list of distinct positions in returns_from"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Per-language analysis configuration from config file.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct LanguageAnalysisConfig {
     pub rules: Vec<ConfigLabelRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<FunctionModel>,
     pub terminators: Vec<String>,
     pub event_handlers: Vec<String>,
     pub auth: AuthAnalysisConfig,
@@ -1268,6 +1307,17 @@ impl Config {
             });
         }
 
+        for (language, rules) in &self.analysis.languages {
+            if let Err(message) = validate_models(language, &rules.models) {
+                errors.push(ConfigError {
+                    section: format!("analysis.languages.{language}"),
+                    field: "models".into(),
+                    kind: ConfigErrorKind::InvalidValue,
+                    message,
+                });
+            }
+        }
+
         // --- profiles ---
         for name in self.profiles.keys() {
             if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1405,6 +1455,8 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     default.analysis.disabled_rules = user.analysis.disabled_rules;
     for (lang, user_lang_cfg) in user.analysis.languages {
         let entry = default.analysis.languages.entry(lang).or_default();
+
+        entry.models = user_lang_cfg.models;
 
         // Union-merge rules with dedup
         for rule in user_lang_cfg.rules {
@@ -1581,6 +1633,7 @@ fn merge_analysis_rules_unions_and_dedupes() {
     default_cfg.analysis.languages.insert(
         "javascript".into(),
         LanguageAnalysisConfig {
+            models: Vec::new(),
             rules: vec![ConfigLabelRule {
                 matchers: vec!["escapeHtml".into()],
                 kind: RuleKind::Sanitizer,
@@ -1597,6 +1650,7 @@ fn merge_analysis_rules_unions_and_dedupes() {
     user_cfg.analysis.languages.insert(
         "javascript".into(),
         LanguageAnalysisConfig {
+            models: Vec::new(),
             rules: vec![
                 ConfigLabelRule {
                     matchers: vec!["escapeHtml".into()],

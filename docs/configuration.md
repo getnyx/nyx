@@ -72,9 +72,26 @@ Only these project settings are accepted. Keep machine settings, output destinat
 | `scanner` | `mode`, `min_severity`, `include_nonprod`, `max_file_size_mb`, `excluded_extensions`, `excluded_directories`, `excluded_files` |
 | `performance` | `max_depth` |
 | `analysis.engine` | `parse_timeout_ms` (positive), `max_worklist_iterations` (1–100000) |
+| `analysis.languages.<slug>` | `models` |
 | `output` | `default_format`, `max_results`, `min_score`, `min_confidence`, `require_converged`, `include_quality`, `show_all`, `max_low`, `max_low_per_file`, `max_low_per_rule`, `rollup_examples`, `show_chain_constituents` |
 | `profiles.<name>` | `mode`, `min_severity`, `max_file_size_mb`, `include_nonprod`, `default_format`, `max_results`, `min_score`, `show_all`, `include_quality`, `max_depth` |
 | `policy` | `severity`, `overrides`, `exceptions` |
+
+### Custom function models
+
+Use a model when Nyx cannot see a dependency's body and you know which arguments contribute to its return value. For example, if an external `formatDisplayName` builds its result from the given and family names, use this in `nyx.toml` or `nyx.local`.
+
+```toml
+[[analysis.languages.typescript.models]]
+function = "formatDisplayName"
+returns_from = [0, 1]
+```
+
+`returns_from` contains distinct zero-based positions of explicit positional arguments. A method's receiver has no position. The function name must match the exact spelling of the call, including the qualifier when present. Nyx uses the same names it prints in `--model-gaps`.
+
+Models work with C, C++, Go, Java, JavaScript, PHP, Python, Ruby, Rust, and TypeScript. Models describe return dependencies only. Callees resolved to project code still use their inferred behavior. A call falls back to ordinary analysis when its positions cannot be determined, including named or spread arguments and calls with too few arguments. An incorrect model can hide a real flow, so verify the dependency before committing a model. Inherited files can define models and a later definition for the same language and name replaces an earlier one.
+
+With `nyx scan . --model-gaps gaps.json`, a call site covered by a custom model contributes nothing to the report. A caller with another uncovered site for the same function still counts. Model edits invalidate cached analysis so indexed scans use the current settings.
 
 ### Report policy
 

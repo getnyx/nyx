@@ -24,8 +24,8 @@ pub(crate) use argument_shapes::is_c_unevaluated_operand;
 pub(super) use argument_shapes::{
     extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
     extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
-    extract_c_arg_shapes, extract_c_unevaluated_names, js_positional_arity,
-    python_positional_arity, selector_arguments,
+    extract_c_arg_shapes, extract_c_unevaluated_names, is_positional_model_call,
+    js_positional_arity, python_positional_arity, selector_arguments,
 };
 #[cfg(not(feature = "dynamic"))]
 pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};

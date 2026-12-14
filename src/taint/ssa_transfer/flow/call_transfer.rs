@@ -1562,7 +1562,12 @@ pub(super) fn transfer_call(
                     }
                     (caps, origins)
                 }
-                None => collect_args_taint(args, receiver, state, &[]),
+                None => collect_args_taint(
+                    args,
+                    receiver,
+                    state,
+                    info.call.model_return_args.as_deref().unwrap_or_default(),
+                ),
             };
             if return_bits.is_empty() {
                 return_bits = use_caps;
@@ -1786,7 +1791,12 @@ pub(super) fn transfer_call(
                     }
                     (caps, origins)
                 }
-                None => collect_args_taint(args, receiver, state, &[]),
+                None => collect_args_taint(
+                    args,
+                    receiver,
+                    state,
+                    info.call.model_return_args.as_deref().unwrap_or_default(),
+                ),
             };
             if return_bits.is_empty() {
                 return_bits = use_caps;

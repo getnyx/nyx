@@ -1,6 +1,6 @@
 //! Project configuration is a restricted overlay. Never deserialize an
 //! untrusted repository file directly into the operator's full Config.
-use super::{Config, ScanProfile};
+use super::{Config, FunctionModel, ScanProfile, validate_models};
 use crate::errors::{NyxError, NyxResult};
 use crate::patterns::Severity;
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,13 @@ struct Project {
 #[serde(default, deny_unknown_fields)]
 struct Analysis {
     engine: toml::Table,
+    languages: BTreeMap<String, Language>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Language {
+    models: Vec<FunctionModel>,
 }
 
 // Only copy explicitly supplied keys. Reusing the section's deserializer
@@ -209,6 +216,20 @@ impl Project {
             self.analysis.engine,
             &["parse_timeout_ms", "max_worklist_iterations"],
         )?;
+        for (lang, policy) in self.analysis.languages {
+            validate_models(&lang, &policy.models)
+                .map_err(|err| format!("analysis.languages.{lang}.models: {err}"))?;
+            if policy.models.is_empty() {
+                continue;
+            }
+            let models = &mut cfg.analysis.languages.entry(lang).or_default().models;
+            let merged: BTreeMap<_, _> = std::mem::take(models)
+                .into_iter()
+                .chain(policy.models)
+                .map(|model| (model.function.clone(), model))
+                .collect();
+            models.extend(merged.into_values());
+        }
         for (name, values) in self.profiles {
             let profile: &mut ScanProfile = cfg.profiles.entry(name.clone()).or_default();
             overlay(

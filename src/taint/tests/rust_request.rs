@@ -278,6 +278,7 @@ fn reported_in_actix_project(src: &str) -> bool {
         ..Default::default()
     };
     let rules = crate::labels::LangAnalysisRules {
+        return_models: Default::default(),
         extra_labels: crate::labels::framework_rules_for_lang_pub("rust", &ctx),
         terminators: vec![],
         event_handlers: vec![],

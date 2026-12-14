@@ -39,6 +39,7 @@ pub struct CallEdge {
 pub struct UnresolvedCallee {
     pub caller: FuncKey,
     pub callee_name: String,
+    pub has_return_model: bool,
 }
 
 /// A callee that matched multiple function definitions, ambiguous.
@@ -84,6 +85,9 @@ impl CallGraph {
 
         let mut groups: HashMap<(Lang, &str), HashSet<&FuncKey>> = HashMap::new();
         for call in &self.unresolved_not_found {
+            if call.has_return_model {
+                continue;
+            }
             let language = call.caller.lang;
             let mut callee = call.callee_name.trim();
             if language == Lang::Rust {
@@ -91,11 +95,7 @@ impl CallGraph {
             }
             // Raw callees can contain entire expressions. Keep qualified
             // names, but never report arguments or source fragments.
-            if callee.is_empty()
-                || !callee
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "_$.:\\!?->".contains(c))
-            {
+            if !labels::is_qualified_call_name(callee) {
                 continue;
             }
             groups
@@ -918,6 +918,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     unresolved_not_found.push(UnresolvedCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
+                        has_return_model: site.has_return_model,
                     });
                 }
                 CalleeResolution::Ambiguous(candidates) => {
@@ -1253,6 +1254,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     unresolved_not_found.push(UnresolvedCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
+                        has_return_model: site.has_return_model,
                     });
                 }
                 CalleeResolution::Ambiguous(candidates) => {

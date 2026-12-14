@@ -3351,6 +3351,7 @@ fn configured_terminator_stops_flow() {
 
     let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
     let rules = crate::labels::LangAnalysisRules {
+        return_models: Default::default(),
         extra_labels: vec![],
         terminators: vec!["process.exit".into()],
         event_handlers: vec![],
@@ -3455,6 +3456,7 @@ fn config_sanitizer_suppresses_unguarded_sink() {
 
     // Build with config sanitizer rules
     let rules = crate::labels::LangAnalysisRules {
+        return_models: Default::default(),
         extra_labels: vec![crate::labels::RuntimeLabelRule {
             matchers: vec!["escapeHtml".into()],
             label: crate::labels::DataLabel::Sanitizer(crate::labels::Cap::HTML_ESCAPE),

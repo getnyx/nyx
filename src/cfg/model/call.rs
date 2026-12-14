@@ -75,6 +75,9 @@ pub struct CallMeta {
     /// Format position of a resolved va_list call whose output can carry input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c_va_format: Option<u8>,
+    /// Configured return dependencies for this call's explicit arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_return_args: Option<Box<[usize]>>,
     /// Original textual callee path (e.g. `"c.mu.Lock"`) preserved for legacy
     /// consumers when SSA lowering decomposes a chained-receiver call into a
     /// `FieldProj` chain plus a bare-method `Call`.

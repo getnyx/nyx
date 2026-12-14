@@ -31,6 +31,40 @@ fn visit_positional_args<'a>(args: Node<'a>, mut visit: impl FnMut(usize, Node<'
     true
 }
 
+/// Confirm that each argument occupies one explicit positional slot.
+pub(in crate::cfg) fn is_positional_model_call(call: Node<'_>, lang: &str, arity: usize) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut count = 0;
+    for arg in args
+        .named_children(&mut cursor)
+        .filter(|arg| !arg.is_extra())
+    {
+        if matches!(
+            arg.fkind(),
+            "spread_element"
+                | "list_splat"
+                | "splat_argument"
+                | "hash_splat_argument"
+                | "keyword_argument"
+                | "dictionary_splat"
+                | "named_argument"
+                | "block_argument"
+                | "variadic_argument"
+                | "variadic_unpacking"
+                | "pack_expansion"
+        ) || (lang == "ruby" && arg.fkind() == "pair")
+            || (lang == "php" && arg.child_by_field_name("name").is_some())
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == arity
+}
+
 /// Extract per-argument identifiers from a call node's argument list.
 /// Returns one `Vec<String>` per argument (in parameter-position order).
 /// Returns empty if the argument list is absent or contains a positional splat.

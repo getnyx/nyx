@@ -222,6 +222,9 @@ const SYNTHETIC_DISAMBIG_BIT: u32 = 0x8000_0000;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct CalleeSite {
     pub name: String,
+    /// This call site can use a configured model when resolution has no target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_return_model: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arity: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

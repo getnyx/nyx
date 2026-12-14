@@ -3070,6 +3070,36 @@ pub(in crate::cfg) fn push_node<'a>(
         Vec::new()
     };
 
+    let model_return_args = if kind == StmtKind::Call
+        && labels.is_empty()
+        && outer_callee.is_none()
+        && let Some(models) = analysis_rules
+            .map(|rules| &rules.return_models)
+            .filter(|models| !models.is_empty())
+        && let (Some(callee), Some(call)) = (callee.as_deref(), call_ast)
+        && let Some(positions) = models.get(if lang == "rust" {
+            crate::callgraph::trim_trailing_turbofish(callee)
+        } else {
+            callee
+        })
+        && positions.iter().all(|&position| position < arg_uses.len())
+        && literals::is_positional_model_call(call, lang, arg_uses.len())
+        && nested_calls.as_ref().is_none_or(|tree| {
+            tree.anchor.is_some_and(|anchor| {
+                let root = &tree.calls[usize::from(anchor)];
+                root.parent.is_none()
+                    && root.span == (call.start_byte(), call.end_byte())
+                    && tree
+                        .uses
+                        .iter()
+                        .all(|operand| tree.use_within_anchor(operand))
+            })
+        }) {
+        Some(positions.clone())
+    } else {
+        None
+    };
+
     // Check whether all arguments are syntactic literals (for taint sink suppression).
     // A Go template sink has a non-literal input somewhere in the statement,
     // not necessarily in the outer call.
@@ -3494,6 +3524,7 @@ pub(in crate::cfg) fn push_node<'a>(
             callee,
             callee_text: None,
             c_va_format,
+            model_return_args,
             outer_callee,
             callee_span,
             call_ordinal,
@@ -3673,6 +3704,7 @@ pub(in crate::cfg) fn push_node<'a>(
             callee,
             callee_text: None,
             c_va_format,
+            model_return_args,
             outer_callee,
             callee_span,
             call_ordinal,

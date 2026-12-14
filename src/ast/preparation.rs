@@ -69,7 +69,18 @@ impl Capture {
             .chain(&rules.event_handlers)
             .map(|text| text.len() + std::mem::size_of::<String>())
             .sum::<usize>()
-            .saturating_add(label_weight);
+            .saturating_add(label_weight)
+            .saturating_add(
+                rules
+                    .return_models
+                    .iter()
+                    .map(|(name, positions)| {
+                        name.len()
+                            + std::mem::size_of::<String>()
+                            + std::mem::size_of_val(positions.as_ref())
+                    })
+                    .sum::<usize>(),
+            );
         let weight = source
             .bytes
             .len()

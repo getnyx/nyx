@@ -5,15 +5,26 @@ use super::{
     Cap, DataLabel, RuntimeLabelRule, go, java, javascript, normalize_chained_call, php, python,
     ruby, rust, typescript,
 };
+use std::collections::HashMap;
 
 /// Pre-built analysis rules for a specific language, derived from config.
 /// Built once per file and threaded through the pipeline.
 #[derive(Debug, Clone, Default)]
 pub struct LangAnalysisRules {
     pub extra_labels: Vec<RuntimeLabelRule>,
+    pub return_models: HashMap<String, Box<[usize]>>,
     pub terminators: Vec<String>,
     pub event_handlers: Vec<String>,
     pub frameworks: Vec<crate::utils::project::DetectedFramework>,
+}
+
+/// Accept a call name that can appear in the model-gap report.
+pub(crate) fn is_qualified_call_name(name: &str) -> bool {
+    name.chars()
+        .any(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_$.:\\!?->".contains(c))
 }
 
 /// Build `LangAnalysisRules` from a `Config` for a given language slug.
@@ -22,6 +33,7 @@ pub fn build_lang_rules(
     lang_slug: &str,
 ) -> LangAnalysisRules {
     let mut extra_labels: Vec<RuntimeLabelRule> = Vec::new();
+    let mut return_models = HashMap::new();
     let mut terminators = Vec::new();
     let mut event_handlers = Vec::new();
 
@@ -39,6 +51,11 @@ pub fn build_lang_rules(
                 label,
                 case_sensitive: r.case_sensitive,
             }
+        }));
+        return_models.extend(lang_cfg.models.iter().map(|model| {
+            let mut positions = model.returns_from.clone().into_boxed_slice();
+            positions.sort_unstable();
+            (model.function.clone(), positions)
         }));
         terminators = lang_cfg.terminators.clone();
         event_handlers = lang_cfg.event_handlers.clone();
@@ -61,6 +78,7 @@ pub fn build_lang_rules(
 
     LangAnalysisRules {
         extra_labels,
+        return_models,
         terminators,
         event_handlers,
         frameworks,

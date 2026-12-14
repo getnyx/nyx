@@ -46,6 +46,7 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 - Omitted scan flags now preserve configured mode and report limits. Editing local settings keeps unrelated sections and comments in `nyx.local`.
 
 - Use `nyx scan --model-gaps <PATH>` to list potential missing function models by distinct caller and file counts.
+- Configure positional return dependencies for external calls in any supported language. The model-gap report counts only callers with uncovered sites.
 - Reuse indexed results after unrelated constructor and overload edits.
 - Analyze simple multi-parameter returns in one pass.
 - Track which value was assigned alongside a Boolean flag when the flag is tested right after a branch. Recognize equivalent conditional expressions and explicit returns in selector helpers.
