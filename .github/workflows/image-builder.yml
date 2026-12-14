@@ -54,6 +54,7 @@ jobs:
       - name: Check drift when the digest app is unconfigured
         if: env.DIGEST_APP_CONFIGURED != 'true'
         run: |
+          git rev-parse --verify HEAD >/dev/null
           status=0
           git diff --quiet HEAD -- tools/image-builder/images.toml || status=$?
           if [ "$status" -eq 1 ]; then
