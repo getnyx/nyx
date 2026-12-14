@@ -162,7 +162,7 @@ pub(in crate::cfg) fn spelled_callee(
 
 /// The proven target of the call `call` through the local pointer `name` of
 /// the function `func`.
-fn proven_target(
+pub(super) fn proven_target(
     call: Node<'_>,
     func: Node<'_>,
     name: &str,

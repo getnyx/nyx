@@ -1014,23 +1014,23 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             _ => caller,
         };
         stack.extend(n.named_children(&mut n.walk()).map(|child| (child, caller)));
-        if !matches!(n.fkind(), "identifier" | "field_identifier") {
+        if matches!(n.fkind(), "identifier" | "field_identifier") {
+            if let Some((name, (declaration, _, _))) =
+                node_str(n, code).and_then(|name| candidates.get_key_value(name))
+                && n.start_byte() != *declaration
+                && !n.parent().is_some_and(|call| {
+                    call.fkind() == "call_expression"
+                        && call.child_by_field_name("function") == Some(n)
+                })
+            {
+                shadowed.insert(*name);
+            }
             continue;
         }
-        let Some((name, (declaration, after, formals))) =
-            node_str(n, code).and_then(|name| candidates.get_key_value(name))
-        else {
-            continue;
-        };
-        if n.start_byte() == *declaration {
+        if n.fkind() != "call_expression" {
             continue;
         }
-        let Some(call) = n.parent().filter(|call| {
-            call.fkind() == "call_expression" && call.child_by_field_name("function") == Some(n)
-        }) else {
-            shadowed.insert(*name);
-            continue;
-        };
+        let call = n;
         let Some(statement) = call
             .parent()
             .filter(|p| p.fkind() == "expression_statement")
@@ -1038,6 +1038,31 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             continue;
         };
         let Some(caller) = caller.filter(|caller| named_function(*caller, code).is_some()) else {
+            continue;
+        };
+        let Some(callee) = call.child_by_field_name("function") else {
+            continue;
+        };
+        let Some(spelling) = node_str(callee, code) else {
+            continue;
+        };
+        let target;
+        let (name, proven_indirect) = if let Some((pointer, function)) =
+            super::helpers::c_callee_local_pointer(call, spelling, code)
+        {
+            let Some(proven) =
+                super::c_function_pointers::proven_target(call, function, pointer, "cpp", code)
+            else {
+                continue;
+            };
+            target = proven;
+            (target.as_str(), true)
+        } else if matches!(callee.fkind(), "identifier" | "field_identifier") {
+            (spelling, false)
+        } else {
+            continue;
+        };
+        let Some((name, (_, after, formals))) = candidates.get_key_value(name) else {
             continue;
         };
         let Some(arguments) = call.child_by_field_name("arguments") else {
@@ -1060,12 +1085,15 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
                         == Some(*formal)
             })
         {
-            result.push((*name, statement.start_byte()));
+            result.push((*name, statement.start_byte(), proven_indirect));
         }
     }
     result
         .into_iter()
-        .filter_map(|(name, offset)| (!shadowed.contains(name)).then_some(offset))
+        // The callback proof already ruled out competing bindings for these calls.
+        .filter_map(|(name, offset, proven_indirect)| {
+            (proven_indirect || !shadowed.contains(name)).then_some(offset)
+        })
         .collect()
 }
 

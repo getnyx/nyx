@@ -582,6 +582,12 @@ int run() {
 "#;
     assert!(!one(&rebind.replace("SINK_ARG", "old")));
     assert!(one(&rebind.replace("SINK_ARG", "cur")));
+    let indirect_rebind = rebind.replace(
+        "take_line(cur);",
+        "void (*load)(char *&) = &take_line; load(cur);",
+    );
+    assert!(!one(&indirect_rebind.replace("SINK_ARG", "old")));
+    assert!(one(&indirect_rebind.replace("SINK_ARG", "cur")));
     // The callee writes into the buffer the pointer addresses, which every
     // copy of the pointer and the array itself share.
     let through = r#"#include <stdio.h>
@@ -600,6 +606,13 @@ int run() {
     assert!(one(&through.replace("SINK_ARG", "old")));
     assert!(one(&through.replace("SINK_ARG", "cur")));
     assert!(one(&through.replace("SINK_ARG", "area")));
+    let indirect_fill = through.replace(
+        "fill_line(cur);",
+        "void (*load)(char *&) = &fill_line; (*load)(cur);",
+    );
+    for shared in ["old", "cur", "area"] {
+        assert!(one(&indirect_fill.replace("SINK_ARG", shared)), "{shared}");
+    }
 }
 
 #[test]
@@ -666,11 +679,21 @@ int run() {
     return system(SINK_ARG);
 }
 "#;
-    for body in ["", "(void) a; (void) b;"] {
-        let caller = caller.replace("INSPECT_BODY", body);
-        assert!(one(&caller.replace("SINK_ARG", "saved")), "{body}");
-        assert!(one(&caller.replace("SINK_ARG", "cur")), "{body}");
-        assert!(!one(&caller.replace("SINK_ARG", "unrelated")), "{body}");
+    for call in [
+        "inspect(cur, cur);",
+        "void (*read)(char *&, char *&) = &inspect; read(cur, cur);",
+        "void (*read)(char *&, char *&) = &inspect; (*read)(cur, cur);",
+    ] {
+        let caller = caller.replace("inspect(cur, cur);", call);
+        for body in ["", "(void) a; (void) b;"] {
+            let caller = caller.replace("INSPECT_BODY", body);
+            assert!(one(&caller.replace("SINK_ARG", "saved")), "{call} {body}");
+            assert!(one(&caller.replace("SINK_ARG", "cur")), "{call} {body}");
+            assert!(
+                !one(&caller.replace("SINK_ARG", "unrelated")),
+                "{call} {body}"
+            );
+        }
     }
 }
 
