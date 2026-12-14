@@ -711,6 +711,36 @@ int run() {
 }
 
 #[test]
+fn out_of_scope_pointer_preserves_direct_labeled_reference_call() {
+    let caller = r#"#include <stdio.h>
+#include <stdlib.h>
+static void inspect(char *&p) { (void)p; }
+static void popen(char *&dst) {
+    dst = (char *)malloc(64);
+    if (!dst) exit(1);
+    fgets(dst, 64, stdin);
+}
+int run() {
+    char line[64] = "date";
+    char *cur = line;
+    char *saved = cur;
+    BEFORE
+    popen(cur);
+    AFTER
+    int result = system(SINK_ARG);
+    free(cur);
+    return result;
+}
+"#;
+    let unrelated = "{ void (*popen)(char *&) = &inspect; (void)popen; }";
+    for (before, after) in [(unrelated, ""), ("", unrelated)] {
+        let caller = caller.replace("BEFORE", before).replace("AFTER", after);
+        assert!(one(&caller.replace("SINK_ARG", "cur")));
+        assert!(!one(&caller.replace("SINK_ARG", "saved")));
+    }
+}
+
+#[test]
 fn header_reference_overload_does_not_split_a_pointer_copy() {
     let caller = r#"#include <stdio.h>
 #include <stdlib.h>

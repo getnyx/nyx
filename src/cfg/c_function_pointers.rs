@@ -113,6 +113,8 @@ struct Cache {
     path: PathBuf,
     /// Proven pointer targets per function span.
     functions: BTreeMap<(usize, usize), FunctionTargets>,
+    /// Lexical bindings used to distinguish labeled C++ callbacks from direct calls.
+    cpp_bindings: BTreeMap<(usize, usize), super::cpp_references::Scan>,
 }
 
 thread_local! {
@@ -163,6 +165,38 @@ pub(in crate::cfg) fn spelled_callee(
     }
 }
 
+/// Whether a labeled C++ call uses a local callable visible at its call site.
+pub(in crate::cfg) fn visible_cpp_local_callable(
+    call: Node<'_>,
+    spelling: &str,
+    code: &[u8],
+) -> bool {
+    let Some((name, function)) = super::helpers::c_callee_local_pointer(call, spelling, code)
+    else {
+        return false;
+    };
+    if std::iter::successors(call.parent(), |node| node.parent())
+        .take_while(|&ancestor| ancestor != function)
+        .any(|ancestor| {
+            matches!(
+                ancestor.fkind(),
+                "lambda_expression" | "class_specifier" | "struct_specifier" | "union_specifier"
+            )
+        })
+    {
+        return false;
+    }
+    CURRENT.with_borrow_mut(|cell| {
+        let mut local = Cache::default();
+        let cache = cell.as_mut().unwrap_or(&mut local);
+        cache
+            .cpp_bindings
+            .entry((function.start_byte(), function.end_byte()))
+            .or_insert_with(|| super::cpp_references::scan(function, code))
+            .has_visible_declaration(name, call.start_byte())
+    })
+}
+
 /// The proven target of the call `call` through the local pointer `name` of
 /// the function `func`.
 fn proven_target(
@@ -183,6 +217,7 @@ fn proven_target(
             functions,
             header_macros,
             path,
+            ..
         } = cell.as_mut().unwrap_or(&mut local);
         let file = file.get_or_insert_with(|| {
             let mut root = func;
