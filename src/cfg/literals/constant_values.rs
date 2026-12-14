@@ -1,15 +1,103 @@
-use crate::cfg::conditions::{ternary_parts, unwrap_parens};
+use crate::cfg::conditions::{extract_null_check, ternary_parts, unwrap_parens};
 use crate::cfg::fast_kind::{FastKind, lookup_node};
 use crate::cfg::helpers::text_of;
+use crate::cfg::model::node::FlagAssignments;
 use crate::labels::Kind;
 use tree_sitter::Node;
 
-/// A literal assigned directly to a name. Keep this separate from constant
-/// folding: a folded value can come from a nontrivial expression or a copy.
-pub(in crate::cfg) fn assigned_bool(mut node: Node, lang: &str, code: &[u8]) -> Option<bool> {
-    if node.kind() == "expression_statement" && node.named_child_count() == 1 {
-        node = node.named_child(0)?;
+/// Match at the test, before lowering can discard intervening expressions.
+/// The two stores must end the arms of the very same preceding statement.
+pub(in crate::cfg) fn flag_assignments(
+    test: Node,
+    name: &str,
+    lang: &str,
+    code: &[u8],
+) -> Option<FlagAssignments> {
+    if !matches!(test.fkind(), "if_statement" | "if_expression" | "if")
+        || test.child_by_field_name("initializer").is_some()
+        || test.has_error()
+    {
+        return None;
     }
+    // Rust wraps an if used as a statement, but not a block's tail expression.
+    let statement = test
+        .parent()
+        .filter(|p| p.fkind() == "expression_statement")
+        .unwrap_or(test);
+    let previous = statement.prev_named_sibling()?;
+    let branch = statement_expression(previous)?;
+    if branch.fkind() != test.fkind()
+        || branch.has_error()
+        || branch.child_by_field_name("initializer").is_some()
+        || !extract_null_check(branch.child_by_field_name("condition")?, lang, code)?.direct
+    {
+        return None;
+    }
+    let yes = branch
+        .child_by_field_name("consequence")
+        .or_else(|| branch.child_by_field_name("body"))?;
+    let mut cursor = branch.walk();
+    let mut alternatives = branch.children_by_field_name("alternative", &mut cursor);
+    let no = alternatives.next()?;
+    if alternatives.next().is_some() {
+        return None;
+    }
+    let (a, x) = arm_store(yes, name, lang, code)?;
+    let (b, y) = arm_store(no, name, lang, code)?;
+    let (true_at, false_at) = match (x, y) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return None,
+    };
+    local_flag(previous, name, lang, code).then_some(FlagAssignments { true_at, false_at })
+}
+
+fn statement_expression(node: Node) -> Option<Node> {
+    if node.fkind() == "expression_statement" {
+        return (node.named_child_count() == 1)
+            .then(|| node.named_child(0))
+            .flatten();
+    }
+    Some(node)
+}
+
+fn arm_store(mut arm: Node, name: &str, lang: &str, code: &[u8]) -> Option<(usize, bool)> {
+    if arm.fkind() == "else_clause" && arm.named_child_count() == 1 {
+        arm = arm.named_child(0)?;
+    }
+    if !matches!(
+        arm.fkind(),
+        "statement_block" | "compound_statement" | "block" | "then" | "else"
+    ) {
+        return None;
+    }
+    if lang == "go" && arm.named_child_count() == 1 {
+        arm = arm
+            .named_child(0)
+            .filter(|n| n.fkind() == "statement_list")?;
+    }
+    // Only direct assignments can precede the store. In particular, no
+    // declaration can introduce an arm-local binding of the tested name.
+    let mut last = None;
+    for stmt in arm
+        .named_children(&mut arm.walk())
+        .filter(|n| !n.is_extra())
+    {
+        let node = statement_expression(stmt)?;
+        if !matches!(
+            node.fkind(),
+            "assignment" | "assignment_expression" | "assignment_statement"
+        ) {
+            return None;
+        }
+        last = Some(node);
+    }
+    let node = last?;
+    let value = assigned_bool(node, name, lang, code)?;
+    Some((node.start_byte(), value))
+}
+
+fn assigned_bool(node: Node, name: &str, lang: &str, code: &[u8]) -> Option<bool> {
     let mut left = node.child_by_field_name("left")?;
     let mut right = node.child_by_field_name("right")?;
     if !node.children(&mut node.walk()).any(|c| c.kind() == "=") {
@@ -22,7 +110,12 @@ pub(in crate::cfg) fn assigned_bool(mut node: Node, lang: &str, code: &[u8]) -> 
         left = left.named_child(0)?;
         right = right.named_child(0)?;
     }
-    if !matches!(left.kind(), "identifier" | "variable_name") {
+    let target = match left.fkind() {
+        "identifier" => left.utf8_text(code).ok()?,
+        "variable_name" => left.utf8_text(code).ok()?.strip_prefix('$')?,
+        _ => return None,
+    };
+    if target != name {
         return None;
     }
     match (lang, right.kind()) {
@@ -37,7 +130,6 @@ pub(in crate::cfg) fn assigned_bool(mut node: Node, lang: &str, code: &[u8]) -> 
             _ => None,
         },
         ("c" | "go", _) => None,
-        ("cpp", "true" | "false") if !local_cpp_bool(left, code) => None,
         (_, "true" | "false" | "boolean_literal" | "boolean") => {
             match right.utf8_text(code).ok()? {
                 "true" | "True" => Some(true),
@@ -49,32 +141,34 @@ pub(in crate::cfg) fn assigned_bool(mut node: Node, lang: &str, code: &[u8]) -> 
     }
 }
 
-// A C++ class can overload both assignment and conversion to bool. Require
-// a simple bool local declared before the branch in the enclosing block.
-fn local_cpp_bool(left: Node, code: &[u8]) -> bool {
-    let Ok(name) = left.utf8_text(code) else {
-        return false;
-    };
-    let mut current = left;
-    while let Some(parent) = current.parent() {
-        if parent.kind() == "compound_statement" {
-            let mut prev = current.prev_named_sibling();
-            while let Some(stmt) = prev {
-                if stmt.kind() == "declaration"
-                    && let Some(d) = stmt.child_by_field_name("declarator")
-                    && d.utf8_text(code).ok() == Some(name)
-                {
-                    return stmt
-                        .child_by_field_name("type")
-                        .is_some_and(|ty| ty.utf8_text(code).ok() == Some("bool"));
-                }
-                prev = stmt.prev_named_sibling();
+// A C++ class may overload assignment and conversion to bool. An unbound
+// JavaScript name can resolve to an accessor. Require a local declaration
+// in the shared block, outside both arms and their condition.
+fn local_flag(branch: Node, name: &str, lang: &str, code: &[u8]) -> bool {
+    if !matches!(lang, "cpp" | "javascript" | "typescript" | "tsx") {
+        return true;
+    }
+    let mut prev = branch.prev_named_sibling();
+    while let Some(stmt) = prev {
+        if lang == "cpp" {
+            if stmt.fkind() == "declaration"
+                && let Some(d) = stmt.child_by_field_name("declarator")
+                && d.utf8_text(code).ok() == Some(name)
+            {
+                return stmt
+                    .child_by_field_name("type")
+                    .is_some_and(|ty| ty.utf8_text(code).ok() == Some("bool"));
             }
+        } else if stmt.fkind() == "lexical_declaration"
+            && stmt.named_children(&mut stmt.walk()).any(|decl| {
+                decl.child_by_field_name("name").is_some_and(|id| {
+                    id.fkind() == "identifier" && id.utf8_text(code).ok() == Some(name)
+                })
+            })
+        {
+            return true;
         }
-        if parent.kind() == "function_definition" {
-            break;
-        }
-        current = parent;
+        prev = stmt.prev_named_sibling();
     }
     false
 }

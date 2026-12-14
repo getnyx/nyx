@@ -156,6 +156,13 @@ pub struct PythonLdapSearch {
     pub arguments_unknown: bool,
 }
 
+/// Start offsets of the two literal stores reaching a direct flag test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FlagAssignments {
+    pub true_at: usize,
+    pub false_at: usize,
+}
+
 /// Contiguous CFG node ranges emitted while lowering the two arms of an if.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IfArms {
@@ -208,9 +215,9 @@ pub struct NodeInfo {
     pub condition_vars: Vec<String>,
     /// For If nodes: whether the condition has a leading negation (`!` / `not`).
     pub condition_negated: bool,
-    /// Truth value of a direct assignment to a local flag, before SSA rewrites.
+    /// Literal stores at the end of the immediately preceding if/else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) assigned_bool: Option<bool>,
+    pub(crate) flag_assignments: Option<Box<FlagAssignments>>,
     /// Primitive string constrained to literal HTML-safe tokens by this condition.
     #[serde(default)]
     pub html_token_guard: Option<Box<str>>,

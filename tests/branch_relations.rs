@@ -26,6 +26,10 @@ enum Case {
     Overwritten,
     Indirect,
     InvertedAfterJoin,
+    WrappedWriteInArm,
+    WrappedWriteAfterJoin,
+    ShadowInArm,
+    ShadowInInitializer,
 }
 
 fn fixture(ext: &str, case: Case) -> String {
@@ -78,14 +82,26 @@ fn fixture(ext: &str, case: Case) -> String {
     let arm = |color: &str, chosen: &str| {
         format!("{prefix}color = {prefix}{color}{semi}\n        {prefix}chosen = {chosen}{semi}")
     };
-    let painted = arm("ink", yes);
+    let mut painted = arm("ink", yes);
+    match case {
+        Case::WrappedWriteInArm => painted += " (chosen = false);",
+        Case::ShadowInArm => painted = format!("let chosen; {painted}"),
+        _ => {}
+    }
     let clean = arm("grey", no);
     let mut code = format!("{start}\n");
+    match case {
+        Case::ShadowInArm => code += "    chosen = false;\n",
+        Case::ShadowInInitializer => code += "    chosen = other;\n",
+        _ => {}
+    }
     code += &match case {
+        Case::ShadowInInitializer => branch("bool chosen = false; flag", &painted, &clean),
         Case::Equivalent => branch(&format!("{negate}{prefix}flag"), &clean, &painted),
         _ => branch(&format!("{prefix}flag"), &painted, &clean),
     };
     match case {
+        Case::WrappedWriteAfterJoin => code += "    (chosen = false);\n",
         Case::Overwritten => code += &format!("    {prefix}chosen = {prefix}other{semi}\n"),
         Case::InvertedAfterJoin => {
             code += &format!("    {prefix}chosen = {negate}{prefix}chosen{semi}\n")
@@ -130,6 +146,15 @@ fn chosen_flag_selects_the_matching_color() {
     for (ext, lang) in LANGUAGES {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(format!("colors.{ext}"));
+        let extra_cases: &[Case] = match ext {
+            "js" | "ts" => &[
+                Case::WrappedWriteInArm,
+                Case::WrappedWriteAfterJoin,
+                Case::ShadowInArm,
+            ],
+            "cpp" => &[Case::ShadowInInitializer],
+            _ => &[],
+        };
         for case in [
             Case::Original,
             Case::Equivalent,
@@ -137,7 +162,10 @@ fn chosen_flag_selects_the_matching_color() {
             Case::Overwritten,
             Case::Indirect,
             Case::InvertedAfterJoin,
-        ] {
+        ]
+        .into_iter()
+        .chain(extra_cases.iter().copied())
+        {
             let code = fixture(ext, case);
             let mut calls = code
                 .lines()
@@ -147,9 +175,14 @@ fn chosen_flag_selects_the_matching_color() {
             let second = calls.next().unwrap();
             let expected = match case {
                 Case::Original | Case::Equivalent => BTreeSet::from([first]),
-                Case::Negated => BTreeSet::from([second]),
-                Case::Overwritten | Case::Indirect => BTreeSet::from([first, second]),
-                Case::InvertedAfterJoin => BTreeSet::from([second]),
+                Case::Overwritten | Case::Indirect | Case::ShadowInInitializer => {
+                    BTreeSet::from([first, second])
+                }
+                Case::Negated
+                | Case::InvertedAfterJoin
+                | Case::WrappedWriteInArm
+                | Case::WrappedWriteAfterJoin
+                | Case::ShadowInArm => BTreeSet::from([second]),
             };
             fs::write(&path, code).unwrap();
             let observed: BTreeSet<_> = scan_no_index(root.path(), &cfg)
@@ -158,9 +191,15 @@ fn chosen_flag_selects_the_matching_color() {
                 .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
                 .map(|d| d.line)
                 .collect();
-            // An optimizer may recover the inversion or lose the relationship.
-            // Either way the second use must remain possible.
-            let matches = if matches!(case, Case::InvertedAfterJoin) {
+            // Losing the relationship is safe. A write or a shadow can put
+            // the painted value on the false edge, which must survive.
+            let matches = if matches!(
+                case,
+                Case::InvertedAfterJoin
+                    | Case::WrappedWriteInArm
+                    | Case::WrappedWriteAfterJoin
+                    | Case::ShadowInArm
+            ) {
                 observed.contains(&second)
             } else {
                 observed == expected
