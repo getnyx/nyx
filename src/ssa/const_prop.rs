@@ -468,7 +468,7 @@ pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
 
             // Evaluate body instructions
             for inst in &block.body {
-                let new_val = eval_inst(inst, &values);
+                let new_val = eval_inst(inst, body, &values);
                 if changed_from(&values, inst.value, &new_val) {
                     store(&mut values, inst.value, new_val);
                     ssa_worklist.push_back(inst.value);
@@ -521,7 +521,7 @@ pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
                         (phi, merged)
                     } else {
                         let inst = &block.body[slot - phi_count];
-                        (inst, eval_inst(inst, &values))
+                        (inst, eval_inst(inst, body, &values))
                     };
                     if changed_from(&values, inst.value, &new_val) {
                         store(&mut values, inst.value, new_val);
@@ -662,15 +662,17 @@ fn eval_phi(
 }
 
 /// Evaluate a single instruction.
-fn eval_inst(inst: &SsaInst, values: &[ConstLattice]) -> ConstLattice {
+fn eval_inst(inst: &SsaInst, body: &SsaBody, values: &[ConstLattice]) -> ConstLattice {
     match &inst.op {
         SsaOp::Const(Some(text)) => ConstLattice::parse(text),
         SsaOp::Const(None) => ConstLattice::Varying, // unknown constant
-        SsaOp::Assign(uses) if uses.len() == 1 => {
-            // Copy: propagate the source's value
+        SsaOp::Assign(uses)
+            if uses.len() == 1 && !body.call_writebacks.contains_key(&inst.value) =>
+        {
             lookup(values, uses[0])
         }
-        SsaOp::Assign(_) => ConstLattice::Varying, // expression with multiple uses
+        // Multiple operands or a reference argument the call may have changed.
+        SsaOp::Assign(_) => ConstLattice::Varying,
         SsaOp::Call { .. }
         | SsaOp::Source
         | SsaOp::Param { .. }
@@ -1301,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_propagation_through_assign() {
+    fn reference_writeback_invalidates_the_old_constant() {
         // v0 = const("true"), v1 = assign(v0)
         let n0 = NodeIndex::new(0);
         let n1 = NodeIndex::new(1);
@@ -1328,7 +1330,7 @@ mod tests {
             preds: SmallVec::new(),
             succs: SmallVec::new(),
         };
-        let body = make_body(
+        let mut body = make_body(
             vec![block],
             vec![
                 ValueDef {
@@ -1352,6 +1354,17 @@ mod tests {
         assert_eq!(
             result.values.get(&SsaValue(1)),
             Some(&ConstLattice::Bool(true))
+        );
+
+        body.call_writebacks.insert(SsaValue(1), 0);
+        let result = const_propagate(&body);
+        assert_eq!(
+            result.values.get(&SsaValue(0)),
+            Some(&ConstLattice::Bool(true))
+        );
+        assert_eq!(
+            result.values.get(&SsaValue(1)),
+            Some(&ConstLattice::Varying)
         );
     }
 
@@ -1558,7 +1571,7 @@ mod tests {
 
                     // Evaluate body instructions
                     for inst in &block.body {
-                        let new_val = eval_inst(inst, &values);
+                        let new_val = eval_inst(inst, body, &values);
                         if changed_from(&values, inst.value, &new_val) {
                             store(&mut values, inst.value, new_val);
                             ssa_worklist.push_back(inst.value);
@@ -1614,7 +1627,7 @@ mod tests {
                         // Re-evaluate body instructions using this value
                         for inst in &block.body {
                             if inst_has_use_ref(inst, val) {
-                                let new_val = eval_inst(inst, &values);
+                                let new_val = eval_inst(inst, body, &values);
                                 if changed_from(&values, inst.value, &new_val) {
                                     store(&mut values, inst.value, new_val);
                                     ssa_worklist.push_back(inst.value);
