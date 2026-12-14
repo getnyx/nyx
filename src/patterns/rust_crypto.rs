@@ -361,6 +361,12 @@ fn may_write(stmt: Node<'_>, name: &str, code: &[u8]) -> bool {
             "reference_expression" if children(node).any(|c| c.kind() == "mutable_specifier") => {
                 node.child_by_field_name("value")
             }
+            // Clone::clone_from can replace the receiver without an explicit
+            // mutable borrow. A shared borrow of the source does not replace it.
+            "call_expression" => callee(node)
+                .filter(|f| f.kind() == "field_expression")
+                .filter(|f| name_field(*f, "field", code) == Some("clone_from"))
+                .and_then(|f| f.child_by_field_name("value")),
             _ => None,
         };
         if target.is_some_and(|target| pattern_binds(target, name, code)) {

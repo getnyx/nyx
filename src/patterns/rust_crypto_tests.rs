@@ -136,6 +136,23 @@ fn mint() {
 }
 
 #[test]
+fn clone_from_replaces_the_previous_rng_state() {
+    let source = r#"
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+fn mint() {
+    let mut replaced = StdRng::seed_from_u64(42);
+    replaced.clone_from(&StdRng::from_os_rng());
+    let token = replaced.random::<u128>();
+    let mut weak = StdRng::seed_from_u64(42);
+    let _snapshot = weak.clone();
+    replaced.clone_from(&weak);
+    let session_token = weak.random::<u128>();
+}
+"#;
+    assert_eq!(findings(WEAK_RANDOM, source, uses_weak_random), [10]);
+}
+
+#[test]
 fn legacy_ciphers_use_the_resolved_algorithm() {
     let source = r#"
 use cbc::Encryptor as Cbc;
