@@ -836,7 +836,11 @@ pub(super) fn rust_framework_param_sources<'a>(
 
         let type_text = rust_param_type_text(child, code);
         let type_caps = type_text.as_deref().and_then(|type_text| {
-            if let Some(caps) = super::rust_request::request_extractor_caps(type_text) {
+            if let Some(caps) =
+                super::rust_request::request_extractor_caps(type_text).or_else(|| {
+                    super::rust_request::axum_shared_extractor_caps(func_node, type_text, code)
+                })
+            {
                 return Some(caps);
             }
             if extra.is_empty() {
