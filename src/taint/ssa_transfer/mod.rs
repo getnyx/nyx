@@ -16,6 +16,7 @@
     clippy::too_many_arguments,
     clippy::unnecessary_map_or
 )]
+mod adaptive;
 mod call_text;
 mod events;
 #[cfg(not(feature = "dynamic"))]

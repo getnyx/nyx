@@ -12,6 +12,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
     let mentions = |word: &[u8]| code.windows(word.len()).any(|chunk| chunk == word);
     let track_ldap_values = mentions(b"ldap") || mentions(b"search");
     let bindings = (track_ldap_values
+        || (crate::utils::analysis_options::adaptive_summaries() && mentions(b"from "))
         || [
             b"flask".as_slice(),
             b"make_response",

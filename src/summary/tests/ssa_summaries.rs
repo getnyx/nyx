@@ -6,6 +6,7 @@ use super::*;
 fn ssa_summary_serde_round_trip_identity() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -40,6 +41,7 @@ fn ssa_summary_serde_round_trip_identity() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -84,6 +86,7 @@ fn ssa_summary_serde_round_trip_identity() {
 fn ssa_summary_serde_round_trip_strip_bits() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(
             0,
             TaintTransform::StripBits(Cap::HTML_ESCAPE | Cap::URL_ENCODE),
@@ -121,6 +124,7 @@ fn ssa_summary_serde_round_trip_strip_bits() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(
             0,
             TaintTransform::StripBits(Cap::HTML_ESCAPE | Cap::URL_ENCODE),
@@ -168,6 +172,7 @@ fn ssa_summary_serde_round_trip_strip_bits() {
 fn ssa_summary_serde_round_trip_add_bits() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(2, TaintTransform::AddBits(Cap::CODE_EXEC))],
         param_to_sink: vec![],
         source_caps: Cap::ENV_VAR | Cap::FILE_IO,
@@ -202,6 +207,7 @@ fn ssa_summary_serde_round_trip_add_bits() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(2, TaintTransform::AddBits(Cap::CODE_EXEC))],
         param_to_sink: vec![],
         source_caps: Cap::ENV_VAR | Cap::FILE_IO,
@@ -246,6 +252,7 @@ fn ssa_summary_serde_round_trip_add_bits() {
 fn ssa_summary_serde_round_trip_all_variants() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![
             (0, TaintTransform::Identity),
             (1, TaintTransform::StripBits(Cap::SHELL_ESCAPE)),
@@ -287,6 +294,7 @@ fn ssa_summary_serde_round_trip_all_variants() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![
             (0, TaintTransform::Identity),
             (1, TaintTransform::StripBits(Cap::SHELL_ESCAPE)),
@@ -349,6 +357,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
 
     #[cfg(feature = "dynamic")]
     let v1 = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -383,6 +392,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
 
     #[cfg(not(feature = "dynamic"))]
     let v1 = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -424,6 +434,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
     #[cfg(feature = "dynamic")]
     // Replace with a different summary, exact replacement, not union
     let v2 = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
         param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
         source_caps: Cap::ENV_VAR,
@@ -459,6 +470,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
     #[cfg(not(feature = "dynamic"))]
     // Replace with a different summary, exact replacement, not union
     let v2 = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
         param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
         source_caps: Cap::ENV_VAR,
@@ -524,6 +536,7 @@ fn global_summaries_merge_with_ssa_entries() {
 
     #[cfg(feature = "dynamic")]
     let sum_a = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -558,6 +571,7 @@ fn global_summaries_merge_with_ssa_entries() {
 
     #[cfg(not(feature = "dynamic"))]
     let sum_a = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -595,6 +609,7 @@ fn global_summaries_merge_with_ssa_entries() {
 
     #[cfg(feature = "dynamic")]
     let sum_b = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![],
         param_to_sink: vec![(0, cap_sites(Cap::CODE_EXEC))],
         source_caps: Cap::ENV_VAR,
@@ -629,6 +644,7 @@ fn global_summaries_merge_with_ssa_entries() {
 
     #[cfg(not(feature = "dynamic"))]
     let sum_b = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![],
         param_to_sink: vec![(0, cap_sites(Cap::CODE_EXEC))],
         source_caps: Cap::ENV_VAR,
@@ -691,6 +707,7 @@ fn global_summaries_is_empty_considers_ssa() {
     gs.insert_ssa(
         key,
         SsaFuncSummary {
+            selector: None,
             param_to_return: vec![(0, TaintTransform::Identity)],
             param_to_sink: vec![],
             source_caps: Cap::empty(),
@@ -728,6 +745,7 @@ fn global_summaries_is_empty_considers_ssa() {
     gs.insert_ssa(
         key,
         SsaFuncSummary {
+            selector: None,
             param_to_return: vec![(0, TaintTransform::Identity)],
             param_to_sink: vec![],
             source_caps: Cap::empty(),
@@ -771,6 +789,7 @@ fn global_summaries_is_empty_considers_ssa() {
 fn ssa_summary_serde_round_trip_param_to_sink_param() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
         source_caps: Cap::empty(),
@@ -805,6 +824,7 @@ fn ssa_summary_serde_round_trip_param_to_sink_param() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
         source_caps: Cap::empty(),
@@ -864,6 +884,7 @@ fn ssa_summary_backward_compat_missing_param_to_sink_param() {
 fn ssa_summary_serde_round_trip_container_fields() {
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -898,6 +919,7 @@ fn ssa_summary_serde_round_trip_container_fields() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -959,6 +981,7 @@ fn ssa_summary_serde_round_trip_return_abstract() {
 
     #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),
@@ -1001,6 +1024,7 @@ fn ssa_summary_serde_round_trip_return_abstract() {
 
     #[cfg(not(feature = "dynamic"))]
     let summary = SsaFuncSummary {
+        selector: None,
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
         source_caps: Cap::empty(),

@@ -173,6 +173,10 @@ pub struct CallMeta {
     /// analysis (and future literal-aware passes) so they don't need the
     /// source bytes.
     pub arg_string_literals: Vec<Option<String>>,
+    /// Direct calls with only names or Boolean literals. An empty vector
+    /// declines specialization. None denotes a bare name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_bool_literals: Vec<Option<bool>>,
     /// Constant leading text of each positional argument that is a string
     /// built from a literal head (`"https://h/" + id`, a template literal, an
     /// f-string, `fmt.Sprintf("https://h/%s", id)`), parallel to

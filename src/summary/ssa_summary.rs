@@ -171,6 +171,9 @@ impl ReferenceWrites {
 pub struct SsaFuncSummary {
     /// Per-parameter flows to return value: (param_index, transform).
     pub param_to_return: Vec<(usize, TaintTransform)>,
+    /// Exact branch support retained for caller-specific projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Box<crate::summary::selector::Selector>>,
     /// Per-parameter flows to internal sinks: each entry binds a parameter
     /// index to one or more [`SinkSite`]s inside this function's body.
     ///
@@ -536,6 +539,9 @@ pub struct SsaFuncSummary {
 pub struct SsaFuncSummary {
     /// Per-parameter flows to return value: (param_index, transform).
     pub param_to_return: Vec<(usize, TaintTransform)>,
+    /// Exact branch support retained for caller-specific projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Box<crate::summary::selector::Selector>>,
     /// Per-parameter flows to internal sinks: each entry binds a parameter
     /// index to one or more [`SinkSite`]s inside this function's body.
     ///

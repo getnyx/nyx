@@ -1565,6 +1565,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1604,6 +1605,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1687,6 +1689,7 @@ mod tests {
             2,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity), (1, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1726,6 +1729,7 @@ mod tests {
             2,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity), (1, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1809,6 +1813,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::SQL_QUERY))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1848,6 +1853,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::SQL_QUERY))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1926,6 +1932,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::AddBits(Cap::ENV_VAR))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -1965,6 +1972,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::AddBits(Cap::ENV_VAR))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2043,6 +2051,7 @@ mod tests {
             0,
             SsaFuncSummary {
                 param_to_return: vec![],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
                 param_to_sink_param: vec![],
@@ -2082,6 +2091,7 @@ mod tests {
             0,
             SsaFuncSummary {
                 param_to_return: vec![],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
                 param_to_sink_param: vec![],
@@ -2296,6 +2306,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2336,6 +2347,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2428,6 +2440,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2468,6 +2481,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2561,6 +2575,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2602,6 +2617,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2646,6 +2662,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2687,6 +2704,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -2731,6 +2749,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR, // Source, distinct signal
                 param_to_sink_param: vec![],
@@ -2772,6 +2791,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR, // Source, distinct signal
                 param_to_sink_param: vec![],
@@ -2864,6 +2884,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
                 param_to_sink_param: vec![],
@@ -2905,6 +2926,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
                 param_to_sink_param: vec![],
@@ -2999,6 +3021,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -3040,6 +3063,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -3083,6 +3107,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],
@@ -3123,6 +3148,7 @@ mod tests {
             1,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                selector: None,
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
                 param_to_sink_param: vec![],

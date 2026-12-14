@@ -3399,6 +3399,7 @@ pub fn extract_ssa_func_summary_full(
     #[cfg(feature = "dynamic")]
     {
         SsaFuncSummary {
+            selector: None,
             param_to_return,
             param_to_sink,
             source_caps,
@@ -3444,6 +3445,7 @@ pub fn extract_ssa_func_summary_full(
     #[cfg(not(feature = "dynamic"))]
     {
         SsaFuncSummary {
+            selector: None,
             param_to_return,
             param_to_sink,
             source_caps,

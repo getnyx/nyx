@@ -3,6 +3,7 @@ use crate::taint::ssa_transfer::*;
 // ── Callee Resolution (mirrors TaintTransfer::resolve_callee) ───────────
 
 pub(in crate::taint::ssa_transfer) struct ResolvedSummary {
+    pub(in crate::taint::ssa_transfer) selector: Option<Box<crate::summary::selector::Selector>>,
     pub(in crate::taint::ssa_transfer) source_caps: Cap,
     pub(in crate::taint::ssa_transfer) sanitizer_caps: Cap,
     pub(in crate::taint::ssa_transfer) sink_caps: Cap,
@@ -133,6 +134,7 @@ pub(in crate::taint::ssa_transfer) fn func_summary_to_resolved(
     fs: &crate::summary::FuncSummary,
 ) -> ResolvedSummary {
     ResolvedSummary {
+        selector: None,
         source_caps: fs.source_caps(),
         sanitizer_caps: fs.sanitizer_caps(),
         sink_caps: fs.sink_caps(),
@@ -372,6 +374,7 @@ pub(in crate::taint::ssa_transfer) fn convert_ssa_to_resolved_for_caller(
     #[cfg(feature = "dynamic")]
     {
         ResolvedSummary {
+            selector: ssa_sum.selector.clone(),
             source_caps: ssa_sum.source_caps,
             sanitizer_caps,
             sink_caps,
@@ -413,6 +416,7 @@ pub(in crate::taint::ssa_transfer) fn convert_ssa_to_resolved_for_caller(
     #[cfg(not(feature = "dynamic"))]
     {
         ResolvedSummary {
+            selector: ssa_sum.selector.clone(),
             source_caps: ssa_sum.source_caps,
             sanitizer_caps,
             sink_caps,
@@ -477,6 +481,8 @@ pub(in crate::taint::ssa_transfer) fn merge_resolved_summaries_fanout(
     mut acc: ResolvedSummary,
     r: ResolvedSummary,
 ) -> ResolvedSummary {
+    // A selector is a proof about a single target, never a fan-out.
+    acc.selector = None;
     // Caps + booleans
     acc.source_caps |= r.source_caps;
     acc.sanitizer_caps &= r.sanitizer_caps;
