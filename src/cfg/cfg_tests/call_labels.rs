@@ -1254,6 +1254,41 @@ fn c_call_through_a_proven_local_function_pointer_names_its_target() {
             "{body}: {callees:?}"
         );
     }
+    let compound = format!(
+        "{head}void f(char *s) {{ void (*first)(char *) = run, (*second)(char *) = other; first(s); second(s); }}"
+    );
+    let callees = callees_of(&compound, "c");
+    assert!(callees.iter().any(|c| c == "run"), "{callees:?}");
+    assert!(callees.iter().any(|c| c == "other"), "{callees:?}");
+
+    let builtin = format!(
+        "{head}namespace n {{ void f(char *s) {{ auto h = &run; if (h != nullptr) {{ if (h && (true)) h(s); }} }} }}"
+    );
+    let callees = callees_of(&builtin, "cpp");
+    assert!(callees.iter().any(|c| c == "run"), "{callees:?}");
+    assert!(!callees.iter().any(|c| c == "(*h)"), "{callees:?}");
+
+    for (operator, pointer_first) in [("==", true), ("!=", false), ("&&", true), ("||", false)] {
+        let (parameters, operands) = if pointer_first {
+            ("void (*&slot)(char *), Gate", format!("h {operator} gate"))
+        } else {
+            ("Gate, void (*&slot)(char *)", format!("gate {operator} h"))
+        };
+        let src = format!(
+            "{head}struct Gate {{}}; bool operator{operator}({parameters}) {{ slot = other; return true; }}
+             void test(char *s, Gate gate) {{ auto h = &run; if ({operands}) h(s); }}"
+        );
+        let callees = callees_of(&src, "cpp");
+        assert!(
+            callees.iter().any(|c| c == "(*h)"),
+            "{operator}: {callees:?}"
+        );
+        assert!(
+            !callees.iter().any(|c| c == "run"),
+            "{operator}: {callees:?}"
+        );
+    }
+
     let refused = [
         // two targets
         (
@@ -1294,6 +1329,94 @@ fn c_call_through_a_proven_local_function_pointer_names_its_target() {
         (
             "c",
             "#define RESET() (h = other)\nvoid f(char *s) {\n void (*h)(char *) = run;\n RESET();\n h(s);\n}\n",
+        ),
+        // The function designator itself can expand to a different target.
+        (
+            "c",
+            "#define run other
+void f(char *s) {
+ void (*h)(char *) = &run;
+ h(s);
+}
+",
+        ),
+        // Preprocessor directives inside a function still expand at later uses.
+        (
+            "c",
+            "void f(char *s) {
+ void (*h)(char *) = run;
+#define CHANGE() (h = other)
+ CHANGE();
+ h(s);
+}
+",
+        ),
+        (
+            "c",
+            "void configure(void) {
+#define run other
+}
+void f(char *s) {
+ void (*h)(char *) = run;
+ h(s);
+}
+",
+        ),
+        // Token paste can write a pointer without spelling its name.
+        (
+            "c",
+            "void f(char *s) {\n void (*cb)(char *) = run;\n#define SET(a,b) (a##b = other)\n SET(c,b);\n cb(s);\n}\n",
+        ),
+        (
+            "c",
+            "#define JOIN(a,b) a##b\n#define RESET() (JOIN(c,b) = other)\nvoid f(char *s) {\n void (*cb)(char *) = run;\n RESET();\n cb(s);\n}\n",
+        ),
+        // A block-local import can change the entity named by an assignment.
+        (
+            "cpp",
+            "namespace imported { void run(char *); }
+void f(char *s) {
+ auto h = &run;
+ { using ::imported::run; h = &run; }
+ h(s);
+}
+",
+        ),
+        // An import can also shadow the pointer at the call.
+        (
+            "cpp",
+            "namespace imported { void h(char *); }
+void f(char *s) {
+ auto h = &run;
+ { using imported::h; h(s); }
+}
+",
+        ),
+        // A numeric user-defined literal can produce a class operand.
+        (
+            "cpp",
+            "struct Gate {}; Gate operator\"\"_gate(unsigned long long);\n\
+             bool operator==(void (*&slot)(char *), Gate) { slot = other; return true; }\n\
+             void f(char *s) { auto h = &run; if (h == 0_gate) h(s); }\n",
+        ),
+        // The pointer type selects the templated overload.
+        (
+            "cpp",
+            "template <class T> void run(T *);
+void f(char *s) {
+ void (*h)(const char *) = run;
+ h(s);
+}
+",
+        ),
+        // The template parameter hides the file's function.
+        (
+            "cpp",
+            "template <auto run> void f(char *s) {
+ auto h = run;
+ h(s);
+}
+",
         ),
         // a static local starts as a null pointer
         (

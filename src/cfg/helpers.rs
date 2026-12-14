@@ -3752,20 +3752,18 @@ fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Opti
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut names = std::collections::HashSet::new();
-            let mut stack = vec![func];
-            while let Some(n) = stack.pop() {
+            let mut stack = vec![(func, "")];
+            while let Some((n, parent_kind)) = stack.pop() {
                 if n.fkind() == "identifier"
-                    && let Some(p) = n.parent()
-                    && p.fkind().ends_with("declarator")
-                    && p.fkind() != "function_declarator"
+                    && parent_kind.ends_with("declarator")
+                    && parent_kind != "function_declarator"
                     && let Ok(t) = n.utf8_text(code)
                 {
                     names.insert(t.to_string());
                 }
-                let mut c = n.walk();
-                for ch in n.children(&mut c) {
-                    stack.push(ch);
-                }
+                let mut cursor = n.walk();
+                let kind = n.fkind();
+                stack.extend(n.children(&mut cursor).map(|ch| (ch, kind)));
             }
             *slot = Some((key, names));
         }

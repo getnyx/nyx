@@ -12,12 +12,13 @@
 //! variable other than a plain `fp = <designator>` assignment: the address is
 //! taken, it is passed or copied anywhere (a C++ reference parameter or
 //! binding could write it), it is updated, assigned a cast, a call result, a
-//! conditional or another variable, or a macro body names it.  It also
+//! conditional or another variable, or an in-file macro can substitute or write it.  It also
 //! refuses parameters, `extern` locals, uninitialised `static` locals, arrays,
 //! names declared more than once in the function, uses before the
 //! declaration or outside its block, functions with inline assembly, a target
 //! whose name the function declares again (a parameter, local or nested
-//! function), and two or more distinct targets.
+//! function), and two or more distinct targets. C++ additionally requires
+//! an unambiguous free-function binding and built-in pointer tests.
 use super::fast_kind::FastKind;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,26 +48,54 @@ impl Params {
 /// the function.  `Node::parent` searches down from the root, so its cost
 /// grows with the siblings it passes; a long function body would make every
 /// lookup linear.
-struct Parents<'t>(BTreeMap<usize, Node<'t>>);
+#[derive(Default)]
+struct Parents<'t> {
+    links: BTreeMap<usize, (Node<'t>, bool)>,
+    storage: BTreeMap<usize, Storage>,
+}
 
 impl<'t> Parents<'t> {
     fn of(&self, n: Node<'t>) -> Option<Node<'t>> {
-        self.0.get(&n.id()).copied().or_else(|| n.parent())
+        self.links.get(&n.id()).map(|&(parent, _)| parent)
     }
+
+    fn is_declarator(&self, n: Node<'t>) -> bool {
+        self.links
+            .get(&n.id())
+            .is_some_and(|&(_, declarator)| declarator)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Storage {
+    #[default]
+    Automatic,
+    External,
+    Static,
 }
 
 /// Proven target of each local pointer of one function, by pointer name, with
 /// the byte span from the pointer's declaration to the end of its block.
 type FunctionTargets = BTreeMap<String, (String, usize, usize)>;
 
-/// File-level facts: the parameter lists of the functions the file defines
-/// or declares, names the file declares as anything else, and identifiers
-/// used in macro bodies.
+struct FileFunction {
+    params: Params,
+    start: usize,
+    scope_end: usize,
+}
+
+/// File-level names that can be attributed to a free function, alongside
+/// names whose binding a declaration or macro can change.
 #[derive(Default)]
 struct FileFacts {
-    functions: BTreeMap<String, Vec<Params>>,
+    functions: BTreeMap<String, Vec<FileFunction>>,
     variables: BTreeSet<String>,
+    macro_names: BTreeSet<String>,
     macro_words: BTreeSet<String>,
+    opaque_macros: BTreeSet<String>,
+    cpp_free_functions: BTreeSet<usize>,
+    cpp_ambiguous: BTreeSet<String>,
+    cpp_using_directive: bool,
 }
 
 #[derive(Default)]
@@ -134,19 +163,25 @@ fn proven_target(
             while let Some(p) = root.parent() {
                 root = p;
             }
-            file_facts(root, code)
+            file_facts(root, lang, code)
         });
-        if file.macro_words.contains(name) {
+        if file.macro_names.contains(name)
+            || file.macro_words.contains(name)
+            || (lang == "cpp"
+                && (file.cpp_using_directive
+                    || file.cpp_ambiguous.contains(name)
+                    || !file.cpp_free_functions.contains(&func.start_byte())))
+        {
             return None;
         }
         let targets = functions
             .entry((func.start_byte(), func.end_byte()))
             .or_insert_with(|| function_targets(func, lang, code, file));
         let (target, start, end) = targets.get(name)?;
-        let arities = file.functions.get(target)?;
+        let functions = file.functions.get(target)?;
         (call.start_byte() >= *start
             && call.end_byte() <= *end
-            && arities.iter().all(|p| p.accepts(arity)))
+            && functions.iter().all(|f| f.params.accepts(arity)))
         .then(|| target.clone())
     })
 }
@@ -219,10 +254,9 @@ fn parameter_count(params: Node<'_>, code: &[u8]) -> Params {
     }
 }
 
-/// `(name, parameter count)` when `decl` declares a function (not a pointer
-/// to one): the declarator is a function declarator named by a plain
-/// identifier, under any number of return-type `*` / `&` wrappers.
-fn function_declarator(mut decl: Node<'_>, code: &[u8]) -> Option<(String, Params)> {
+/// The name node and parameter count of a direct function declarator,
+/// under any number of return-type `*` / `&` wrappers.
+fn function_declarator<'t>(mut decl: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Params)> {
     loop {
         match decl.fkind() {
             "pointer_declarator" | "reference_declarator" | "attributed_declarator" => {
@@ -232,64 +266,155 @@ fn function_declarator(mut decl: Node<'_>, code: &[u8]) -> Option<(String, Param
             }
             "function_declarator" => {
                 let inner = decl.child_by_field_name("declarator")?;
-                if inner.fkind() != "identifier" {
+                if !matches!(
+                    inner.fkind(),
+                    "identifier"
+                        | "field_identifier"
+                        | "qualified_identifier"
+                        | "template_function"
+                ) {
                     return None;
                 }
                 let params = decl.child_by_field_name("parameters")?;
-                return Some((text(inner, code).to_string(), parameter_count(params, code)));
+                return Some((inner, parameter_count(params, code)));
             }
             _ => return None,
         }
     }
 }
 
-fn file_facts(root: Node<'_>, code: &[u8]) -> FileFacts {
-    let mut facts = FileFacts::default();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+/// The last identifier in a qualified C++ name.
+fn unqualified_name(mut n: Node<'_>) -> Option<Node<'_>> {
+    loop {
         match n.fkind() {
-            "function_definition" => {
-                if let Some(d) = n.child_by_field_name("declarator")
-                    && let Some((name, count)) = function_declarator(d, code)
-                {
-                    facts.functions.entry(name).or_default().push(count);
-                }
-            }
-            "declaration" => {
+            "identifier" | "field_identifier" | "type_identifier" => return Some(n),
+            "qualified_identifier" | "template_function" => n = n.child_by_field_name("name")?,
+            _ => return None,
+        }
+    }
+}
+
+fn macro_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+}
+
+fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
+    let mut facts = FileFacts::default();
+    let cpp = lang == "cpp";
+    let has_macros = code.windows(b"define".len()).any(|w| w == b"define");
+    let mut paste = Vec::new();
+    let mut macro_users: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // The scope end is present only where an unqualified free-function
+    // declaration can be indexed. A named namespace is usable within its
+    // body. Reopened, inline and anonymous namespaces need more lookup facts.
+    let mut stack = vec![(root, Some(root.end_byte()))];
+    while let Some((n, scope_end)) = stack.pop() {
+        let kind = n.fkind();
+        match kind {
+            "function_definition"
+            | "declaration"
+            | "field_declaration"
+            | "template_instantiation" => {
                 let mut cursor = n.walk();
                 for d in n.children_by_field_name("declarator", &mut cursor) {
-                    if let Some((name, count)) = function_declarator(d, code) {
-                        facts.functions.entry(name).or_default().push(count);
-                    } else if let Some(id) = declared_name(d) {
+                    if let Some((name, params)) = function_declarator(d, code) {
+                        if let Some(scope_end) = scope_end
+                            && name.fkind() == "identifier"
+                        {
+                            facts
+                                .functions
+                                .entry(text(name, code).to_string())
+                                .or_default()
+                                .push(FileFunction {
+                                    params,
+                                    start: n.start_byte(),
+                                    scope_end,
+                                });
+                            if cpp && kind == "function_definition" {
+                                facts.cpp_free_functions.insert(n.start_byte());
+                            }
+                        } else if cpp && let Some(leaf) = unqualified_name(name) {
+                            facts.cpp_ambiguous.insert(text(leaf, code).to_string());
+                        }
+                    } else if scope_end.is_some()
+                        && let Some(id) = declared_name(d)
+                    {
                         facts.variables.insert(text(id, code).to_string());
                     }
                 }
             }
+            "using_declaration" if cpp => {
+                // A direct using-declaration introduces one spelling. A
+                // namespace directive or using-enum can introduce other names.
+                if let Some(first) = n.child(1)
+                    && !matches!(first.fkind(), "namespace" | "enum")
+                    && let Some(leaf) = named(n).next().and_then(unqualified_name)
+                {
+                    facts.cpp_ambiguous.insert(text(leaf, code).to_string());
+                } else {
+                    facts.cpp_using_directive = true;
+                }
+            }
             "preproc_def" | "preproc_function_def" => {
-                if let Some(v) = n.child_by_field_name("value") {
-                    for w in text(v, code)
-                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .filter(|w| !w.is_empty())
-                    {
-                        facts.macro_words.insert(w.to_string());
+                if let Some(name) = n.child_by_field_name("name") {
+                    let name = text(name, code);
+                    facts.macro_names.insert(name.to_string());
+                    if let Some(v) = n.child_by_field_name("value") {
+                        let replacement = text(v, code);
+                        if replacement.contains("##")
+                            || replacement.contains("%:%:")
+                            || (replacement.contains(['#', '%'])
+                                && (replacement.contains("\x5c\n")
+                                    || replacement.contains("\x5c\r\n")))
+                        {
+                            // A paste (including a possible line splice)
+                            // can synthesize identifiers that never appear
+                            // in the spelling of the replacement or call.
+                            paste.push(name);
+                        }
+                        for w in macro_tokens(replacement) {
+                            facts.macro_words.insert(w.to_string());
+                            macro_users.entry(w).or_default().insert(name);
+                        }
                     }
                 }
             }
+            _ => {}
+        }
+        let child_scope = match kind {
             "translation_unit"
             | "declaration_list"
             | "linkage_specification"
-            | "namespace_definition"
             | "preproc_if"
             | "preproc_ifdef"
             | "preproc_else"
             | "preproc_elif"
-            | "preproc_elifdef" => {
-                let mut cursor = n.walk();
-                for c in n.named_children(&mut cursor) {
-                    stack.push(c);
-                }
+            | "preproc_elifdef" => scope_end,
+            "namespace_definition"
+                if scope_end.is_some()
+                    && n.child_by_field_name("name")
+                        .is_some_and(|name| name.fkind() == "namespace_identifier")
+                    && !n
+                        .children(&mut n.walk())
+                        .any(|child| child.fkind() == "inline") =>
+            {
+                Some(n.end_byte())
             }
-            _ => {}
+            _ => None,
+        };
+        if child_scope.is_some() || cpp || has_macros {
+            let mut cursor = n.walk();
+            stack.extend(n.named_children(&mut cursor).map(|c| (c, child_scope)));
+        }
+    }
+    // A named wrapper can introduce the same opaque tokens as the macro
+    // it references. Visit each wrapper once, even when definitions cycle.
+    while let Some(name) = paste.pop() {
+        if facts.opaque_macros.insert(name.to_string())
+            && let Some(users) = macro_users.get(name)
+        {
+            paste.extend(users.iter().copied());
         }
     }
     // A name declared both ways is not a plain function designator.
@@ -317,20 +442,43 @@ fn designator<'a>(value: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
 }
 
 /// Whether `id` (an occurrence of the pointer name) only reads the value to
-/// test it: `if (fp)`, `fp != NULL`, `!fp`, `fp && ..`, `fp ? .. : ..`.
-fn is_test_read<'t>(id: Node<'t>, code: &[u8], parents: &Parents<'t>) -> bool {
+/// test it: `if (fp)`, `fp != 0`, `!fp`, `fp && ..`, `fp ? .. : ..`.
+fn is_test_read<'t>(id: Node<'t>, lang: &str, code: &[u8], parents: &Parents<'t>) -> bool {
     let Some(p) = parents.of(id) else {
         return false;
     };
     let operator = |n: Node<'_>| n.child_by_field_name("operator").map(|o| text(o, code));
     match p.fkind() {
-        "binary_expression" => matches!(operator(p), Some("==" | "!=" | "&&" | "||")),
+        "binary_expression" if matches!(operator(p), Some("==" | "!=" | "&&" | "||")) => {
+            if lang == "c" {
+                return true;
+            }
+            // For C++, a class or enum on the other side can select an
+            // overload that takes the function pointer by mutable reference.
+            let (Some(left), Some(right)) = (
+                p.child_by_field_name("left"),
+                p.child_by_field_name("right"),
+            ) else {
+                return false;
+            };
+            let mut other = if left.id() == id.id() { right } else { left };
+            while other.fkind() == "parenthesized_expression" {
+                let Some(inner) = named(other).next() else {
+                    return false;
+                };
+                other = inner;
+            }
+            matches!(other.fkind(), "true" | "false" | "number_literal")
+                || (other.fkind() == "null" && text(other, code) == "nullptr")
+        }
         "unary_expression" => operator(p) == Some("!"),
         "conditional_expression" => p
             .child_by_field_name("condition")
             .is_some_and(|c| c.id() == id.id()),
         // C++ `if (fp)` / `while (fp)`.
-        "condition_clause" => true,
+        "condition_clause" => p
+            .child_by_field_name("value")
+            .is_some_and(|v| v.id() == id.id()),
         // C `if (fp)` / `while (fp)` / `do .. while (fp)`.
         "parenthesized_expression" => parents.of(p).is_some_and(|g| {
             matches!(
@@ -376,12 +524,11 @@ fn declaration_of<'t>(id: Node<'t>, parents: &Parents<'t>) -> Option<Node<'t>> {
     loop {
         let p = parents.of(n)?;
         match p.fkind() {
-            "declaration" | "parameter_declaration" | "optional_parameter_declaration" => {
-                let mut cursor = p.walk();
-                let named_here = p
-                    .children_by_field_name("declarator", &mut cursor)
-                    .any(|d| d.id() == n.id());
-                return named_here.then_some(p);
+            "declaration"
+            | "parameter_declaration"
+            | "optional_parameter_declaration"
+            | "for_range_loop" => {
+                return parents.is_declarator(n).then_some(p);
             }
             "init_declarator"
             | "pointer_declarator"
@@ -440,54 +587,99 @@ fn declares_function_pointer<'t>(
                 .is_some_and(|t| matches!(t.fkind(), "placeholder_type_specifier" | "auto")))
 }
 
-fn storage(decl: Node<'_>, code: &[u8], class: &str) -> bool {
-    named(decl).any(|c| c.fkind() == "storage_class_specifier" && text(c, code) == class)
+fn storage(decl: Node<'_>, code: &[u8]) -> Storage {
+    let mut cursor = decl.walk();
+    decl.named_children(&mut cursor)
+        .filter(|c| c.fkind() == "storage_class_specifier")
+        .find_map(|c| match text(c, code) {
+            "extern" => Some(Storage::External),
+            "static" => Some(Storage::Static),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The proven targets of the local pointers of `func`, from one walk over its
 /// identifiers.  Empty when the function has inline assembly.
 fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -> FunctionTargets {
+    if !file.opaque_macros.is_empty()
+        && macro_tokens(text(func, code)).any(|name| file.opaque_macros.contains(name))
+    {
+        return FunctionTargets::new();
+    }
     let mut by_name: BTreeMap<&str, Vec<Node<'_>>> = BTreeMap::new();
-    let mut parents = Parents(BTreeMap::new());
-    // Functions defined inside `func` (GNU C nested functions, members of a
-    // local C++ class), whose names hide the file's functions there.
-    let mut nested = BTreeSet::new();
+    let mut parents = Parents::default();
+    // Local bindings that do not come from ordinary declaration nodes.
+    let mut declared = BTreeSet::new();
+    let declarator_field = func.language().field_id_for_name("declarator");
     let mut stack = vec![func];
     while let Some(n) = stack.pop() {
         match n.fkind() {
             "gnu_asm_expression" | "asm_statement" => return FunctionTargets::new(),
             "identifier" => by_name.entry(text(n, code)).or_default().push(n),
             "function_definition" if n.id() != func.id() => {
-                if let Some((name, _)) = n
+                if let Some(leaf) = n
                     .child_by_field_name("declarator")
                     .and_then(|d| function_declarator(d, code))
+                    .and_then(|(name, _)| unqualified_name(name))
                 {
-                    nested.insert(name);
+                    declared.insert(text(leaf, code));
+                }
+            }
+            "declaration" => {
+                parents.storage.insert(n.id(), storage(n, code));
+            }
+            "structured_binding_declarator" => {
+                declared.extend(
+                    named(n)
+                        .filter(|c| c.fkind() == "identifier")
+                        .map(|c| text(c, code)),
+                );
+            }
+            "lambda_capture_initializer" => {
+                if let Some(name) = n.child_by_field_name("left") {
+                    declared.insert(text(name, code));
                 }
             }
             _ => {}
         }
         let mut cursor = n.walk();
-        for c in n.children(&mut cursor) {
-            parents.0.insert(c.id(), n);
-            stack.push(c);
+        if cursor.goto_first_child() {
+            loop {
+                let c = cursor.node();
+                parents
+                    .links
+                    .insert(c.id(), (n, cursor.field_id() == declarator_field));
+                stack.push(c);
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
         }
     }
     // Names `func` declares as a parameter, a local or a nested function,
     // which make a designator spelled that way something other than the
     // file's function.  Collected once, so a function whose many pointers
     // share one target stays linear.
-    let mut declared: BTreeSet<&str> = nested.iter().map(String::as_str).collect();
     declared.extend(by_name.iter().filter_map(|(name, uses)| {
         uses.iter()
             .any(|u| declaration_of(*u, &parents).is_some())
             .then_some(*name)
     }));
-    let declared_here = |name: &str| declared.contains(name);
     by_name
         .iter()
         .filter_map(|(name, uses)| {
-            let target = pointer_target(name, uses, lang, code, file, &parents, &declared_here)?;
+            let target = pointer_target(name, uses, lang, code, &parents)?;
+            let functions = file.functions.get(&target.0)?;
+            if file.macro_names.contains(&target.0)
+                || declared.contains(target.0.as_str())
+                || (lang == "cpp"
+                    && (file.cpp_ambiguous.contains(&target.0)
+                        || !matches!(functions.as_slice(), [f]
+                            if f.start <= func.start_byte() && func.end_byte() <= f.scope_end)))
+            {
+                return None;
+            }
             Some((name.to_string(), target))
         })
         .collect()
@@ -502,17 +694,15 @@ fn pointer_target<'t>(
     uses: &[Node<'t>],
     lang: &str,
     code: &[u8],
-    file: &FileFacts,
     parents: &Parents<'t>,
-    declared_here: &dyn Fn(&str) -> bool,
 ) -> Option<(String, usize, usize)> {
     let mut declaration = None;
     let mut targets = BTreeSet::new();
     for id in uses {
         if let Some(decl) = declaration_of(*id, parents) {
+            let storage = parents.storage.get(&decl.id()).copied()?;
             if declaration.is_some()
-                || decl.fkind() != "declaration"
-                || storage(decl, code, "extern")
+                || storage == Storage::External
                 || !declares_function_pointer(decl, *id, lang, parents)
             {
                 return None;
@@ -525,11 +715,11 @@ fn pointer_target<'t>(
                 Some(v) => {
                     targets.insert(designator(v, code)?);
                 }
-                None if storage(decl, code, "static") => return None,
+                None if storage == Storage::Static => return None,
                 None => {}
             }
             declaration = Some(decl);
-        } else if !is_call_position(*id, code, parents) && !is_test_read(*id, code, parents) {
+        } else if !is_call_position(*id, code, parents) && !is_test_read(*id, lang, code, parents) {
             let p = parents.of(*id)?;
             let plain_write = p.fkind() == "assignment_expression"
                 && p.child_by_field_name("left")
@@ -556,11 +746,7 @@ fn pointer_target<'t>(
     }
     let mut targets = targets.into_iter();
     let target = targets.next()?;
-    if targets.next().is_some()
-        || target == name
-        || !file.functions.contains_key(target)
-        || declared_here(target)
-    {
+    if targets.next().is_some() || target == name {
         return None;
     }
     Some((
