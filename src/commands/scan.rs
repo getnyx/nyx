@@ -2076,6 +2076,8 @@ mod prioritize_tests {
         diags[0].triage_note = "reviewed".into();
         let mut cfg = default_config();
         cfg.include_quality = true;
+        cfg.max_low_per_file = 3;
+        cfg.max_low_per_rule = 3;
         cfg.fingerprints = true;
         prioritize(&mut diags, &cfg, None);
         assert_eq!(diags.len(), 3);
