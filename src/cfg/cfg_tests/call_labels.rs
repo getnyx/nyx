@@ -1405,6 +1405,11 @@ void f(char *s) {
             "c",
             "#de\\\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
         ),
+        // A compiler can accept horizontal whitespace before the spliced newline.
+        (
+            "c",
+            "#de\\ \t\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
         // Alternate directive spellings can conceal a substituted designator.
         (
             "c",

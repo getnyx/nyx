@@ -12,7 +12,7 @@
 //! variable other than a plain `fp = <designator>` assignment: the address is
 //! taken, it is passed or copied anywhere (a C++ reference parameter or
 //! binding could write it), it is updated, assigned a cast, a call result, a
-//! conditional or another variable, or an in-file macro can substitute or write it.  It also
+//! conditional or another variable, or a source or project header macro can substitute or write it.  It also
 //! refuses parameters, `extern` locals, uninitialised `static` locals, arrays,
 //! names declared more than once in the function, uses before the
 //! declaration or outside its block, functions with inline assembly, a target
@@ -20,7 +20,14 @@
 //! function), and two or more distinct targets. C++ additionally requires
 //! an unambiguous free-function binding and built-in pointer tests. The
 //! macro scan requires ordinary identifiers and does not join physical lines.
+use super::c_identifier_macros;
 use super::fast_kind::FastKind;
+pub use callback_headers::CallbackMacroHeaders;
+use callback_headers::Include;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+mod callback_headers;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
@@ -102,6 +109,8 @@ struct FileFacts {
 #[derive(Default)]
 struct Cache {
     file: Option<FileFacts>,
+    header_macros: Option<Arc<CallbackMacroHeaders>>,
+    path: PathBuf,
     /// Proven pointer targets per function span.
     functions: BTreeMap<(usize, usize), FunctionTargets>,
 }
@@ -114,8 +123,13 @@ thread_local! {
 pub(super) struct FileScope(Option<Cache>);
 
 impl FileScope {
-    pub(super) fn enter() -> Self {
-        Self(CURRENT.with_borrow_mut(|cell| cell.replace(Cache::default())))
+    pub(super) fn enter(header_macros: Option<&Arc<CallbackMacroHeaders>>, path: &str) -> Self {
+        let cache = Cache {
+            header_macros: header_macros.cloned(),
+            path: PathBuf::from(path),
+            ..Cache::default()
+        };
+        Self(CURRENT.with_borrow_mut(|cell| cell.replace(cache)))
     }
 }
 
@@ -161,13 +175,18 @@ fn proven_target(
     let arity = call_arity(call)?;
     CURRENT.with_borrow_mut(|cell| {
         let mut local = Cache::default();
-        let Cache { file, functions } = cell.as_mut().unwrap_or(&mut local);
+        let Cache {
+            file,
+            functions,
+            header_macros,
+            path,
+        } = cell.as_mut().unwrap_or(&mut local);
         let file = file.get_or_insert_with(|| {
             let mut root = func;
             while let Some(p) = root.parent() {
                 root = p;
             }
-            file_facts(root, lang, code)
+            file_facts(root, lang, code, header_macros.as_deref(), path)
         });
         if file.macro_names.contains(name)
             || file.macro_words.contains(name)
@@ -308,15 +327,23 @@ fn macro_tokens(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
-fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
+fn file_facts(
+    root: Node<'_>,
+    lang: &str,
+    code: &[u8],
+    header_macros: Option<&CallbackMacroHeaders>,
+    path: &Path,
+) -> FileFacts {
     if super::c_identifier_macros::unsupported_translation(root, code, &[], true) {
         return FileFacts::default();
     }
     let mut facts = FileFacts::default();
     let cpp = lang == "cpp";
-    let has_macros = code.windows(b"define".len()).any(|w| w == b"define");
+    let has_directives = code.windows(b"define".len()).any(|w| w == b"define")
+        || code.windows(b"include".len()).any(|w| w == b"include");
+    let mut includes = Vec::new();
     let mut paste = Vec::new();
-    let mut macro_users: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut macro_users = BTreeMap::<String, BTreeSet<String>>::new();
     // The scope end is present only where an unqualified free-function
     // declaration can be indexed. A named namespace is usable within its
     // body. Reopened, inline and anonymous namespaces need more lookup facts.
@@ -374,27 +401,13 @@ fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
                     if !plain_identifier(name) {
                         return FileFacts::default();
                     }
-                    facts.macro_names.insert(name.to_string());
-                    if let Some(v) = n.child_by_field_name("value") {
-                        let replacement = text(v, code);
-                        if replacement.contains("##")
-                            || replacement.contains("%:%:")
-                            || (replacement.contains(['#', '%'])
-                                && (replacement.contains("\x5c\n")
-                                    || replacement.contains("\x5c\r\n")))
-                        {
-                            // A paste (including a possible line splice)
-                            // can synthesize identifiers that never appear
-                            // in the spelling of the replacement or call.
-                            paste.push(name);
-                        }
-                        for w in macro_tokens(replacement) {
-                            facts.macro_words.insert(w.to_string());
-                            macro_users.entry(w).or_default().insert(name);
-                        }
-                    }
+                    let replacement = n
+                        .child_by_field_name("value")
+                        .map_or("", |value| text(value, code));
+                    record_macro(&mut facts, &mut paste, &mut macro_users, name, replacement);
                 }
             }
+            "preproc_include" => includes.push(Include::from_node(n, code)),
             _ => {}
         }
         let child_scope = match kind {
@@ -418,24 +431,60 @@ fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
             }
             _ => None,
         };
-        if child_scope.is_some() || cpp || has_macros {
+        if child_scope.is_some() || cpp || has_directives {
             let mut cursor = n.walk();
             stack.extend(n.named_children(&mut cursor).map(|c| (c, child_scope)));
         }
     }
+    if let Some(headers) = header_macros {
+        if headers
+            .visit_macros(path, &includes, |name, replacement| {
+                record_macro(&mut facts, &mut paste, &mut macro_users, name, replacement);
+            })
+            .is_none()
+        {
+            return FileFacts::default();
+        }
+    } else if includes
+        .iter()
+        .any(|include| !matches!(include, Include::Angle(_)))
+    {
+        return FileFacts::default();
+    }
     // A named wrapper can introduce the same opaque tokens as the macro
     // it references. Visit each wrapper once, even when definitions cycle.
     while let Some(name) = paste.pop() {
-        if facts.opaque_macros.insert(name.to_string())
-            && let Some(users) = macro_users.get(name)
-        {
-            paste.extend(users.iter().copied());
+        if !facts.opaque_macros.contains(&name) {
+            if let Some(users) = macro_users.get(&name) {
+                paste.extend(users.iter().cloned());
+            }
+            facts.opaque_macros.insert(name);
         }
     }
     // A name declared both ways is not a plain function designator.
     let variables = &facts.variables;
     facts.functions.retain(|name, _| !variables.contains(name));
     facts
+}
+
+fn record_macro(
+    facts: &mut FileFacts,
+    paste: &mut Vec<String>,
+    users: &mut BTreeMap<String, BTreeSet<String>>,
+    name: &str,
+    replacement: &str,
+) {
+    facts.macro_names.insert(name.to_owned());
+    if replacement.contains("##") {
+        paste.push(name.to_owned());
+    }
+    for word in macro_tokens(replacement) {
+        facts.macro_words.insert(word.to_owned());
+        users
+            .entry(word.to_owned())
+            .or_default()
+            .insert(name.to_owned());
+    }
 }
 
 /// The function named by the designator `value` (`f`, `&f`, `(f)`).

@@ -136,10 +136,15 @@ pub(super) fn unsupported_translation(
     let mut inactive = dormant.iter().peekable();
     for (pos, pair) in code.windows(2).enumerate() {
         // Line splicing and trigraphs can alter token boundaries even in comments.
-        if pair == b"\\\n"
-            || (pair == b"\\\r" && code.get(pos + 2) == Some(&b'\n'))
-            || pair == b"??"
-        {
+        let line_splice = pair[0] == b'\\'
+            && matches!(
+                code[pos + 1..]
+                    .iter()
+                    .copied()
+                    .find(|byte| !matches!(byte, b' ' | b'\t' | 0x0b | 0x0c)),
+                Some(b'\n' | b'\r')
+            );
+        if line_splice || pair == b"??" {
             return true;
         }
         if pair != b"%:"
