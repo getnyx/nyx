@@ -31,15 +31,21 @@ impl Commands {
     /// Whether the report on stdout is machine-readable.
     pub fn is_structured_output(&self, config: &crate::utils::config::Config) -> bool {
         match self {
-            Commands::Scan { explain_engine, .. } => {
-                !explain_engine && self.effective_format(config) != OutputFormat::Console
+            Commands::Scan {
+                explain_engine,
+                explain_config,
+                ..
+            } => {
+                !explain_engine
+                    && !explain_config
+                    && self.effective_format(config) != OutputFormat::Console
             }
             Commands::Surface { format, .. } => *format != SurfaceFormat::Text,
             Commands::Rules {
                 action: RulesAction::List { json, .. },
             } => *json,
             Commands::Config {
-                action: ConfigAction::Show { .. } | ConfigAction::Path,
+                action: ConfigAction::Show { .. } | ConfigAction::Path | ConfigAction::Check { .. },
             }
             | Commands::Repro {
                 print_path: true, ..
@@ -62,12 +68,19 @@ impl Commands {
     /// Commands whose output stands on its own without configuration or timing notes.
     pub fn is_informational(&self) -> bool {
         match self {
-            Commands::Scan { explain_engine, .. } => *explain_engine,
+            Commands::Scan {
+                explain_engine,
+                explain_config,
+                ..
+            } => *explain_engine || *explain_config,
             Commands::List { .. } => true,
             Commands::Rules { .. } => true,
             Commands::Surface { .. } => true,
             Commands::Config { action } => {
-                matches!(action, ConfigAction::Show { .. } | ConfigAction::Path)
+                matches!(
+                    action,
+                    ConfigAction::Show { .. } | ConfigAction::Path | ConfigAction::Check { .. }
+                )
             }
             Commands::Index { action } => matches!(action, IndexAction::Status { .. }),
             Commands::Repro { .. } => true,
@@ -234,6 +247,26 @@ pub enum Commands {
         /// Path to scan (defaults to current directory)
         #[arg(default_value = ".")]
         path: String,
+
+        /// Use this project TOML instead of nyx.toml at the scan root.
+        #[arg(
+            long = "config",
+            value_name = "FILE",
+            conflicts_with = "no_project_config"
+        )]
+        config_file: Option<std::path::PathBuf>,
+
+        /// Ignore project configuration and its parents.
+        #[arg(long)]
+        no_project_config: bool,
+
+        /// Print configuration sources and resolved TOML, then exit.
+        #[arg(long, conflicts_with = "explain_engine")]
+        explain_config: bool,
+
+        /// Include portable finding fingerprints in JSON.
+        #[arg(long, help_heading = "Output")]
+        fingerprints: bool,
 
         /// Index mode: auto (default), off (no index), rebuild (force rebuild)
         #[arg(long, value_enum, default_value_t = IndexMode::Auto, help_heading = "Analysis")]
@@ -723,6 +756,11 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum ConfigAction {
+    /// Validate local configuration and a project directory or TOML file.
+    Check {
+        #[arg(default_value = ".")]
+        path: std::path::PathBuf,
+    },
     /// Print configuration as TOML.  By default shows only the values
     /// that differ from built-in defaults.  Pass `--all` for the full
     /// effective configuration.

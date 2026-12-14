@@ -64,6 +64,10 @@ pub fn handle_command(
     match command {
         Commands::Scan {
             path,
+            config_file,
+            no_project_config,
+            explain_config,
+            fingerprints,
             index,
             format,
             severity,
@@ -129,7 +133,11 @@ pub fn handle_command(
             baseline_write,
             gate,
         } => {
-            // ── Apply profile first (CLI flags override after) ──────────
+            let sources = if no_project_config {
+                Vec::new()
+            } else {
+                config.apply_project(Path::new(&path), config_file.as_deref())?
+            };
             if let Some(ref name) = profile {
                 config.apply_profile(name)?;
             }
@@ -140,6 +148,11 @@ pub fn handle_command(
             // structured output formats so machine pipelines stay clean.
             use crate::cli::OutputFormat;
             let effective_format = format.unwrap_or(config.output.default_format);
+            if fingerprints && effective_format != OutputFormat::Json {
+                return Err("--fingerprints requires JSON output".into());
+            }
+            config.output.fingerprints = fingerprints;
+            config.output.default_format = effective_format;
             let structured = matches!(effective_format, OutputFormat::Json | OutputFormat::Sarif);
             let suppress_warnings = quiet || config.output.quiet || structured;
             let warn_dep = |old: &str, new: &str| {
@@ -426,13 +439,43 @@ pub fn handle_command(
                 let _ = harden;
             }
 
+            if explain_config {
+                println!("# Built-in defaults");
+                let local = config_dir.join("nyx.local");
+                if local.is_file() {
+                    println!("# Local file {local:?}");
+                }
+                for file in &sources {
+                    println!("# Project file {file:?}");
+                }
+                if let Some(name) = profile {
+                    println!("# Profile {name}");
+                }
+                if let Some(engine) = engine_profile {
+                    println!("# Engine profile {engine:?}");
+                }
+                println!("# Explicit CLI settings applied last");
+                return self::config::show(config, true);
+            }
             // ── --explain-engine: print resolved config and exit ────────
             if explain_engine {
                 print_engine_explanation(config, engine_profile);
                 return Ok(());
             }
 
-            let effective_format = format.unwrap_or(config.output.default_format);
+            if !suppress_warnings {
+                let local = config_dir.join("nyx.local");
+                if local.is_file() {
+                    eprintln!(
+                        "{} {}",
+                        console::style("Config:").cyan().bold().for_stderr(),
+                        local.display()
+                    );
+                }
+                if let Some(path) = sources.last() {
+                    eprintln!("Project configuration {path:?}");
+                }
+            }
 
             scan::handle(
                 &path,
@@ -495,6 +538,17 @@ pub fn handle_command(
         Commands::Config { action } => {
             use crate::cli::ConfigAction;
             match action {
+                ConfigAction::Check { path } => {
+                    let explicit = (!path.is_dir()).then_some(path.as_path());
+                    let sources = config.apply_project(&path, explicit)?;
+                    for source in &sources {
+                        println!("Checked {source:?}");
+                    }
+                    if sources.is_empty() {
+                        println!("No nyx.toml found. Checked local settings only.");
+                    }
+                    println!("Configuration valid.");
+                }
                 ConfigAction::Show { all } => self::config::show(config, all)?,
                 ConfigAction::Path => self::config::path(config_dir)?,
                 ConfigAction::AddRule {
@@ -739,6 +793,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "Max taint origins",
         engine.max_origins.to_string(),
         "--max-origins / NYX_MAX_ORIGINS (per-lattice-value cap)",
+    );
+    row_num(
+        "Max worklist iterations",
+        engine.max_worklist_iterations.to_string(),
+        "analysis.engine.max_worklist_iterations",
     );
     row_num(
         "Max points-to set",

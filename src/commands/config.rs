@@ -308,11 +308,14 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
             if previous.is_some_and(|old| old.to_string() == value.to_string()) {
                 continue;
             }
-            if let (Some(target), Some(old), Some(new)) = (
+            if let (Some(target), Some(new)) = (
                 out.get_mut(key).and_then(|t| t.as_table_like_mut()),
-                previous.and_then(|t| t.as_table_like()),
                 value.as_table_like(),
             ) {
+                // The source can contain explicit defaults or unknown keys
+                // even when its entire subtree is absent from the diff.
+                let empty = toml_edit::Table::new();
+                let old = previous.and_then(|t| t.as_table_like()).unwrap_or(&empty);
                 patch(target, old, new);
             } else {
                 out.insert(key, value.clone());
@@ -391,6 +394,16 @@ keep_me = true
             .unwrap()
             .remove("javascript");
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn editing_keeps_an_explicit_default_in_a_previously_unchanged_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = "[analysis.engine]\nparse_timeout_ms = 10000 # keep this\n";
+        fs::write(&path, original).unwrap();
+        add_terminator(dir.path(), "python", "finish").unwrap();
+        assert!(fs::read_to_string(path).unwrap().contains(original));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+pub mod project;
+
 use crate::cli::OutputFormat;
 use crate::errors::NyxResult;
 use crate::labels::Cap;
@@ -408,6 +410,9 @@ pub struct OutputConfig {
     /// CLI-only destination. A project configuration cannot request file writes.
     #[serde(skip)]
     pub model_gaps: Option<ModelGapReport>,
+    /// Include portable fingerprints in CLI JSON.
+    #[serde(skip)]
+    pub fingerprints: bool,
 
     /// The default output format.
     pub default_format: OutputFormat,
@@ -505,6 +510,7 @@ impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             model_gaps: None,
+            fingerprints: false,
             default_format: OutputFormat::Console,
             quiet: false,
             max_results: None,
@@ -939,6 +945,8 @@ fn builtin_profile(name: &str) -> Option<ScanProfile> {
 #[serde(default)]
 #[derive(Default)]
 pub struct Config {
+    #[serde(skip_serializing_if = "project::Policy::is_empty")]
+    pub policy: project::Policy,
     pub scanner: ScannerConfig,
     pub database: DatabaseConfig,
     pub output: OutputConfig,
@@ -1228,6 +1236,38 @@ impl Config {
             });
         }
 
+        if let Err(message) = self.policy.validate() {
+            errors.push(ConfigError {
+                section: "policy".into(),
+                field: "validation".into(),
+                message,
+                kind: ConfigErrorKind::InvalidValue,
+            });
+        }
+        let cap = crate::utils::analysis_options::DEFAULT_WORKLIST_LIMIT;
+        if !(1..=cap).contains(&self.analysis.engine.max_worklist_iterations) {
+            errors.push(ConfigError {
+                section: "analysis.engine".into(),
+                field: "max_worklist_iterations".into(),
+                message: format!("must be between 1 and {cap}"),
+                kind: ConfigErrorKind::OutOfRange,
+            });
+        }
+        if self
+            .scanner
+            .max_file_size_mb
+            .into_iter()
+            .chain(self.profiles.values().filter_map(|p| p.max_file_size_mb))
+            .any(|n| n > u64::MAX / 1_048_576)
+        {
+            errors.push(ConfigError {
+                section: "scanner".into(),
+                field: "max_file_size_mb".into(),
+                message: "size in bytes would overflow".into(),
+                kind: ConfigErrorKind::OutOfRange,
+            });
+        }
+
         // --- profiles ---
         for name in self.profiles.keys() {
             if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1262,6 +1302,7 @@ fn create_example_config(config_dir: &Path) -> NyxResult<()> {
 /// Merge user config into default config, preserving defaults where the user didn't
 /// supply new exclusions and overriding everything else.
 pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
+    default.policy = user.policy;
     // --- ScannerConfig ---
     default.scanner.mode = user.scanner.mode;
     default.scanner.min_severity = user.scanner.min_severity;
@@ -1318,6 +1359,7 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     default.output.max_low_per_file = user.output.max_low_per_file;
     default.output.max_low_per_rule = user.output.max_low_per_rule;
     default.output.rollup_examples = user.output.rollup_examples;
+    default.output.show_chain_constituents = user.output.show_chain_constituents;
 
     // --- PerformanceConfig ---
     default.performance.max_depth = user.performance.max_depth;
@@ -1360,6 +1402,7 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     // serde-merged with defaults (via #[serde(default)] per field), so any
     // omitted field retains the release default.
     default.analysis.engine = user.analysis.engine;
+    default.analysis.disabled_rules = user.analysis.disabled_rules;
     for (lang, user_lang_cfg) in user.analysis.languages {
         let entry = default.analysis.languages.entry(lang).or_default();
 

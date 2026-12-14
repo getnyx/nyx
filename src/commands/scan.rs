@@ -1010,8 +1010,12 @@ pub fn handle(
             let diff_value = verdict_diff
                 .as_ref()
                 .map(|d| serde_json::to_value(d).unwrap_or(serde_json::Value::Null));
-            let out =
-                crate::output::build_findings_json(&diags_for_output, &chains, diff_value.as_ref());
+            let out = crate::output::json::build_report(
+                &diags_for_output,
+                &chains,
+                diff_value.as_ref(),
+                config.output.fingerprints.then_some(triage_root.as_path()),
+            );
             let json = serde_json::to_string(&out)
                 .map_err(|e| crate::errors::NyxError::Msg(e.to_string()))?;
             println!("{json}");
@@ -1645,8 +1649,8 @@ fn unranked_output_order_is_by_location() {
         diag("a.py", 2, "r1"),
     ];
     let mut b: Vec<Diag> = a.iter().rev().cloned().collect();
-    post_process_diags(&mut a, &cfg);
-    post_process_diags(&mut b, &cfg);
+    post_process_diags(&mut a, &cfg, Path::new("."));
+    post_process_diags(&mut b, &cfg, Path::new("."));
     let key = |ds: &[Diag]| {
         ds.iter()
             .map(|d| (d.path.clone(), d.line, d.id.clone()))
@@ -1680,7 +1684,7 @@ fn post_processing_flags_inline_suppressions() {
             ..Default::default()
         })
         .collect();
-    post_process_diags(&mut diags, &Config::default());
+    post_process_diags(&mut diags, &Config::default(), Path::new("."));
     let flagged: Vec<(usize, bool)> = diags.iter().map(|d| (d.line, d.suppressed)).collect();
     assert_eq!(flagged, vec![(1, true), (2, false)]);
 }

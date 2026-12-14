@@ -18,7 +18,78 @@ Run `nyx config path` to see the exact directory on your system.
 
 Nyx starts with built-in defaults and creates `nyx.conf` as a reference on first use. It reads `nyx.local` for user overrides. Start with an empty `nyx.local` and add only the settings you need. Leave optional fields unset to inherit their defaults. TOML has no `null` literal.
 
-For `nyx scan`, named profiles are applied before command-line options. In 0.9.0 the CLI supplies defaults for `--mode`, `--max-low`, `--max-low-per-file`, `--max-low-per-rule`, and `--rollup-examples` on every run. Pass those flags explicitly to select other values.
+For `nyx scan`, settings apply in this order, with later values taking precedence.
+
+1. Built-in defaults and your `nyx.local`
+2. Inherited project files, then the project file
+3. The selected `--profile` and `--engine-profile`
+4. Explicit command-line options
+
+Omitting `--mode`, `--max-low`, `--max-low-per-file`, `--max-low-per-rule` or `--rollup-examples` keeps the configured value. Supplying the default value explicitly resets it for this invocation.
+
+## Project configuration
+
+The scan CLI looks for `nyx.toml` in the target directory or beside a single target file. It does not walk up to parent directories. The browser and `nyx config show` continue to use local settings.
+
+```sh
+nyx config check .                         # validate local and project settings
+nyx config check config/team.toml          # validate a specific project file
+nyx scan . --explain-config                # list sources and print resolved TOML
+nyx scan . --config config/team.toml       # replace automatic discovery
+nyx scan . --no-project-config             # skip the repo's settings
+```
+
+A repository can change which files and reports you see. For untrusted checkouts, use `--no-project-config` or pass a trusted file with `--config`.
+
+```toml
+# nyx.toml
+extends = ["config/team.toml"]
+
+[scanner]
+excluded_directories = ["generated"]
+
+[analysis.engine]
+parse_timeout_ms = 5000
+max_worklist_iterations = 50000
+
+[output]
+max_low_per_file = 3
+
+[policy.severity]
+example = "High"
+
+[[policy.overrides]]
+paths = ["fixtures/**", "examples/*.py"]
+severity = { example = "Low" }
+```
+
+Omit `extends` for a standalone file. Parents load depth-first in list order, once per canonical file. Paths are relative to the declaring file and must resolve inside the top-level file's directory. Nyx rejects cycles, non-TOML files, files over 1 MiB, and more than 16 distinct files. Project exclusions are additive. Profiles merge by field across files.
+
+Only these project settings are accepted. Keep machine settings, output destinations and verification options in local configuration or CLI flags.
+
+| Section | Keys |
+| --- | --- |
+| `scanner` | `mode`, `min_severity`, `include_nonprod`, `max_file_size_mb`, `excluded_extensions`, `excluded_directories`, `excluded_files` |
+| `performance` | `max_depth` |
+| `analysis.engine` | `parse_timeout_ms` (positive), `max_worklist_iterations` (1–100000) |
+| `output` | `default_format`, `max_results`, `min_score`, `min_confidence`, `require_converged`, `include_quality`, `show_all`, `max_low`, `max_low_per_file`, `max_low_per_rule`, `rollup_examples`, `show_chain_constituents` |
+| `profiles.<name>` | `mode`, `min_severity`, `max_file_size_mb`, `include_nonprod`, `default_format`, `max_results`, `min_score`, `show_all`, `include_quality`, `max_depth` |
+| `policy` | `severity`, `overrides`, `exceptions` |
+
+### Report policy
+
+Replace `example` with a rule ID, without a parenthetical location suffix. Use `High`, `Medium` or `Low`. A path override applies to matching rules under the scan root. Use forward slashes, `*` for a single path component and `**` for recursive matches. Later matching entries win. Policy applies to existing results before ranking, result limits and CLI severity filters. It cannot restore a result excluded by the scanner's minimum severity.
+
+Get portable fingerprints with `nyx scan . --format json --fingerprints`. Copy the 64 lowercase hex digits from a finding into an exception.
+
+```toml
+[[policy.exceptions]]
+fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+reason = "Temporary fixture tracked in issue 42"
+expires = "2027-06-30"
+```
+
+Each fingerprint must be unique in the merged configuration and match exactly one finding. The exception applies through the end of the specified UTC date. Expired and ambiguous matches stay visible. Use `--show-suppressed --format json` to see suppressed entries and their triage notes. Policy edits apply to cached results. Changing an engine budget invalidates cached analysis.
 
 ## Merge Strategy
 
@@ -187,7 +258,8 @@ config/CLI surface is the stable path.
 | `context_sensitive` | bool | `true` | k=1 context-sensitive callee inlining for intra-file calls |
 | `adaptive_summaries` | bool | `true` | [Use caller arguments to narrow return flows](advanced-analysis.md#adaptive-summaries) in simple selectors (experimental) |
 | `backwards_analysis` | bool | `false` | Demand-driven backwards taint walk from sinks (adds scan time; default off) |
-| `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout; `0` disables the cap |
+| `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout. Local settings allow `0` to disable the cap |
+| `max_worklist_iterations` | int | `100000` | Per-function worklist budget, 1–100000. A smaller limit can truncate work |
 | `max_origins` | int | `32` | Maximum taint origins retained per lattice value. Excess origins are dropped deterministically (sorted by source location) and an `OriginsTruncated` engine note is recorded. CLI: `--max-origins`. |
 | `max_pointsto` | int | `32` | Maximum abstract heap objects retained per intra-procedural points-to set. Excess objects are dropped and a `PointsToTruncated` engine note is recorded. CLI: `--max-pointsto`. |
 | `env_sources` | string | `"operator"` | `"operator"`: an environment read that names its variable with a literal is operator input, not an attacker source; CGI request variables, `HTTP_*` and CI pull request metadata stay sources. `"attacker"`: every environment read is a source. CLI: `--env-sources`. See [environment sources](cli.md#environment-sources). |

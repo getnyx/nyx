@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Apply inline suppressions, assign confidence, rank, and truncate
 /// diagnostics.  Shared by every front end (CLI, `serve`, library API).
-pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config) {
+pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config, root: &Path) {
     // Put findings in a fixed order first.  Pass 2 emits them in call-graph
     // batch order, which varies between runs; the tie-breaks below
     // (duplicate-flow survivor, unranked output order, `max_results`
@@ -31,6 +31,15 @@ pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config) {
     calibrate_header_injection(diags);
     calibrate_prototype_pollution(diags);
 
+    if !cfg.policy.is_empty() {
+        apply_policy(
+            diags,
+            &cfg.policy,
+            root,
+            time::OffsetDateTime::now_utc().date(),
+        );
+    }
+
     // 1. Compute confidence first (needed by ranking).
     for d in diags.iter_mut() {
         if d.confidence.is_none() {
@@ -43,6 +52,80 @@ pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config) {
     }
     if let Some(max) = cfg.output.max_results {
         diags.truncate(max as usize);
+    }
+}
+
+// Reapply policy after reading cached diagnostics, before ranking and limits.
+fn apply_policy(
+    diags: &mut [Diag],
+    policy: &crate::utils::config::project::Policy,
+    root: &Path,
+    today: time::Date,
+) {
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    let overrides: Vec<_> = policy
+        .overrides
+        .iter()
+        .map(|rule| {
+            let paths: Vec<_> = rule
+                .paths
+                .iter()
+                .filter_map(|p| glob::Pattern::new(p).ok())
+                .collect();
+            (paths, &rule.severity)
+        })
+        .collect();
+    for d in diags.iter_mut() {
+        let id = crate::suppress::canonical_rule_id(&d.id);
+        if let Some(severity) = policy.severity.get(id) {
+            d.severity = *severity;
+        }
+        if !overrides.is_empty()
+            && let Ok(path) = Path::new(&d.path).strip_prefix(base)
+        {
+            for (paths, severity) in &overrides {
+                if let Some(level) = severity.get(id)
+                    && paths.iter().any(|p| p.matches_path_with(path, options))
+                {
+                    d.severity = *level;
+                }
+            }
+        }
+    }
+
+    // A portable fingerprint can cover two locations with identical evidence.
+    // Leave both visible rather than applying an ambiguous exception.
+    if policy.exceptions.is_empty() {
+        return;
+    }
+    let triage_root = crate::server::triage_sync::triage_root_for_scan_path(root);
+    let mut matches: HashMap<_, _> = policy
+        .exceptions
+        .iter()
+        .filter(|e| e.expiry().is_ok_and(|date| date >= today))
+        .map(|e| (e.fingerprint.as_str(), (e, None, 0usize)))
+        .collect();
+    for (i, d) in diags.iter().enumerate() {
+        let fingerprint = crate::server::models::compute_portable_fingerprint(d, &triage_root);
+        if let Some((_, idx, count)) = matches.get_mut(fingerprint.as_str()) {
+            *idx = Some(i);
+            *count += 1;
+        }
+    }
+    for (e, idx, count) in matches.into_values() {
+        if let (Some(i), 1) = (idx, count) {
+            let d = &mut diags[i];
+            d.suppressed = true;
+            d.triage_note = format!("{} (expires {})", e.reason, e.expires);
+        }
     }
 }
 
@@ -809,5 +892,99 @@ mod header_injection_calibration_tests {
         ] {
             assert!(!sensitive(line), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::server::models::compute_portable_fingerprint;
+    use crate::utils::config::project::{Exception, Policy};
+    use time::macros::date;
+
+    fn example(root: &Path, path: &str) -> Diag {
+        Diag {
+            path: root.join(path).to_string_lossy().into_owned(),
+            id: "example (context)".into(),
+            ..Diag::default()
+        }
+    }
+
+    #[test]
+    fn severity_is_scoped_to_a_rule_and_later_paths_take_precedence() {
+        let root = Path::new("project");
+        let policy: Policy = toml::from_str(
+            r#"
+            [severity]
+            example = "High"
+            [[overrides]]
+            paths = ["assets/**"]
+            severity = {example = "Medium"}
+            [[overrides]]
+            paths = ["assets/*.txt"]
+            severity = {example = "Low"}
+        "#,
+        )
+        .unwrap();
+        let mut diags = [
+            "readme.txt",
+            "assets/sub/a.txt",
+            "assets/a.txt",
+            "other.txt",
+        ]
+        .map(|p| example(root, p));
+        diags[3].id = "other".into();
+        apply_policy(&mut diags, &policy, root, date!(2027 - 01 - 01));
+        assert_eq!(
+            diags.map(|d| d.severity),
+            [
+                Severity::High,
+                Severity::Medium,
+                Severity::Low,
+                Severity::Low
+            ]
+        );
+    }
+
+    #[test]
+    fn exceptions_are_portable_inclusive_and_skip_ambiguous_fingerprints() {
+        let original = Path::new("original");
+        let root = Path::new("checkout");
+        let fingerprint = compute_portable_fingerprint(&example(original, "a.txt"), original);
+        let policy = Policy {
+            exceptions: vec![Exception {
+                fingerprint,
+                reason: "Temporary fixture".into(),
+                expires: "2027-02-01".into(),
+            }],
+            ..Policy::default()
+        };
+        let raw = example(root, "a.txt");
+        let mut diags = [raw.clone(), example(root, "b.txt")];
+        apply_policy(&mut diags, &policy, root, date!(2027 - 02 - 01));
+        assert!(super::super::is_inactive_for_cli(&diags[0]));
+        assert_eq!(
+            diags[0].triage_note,
+            "Temporary fixture (expires 2027-02-01)"
+        );
+        assert!(!diags[1].suppressed);
+
+        let mut expired = [raw.clone()];
+        apply_policy(&mut expired, &policy, root, date!(2027 - 02 - 02));
+        assert!(!expired[0].suppressed);
+        let mut pair = [raw.clone(), raw];
+        pair[1].line = 100;
+        apply_policy(&mut pair, &policy, root, date!(2027 - 01 - 31));
+        assert!(pair.iter().all(|d| !d.suppressed));
+    }
+
+    #[test]
+    fn policy_edits_reuse_cached_results_and_budget_changes_invalidate_them() {
+        let mut cfg = Config::default();
+        let original = cfg.analysis_cache_key();
+        cfg.policy.severity.insert("example".into(), Severity::High);
+        assert_eq!(cfg.analysis_cache_key(), original);
+        cfg.analysis.engine.max_worklist_iterations = 500;
+        assert_ne!(cfg.analysis_cache_key(), original);
     }
 }

@@ -1,7 +1,7 @@
 use clap::Parser;
 use console::style;
 use directories::ProjectDirs;
-use nyx_scanner::cli::Cli;
+use nyx_scanner::cli::{Cli, Commands, OutputFormat};
 use nyx_scanner::commands;
 use nyx_scanner::errors::NyxResult;
 use nyx_scanner::fmt;
@@ -80,8 +80,10 @@ fn run() -> NyxResult<()> {
     let is_info = cli.command.is_informational();
     let quiet = explicit_quiet || cli.command.is_structured_output(&config);
 
-    // Report custom configuration for commands that print status messages.
-    if let Some(note) = config_note.filter(|_| !quiet && !is_info) {
+    // The scan handler resolves project and profile output settings before
+    // deciding whether to print configuration notices.
+    let is_scan = matches!(cli.command, Commands::Scan { .. });
+    if let Some(note) = config_note.filter(|_| !is_scan && !quiet && !is_info) {
         eprint!("{note}");
     }
 
@@ -90,6 +92,11 @@ fn run() -> NyxResult<()> {
     // "Finished in" is useful for long scans but pure noise on fast paths
     // (small repos, `index status`, `clean` etc.).  Suppress it under a
     // second; users who care about precise timings can use `time`/`hyperfine`.
+    let quiet = if is_scan {
+        config.output.quiet || config.output.default_format != OutputFormat::Console
+    } else {
+        quiet
+    };
     let elapsed = now.elapsed();
     if !quiet && !is_serve && !is_info && elapsed.as_secs_f32() >= 1.0 {
         eprintln!(

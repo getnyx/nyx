@@ -198,7 +198,7 @@ pub(crate) fn scan_filesystem_with_observer(
         if let Some(p) = progress {
             p.set_stage(ScanStage::Complete);
         }
-        post_process_diags(&mut diags, cfg);
+        post_process_diags(&mut diags, cfg, root);
         // AST-only mode does not produce a SurfaceMap (no CFG / summaries).
         return Ok((diags, crate::surface::SurfaceMap::new()));
     }
@@ -669,7 +669,7 @@ pub(crate) fn scan_filesystem_with_observer(
         chain_reach_out.and_then(|s| s.get()),
         Some(root),
     );
-    post_process_diags(&mut diags, cfg);
+    post_process_diags(&mut diags, cfg, root);
     if let Some(p) = progress {
         p.record_post_process_ms(pp_start.elapsed().as_millis() as u64);
         p.set_stage(ScanStage::Complete);

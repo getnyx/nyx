@@ -42,6 +42,9 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 
 ### Scanner, browser UI, and installation
 
+- `nyx scan` reads [project settings](docs/configuration.md#project-configuration) from `nyx.toml`. Teams can share profiles, set limits, adjust severity by rule and path, and record expiring exceptions. Use `nyx config check` to validate settings and `nyx scan --explain-config` to see the resolved values.
+- Omitted scan flags now preserve configured mode and report limits. Editing local settings keeps unrelated sections and comments in `nyx.local`.
+
 - Use `nyx scan --model-gaps <PATH>` to list potential missing function models by distinct caller and file counts.
 - Reuse indexed results after unrelated constructor and overload edits.
 - Analyze simple multi-parameter returns in one pass.
