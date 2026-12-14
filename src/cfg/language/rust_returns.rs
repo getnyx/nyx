@@ -471,6 +471,7 @@ pub(in crate::cfg) fn collect_standard_names(root: Node, code: &[u8]) {
                         | "Ok"
                         | "Err"
                         | "String"
+                        | "str"
                         | "Option"
                         | "Result"
                         | "std"
@@ -805,9 +806,17 @@ pub(in crate::cfg) fn resolved_functions(
     while let Some(n) = stack.pop() {
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
-        // A shorthand struct pattern binds the field name in the value
-        // namespace, just like an ordinary identifier pattern.
-        if !matches!(n.kind(), "identifier" | "shorthand_field_identifier") {
+        // Shorthand bindings and tuple/unit struct constructors occupy the
+        // value namespace, even though the grammar gives them other kinds.
+        let constructor = n.kind() == "type_identifier"
+            && n.parent().is_some_and(|item| {
+                item.kind() == "struct_item"
+                    && item.child_by_field_name("name") == Some(n)
+                    && item
+                        .child_by_field_name("body")
+                        .is_none_or(|body| body.kind() == "ordered_field_declaration_list")
+            });
+        if !constructor && !matches!(n.kind(), "identifier" | "shorthand_field_identifier") {
             continue;
         }
         // A raw identifier and its plain spelling name the same value.

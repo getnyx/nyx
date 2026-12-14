@@ -54,6 +54,8 @@ pub enum HoleOperand {
         root: String,
         wrapper: Option<String>,
     },
+    /// A positional argument of a local function that returns the template.
+    Argument(usize),
     /// Anything else.
     Opaque,
 }
@@ -262,6 +264,8 @@ pub fn callee_is_transparent(callee: &str) -> bool {
 /// with the HTML body sink they are.
 pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     let mut static_macros = None;
+    let renderers = local_renderers(root, code, &mut static_macros);
+    let mut renderer_scopes = HashMap::new();
     let mut rebound = HashMap::new();
     let mut mutated = HashMap::new();
     let mut shadows = HashMap::new();
@@ -340,7 +344,8 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 .taint
                 .labels
                 .contains(&DataLabel::Sink(Cap::HTML_ESCAPE));
-            if !template && !chain && !ctor && !body_sink {
+            let renderer = renderers.get(callee);
+            if !template && !chain && !ctor && !body_sink && renderer.is_none() {
                 continue;
             }
             let callee = callee.to_owned();
@@ -357,6 +362,11 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 info.rust_html_template = html_template(value, code, static_macros)
                     .map(|t| unshadowed_wrappers(t, shadowed, value.start_byte()))
                     .map(Box::new);
+            } else if let Some((arity, template)) = renderer
+                && info.call.arg_uses.len() == *arity
+                && renderer_call(value, &callee, *arity, code, &mut renderer_scopes)
+            {
+                info.rust_html_template = Some(Box::new(template.clone()));
             } else if chain {
                 info.rust_escape_chain = escape_chain(value, code, false).map(Box::new);
             }
@@ -380,6 +390,162 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                     .map(Box::new);
             }
         }
+    }
+}
+
+/// Templates returned by unambiguously resolved bare calls to this module's
+/// functions. A hole uses a literal or displays a string formal unchanged.
+fn local_renderers(
+    root: Node,
+    code: &[u8],
+    static_macros: &mut Option<bool>,
+) -> HashMap<String, (usize, HtmlTemplate)> {
+    let mut renderers = HashMap::new();
+    for func in root.named_children(&mut root.walk()) {
+        if func.kind() == "function_item"
+            && !crate::rust_resolve::has_uncertain_attribute(func, code)
+            && let Some(name) = func.child_by_field_name("name")
+            && let Ok(name) = name.utf8_text(code)
+            && let Some(template) = returned_template(func, root, code, static_macros)
+        {
+            renderers.insert(name.to_owned(), template);
+        }
+    }
+    if !renderers.is_empty() {
+        let resolved = super::language::rust_returns::resolved_functions(root, code, |f, code| {
+            f.parent() == Some(root)
+                && f.child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(code).ok())
+                    .is_some_and(|name| renderers.contains_key(name))
+        });
+        renderers.retain(|name, _| resolved.contains(name));
+    }
+    renderers
+}
+
+fn returned_template(
+    func: Node,
+    root: Node,
+    code: &[u8],
+    static_macros: &mut Option<bool>,
+) -> Option<(usize, HtmlTemplate)> {
+    let body = func.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let mut statements = body.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let stmt = statements.next()?;
+    if statements.next().is_some() {
+        return None;
+    }
+    let mac = match stmt.kind() {
+        "macro_invocation" => stmt,
+        "expression_statement" => stmt
+            .named_child(0)
+            .filter(|n| n.kind() == "return_expression")?
+            .named_child(0)?,
+        _ => return None,
+    };
+    if mac.kind() != "macro_invocation"
+        || func.child_by_field_name("type_parameters").is_some()
+        || func.named_children(&mut func.walk()).any(|n| {
+            n.kind() == "function_modifiers"
+                && n.children(&mut n.walk()).any(|m| m.kind() == "async")
+        })
+        || !super::language::rust_returns::standard_string_type(
+            func.child_by_field_name("return_type")?
+                .utf8_text(code)
+                .ok()?,
+        )
+    {
+        return None;
+    }
+    let params = func.child_by_field_name("parameters")?;
+    let formals: Vec<_> = params
+        .named_children(&mut params.walk())
+        .filter(|n| !n.is_extra())
+        .map(|p| {
+            let name = p
+                .child_by_field_name("pattern")
+                .filter(|n| n.kind() == "identifier")?;
+            let mut ty = p.child_by_field_name("type")?;
+            if ty.kind() == "reference_type" {
+                ty = ty.child_by_field_name("type")?;
+            }
+            let ty = ty.utf8_text(code).ok()?;
+            let string = super::language::rust_returns::standard_string_type(ty)
+                || ty == "str" && super::language::rust_returns::standard_name("str");
+            name.utf8_text(code).ok().filter(|_| string)
+        })
+        .collect();
+    let static_macros = *static_macros.get_or_insert_with(|| only_static_macros(root, code));
+    let template = parse_html_template(mac, code, static_macros, Some(&formals))?;
+    Some((formals.len(), template))
+}
+
+/// Check that the CFG call is the corresponding bare call expression and
+/// that no enclosing block has an expansion that could introduce a binding.
+fn renderer_call(
+    call: Node,
+    name: &str,
+    arity: usize,
+    code: &[u8],
+    scopes: &mut HashMap<usize, bool>,
+) -> bool {
+    if call.kind() != "call_expression"
+        || !call
+            .child_by_field_name("function")
+            .is_some_and(|f| f.kind() == "identifier" && f.utf8_text(code) == Ok(name))
+        || !call.child_by_field_name("arguments").is_some_and(|args| {
+            let mut cursor = args.walk();
+            let mut args = args.named_children(&mut cursor).filter(|a| !a.is_extra());
+            (0..arity).all(|_| args.next().is_some_and(simple_renderer_arg))
+                && args.next().is_none()
+        })
+    {
+        return false;
+    }
+    std::iter::successors(call.parent(), |n| n.parent())
+        .take_while(|n| n.kind() != "source_file")
+        .filter(|n| matches!(n.kind(), "block" | "function_item"))
+        .all(|scope| {
+            *scopes.entry(scope.id()).or_insert_with(|| {
+                if scope.kind() == "function_item" {
+                    return !crate::rust_resolve::has_uncertain_attribute(scope, code);
+                }
+                crate::rust_resolve::parse_scope_uses(code, scope)
+                    .wildcards
+                    .is_empty()
+                    && !scope
+                        .named_children(&mut scope.walk())
+                        .any(|item| match item.kind() {
+                            "attribute_item" | "inner_attribute_item" => {
+                                crate::rust_resolve::uncertain_attribute(item, code)
+                            }
+                            "macro_invocation" => true,
+                            "expression_statement" => item
+                                .named_child(0)
+                                .is_some_and(|n| n.kind() == "macro_invocation"),
+                            _ => false,
+                        })
+            })
+        })
+}
+
+fn simple_renderer_arg(mut arg: Node) -> bool {
+    loop {
+        arg = match arg.kind() {
+            "identifier" | "string_literal" | "raw_string_literal" => return true,
+            "reference_expression"
+                if !arg
+                    .named_children(&mut arg.walk())
+                    .any(|n| n.kind() == "mutable_specifier") =>
+            {
+                match arg.child_by_field_name("value") {
+                    Some(value) => value,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
     }
 }
 
@@ -1194,6 +1360,15 @@ fn starts_empty(stmt: Node, name: &str, code: &[u8]) -> bool {
 
 /// A `format!` whose template is HTML.
 fn html_template(mac: Node, code: &[u8], static_macros: bool) -> Option<HtmlTemplate> {
+    parse_html_template(mac, code, static_macros, None)
+}
+
+fn parse_html_template(
+    mac: Node,
+    code: &[u8],
+    static_macros: bool,
+    formals: Option<&[Option<&str>]>,
+) -> Option<HtmlTemplate> {
     if !super::rust_request::unshadowed_format(mac, code)
         || !(static_macros || super::language::rust_returns::standard_name("format"))
     {
@@ -1249,7 +1424,10 @@ fn html_template(mac: Node, code: &[u8], static_macros: bool) -> Option<HtmlTemp
                 let inner = &rest[..close];
                 rest = &rest[close + 1..];
                 let (arg, spec) = inner.split_once(':').unwrap_or((inner, ""));
-                if spec.contains(['$', '*']) || inner.contains('{') {
+                if spec.contains(['$', '*'])
+                    || inner.contains('{')
+                    || formals.is_some() && !spec.is_empty()
+                {
                     return None;
                 }
                 let arg = arg.trim();
@@ -1277,8 +1455,21 @@ fn html_template(mac: Node, code: &[u8], static_macros: bool) -> Option<HtmlTemp
             Arg::Index(i) => Some(*positional.get(i)?),
             Arg::Name(name) => named.iter().find(|(n, _)| *n == name).map(|(_, t)| *t),
         };
-        let operand = match (tokens, r) {
-            (Some(tokens), _) => match hole_operand(tokens, code) {
+        let operand = match (tokens, r, formals) {
+            (Some([id]), _, Some(formals)) if id.kind() == "identifier" => {
+                let name = id.utf8_text(code).ok()?;
+                HoleOperand::Argument(formals.iter().position(|p| *p == Some(name))?)
+            }
+            (Some(tokens), _, Some(_))
+                if matches!(hole_operand(tokens, code), HoleOperand::Literal) =>
+            {
+                HoleOperand::Literal
+            }
+            (None, Arg::Name(name), Some(formals)) => {
+                HoleOperand::Argument(formals.iter().position(|p| *p == Some(name))?)
+            }
+            (_, _, Some(_)) => return None,
+            (Some(tokens), _, None) => match hole_operand(tokens, code) {
                 HoleOperand::Value {
                     root,
                     wrapper: None,
@@ -1289,11 +1480,11 @@ fn html_template(mac: Node, code: &[u8], static_macros: bool) -> Option<HtmlTemp
                 }
                 operand => operand,
             },
-            (None, Arg::Name(name)) => HoleOperand::Value {
+            (None, Arg::Name(name), None) => HoleOperand::Value {
                 root: name.to_owned(),
                 wrapper: None,
             },
-            (None, Arg::Index(_)) => return None,
+            (None, Arg::Index(_), None) => return None,
         };
         let need = need_at(&text, offset)?;
         holes.push(TemplateHole { operand, need });
@@ -1768,6 +1959,72 @@ fn serde_json_text(mut n: Node, code: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn renderer_templates(src: &str) -> Vec<HtmlTemplate> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "render.rs", None);
+        cfg.bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|node| node.call.callee.as_deref() != Some("format"))
+            .filter_map(|node| node.rust_html_template.as_deref().cloned())
+            .collect()
+    }
+
+    #[test]
+    fn local_renderer_maps_contexts_to_argument_positions() {
+        let templates = renderer_templates(
+            r#"
+            fn caption(label: &str, url: String) -> String {
+                format!("<a href='{url}'>{label}</a>")
+            }
+            fn render(label: &str, url: String) -> String {
+                let page = caption(label, url);
+                page
+            }
+            "#,
+        );
+        assert_eq!(
+            templates,
+            [HtmlTemplate {
+                holes: vec![
+                    TemplateHole {
+                        operand: HoleOperand::Argument(1),
+                        need: Need::Url(b'\'')
+                    },
+                    TemplateHole {
+                        operand: HoleOperand::Argument(0),
+                        need: Need::Lt
+                    },
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn local_renderer_requires_known_binding_and_plain_string_display() {
+        let renderer = r#"fn caption(label: &str) -> String { format!("<p>{label}</p>") }"#;
+        let caller = "fn render(label: &str) -> String { let page = caption(label); page }";
+        for src in [
+            format!(
+                "{renderer} fn render(label: &str) -> String {{\
+                 let caption = |text: &str| text.to_owned(); let page = caption(label); page }}"
+            ),
+            format!(
+                "{renderer} fn render(label: &str) {{\
+                 struct caption<'a>(&'a str); let card = caption(label); let _ = card; }}"
+            ),
+            format!("{renderer} #[opaque_transform] {caller}"),
+            format!("{renderer} {caller} type str = CustomDisplay;"),
+            format!("{} {caller}", renderer.replace("{label}", "{label:?}")),
+        ] {
+            assert!(renderer_templates(&src).is_empty(), "{src}");
+        }
+    }
 
     fn need(template: &str) -> Option<Need> {
         let offset = template.find(HOLE)?;
