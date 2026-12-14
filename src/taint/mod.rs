@@ -980,7 +980,8 @@ fn body_has_known_caller(
     called_in_file: &HashSet<BodyId>,
     global_summaries: Option<&GlobalSummaries>,
 ) -> bool {
-    called_in_file.contains(&body.meta.id)
+    body.meta.local_event_callback
+        || called_in_file.contains(&body.meta.id)
         || body.meta.func_key.as_ref().is_some_and(|k| {
             global_summaries.is_some_and(|gs| {
                 let mut k = k.clone();

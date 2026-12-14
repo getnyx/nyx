@@ -92,6 +92,8 @@ pub struct BodyMeta {
     /// being validated.  Closes the residual gap behind CVE-2026-25544.
     pub param_destructured_fields: Vec<Vec<String>>,
     pub param_count: usize,
+    /// The enclosing local dispatcher provides all callback argument flows.
+    pub(crate) local_event_callback: bool,
     pub span: (usize, usize),
     pub parent_body_id: Option<BodyId>,
     /// Canonical identity for this body.
