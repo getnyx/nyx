@@ -141,6 +141,12 @@ impl<'a> ParsedFile<'a> {
                 .rust_crate_scopes
                 .as_ref()
                 .is_none_or(|scopes| scopes.standard_map_scope(source.path));
+        let rust_auth_packages = cfg.rust_crate_scopes.as_ref().and_then(|scopes| {
+            if source.lang_slug != "rust" {
+                return None;
+            }
+            scopes.auth_dependency_names(source.path)
+        });
         let mut file_cfg = build_cfg_with_project_scope(
             &source.tree,
             source.bytes,
@@ -157,6 +163,7 @@ impl<'a> ParsedFile<'a> {
                             .as_ref()
                             .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
                 },
+                rust_auth_packages: rust_auth_packages.as_ref(),
                 callback_macro_headers: cfg.callback_macro_headers.as_ref(),
             },
         );

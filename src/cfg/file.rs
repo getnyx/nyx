@@ -21,6 +21,7 @@ pub(crate) struct RustProjectScope {
 
 pub(crate) struct CfgProjectScope<'a> {
     pub(crate) rust: RustProjectScope,
+    pub(crate) rust_auth_packages: Option<&'a std::collections::BTreeMap<String, Option<String>>>,
     pub(crate) callback_macro_headers: Option<&'a std::sync::Arc<super::CallbackMacroHeaders>>,
 }
 
@@ -51,6 +52,7 @@ pub(crate) fn build_cfg<'a>(
                 standard_maps: true,
                 standard_vectors: false,
             },
+            rust_auth_packages: None,
             callback_macro_headers: None,
         },
     )
@@ -529,9 +531,8 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     } else {
         Vec::new()
     };
-    #[cfg(not(feature = "dynamic"))]
     let rust_unverified_auth = if lang == "rust" {
-        rust_unverified_auth::collect(tree.root_node(), code)
+        rust_unverified_auth::collect(tree.root_node(), code, project.rust_auth_packages)
     } else {
         Vec::new()
     };
@@ -626,7 +627,6 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
 
     FileCfg {
         rust_credential_comparisons,
-        #[cfg(not(feature = "dynamic"))]
         rust_unverified_auth,
         rust_client_decisions,
         bodies,

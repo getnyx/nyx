@@ -5,8 +5,7 @@
 //! `rs.auth.unenforced_permission_check`).
 //!
 //! Each fixture marks the lines a rule must report with a trailing
-//! `// <rule id>` comment; every other line must stay silent.  The rules are
-//! compiled only into the static build.
+//! `// <rule id>` comment; every other line must stay silent.
 
 mod common;
 
@@ -37,6 +36,11 @@ fn assert_marked(fixtures: &[(&str, &str)]) {
         .into_iter()
         .filter(|d| RULES.contains(&d.id.as_str()))
         .map(|d| {
+            #[cfg(feature = "dynamic")]
+            assert!(matches!(
+                nyx_scanner::dynamic::spec::HarnessSpec::from_finding(&d),
+                Err(nyx_scanner::evidence::UnsupportedReason::SpecDerivationFailed)
+            ));
             let stem = std::path::Path::new(&d.path)
                 .file_stem()
                 .unwrap()
@@ -46,11 +50,7 @@ fn assert_marked(fixtures: &[(&str, &str)]) {
             (stem, d.line, d.id)
         })
         .collect();
-    if cfg!(feature = "dynamic") {
-        assert!(actual.is_empty(), "{actual:#?}");
-    } else {
-        assert_eq!(actual, expected);
-    }
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -502,6 +502,19 @@ pub fn login(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
 "#,
         ),
         (
+            "underscore_result_enforced",
+            r#"
+fn check_permission(scope: &str) -> bool { scope == "public" }
+pub fn page(scope: &str) -> Option<&'static str> {
+    let _permitted = check_permission(scope);
+    if !_permitted {
+        return None;
+    }
+    Some("page")
+}
+"#,
+        ),
+        (
             "checked_again_later",
             r#"
 fn has_role(user: &str, role: &str) -> bool { user == role }
@@ -537,6 +550,70 @@ fn check_permission(user: &str, doc: &str) -> Result<(), String> {
 pub fn document(user: &str, doc: &str) -> Result<String, String> {
     check_permission(user, doc)?;
     Ok(doc.to_string())
+}
+"#,
+        ),
+        (
+            "local_verifier_module",
+            r#"
+mod bcrypt {
+    pub fn verify(scope: &str) -> Result<(), &'static str> {
+        if scope == "public" { Ok(()) } else { Err("restricted") }
+    }
+}
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+"#,
+        ),
+        (
+            "local_verifier_import",
+            r#"
+mod checks {
+    pub fn verify(scope: &str) -> Result<(), &'static str> {
+        if scope == "public" { Ok(()) } else { Err("restricted") }
+    }
+}
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    use crate::checks as bcrypt;
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+"#,
+        ),
+        (
+            "macro_declares_local_verifier",
+            r#"
+macro_rules! local_checks {
+    () => {
+        mod bcrypt {
+            pub fn verify(scope: &str) -> Result<(), &'static str> {
+                if scope == "public" { Ok(()) } else { Err("restricted") }
+            }
+        }
+    };
+}
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    local_checks!();
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+"#,
+        ),
+        (
+            "denial_macro",
+            r#"
+macro_rules! warn {
+    ($reason:literal) => { return super::desk::DeskResponse::refuse($reason) };
+}
+fn check_permission(user: &str) -> bool { user == "staff" }
+pub fn panel(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !check_permission(&user) {
+        warn!("restricted");
+    }
+    super::desk::DeskResponse::done("staff panel")
 }
 "#,
         ),
@@ -630,4 +707,159 @@ fn password_helper_runs() {
 "#,
         ),
     ]);
+}
+
+#[test]
+fn cargo_packages_with_modeled_aliases_keep_their_own_behavior() {
+    assert_cargo_checks_enforced(
+        "site-policy",
+        "site-log",
+        r#"
+[dependencies]
+bcrypt = { package = "site-policy", path = "policy" }
+tracing = { package = "site-log", path = "log" }
+"#,
+    );
+}
+
+#[test]
+fn cargo_packages_with_source_overrides_keep_their_own_behavior() {
+    for manifest in [
+        r#"
+[dependencies]
+bcrypt = { path = "policy" }
+tracing = { workspace = true }
+
+[workspace.dependencies]
+tracing = { path = "log" }
+"#,
+        r#"
+[dependencies]
+bcrypt = "0.1.0"
+tracing = "0.1.0"
+
+[patch.crates-io]
+local-policy = { package = "bcrypt", path = "policy" }
+tracing = { path = "log" }
+"#,
+        r#"
+[dependencies]
+bcrypt = "0.1.0"
+tracing = "0.1.0"
+
+[replace]
+"bcrypt:0.1.0" = { path = "policy" }
+"tracing:0.1.0" = { path = "log" }
+"#,
+    ] {
+        assert_cargo_checks_enforced("bcrypt", "tracing", manifest);
+    }
+}
+
+fn assert_cargo_checks_enforced(policy: &str, logging: &str, dependencies: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!(
+            r#"
+[package]
+name = "site"
+version = "0.1.0"
+edition = "2024"
+{dependencies}
+"#
+        ),
+    )
+    .unwrap();
+    for (folder, name, code) in [
+        (
+            "policy",
+            policy,
+            r#"
+pub fn verify(scope: &str) -> Result<(), &'static str> {
+    if scope == "public" { Ok(()) } else { Err("restricted") }
+}
+"#,
+        ),
+        (
+            "log",
+            logging,
+            r#"
+#[macro_export]
+macro_rules! warn {
+    ($message:literal) => { return super::desk::DeskResponse::refuse($message) };
+}
+"#,
+        ),
+    ] {
+        let child = dir.path().join(folder);
+        std::fs::create_dir_all(child.join("src")).unwrap();
+        std::fs::write(
+            child.join("Cargo.toml"),
+            format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+        std::fs::write(child.join("src/lib.rs"), code).unwrap();
+    }
+    std::fs::write(
+        src.join("lib.rs"),
+        r#"
+pub fn page(scope: &str) -> Result<&'static str, &'static str> {
+    bcrypt::verify(scope)?;
+    Ok("page")
+}
+mod desk {
+    pub struct DeskRequest(pub String);
+    impl DeskRequest {
+        pub fn header(&self, _: &str) -> String { self.0.clone() }
+    }
+    pub struct DeskResponse(pub u16, pub &'static str);
+    impl DeskResponse {
+        pub fn done(body: &'static str) -> Self { Self(200, body) }
+        pub fn refuse(body: &'static str) -> Self { Self(403, body) }
+    }
+}
+mod routes;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("routes.rs"),
+        r#"
+fn check_permission(user: &str) -> bool { user == "staff" }
+pub fn panel(req: &super::desk::DeskRequest) -> super::desk::DeskResponse {
+    let user = req.header("X-User");
+    if !check_permission(&user) {
+        tracing::warn!("restricted");
+    }
+    super::desk::DeskResponse::done("staff panel")
+}
+"#,
+    )
+    .unwrap();
+    for unresolved_include in [false, true] {
+        if unresolved_include {
+            std::fs::write(
+                src.join("generated.rs"),
+                r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));"#,
+            )
+            .unwrap();
+        }
+        for root in [
+            dir.path().to_owned(),
+            src.clone(),
+            src.join("lib.rs"),
+            src.join("routes.rs"),
+        ] {
+            let diagnostics = scan_fixture_dir(&root, AnalysisMode::Full);
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diag| !RULES.contains(&diag.id.as_str())),
+                "scan root: {root:?}, unresolved include: {unresolved_include}\n{diagnostics:#?}"
+            );
+        }
+    }
 }

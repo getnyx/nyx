@@ -5,7 +5,7 @@
 //! rewrite chains between its source and the template. Without such a chain
 //! the `HTML_ESCAPE` capability decides, which proves safety only where
 //! entity escaping does.
-use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate, Need};
+use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate, Need, RendererMacroScope};
 use crate::cfg::rust_returned_text::ProjectRead;
 use crate::taint::ssa_transfer::calls::resolve::resolve_callee;
 use crate::taint::ssa_transfer::sinks::labels::defining_inst;
@@ -267,22 +267,35 @@ pub(in crate::taint::ssa_transfer) fn template_verdict(
     let mut verdict = Verdict::Safe;
     let mut clean_holes = 0usize;
     for hole in &template.holes {
-        let (root, wrapper) = match &hole.operand {
+        let (value, wrapper) = match &hole.operand {
             HoleOperand::Literal => continue,
             HoleOperand::Opaque => {
                 verdict = Verdict::Opaque;
                 continue;
             }
-            HoleOperand::Value { root, wrapper } => (root.as_str(), wrapper.as_deref()),
+            HoleOperand::Value { root, wrapper } => {
+                let value = uses.iter().copied().find(|u| {
+                    ssa.def_of(*u).var_name.as_deref().is_some_and(|name| {
+                        name == root
+                            || name
+                                .strip_prefix(root)
+                                .is_some_and(|rest| rest.starts_with('.'))
+                    })
+                });
+                (value, wrapper.as_deref())
+            }
+            HoleOperand::Argument(index) => {
+                let value = match &inst.op {
+                    SsaOp::Call { args, .. } => match args.get(*index).map(|a| a.as_slice()) {
+                        Some([value]) => Some(*value),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                (value, None)
+            }
         };
-        let Some(v) = uses.iter().copied().find(|u| {
-            ssa.def_of(*u).var_name.as_deref().is_some_and(|name| {
-                name == root
-                    || name
-                        .strip_prefix(root)
-                        .is_some_and(|rest| rest.starts_with('.'))
-            })
-        }) else {
+        let Some(v) = value else {
             verdict = Verdict::Opaque;
             continue;
         };
@@ -383,7 +396,10 @@ pub(in crate::taint::ssa_transfer) fn inline_verdict(
     transfer: &SsaTaintTransfer,
     state: &SsaTaintState,
 ) -> Option<Verdict> {
-    let template = cfg[inst.cfg_node].rust_html_template.as_deref()?;
+    let template = cfg[inst.cfg_node]
+        .rust_html_template
+        .as_deref()
+        .filter(|template| !template.is_renderer_result)?;
     let verdict = template_verdict(inst, template, cfg, ssa, transfer, state);
     if verdict != Verdict::Safe {
         return Some(verdict);
@@ -427,8 +443,11 @@ pub(in crate::taint::ssa_transfer) fn payload_verdict(
     let mut v = payload;
     // What the appended text allows, wherever the template left off.
     let mut appended = Verdict::Safe;
+    let mut mutated = false;
     for _ in 0..8 {
         let inst = defining_inst(ssa, v)?;
+        let info = &cfg[inst.cfg_node];
+        mutated |= info.rust_text_mutated;
         match &inst.op {
             SsaOp::Assign(uses) if uses.len() == 1 => v = uses[0],
             SsaOp::Assign(uses)
@@ -446,7 +465,12 @@ pub(in crate::taint::ssa_transfer) fn payload_verdict(
                 v = uses[0];
             }
             SsaOp::Call { .. } => {
-                let template = cfg[inst.cfg_node].rust_html_template.as_deref()?;
+                let template = info.rust_html_template.as_deref()?;
+                if template.is_renderer_result
+                    && (mutated || transfer.context_depth != 0 || !RendererMacroScope::proven())
+                {
+                    return None;
+                }
                 return Some(
                     match template_verdict(inst, template, cfg, ssa, transfer, state) {
                         Verdict::Safe => appended,

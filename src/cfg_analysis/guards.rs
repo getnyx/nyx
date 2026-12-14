@@ -5787,7 +5787,10 @@ impl CfgAnalysis for UnguardedSink {
             // engine judges each substitution where it lands.
             if !has_taint
                 && sink_caps == Cap::HTML_ESCAPE
-                && ctx.cfg[*sink].rust_html_template.is_some()
+                && ctx.cfg[*sink]
+                    .rust_html_template
+                    .as_deref()
+                    .is_some_and(|template| !template.is_renderer_result)
             {
                 continue;
             }

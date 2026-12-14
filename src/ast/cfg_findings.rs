@@ -284,6 +284,25 @@ impl ParsedFile<'_> {
             }
             self.file_cfg.body(id)
         };
+        let _renderer_macros = (caller_lang == Lang::Rust).then(|| {
+            let has_renderer = self.file_cfg.bodies.iter().any(|body| {
+                body.graph.node_weights().any(|node| {
+                    node.rust_html_template
+                        .as_deref()
+                        .is_some_and(|template| template.is_renderer_result)
+                })
+            });
+            let proven = has_renderer
+                && cfg
+                    .rust_include_paths
+                    .as_ref()
+                    .is_some_and(|paths| !paths.contains(self.source.path))
+                && !super::rust_format_scope::renderer_format_uncertain(
+                    self.source.path,
+                    scan_root,
+                );
+            crate::cfg::rust_html_flow::RendererMacroScope::enter(proven)
+        });
         let mut taint_results = crate::taint::analyse_file_with_lowered(
             &self.file_cfg,
             #[cfg(not(feature = "dynamic"))]
@@ -404,7 +423,6 @@ impl ParsedFile<'_> {
                     }
                 }
             }
-            #[cfg(not(feature = "dynamic"))]
             for finding in &self.file_cfg.rust_unverified_auth {
                 let (id, message) = finding.diagnostic();
                 emit(

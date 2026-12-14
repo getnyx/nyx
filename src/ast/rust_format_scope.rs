@@ -1,13 +1,30 @@
 //! Textual macro scope inherited by out-of-line Rust modules.
 use super::source::ParsedSource;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 /// Check possible declaring files once per file with a confirmed candidate.
 /// A macro defined before a module declaration is visible within that module.
 pub(super) fn inherits_format(file: &Path, root: Option<&Path>) -> bool {
-    inherits(file, root, |path, descendants| {
+    inherits_format_with_targets(file, root, &[])
+}
+
+/// A renderer's own format macro needs an unambiguous Cargo module scope.
+pub(super) fn renderer_format_uncertain(file: &Path, root: Option<&Path>) -> bool {
+    let Some(root) = root else { return true };
+    if !file.starts_with(root) {
+        return true;
+    }
+    let Some(targets) = cargo_targets(file, root) else {
+        return true;
+    };
+    may_relocate_module(file, root, &targets)
+        || inherits_format_with_targets(file, Some(root), &targets)
+}
+
+fn inherits_format_with_targets(file: &Path, root: Option<&Path>, targets: &[PathBuf]) -> bool {
+    inherits(file, root, targets, |path, descendants| {
         check_source(path, declares_macros, |scope, bytes| {
             declares_after_format(scope, descendants, bytes)
         })
@@ -21,7 +38,7 @@ pub(super) fn inherits_format_in(
     root: Option<&Path>,
     scopes: &super::RustCrateScopes,
 ) -> bool {
-    inherits(file, root, |path, descendants| {
+    inherits(file, root, &[], |path, descendants| {
         check_crate_source(scopes, path, declares_macros, |scope, bytes| {
             declares_after_format(scope, descendants, bytes)
         })
@@ -35,9 +52,13 @@ fn declares_macros(bytes: &[u8]) -> bool {
 fn inherits(
     file: &Path,
     root: Option<&Path>,
+    targets: &[PathBuf],
     ambiguous: impl Fn(&Path, &[&std::ffi::OsStr]) -> bool,
 ) -> bool {
     let Some(root) = root else { return true };
+    if !file.starts_with(root) {
+        return false;
+    }
     let Some(mut dir) = file.parent() else {
         return true;
     };
@@ -61,13 +82,15 @@ fn inherits(
         }
         descendants.push(child);
         let module_file = dir.with_extension("rs");
-        for parent in [
+        let conventional = [
             dir.join("lib.rs"),
             dir.join("main.rs"),
             dir.join("mod.rs"),
             module_file,
-        ] {
-            if parent != file && parent.starts_with(root) && ambiguous(&parent, &descendants) {
+        ];
+        let other_targets = targets.iter().filter(|path| path.parent() == Some(dir));
+        for parent in conventional.iter().chain(other_targets) {
+            if parent != file && parent.starts_with(root) && ambiguous(parent, &descendants) {
                 return true;
             }
         }
@@ -84,6 +107,204 @@ fn inherits(
         dir = parent;
     }
     true
+}
+
+/// A Cargo target can reach the file through a module path override at any
+/// depth. Such a route can carry textual macros missed by a directory walk.
+fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
+    use std::collections::BTreeSet;
+    const MAX_FILES: usize = 128;
+    const MAX_DECLARATIONS: usize = 256;
+    const MAX_PENDING: usize = 1024;
+
+    let mut pending: Vec<_> = targets
+        .iter()
+        .filter(|path| *path != file)
+        .map(|path| {
+            let outside = path
+                .parent()
+                .is_some_and(|parent| !file.starts_with(parent));
+            (path.clone(), outside)
+        })
+        .collect();
+    if pending.is_empty() {
+        return false;
+    }
+    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
+        return true;
+    };
+    let mut visited = BTreeSet::new();
+    let mut declarations = 0;
+    while let Some((path, redirected)) = pending.pop() {
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        if path == file {
+            if redirected {
+                return true;
+            }
+            continue;
+        }
+        if !path.starts_with(&root) {
+            return true;
+        }
+        if !visited.insert((path.clone(), redirected)) {
+            continue;
+        }
+        if visited.len() > MAX_FILES {
+            return true;
+        }
+        if check_source(
+            &path,
+            |bytes| bytes.windows(3).any(|w| w == b"mod") || declares_macros(bytes),
+            |scope, bytes| {
+                let mut scopes = vec![scope];
+                while let Some(scope) = scopes.pop() {
+                    for item in scope.named_children(&mut scope.walk()) {
+                        let item = if item.kind() == "expression_statement" {
+                            item.named_child(0).unwrap_or(item)
+                        } else {
+                            item
+                        };
+                        match item.kind() {
+                            "mod_item" => {
+                                declarations += 1;
+                                if declarations > MAX_DECLARATIONS {
+                                    return true;
+                                }
+                                if let Some(body) = item.child_by_field_name("body") {
+                                    scopes.push(body);
+                                    continue;
+                                }
+                                let Some((children, overridden)) =
+                                    super::rust_crate_scope::module_paths(&path, item, bytes)
+                                else {
+                                    return true;
+                                };
+                                if pending.len() + children.len() > MAX_PENDING {
+                                    return true;
+                                }
+                                pending.extend(
+                                    children
+                                        .into_iter()
+                                        .map(|child| (child, redirected || overridden)),
+                                );
+                            }
+                            "macro_invocation" => return true,
+                            "extern_crate_declaration"
+                                if crate::rust_resolve::has_uncertain_attribute(item, bytes) =>
+                            {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            },
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cargo's named and discovered targets can declare siblings just like
+/// lib.rs and main.rs. Missing crate context leaves macro scope uncertain.
+fn cargo_targets(file: &Path, root: &Path) -> Option<Vec<PathBuf>> {
+    const MAX_TARGETS: usize = 128;
+    const MAX_DIRECTORY_ENTRIES: usize = 512;
+    let Some(package) = crate::rust_resolve::find_crate_root(file, Some(root)) else {
+        return (!super::rust_crate_scope::partial_rust_tree(root)).then(Vec::new);
+    };
+    crate::summary::deps::note_opaque();
+    let manifest = super::rust_crate_scope::cargo_manifest(&package.join("Cargo.toml"))?;
+    let mut paths = Vec::new();
+    let pkg = manifest.get("package");
+    let build = pkg.and_then(|p| p.get("build"));
+    let build = match build.and_then(toml::Value::as_bool) {
+        Some(false) => None,
+        _ if pkg.is_some() => Some(build.and_then(toml::Value::as_str).unwrap_or("build.rs")),
+        _ => None,
+    };
+    for path in super::rust_crate_scope::declared_target_paths(&manifest).chain(build) {
+        let target = package.join(path);
+        if paths.len() == MAX_TARGETS
+            || !target.starts_with(root)
+            || target.components().any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        paths.push(target);
+    }
+    if let Some(pkg) = pkg {
+        for (target, setting) in [("src/lib.rs", "autolib"), ("src/main.rs", "autobins")] {
+            let path = package.join(target);
+            if pkg.get(setting).and_then(toml::Value::as_bool) != Some(false) && path.is_file() {
+                if paths.len() == MAX_TARGETS {
+                    return None;
+                }
+                paths.push(path);
+            }
+        }
+        for (directory, kind, setting) in [
+            ("src/bin", "bin", "autobins"),
+            ("examples", "example", "autoexamples"),
+            ("tests", "test", "autotests"),
+            ("benches", "bench", "autobenches"),
+        ] {
+            let dir = package.join(directory);
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let named = manifest.get(kind).and_then(toml::Value::as_array);
+            let auto = pkg
+                .get(setting)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or_else(|| {
+                    named.is_none()
+                        || pkg
+                            .get("edition")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(|e| e != "2015")
+                });
+            for (i, entry) in entries.enumerate() {
+                if i == MAX_DIRECTORY_ENTRIES {
+                    return None;
+                }
+                let path = entry.ok()?.path();
+                let (target, name) = if path.extension().is_some_and(|ext| ext == "rs") {
+                    (path.clone(), path.file_stem())
+                } else {
+                    let main = path.join("main.rs");
+                    if !main.is_file() {
+                        continue;
+                    }
+                    (main, path.file_name())
+                };
+                if target == file {
+                    continue;
+                }
+                let entry = named.into_iter().flatten().find(|t| {
+                    t.get("name")
+                        .and_then(toml::Value::as_str)
+                        .map(std::ffi::OsStr::new)
+                        == name
+                });
+                if entry.map_or(auto, |target| target.get("path").is_none()) {
+                    if paths.len() == MAX_TARGETS {
+                        return None;
+                    }
+                    paths.push(target);
+                }
+            }
+        }
+    }
+    Some(paths)
 }
 
 /// An inline module or a path override can select a different type from the
@@ -659,7 +880,11 @@ fn declares_after_format(scope: Node, descendants: &[&std::ffi::OsStr], bytes: &
 fn has_attribute_token(attribute: Node, name: &str, bytes: &[u8]) -> bool {
     let mut stack = vec![attribute];
     while let Some(node) = stack.pop() {
-        if node.kind() == "identifier" && node.utf8_text(bytes) == Ok(name) {
+        if node.kind() == "identifier"
+            && node
+                .utf8_text(bytes)
+                .is_ok_and(|text| text.trim_start_matches("r#") == name)
+        {
             return true;
         }
         if matches!(node.kind(), "attribute" | "token_tree") {
@@ -667,4 +892,157 @@ fn has_attribute_token(attribute: Node, name: &str, bytes: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn declared_cargo_targets_contribute_textual_macro_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "presenter"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "presenter"
+path = "src/presentation.rs"
+"#,
+        )
+        .unwrap();
+        let parent = src.join("presentation.rs");
+        let child = src.join("view.rs");
+        fs::write(
+            &child,
+            "pub fn caption() -> String { format!(\"Caption\") }",
+        )
+        .unwrap();
+        let format = "macro_rules! format { ($($t:tt)*) => { String::new() } }";
+        fs::write(&parent, format!("{format}\nmod view;\nfn main() {{}}")).unwrap();
+        assert!(renderer_format_uncertain(&child, Some(root)));
+        fs::write(&parent, format!("mod view;\n{format}\nfn main() {{}}")).unwrap();
+        assert!(!renderer_format_uncertain(&child, Some(root)));
+        assert!(renderer_format_uncertain(&child, Some(&src)));
+    }
+
+    #[test]
+    fn discovered_cargo_targets_can_declare_modules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"presenter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let bins = root.join("src/bin");
+        fs::create_dir_all(&bins).unwrap();
+        fs::write(
+            bins.join("presenter.rs"),
+            "macro_rules! format { ($($t:tt)*) => { String::new() } } mod view; fn main() {}",
+        )
+        .unwrap();
+        let child = bins.join("view.rs");
+        fs::write(
+            &child,
+            "pub fn caption() -> String { format!(\"Caption\") }",
+        )
+        .unwrap();
+        assert!(renderer_format_uncertain(&child, Some(root)));
+    }
+
+    #[test]
+    fn a_cargo_target_can_relocate_a_module_outside_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("tools")).unwrap();
+        fs::create_dir(root.join("views")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "presenter"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "presenter"
+path = "tools/presentation.rs"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tools/presentation.rs"),
+            r#"
+macro_rules! format { ($($t:tt)*) => { String::new() } }
+#[path = "../views/caption.rs"]
+mod view;
+fn main() {}
+"#,
+        )
+        .unwrap();
+        let selected = root.join("views/caption.rs");
+        let other = root.join("views/footer.rs");
+        for file in [&selected, &other] {
+            fs::write(file, "pub fn text() -> String { format!(\"Caption\") }").unwrap();
+        }
+        assert!(renderer_format_uncertain(&selected, Some(root)));
+        assert!(!renderer_format_uncertain(&other, Some(root)));
+
+        fs::write(
+            root.join("tools/presentation.rs"),
+            "macro_rules! format { ($($t:tt)*) => { String::new() } } mod bridge; fn main() {}",
+        )
+        .unwrap();
+        fs::create_dir(root.join("views/nested")).unwrap();
+        fs::write(
+            root.join("tools/bridge.rs"),
+            "#[path = \"../views/nested/mod.rs\"] mod view;",
+        )
+        .unwrap();
+        fs::write(root.join("views/nested/mod.rs"), "mod caption;").unwrap();
+        let nested = root.join("views/nested/caption.rs");
+        fs::write(&nested, "pub fn text() -> String { format!(\"Caption\") }").unwrap();
+        assert!(renderer_format_uncertain(&nested, Some(root)));
+        assert!(!renderer_format_uncertain(&other, Some(root)));
+    }
+
+    #[test]
+    fn conventional_and_relocated_routes_keep_separate_macro_proofs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("views")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"presenter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("main.rs"),
+            "mod ordinary; macro_rules! format { ($($t:tt)*) => { String::new() } } mod bridge; fn main() {}",
+        )
+        .unwrap();
+        fs::write(
+            src.join("bridge.rs"),
+            "#[path = \"views/caption.rs\"] mod view;",
+        )
+        .unwrap();
+        let ordinary = src.join("ordinary.rs");
+        let relocated = src.join("views/caption.rs");
+        for file in [&ordinary, &relocated] {
+            fs::write(file, "pub fn text() -> String { format!(\"Caption\") }").unwrap();
+        }
+        assert!(renderer_format_uncertain(&relocated, Some(root)));
+        assert!(!renderer_format_uncertain(&ordinary, Some(root)));
+    }
 }

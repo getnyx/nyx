@@ -37,7 +37,8 @@ pub(super) fn relocated(
         let mut nodes = vec![tree.root_node()];
         while let Some(node) = nodes.pop() {
             if node.kind() == "mod_item" && node.child_by_field_name("body").is_none() {
-                for candidate in module_paths(file, node, &bytes)? {
+                let (paths, _) = module_paths(file, node, &bytes)?;
+                for candidate in paths {
                     if let Some(child) = candidate.canonicalize().ok().and_then(|c| known.get(&c))
                         && scopes.standard_map_scope(child)
                         && relocated.insert((*child).clone())
@@ -56,8 +57,13 @@ pub(super) fn relocated(
 // A normal module can resolve children under its stem. Crate roots and
 // mod.rs resolve them next to the source. A path attribute on an inline
 // module changes the base for declarations inside its body.
-fn module_paths(file: &Path, module: Node, bytes: &[u8]) -> Option<Vec<PathBuf>> {
+pub(in crate::ast) fn module_paths(
+    file: &Path,
+    module: Node,
+    bytes: &[u8],
+) -> Option<(Vec<PathBuf>, bool)> {
     let mut dirs = vec![file.parent()?.to_owned(), file.with_extension("")];
+    let mut overridden = false;
     let mut modules: Vec<_> = std::iter::successors(Some(module), |n| n.parent())
         .filter(|n| n.kind() == "mod_item")
         .collect();
@@ -99,6 +105,7 @@ fn module_paths(file: &Path, module: Node, bytes: &[u8]) -> Option<Vec<PathBuf>>
                 }
             }
         }
+        overridden |= !paths.is_empty();
         if use_default {
             if item == module {
                 paths.push(PathBuf::from(format!("{name}.rs")));
@@ -115,5 +122,5 @@ fn module_paths(file: &Path, module: Node, bytes: &[u8]) -> Option<Vec<PathBuf>>
             .flat_map(|dir| paths.iter().map(move |path| dir.join(path)))
             .collect();
     }
-    Some(dirs)
+    Some((dirs, overridden))
 }
