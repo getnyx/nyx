@@ -32,6 +32,10 @@ pub(super) fn collect_var_defs(
             for ed in &cfg[node].taint.extra_defines {
                 defs.entry(ed.clone()).or_default().insert(block_idx);
             }
+            // Variables a C++ call may write through reference parameters.
+            for (_, name) in crate::cfg::reference_writeback_names(&cfg[node]) {
+                defs.entry(name.to_owned()).or_default().insert(block_idx);
+            }
             // Implicit definitions for uninitialized declarations (e.g., C/C++
             // `char buf[256]`).  The variable appears in uses but not defines
             // because def_use() doesn't treat declarations without initializers

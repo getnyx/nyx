@@ -5,6 +5,42 @@ use super::*;
 // ── SSA Function Summary tests ───────────────────────────────────────────
 
 #[test]
+fn summary_prefold_returns_facts_for_the_rewritten_body() {
+    use crate::ssa::{Terminator, const_prop::const_propagate, lower_to_ssa_with_params};
+
+    let file = parse_lang(
+        b"def choose(flag):\n    if flag:\n        x = 7\n    else:\n        x = 9\n    return x\n",
+        "python",
+        tree_sitter_python::LANGUAGE.into(),
+    );
+    let body = file.function_bodies().first().unwrap();
+    let mut cfg = body.graph.clone();
+    let mut ssa =
+        lower_to_ssa_with_params(&cfg, body.entry, Some("choose"), false, &body.meta.params)
+            .unwrap();
+    // Give the terminator a known comparison independent of the SSA flag.
+    let cond = ssa
+        .blocks
+        .iter()
+        .find_map(|b| match b.terminator {
+            Terminator::Branch { cond, .. } => Some(cond),
+            _ => None,
+        })
+        .unwrap();
+    cfg[cond].cond_arith = Some(crate::cfg::CondArith::Bool(true));
+    let before = const_propagate(&ssa);
+    let after = prefold_dead_branches_for_summary(&mut ssa, &cfg);
+    let fresh = const_propagate(&ssa);
+    assert_ne!(before.unreachable_blocks, fresh.unreachable_blocks);
+    assert_eq!(after.unreachable_blocks, fresh.unreachable_blocks);
+    assert!(after.values.iter().eq(fresh.values.iter()));
+
+    let unchanged = prefold_dead_branches_for_summary(&mut ssa, &cfg);
+    assert_eq!(unchanged.unreachable_blocks, fresh.unreachable_blocks);
+    assert!(unchanged.values.iter().eq(fresh.values.iter()));
+}
+
+#[test]
 fn ssa_summary_identity_propagation() {
     // Function that returns its param unchanged → Identity transform
     use crate::state::symbol::SymbolInterner;

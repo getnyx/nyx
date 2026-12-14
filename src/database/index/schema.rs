@@ -382,8 +382,12 @@ pub(super) const SCHEMA: &str = r#"
 ///   store the argument their overload keeps.
 /// * `28` (`16` in dynamic builds), record Rust methods that return constants
 ///   and Rust helpers that escape HTML with a per-character loop.
+/// * `29` (`17` in dynamic builds), name C and C++ calls through a local
+///   function pointer after the one function it can hold.
+/// * `30` (`18` in dynamic builds), record taint C++ functions leave on
+///   their reference parameters.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "16"
+    "18"
 } else {
-    "28"
+    "30"
 };

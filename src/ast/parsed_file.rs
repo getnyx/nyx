@@ -14,8 +14,17 @@ use crate::symbol::Lang;
 use crate::utils::Config;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Path-dependent lookups used while building a JS or TS file.
+#[derive(Clone, Default)]
+pub(super) struct JsContext {
+    pub(super) contract_path: Option<PathBuf>,
+    pub(super) decorator_metadata: bool,
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) provider_metadata: Option<bool>,
+}
 
 /// Level 2: adds CFG graph, summaries, lang rules on top of ParsedSource.
 pub(super) struct ParsedFile<'a> {
@@ -23,6 +32,7 @@ pub(super) struct ParsedFile<'a> {
     pub(super) file_cfg: std::sync::Arc<FileCfg>,
     pub(super) lang_rules: LangAnalysisRules,
     pub(super) has_lang_rules: bool,
+    pub(super) js_context: JsContext,
     /// Per-body SSA + const-prop + type-fact cache, lazily populated on first
     /// request and indexed by `BodyId.0`.  Was being recomputed 2-3× per body
     /// across `run_cfg_analyses_with_lowered` (cfg analyses + state analyses)
@@ -43,7 +53,7 @@ impl<'a> ParsedFile<'a> {
         scan_root: Option<&Path>,
         preparation: Preparation<'_>,
     ) -> NyxResult<Option<Self>> {
-        if let Some(parsed) = preparation.load(bytes, path, scan_root) {
+        if let Some(parsed) = preparation.load(bytes, path, cfg, scan_root) {
             return Ok(Some(parsed));
         }
         Ok(ParsedSource::try_new(bytes, path, scan_root)?
@@ -51,12 +61,13 @@ impl<'a> ParsedFile<'a> {
     }
 
     pub(super) fn from_source(source: ParsedSource<'a>, cfg: &Config) -> Self {
-        let (file_cfg, lang_rules, has_lang_rules) = Self::build_file_cfg(&source, cfg);
+        let (file_cfg, lang_rules, has_lang_rules, js_context) = Self::build_file_cfg(&source, cfg);
         Self {
             source,
             file_cfg: std::sync::Arc::new(file_cfg),
             lang_rules,
             has_lang_rules,
+            js_context,
             body_const_facts_cache: OnceCell::new(),
             c_file_constants: OnceCell::new(),
         }
@@ -66,7 +77,7 @@ impl<'a> ParsedFile<'a> {
     pub(super) fn build_file_cfg(
         source: &ParsedSource<'_>,
         cfg: &Config,
-    ) -> (FileCfg, LangAnalysisRules, bool) {
+    ) -> (FileCfg, LangAnalysisRules, bool, JsContext) {
         let mut lang_rules = build_lang_rules(cfg, source.lang_slug);
         // Single-file scans rarely have a nearby package.json, so the
         // project-level `FrameworkContext` misses frameworks the file
@@ -114,8 +125,12 @@ impl<'a> ParsedFile<'a> {
             cfg.flask_registrations.as_deref(),
             source.path,
         );
+        let contracts = cfg.js_http_contracts.as_deref();
+        let contract_path = contracts.and_then(|_| source.path.canonicalize().ok());
         let _http_request_scope =
-            crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
+            crate::cfg::JsHttpRequestScope::enter(contracts, contract_path.as_deref());
+        #[cfg(not(feature = "dynamic"))]
+        let mut provider_metadata = None;
         // Included files inherit their caller's traits. An external crate or Cargo
         // dependency can also shadow the standard library in a child module.
         let standard_map_scope = source.lang_slug == "rust"
@@ -134,13 +149,16 @@ impl<'a> ParsedFile<'a> {
             &source.file_path_str,
             rules_ref,
             cfg.go_mongo_packages.as_deref(),
-            crate::cfg::RustProjectScope {
-                standard_maps: standard_map_scope,
-                standard_vectors: standard_map_scope
-                    && cfg
-                        .rust_crate_scopes
-                        .as_ref()
-                        .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
+            crate::cfg::CfgProjectScope {
+                rust: crate::cfg::RustProjectScope {
+                    standard_maps: standard_map_scope,
+                    standard_vectors: standard_map_scope
+                        && cfg
+                            .rust_crate_scopes
+                            .as_ref()
+                            .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
+                },
+                callback_macro_headers: cfg.callback_macro_headers.as_ref(),
             },
         );
 
@@ -148,6 +166,16 @@ impl<'a> ParsedFile<'a> {
             && let Some(defaults) = &cfg.cpp_variadic_defaults
         {
             defaults.apply(source.path, source.bytes, &mut file_cfg);
+        }
+        if source.lang_slug == "cpp"
+            && let Some(headers) = &cfg.cpp_reference_headers
+        {
+            headers.apply(
+                source.path,
+                source.tree.root_node(),
+                source.bytes,
+                &mut file_cfg,
+            );
         }
 
         // Phase 04: when the scan paths produced a project ModuleGraph,
@@ -175,13 +203,15 @@ impl<'a> ParsedFile<'a> {
                         )
                     })
                 {
+                    let emit = graph.emits_provider_metadata(source.path);
+                    provider_metadata = Some(emit);
                     crate::cfg::ts_repository::mark(
                         &mut file_cfg.bodies,
                         &source.tree,
                         source.lang_slug,
                         source.bytes,
                         &bindings,
-                        graph.emits_provider_metadata(source.path),
+                        emit,
                     );
                 }
                 graph.record_imports_for_file(source.path.to_path_buf(), bindings.clone());
@@ -189,7 +219,13 @@ impl<'a> ParsedFile<'a> {
             }
         }
 
-        (file_cfg, lang_rules, has_lang_rules)
+        let js_context = JsContext {
+            contract_path,
+            decorator_metadata,
+            #[cfg(not(feature = "dynamic"))]
+            provider_metadata,
+        };
+        (file_cfg, lang_rules, has_lang_rules, js_context)
     }
 
     /// Per-body const-fact cache, computed once on first request and shared

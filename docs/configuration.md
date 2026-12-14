@@ -29,17 +29,17 @@ Omitting `--mode`, `--max-low`, `--max-low-per-file`, `--max-low-per-rule` or `-
 
 ## Project configuration
 
-The scan CLI looks for `nyx.toml` in the target directory or beside a single target file. It does not walk up to parent directories. The browser and `nyx config show` continue to use local settings.
+Project settings can affect scan coverage, function models, and the findings in the report. Pass `--trust-project-config` to load `nyx.toml` from the target directory or beside a single target file. Discovery is limited to that directory. Pass `--config FILE` to select a specific trusted file.
 
 ```sh
 nyx config check .                         # validate local and project settings
 nyx config check config/team.toml          # validate a specific project file
-nyx scan . --explain-config                # list sources and print resolved TOML
-nyx scan . --config config/team.toml       # replace automatic discovery
-nyx scan . --no-project-config             # skip the repo's settings
+nyx scan . --explain-config                # show operator settings
+nyx scan . --trust-project-config          # use trusted repository settings
+nyx scan . --config config/team.toml       # use a specific trusted file
 ```
 
-A repository can change which files and reports you see. For untrusted checkouts, use `--no-project-config` or pass a trusted file with `--config`.
+For automated scans of external checkouts, omit both options to use operator settings.
 
 ```toml
 # nyx.toml

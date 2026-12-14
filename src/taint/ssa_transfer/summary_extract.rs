@@ -21,7 +21,7 @@ use crate::taint::path_state::is_redirect_safety_predicate_name;
 use crate::cfg::{BodyId, Cfg, FuncSummaries, PythonValue, StmtKind};
 use crate::labels::{Cap, SourceKind};
 use crate::ssa::heap::{HeapObjectId, HeapSlot};
-use crate::ssa::ir::{SsaBody, SsaOp, SsaValue, Terminator};
+use crate::ssa::ir::{BlockId, SsaBody, SsaOp, SsaValue, Terminator};
 use crate::ssa::pointsto::{ContainerOp, classify_container_op};
 use crate::ssa::type_facts::{TypeFactResult, TypeKind, analyze_types_with_param_types};
 use crate::summary::GlobalSummaries;
@@ -1493,6 +1493,71 @@ fn detect_open_redirect_guarded_passthrough(
     true
 }
 
+/// Union into `out`, per C++ reference formal `(position, name, entry)`, the
+/// taint its value carries when return block `bid` exits.  `DATA_EXFIL` is
+/// left out when every origin is plain user input, as for a returned source.
+/// `entry` is the formal's value on entry when it refers to a pointer or an
+/// array: taint on that value at exit was written through the pointer the
+/// caller passed, into storage the caller's copies of it share, and the
+/// formal's position goes into `shared`.
+fn record_reference_exit(
+    params: &[(usize, &str, Option<SsaValue>)],
+    ssa: &SsaBody,
+    bid: usize,
+    exit: &SsaTaintState,
+    out: &std::cell::RefCell<Vec<(usize, Cap)>>,
+    shared: &std::cell::RefCell<Vec<usize>>,
+) {
+    for &(idx, name, entry) in params {
+        if entry
+            .and_then(|v| exit.get(v))
+            .is_some_and(|t| !t.caps.is_empty())
+        {
+            let mut shared = shared.borrow_mut();
+            if !shared.contains(&idx) {
+                shared.push(idx);
+            }
+        }
+        let Some(taint) = super::reaching_def_at_block_end(name, ssa, BlockId(bid as u32))
+            .and_then(|v| exit.get(v))
+        else {
+            continue;
+        };
+        let mut caps = taint.caps;
+        if origins_are_plain_input(&taint.origins) {
+            caps &= !Cap::DATA_EXFIL;
+        }
+        if caps.is_empty() {
+            continue;
+        }
+        let mut out = out.borrow_mut();
+        match out.iter_mut().find(|(i, _)| *i == idx) {
+            Some((_, c)) => *c |= caps,
+            None => out.push((idx, caps)),
+        }
+    }
+}
+
+/// Record the taint the probe of formal `from` left on each other reference
+/// formal beyond what the function's own sources put there.
+fn record_reference_flows(
+    from: usize,
+    sources: &[(usize, Cap)],
+    exit: &[(usize, Cap)],
+    out: &mut Vec<(usize, usize, Cap)>,
+) {
+    for &(to, caps) in exit {
+        let own = sources
+            .iter()
+            .find(|(i, _)| *i == to)
+            .map_or(Cap::empty(), |(_, c)| *c);
+        let caps = caps & !own;
+        if to != from && !caps.is_empty() {
+            out.push((from, to, caps));
+        }
+    }
+}
+
 /// Extract a precise per-parameter `SsaFuncSummary` from an already-lowered SSA body.
 ///
 /// A baseline probe detects intrinsic source caps. Ordinary probes seed each
@@ -1529,6 +1594,7 @@ pub fn extract_ssa_func_summary(
         None,
         formal_destructured_fields,
         param_types,
+        None,
         None,
     )
 }
@@ -1583,6 +1649,55 @@ pub fn extract_ssa_func_summary_full(
     // legacy / test paths preserves prior behaviour.
     param_types: Option<&[Option<TypeKind>]>,
     base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+    // C++ formals declared as references to a modifiable object (positions
+    // in `formal_param_names`), see
+    // [`crate::summary::ssa_summary::ReferenceWrites`].  `None` elsewhere.
+    out_reference_params: Option<&[crate::cfg::ReferenceParam]>,
+) -> crate::summary::ssa_summary::SsaFuncSummary {
+    let cp = crate::ssa::const_prop::const_propagate(ssa);
+    extract_ssa_func_summary_with_constants(
+        ssa,
+        &cp,
+        cfg,
+        local_summaries,
+        global_summaries,
+        lang,
+        namespace,
+        interner,
+        param_count,
+        module_aliases,
+        locator,
+        formal_param_names,
+        ssa_summaries,
+        formal_destructured_fields,
+        param_types,
+        base_aliases,
+        out_reference_params,
+    )
+}
+
+/// Borrow facts for the same immutable SSA body as the caller.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint) fn extract_ssa_func_summary_with_constants(
+    ssa: &SsaBody,
+    probe_const_prop: &crate::ssa::const_prop::ConstPropResult,
+    cfg: &Cfg,
+    local_summaries: &FuncSummaries,
+    global_summaries: Option<&GlobalSummaries>,
+    lang: Lang,
+    namespace: &str,
+    interner: &crate::state::symbol::SymbolInterner,
+    param_count: usize,
+    module_aliases: Option<&HashMap<SsaValue, SmallVec<[String; 2]>>>,
+    locator: Option<&crate::summary::SinkSiteLocator<'_>>,
+    formal_param_names: Option<&[String]>,
+    ssa_summaries: Option<
+        &HashMap<crate::symbol::FuncKey, crate::summary::ssa_summary::SsaFuncSummary>,
+    >,
+    formal_destructured_fields: Option<&[Vec<String>]>,
+    param_types: Option<&[Option<TypeKind>]>,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+    out_reference_params: Option<&[crate::cfg::ReferenceParam]>,
 ) -> crate::summary::ssa_summary::SsaFuncSummary {
     // The baseline probe and one probe per parameter all consult the same
     // summary map; let them share one scan of it.
@@ -1615,8 +1730,7 @@ pub fn extract_ssa_func_summary_full(
             )
         });
     let local_type_facts_ref: Option<&TypeFactResult> = local_type_facts.as_ref();
-    let probe_const_prop = crate::ssa::const_prop::const_propagate(ssa);
-    let probe_const_values = probe_const_prop.values;
+    let probe_const_values = &probe_const_prop.values;
     let probe_points_to = crate::ssa::heap::analyze_points_to(ssa, cfg, Some(lang));
     use crate::summary::SinkSite;
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
@@ -1653,13 +1767,18 @@ pub fn extract_ssa_func_summary_full(
     let all_param_values: std::collections::HashSet<SsaValue> =
         param_info.iter().map(|(_, _, v)| *v).collect();
 
-    let return_mask = straight_line_return_mask(
-        ssa,
-        cfg,
-        param_count,
-        formal_destructured_fields,
-        base_aliases,
-    );
+    // The per-parameter probes also record writes through reference parameters.
+    let return_mask = if out_reference_params.is_some_and(|params| !params.is_empty()) {
+        None
+    } else {
+        straight_line_return_mask(
+            ssa,
+            cfg,
+            param_count,
+            formal_destructured_fields,
+            base_aliases,
+        )
+    };
 
     // For each return block whose returned value is not itself a parameter:
     // the parameters that value depends on (see
@@ -1786,6 +1905,32 @@ pub fn extract_ssa_func_summary_full(
         plain_input_return: bool,
     }
 
+    // C++ formals that name an object of the caller (`std::string &out`).
+    // Each probe records the taint their values carry when the body
+    // returns: the writes the caller sees on its argument.
+    // For a formal that refers to a pointer or an array, its entry value
+    // too: what reaches that value was written through the caller's pointer.
+    let reference_params: Vec<(usize, &str, Option<SsaValue>)> = out_reference_params
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.index < effective_params)
+        .filter_map(|r| {
+            let name = formal_param_names?.get(r.index)?.as_str();
+            let entry = r
+                .indirect
+                .then(|| {
+                    param_info
+                        .iter()
+                        .find(|(i, n, _)| *i == r.index && n == name)
+                        .map(|&(_, _, v)| v)
+                })
+                .flatten();
+            Some((r.index, name, entry))
+        })
+        .collect();
+    let reference_exit: std::cell::RefCell<Vec<(usize, Cap)>> = std::cell::RefCell::default();
+    let reference_shared_exit: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::default();
+
     #[cfg(feature = "dynamic")]
     // Helper: run a taint probe with a given global_seed and return
     // the aggregate return caps, sink events, joined return abstract,
@@ -1824,7 +1969,7 @@ pub fn extract_ssa_func_summary_full(
             global_seed: seed_ref,
             param_seed: None,
             receiver_seed: None,
-            const_values: Some(&probe_const_values),
+            const_values: Some(probe_const_values),
             type_facts: local_type_facts_ref,
             xml_parser_config: None,
             xpath_config: None,
@@ -1866,6 +2011,8 @@ pub fn extract_ssa_func_summary_full(
         let mut every_return_has_abstract = true;
         // Per-return-block observations for per-path transforms.
         let mut per_return: Vec<ReturnBlockObs> = Vec::with_capacity(return_blocks.len());
+        reference_exit.borrow_mut().clear();
+        reference_shared_exit.borrow_mut().clear();
         let confinement = crate::taint::ssa_transfer::compute_confinement_gates(&transfer);
         for &bid in &return_blocks {
             if let Some(entry) = &block_states[bid] {
@@ -1879,6 +2026,14 @@ pub fn extract_ssa_func_summary_full(
                     &empty_induction,
                     None,
                     confinement,
+                );
+                record_reference_exit(
+                    &reference_params,
+                    ssa,
+                    bid,
+                    &exit,
+                    &reference_exit,
+                    &reference_shared_exit,
                 );
 
                 let ret_val = match &ssa.blocks[bid].terminator {
@@ -2095,7 +2250,7 @@ pub fn extract_ssa_func_summary_full(
             global_seed: seed_ref,
             param_seed: None,
             receiver_seed: None,
-            const_values: Some(&probe_const_values),
+            const_values: Some(probe_const_values),
             type_facts: local_type_facts_ref,
             xml_parser_config: None,
             xpath_config: None,
@@ -2143,6 +2298,8 @@ pub fn extract_ssa_func_summary_full(
         let mut every_return_has_abstract = true;
         // Per-return-block observations for per-path transforms.
         let mut per_return: Vec<ReturnBlockObs> = Vec::with_capacity(return_blocks.len());
+        reference_exit.borrow_mut().clear();
+        reference_shared_exit.borrow_mut().clear();
         let confinement = crate::taint::ssa_transfer::compute_confinement_gates(&transfer);
         for &bid in &return_blocks {
             if let Some(entry) = &block_states[bid] {
@@ -2156,6 +2313,14 @@ pub fn extract_ssa_func_summary_full(
                     &empty_induction,
                     None,
                     confinement,
+                );
+                record_reference_exit(
+                    &reference_params,
+                    ssa,
+                    bid,
+                    &exit,
+                    &reference_exit,
+                    &reference_shared_exit,
                 );
 
                 let ret_val = match &ssa.blocks[bid].terminator {
@@ -2327,6 +2492,9 @@ pub fn extract_ssa_func_summary_full(
         run_probe(HashMap::new(), None, None, lang == Lang::Php);
 
     let source_caps = baseline_return_caps;
+    let mut reference_sources = reference_exit.take();
+    reference_sources.sort_by_key(|&(i, _)| i);
+    let mut reference_shared = reference_shared_exit.take();
 
     // Per-return-path PathFact decomposition derived from the baseline
     // probe (no seeded taint).  Abstract facts on the return rv are
@@ -2419,6 +2587,8 @@ pub fn extract_ssa_func_summary_full(
     // exit states for `validated_must` containing the param's
     // var_name.  Empty when no parameter is validated.
     let mut validated_params_to_return: SmallVec<[usize; 2]> = SmallVec::new();
+    // `(from, param, caps)` taint of formal `from` on a reference formal.
+    let mut reference_flows: Vec<(usize, usize, Cap)> = Vec::new();
 
     let scalar_params = if let Some(mask) = return_mask {
         for &(idx, _, _) in &param_info {
@@ -2527,6 +2697,18 @@ pub fn extract_ssa_func_summary_full(
             slot_names.push(sib.as_str());
         }
         let (return_caps, events, _, per_return_obs) = run_probe(seed, Some(slot_names.as_slice()));
+        record_reference_flows(
+            idx,
+            &reference_sources,
+            &reference_exit.take(),
+            &mut reference_flows,
+        );
+        // The seeded formal's own entry value carries the seed.
+        for i in reference_shared_exit.take() {
+            if i != idx && !reference_shared.contains(&i) {
+                reference_shared.push(i);
+            }
+        }
 
         // Subtract baseline source_caps, we only want param-contributed caps
         let param_return_caps = return_caps & !source_caps;
@@ -2846,6 +3028,18 @@ pub fn extract_ssa_func_summary_full(
         }
         let (return_caps, events, _, per_return_obs, _) =
             run_probe(seed, Some(slot_names.as_slice()), None, false);
+        record_reference_flows(
+            idx,
+            &reference_sources,
+            &reference_exit.take(),
+            &mut reference_flows,
+        );
+        // The seeded formal's own entry value carries the seed.
+        for i in reference_shared_exit.take() {
+            if i != idx && !reference_shared.contains(&i) {
+                reference_shared.push(i);
+            }
+        }
 
         // Subtract baseline source_caps, we only want param-contributed caps
         let param_return_caps = return_caps & !source_caps;
@@ -3252,14 +3446,14 @@ pub fn extract_ssa_func_summary_full(
     let param_index_of: HashMap<SsaValue, usize> =
         param_info.iter().map(|(idx, _, v)| (*v, *idx)).collect();
     let confines_path_params =
-        detect_path_confining_predicate_params(ssa, &probe_const_values, &param_index_of);
+        detect_path_confining_predicate_params(ssa, probe_const_values, &param_index_of);
 
     // Assert-guard path confinement (CVE-2021-21234): a `void` guard method
     // that `Assert.isTrue(p.startsWith(base))`-throws unless its path arg is
     // contained under a fixed prefix.  Consumed unconditionally at the call
     // site by `apply_call_post_confinement`.
     let asserts_path_confined_params =
-        detect_assert_path_confined_params(ssa, &probe_const_values, &param_index_of);
+        detect_assert_path_confined_params(ssa, probe_const_values, &param_index_of);
     // `Result`-returning rejection-guard parameters (`ensure_safe_path_component(
     // x)?` returning `Err` — rattler CVE-2026-53956).  Kept separate from the
     // self-proving assert guards above because the confinement is applied only
@@ -3342,6 +3536,18 @@ pub fn extract_ssa_func_summary_full(
     } else {
         source_caps
     };
+    reference_flows.sort_by_key(|&(from, to, caps)| (from, to, caps.bits()));
+    reference_flows.dedup();
+    reference_shared.retain(|i| {
+        reference_sources.iter().any(|(to, _)| to == i)
+            || reference_flows.iter().any(|(_, to, _)| to == i)
+    });
+    reference_shared.sort_unstable();
+    let reference_writes = crate::summary::ssa_summary::ReferenceWrites {
+        sources: reference_sources,
+        params: reference_flows,
+        shared: reference_shared,
+    };
 
     #[cfg(feature = "dynamic")]
     {
@@ -3354,6 +3560,7 @@ pub fn extract_ssa_func_summary_full(
             param_to_gate_filters,
             param_container_to_return,
             param_to_container_store,
+            reference_writes,
             return_type,
             return_abstract,
             java_constant_return_owner: None,
@@ -3399,6 +3606,7 @@ pub fn extract_ssa_func_summary_full(
             param_to_gate_filters,
             param_container_to_return,
             param_to_container_store,
+            reference_writes,
             return_type,
             return_abstract,
             java_constant_return_owner: None,
@@ -4089,6 +4297,44 @@ mod tests {
         )
         .unwrap();
         (lang, ssa, body)
+    }
+
+    #[test]
+    fn straight_line_return_keeps_reference_parameter_write() {
+        let (lang, ssa, body) = lower_summary_example(
+            "paint.cpp",
+            "int paint(int shade, int &out) { out = shade; return shade; }",
+        );
+        let params = &body.meta.params;
+        assert_eq!(
+            straight_line_return_mask(&ssa, &body.graph, params.len(), None, None),
+            Some(1)
+        );
+        let summary = extract_ssa_func_summary_full(
+            &ssa,
+            &body.graph,
+            &FuncSummaries::default(),
+            None,
+            lang,
+            "paint.cpp",
+            &crate::state::symbol::SymbolInterner::from_cfg(&body.graph),
+            params.len(),
+            None,
+            None,
+            Some(params),
+            None,
+            None,
+            None,
+            None,
+            Some(&body.meta.out_reference_params),
+        );
+        assert!(
+            summary
+                .reference_writes
+                .params
+                .iter()
+                .any(|&(from, to, caps)| from == 0 && to == 1 && !caps.is_empty())
+        );
     }
 
     #[test]

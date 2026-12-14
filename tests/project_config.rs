@@ -93,7 +93,7 @@ fn precedence_and_sparse_inheritance() {
         .assert()
         .success()
         .stdout(contains("Configuration valid"));
-    let (text, cfg) = explain(h, &root, &[]);
+    let (text, cfg) = explain(h, &root, &["--trust-project-config"]);
     assert_eq!(text.matches("common.toml").count(), 1);
     assert!(text.find("left.toml").unwrap() < text.find("right.toml").unwrap());
     assert_eq!(cfg["scanner"]["mode"].as_str(), Some("ast"));
@@ -121,13 +121,14 @@ fn precedence_and_sparse_inheritance() {
         cfg["policy"]["severity"]["example"].as_str(),
         Some("Medium")
     );
-    let (_, cfg) = explain(h, &root, &["--profile", "team"]);
+    let (_, cfg) = explain(h, &root, &["--trust-project-config", "--profile", "team"]);
     assert_eq!(cfg["scanner"]["mode"].as_str(), Some("cfg"));
     assert_eq!(cfg["output"]["default_format"].as_str(), Some("json"));
     let (_, cfg) = explain(
         h,
         &root,
         &[
+            "--trust-project-config",
             "--profile",
             "team",
             "--mode",
@@ -154,7 +155,8 @@ fn precedence_and_sparse_inheritance() {
     ] {
         assert_eq!(cfg["output"][field].as_integer(), Some(value));
     }
-    let (_, cfg) = explain(h, &root, &["--no-project-config"]);
+    let (text, cfg) = explain(h, &root, &[]);
+    assert!(!text.contains("nyx.toml"));
     assert_eq!(cfg["output"]["max_low"].as_integer(), Some(49));
     assert!(cfg.get("policy").is_none());
     assert_eq!(fs::read_to_string(dir.join("nyx.local")).unwrap(), local);
@@ -222,11 +224,11 @@ fn rejects_unknown_unsafe_and_malformed_settings() {
     nyx(tmp.path())
         .arg("scan")
         .arg(&root)
-        .arg("--explain-config")
+        .args(["--trust-project-config", "--explain-config"])
         .assert()
         .failure()
         .stderr(contains("invalid expires"));
-    explain(tmp.path(), &root, &["--no-project-config"]);
+    explain(tmp.path(), &root, &[]);
     assert!(!root.join("target").exists());
 }
 
@@ -241,7 +243,7 @@ fn explicit_config_and_single_file_discovery() {
     fs::write(root.join("nyx.toml"), "[output]\nmax_low=53").unwrap();
     let custom = h.join("custom.toml");
     fs::write(&custom, "[output]\nmax_low=37").unwrap();
-    let (_, cfg) = explain(h, &one, &[]);
+    let (_, cfg) = explain(h, &one, &["--trust-project-config"]);
     assert_eq!(cfg["output"]["max_low"].as_integer(), Some(53));
     let (_, cfg) = explain(h, &one, &["--config", custom.to_str().unwrap()]);
     assert_eq!(cfg["output"]["max_low"].as_integer(), Some(37));
@@ -270,7 +272,13 @@ fn explicit_config_and_single_file_discovery() {
         let out = nyx(h)
             .arg("scan")
             .arg(&root)
-            .args(["--index", index, "--no-verify", "--fingerprints"])
+            .args([
+                "--trust-project-config",
+                "--index",
+                index,
+                "--no-verify",
+                "--fingerprints",
+            ])
             .assert()
             .success();
         assert!(out.get_output().stderr.is_empty(), "{:?}", out.get_output());

@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 #[path = "selector_syntax.rs"]
 mod syntax;
-pub(crate) use syntax::{extract, mark_direct_import_calls};
+pub(crate) use syntax::{extract, mark_direct_import_calls, reads_cpp_pointer_parameters};
 
 const TRUE: [u8; 3] = [0xf0, 0xcc, 0xaa];
 

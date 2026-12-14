@@ -248,17 +248,17 @@ pub enum Commands {
         #[arg(default_value = ".")]
         path: String,
 
-        /// Use this project TOML instead of nyx.toml at the scan root.
+        /// Use this trusted project TOML.
         #[arg(
             long = "config",
             value_name = "FILE",
-            conflicts_with = "no_project_config"
+            conflicts_with = "trust_project_config"
         )]
         config_file: Option<std::path::PathBuf>,
 
-        /// Ignore project configuration and its parents.
+        /// Trust nyx.toml at the scan root and its inherited settings.
         #[arg(long)]
-        no_project_config: bool,
+        trust_project_config: bool,
 
         /// Print configuration sources and resolved TOML, then exit.
         #[arg(long, conflicts_with = "explain_engine")]

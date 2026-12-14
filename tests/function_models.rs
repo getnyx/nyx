@@ -83,12 +83,15 @@ fn write_local_rules(home: &Path) {
     fs::write(Path::new(dir).join("nyx.local"), rules).unwrap();
 }
 
-fn scan(home: &Path, root: &Path, index: &str) -> (Value, Value) {
+fn scan(home: &Path, root: &Path, index: &str, trust_project: bool) -> (Value, Value) {
     let report_dir = tempfile::tempdir_in(home).unwrap();
     let report = report_dir.path().join("gaps.json");
-    let result = nyx(home)
-        .arg("scan")
-        .arg(root)
+    let mut command = nyx(home);
+    command.arg("scan").arg(root);
+    if trust_project {
+        command.arg("--trust-project-config");
+    }
+    let result = command
         .args([
             "--index",
             index,
@@ -164,7 +167,7 @@ fn models_and_gaps_agree_across_languages_and_index_edits() {
         )
         .unwrap();
         for index in ["off", "auto", "auto"] {
-            let (findings, gaps) = scan(home.path(), &root, index);
+            let (findings, gaps) = scan(home.path(), &root, index, true);
             let mut differences = Vec::new();
             for (lang, ext, _) in CASES {
                 let got = finding_lines(&findings, ext);
@@ -183,6 +186,17 @@ fn models_and_gaps_agree_across_languages_and_index_edits() {
             );
         }
     }
+    fs::write(root.join("nyx.toml"), models("0")).unwrap();
+    let (trusted, _) = scan(home.path(), &root, "auto", true);
+    assert_eq!(finding_lines(&trusted, "py"), [5]);
+    let (untrusted, gaps) = scan(home.path(), &root, "auto", false);
+    assert_eq!(finding_lines(&untrusted, "py"), [5, 7]);
+    assert!(
+        gaps.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["language"] == "python" && row["callee"] == "blend")
+    );
 }
 
 #[test]
@@ -213,7 +227,7 @@ def composite(x, y):
     )
     .unwrap();
     for index in ["off", "auto", "auto"] {
-        let (_, gaps) = scan(home.path(), &root, index);
+        let (_, gaps) = scan(home.path(), &root, index, true);
         assert_eq!(
             gaps,
             serde_json::json!([{"language":"python","callee":"blend","callers":4,"files":1}])
@@ -238,7 +252,7 @@ fn project_model_inheritance_overrides_same_name_and_rejects_bad_entries() {
     let output = nyx(home.path())
         .arg("scan")
         .arg(&root)
-        .arg("--explain-config")
+        .args(["--trust-project-config", "--explain-config"])
         .assert()
         .success();
     let cfg: toml::Table =
@@ -291,7 +305,7 @@ fn locally_resolved_function_takes_precedence() {
     )
     .unwrap();
     fs::write(root.join("nyx.toml"), models("0")).unwrap();
-    let (findings, gaps) = scan(home.path(), &root, "auto");
+    let (findings, gaps) = scan(home.path(), &root, "auto", true);
     assert_eq!(finding_lines(&findings, "py"), [7]);
     assert!(
         !gaps
@@ -318,7 +332,7 @@ fn models_and_gaps_agree_on_qualified_names() {
         "[[analysis.languages.python.models]]\nfunction='palette.blend'\nreturns_from=[1]\n",
     )
     .unwrap();
-    let (findings, gaps) = scan(home.path(), &root, "auto");
+    let (findings, gaps) = scan(home.path(), &root, "auto", true);
     assert_eq!(finding_lines(&findings, "py"), [7]);
     assert_eq!(
         gaps,

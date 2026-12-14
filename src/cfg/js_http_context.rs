@@ -120,9 +120,8 @@ pub(crate) struct JsHttpRequestScope(
 );
 
 impl JsHttpRequestScope {
-    pub(crate) fn enter(project: Option<&JsHttpContracts>, path: &Path) -> Self {
-        let path = project.and_then(|_| path.canonicalize().ok());
-        let canonical = project.zip(path.as_ref());
+    pub(crate) fn enter(project: Option<&JsHttpContracts>, canonical_path: Option<&Path>) -> Self {
+        let canonical = project.zip(canonical_path);
         let contracts = canonical.and_then(|(p, file)| p.files.get(file)).cloned();
         let objects = canonical
             .and_then(|(p, file)| p.local_objects.get(file))

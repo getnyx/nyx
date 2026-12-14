@@ -65,7 +65,7 @@ pub fn handle_command(
         Commands::Scan {
             path,
             config_file,
-            no_project_config,
+            trust_project_config,
             explain_config,
             fingerprints,
             index,
@@ -133,10 +133,10 @@ pub fn handle_command(
             baseline_write,
             gate,
         } => {
-            let sources = if no_project_config {
-                Vec::new()
-            } else {
+            let sources = if trust_project_config || config_file.is_some() {
                 config.apply_project(Path::new(&path), config_file.as_deref())?
+            } else {
+                Vec::new()
             };
             if let Some(ref name) = profile {
                 config.apply_profile(name)?;
