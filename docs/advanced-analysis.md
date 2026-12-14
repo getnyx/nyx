@@ -127,6 +127,7 @@ When two branches set a value and a flag together, an immediate test of
 the flag can tell Nyx which value reaches each use.
 
 ```javascript
+let color, chosen;
 if (useInput) {
     color = input;
     chosen = true;
