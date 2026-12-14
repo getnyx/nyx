@@ -2010,7 +2010,10 @@ pub(super) fn transfer_call(
         }
     }
 
-    if !resolved_reference_writes.is_empty() && node_describes_call(info, callee) {
+    if !info.call.cpp_indirect_call
+        && !resolved_reference_writes.is_empty()
+        && node_describes_call(info, callee)
+    {
         apply_reference_writes(
             &resolved_reference_writes,
             args,

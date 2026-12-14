@@ -582,12 +582,6 @@ int run() {
 "#;
     assert!(!one(&rebind.replace("SINK_ARG", "old")));
     assert!(one(&rebind.replace("SINK_ARG", "cur")));
-    let indirect_rebind = rebind.replace(
-        "take_line(cur);",
-        "void (*load)(char *&) = &take_line; load(cur);",
-    );
-    assert!(!one(&indirect_rebind.replace("SINK_ARG", "old")));
-    assert!(one(&indirect_rebind.replace("SINK_ARG", "cur")));
     // The callee writes into the buffer the pointer addresses, which every
     // copy of the pointer and the array itself share.
     let through = r#"#include <stdio.h>
@@ -606,13 +600,6 @@ int run() {
     assert!(one(&through.replace("SINK_ARG", "old")));
     assert!(one(&through.replace("SINK_ARG", "cur")));
     assert!(one(&through.replace("SINK_ARG", "area")));
-    let indirect_fill = through.replace(
-        "fill_line(cur);",
-        "void (*load)(char *&) = &fill_line; (*load)(cur);",
-    );
-    for shared in ["old", "cur", "area"] {
-        assert!(one(&indirect_fill.replace("SINK_ARG", shared)), "{shared}");
-    }
 }
 
 #[test]
@@ -679,22 +666,42 @@ int run() {
     return system(SINK_ARG);
 }
 "#;
-    for call in [
-        "inspect(cur, cur);",
-        "void (*read)(char *&, char *&) = &inspect; read(cur, cur);",
-        "void (*read)(char *&, char *&) = &inspect; (*read)(cur, cur);",
-    ] {
-        let caller = caller.replace("inspect(cur, cur);", call);
-        for body in ["", "(void) a; (void) b;"] {
-            let caller = caller.replace("INSPECT_BODY", body);
-            assert!(one(&caller.replace("SINK_ARG", "saved")), "{call} {body}");
-            assert!(one(&caller.replace("SINK_ARG", "cur")), "{call} {body}");
-            assert!(
-                !one(&caller.replace("SINK_ARG", "unrelated")),
-                "{call} {body}"
-            );
-        }
+    for body in ["", "(void) a; (void) b;"] {
+        let caller = caller.replace("INSPECT_BODY", body);
+        assert!(one(&caller.replace("SINK_ARG", "saved")), "{body}");
+        assert!(one(&caller.replace("SINK_ARG", "cur")), "{body}");
+        assert!(!one(&caller.replace("SINK_ARG", "unrelated")), "{body}");
     }
+}
+
+#[test]
+fn indirect_reference_call_preserves_pointer_copies() {
+    let includes = "#include <stdio.h>\n#include <stdlib.h>\n";
+    let body = r#"static void inspect(char *&p) { (void)p; }
+int run() {
+    char line[64] = "date";
+    char *cur = line;
+    char *saved = cur;
+    void (*callback)(char *&) = &inspect;
+    callback(cur);
+    fgets(cur, 64, stdin);
+    return system(saved);
+}
+"#;
+    assert!(one(&format!("{includes}{body}")));
+    assert!(command_flow(&[
+        ("marker.hpp", "#pragma once\n"),
+        (
+            "main.cpp",
+            &format!("{includes}#include \"marker.hpp\"\n{body}")
+        ),
+    ]));
+    assert!(one(&format!("{includes}namespace example {{\n{body}}}\n")));
+    let extra_argument = body
+        .replace("char *&p)", "char *&p, int)")
+        .replace("callback)(char *&)", "callback)(char *&, int)")
+        .replace("callback(cur);", "(*callback)(cur, 0);");
+    assert!(one(&format!("{includes}{extra_argument}")));
 }
 
 #[test]

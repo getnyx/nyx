@@ -142,27 +142,30 @@ impl Drop for FileScope {
 /// The callee of the C / C++ call `call`, spelled `callee` from its syntax,
 /// as `CallMeta::callee` names it: a call through a local function pointer
 /// is named after the proven target function, or `(*name)` when the target
-/// is not proven.  Other calls keep `callee`.
+/// is not proven. Other calls keep `callee`. The second result indicates
+/// whether the call uses a local pointer.
 pub(in crate::cfg) fn spelled_callee(
     call: Node<'_>,
     callee: String,
     lang: &str,
     code: &[u8],
-) -> String {
+) -> (String, bool) {
     if !matches!(lang, "c" | "cpp") {
-        return callee;
+        return (callee, false);
     }
     match super::helpers::c_callee_local_pointer(call, &callee, code) {
         Some((name, func)) => {
-            proven_target(call, func, name, lang, code).unwrap_or_else(|| format!("(*{name})"))
+            let target =
+                proven_target(call, func, name, lang, code).unwrap_or_else(|| format!("(*{name})"));
+            (target, true)
         }
-        None => callee,
+        None => (callee, false),
     }
 }
 
 /// The proven target of the call `call` through the local pointer `name` of
 /// the function `func`.
-pub(super) fn proven_target(
+fn proven_target(
     call: Node<'_>,
     func: Node<'_>,
     name: &str,

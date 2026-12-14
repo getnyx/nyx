@@ -1014,23 +1014,23 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             _ => caller,
         };
         stack.extend(n.named_children(&mut n.walk()).map(|child| (child, caller)));
-        if matches!(n.fkind(), "identifier" | "field_identifier") {
-            if let Some((name, (declaration, _, _))) =
-                node_str(n, code).and_then(|name| candidates.get_key_value(name))
-                && n.start_byte() != *declaration
-                && !n.parent().is_some_and(|call| {
-                    call.fkind() == "call_expression"
-                        && call.child_by_field_name("function") == Some(n)
-                })
-            {
-                shadowed.insert(*name);
-            }
+        if !matches!(n.fkind(), "identifier" | "field_identifier") {
             continue;
         }
-        if n.fkind() != "call_expression" {
+        let Some((name, (declaration, after, formals))) =
+            node_str(n, code).and_then(|name| candidates.get_key_value(name))
+        else {
+            continue;
+        };
+        if n.start_byte() == *declaration {
             continue;
         }
-        let call = n;
+        let Some(call) = n.parent().filter(|call| {
+            call.fkind() == "call_expression" && call.child_by_field_name("function") == Some(n)
+        }) else {
+            shadowed.insert(*name);
+            continue;
+        };
         let Some(statement) = call
             .parent()
             .filter(|p| p.fkind() == "expression_statement")
@@ -1038,31 +1038,6 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
             continue;
         };
         let Some(caller) = caller.filter(|caller| named_function(*caller, code).is_some()) else {
-            continue;
-        };
-        let Some(callee) = call.child_by_field_name("function") else {
-            continue;
-        };
-        let Some(spelling) = node_str(callee, code) else {
-            continue;
-        };
-        let target;
-        let (name, proven_indirect) = if let Some((pointer, function)) =
-            super::helpers::c_callee_local_pointer(call, spelling, code)
-        {
-            let Some(proven) =
-                super::c_function_pointers::proven_target(call, function, pointer, "cpp", code)
-            else {
-                continue;
-            };
-            target = proven;
-            (target.as_str(), true)
-        } else if matches!(callee.fkind(), "identifier" | "field_identifier") {
-            (spelling, false)
-        } else {
-            continue;
-        };
-        let Some((name, (_, after, formals))) = candidates.get_key_value(name) else {
             continue;
         };
         let Some(arguments) = call.child_by_field_name("arguments") else {
@@ -1085,15 +1060,12 @@ fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
                         == Some(*formal)
             })
         {
-            result.push((*name, statement.start_byte(), proven_indirect));
+            result.push((*name, statement.start_byte()));
         }
     }
     result
         .into_iter()
-        // The callback proof already ruled out competing bindings for these calls.
-        .filter_map(|(name, offset, proven_indirect)| {
-            (proven_indirect || !shadowed.contains(name)).then_some(offset)
-        })
+        .filter_map(|(name, offset)| (!shadowed.contains(name)).then_some(offset))
         .collect()
 }
 
@@ -1283,7 +1255,10 @@ impl CppReferenceHeaders {
                 .filter(|node| node.fkind() == "function_definition" && !node.has_error());
             let mut bindings = None;
             for info in body.graph.node_weights_mut() {
-                if info.call.outer_callee.is_some() || info.call.receiver.is_some() {
+                if info.call.cpp_indirect_call
+                    || info.call.outer_callee.is_some()
+                    || info.call.receiver.is_some()
+                {
                     continue;
                 }
                 let Some(name) = info.call.callee.as_deref() else {
@@ -1407,7 +1382,10 @@ pub(super) fn mark_reference_arguments(bodies: &mut [super::BodyCfg], root: Node
     for body in bodies.iter_mut() {
         for idx in body.graph.node_indices() {
             let info = &mut body.graph[idx];
-            if info.call.outer_callee.is_some()
+            // Reference writebacks require a direct caller binding. A callback
+            // must keep aliases to the argument's existing storage connected.
+            if info.call.cpp_indirect_call
+                || info.call.outer_callee.is_some()
                 || (info.taint.labels.is_empty() && no_op_calls.contains(&info.ast.span.0))
             {
                 continue;

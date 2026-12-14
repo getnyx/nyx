@@ -2671,12 +2671,17 @@ pub(in crate::cfg) fn push_node<'a>(
     // whatever the pointer holds, so it must not resolve to an unrelated
     // function that happens to share the name in this or another file.  It
     // names the function the pointer holds when that function is proven.
+    let mut cpp_indirect_call = false;
     if labels.is_empty()
         && matches!(lang, "c" | "cpp")
         && let Some(cn) = call_ast
     {
-        callee =
-            callee.map(|c| super::super::c_function_pointers::spelled_callee(cn, c, lang, code));
+        callee = callee.map(|c| {
+            let (target, indirect) =
+                super::super::c_function_pointers::spelled_callee(cn, c, lang, code);
+            cpp_indirect_call = lang == "cpp" && indirect;
+            target
+        });
     }
     // A Go call the label rules know only through an import alias
     // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
@@ -3479,6 +3484,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3656,6 +3662,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,

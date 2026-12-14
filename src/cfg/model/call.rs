@@ -72,6 +72,10 @@ pub struct PythonReturnedClosure {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
+    /// Call through a C++ function pointer declared in the enclosing function.
+    /// Its callee may already name the resolved target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpp_indirect_call: bool,
     /// Format position of a resolved va_list call whose output can carry input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c_va_format: Option<u8>,
