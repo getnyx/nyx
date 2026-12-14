@@ -24,7 +24,7 @@ pub(super) fn narrow_siblings(
     };
     // A single SSA use can also stand for a comparison, a call or a
     // computation. Require the original condition to test this name.
-    let Some(test) = &condition.null_check else {
+    let (Some(test), Some(stores)) = (&condition.null_check, &condition.flag_assignments) else {
         return;
     };
     if !test.direct || test.var != name || block.body.iter().any(|i| !matches!(i.op, SsaOp::Nop)) {
@@ -48,7 +48,15 @@ pub(super) fn narrow_siblings(
         {
             return None;
         }
-        Some((value, node.assigned_bool?))
+        // An SSA constant by itself need not be the source-level store.
+        let offset = node.ast.span.0;
+        if offset == stores.true_at {
+            Some((value, true))
+        } else if offset == stores.false_at {
+            Some((value, false))
+        } else {
+            None
+        }
     };
     let (Some((va, x)), Some((vb, y))) = (literal(*a), literal(*b)) else {
         return;

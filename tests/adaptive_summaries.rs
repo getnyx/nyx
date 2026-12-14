@@ -67,6 +67,8 @@ fn selector_returns_follow_caller_arguments_and_indexed_edits() {
     let cfg = config();
     enable(true);
     all_languages(&cfg);
+    mutable_guards(&cfg);
+    shadowed_selectors(&cfg);
     let fresh = || observations(scan_no_index(&root, &cfg).unwrap());
     let indexed = || {
         observations(
@@ -178,6 +180,18 @@ def trial():
     fs::write(&palette, helper.replace("if a", "if not a")).unwrap();
     assert_eq!(indexed(), BTreeSet::from([6]));
     assert_eq!(indexed(), fresh());
+    // A same-name helper in palette is unrelated to the re-export.
+    fs::write(&palette, helper).unwrap();
+    let wrapper = root.join("wrapper.py");
+    let elsewhere = root.join("elsewhere.py");
+    fs::write(&elsewhere, "def other(a,x,y): return x\n").unwrap();
+    fs::write(&wrapper, "from elsewhere import other as choose\n").unwrap();
+    let reader_code = fs::read_to_string(&reader).unwrap();
+    fs::write(&reader, reader_code.replace("from palette", "from wrapper")).unwrap();
+    assert_eq!(fresh(), BTreeSet::from([6, 8]));
+    assert_eq!(indexed(), fresh());
+    fs::remove_file(wrapper).unwrap();
+    fs::remove_file(elsewhere).unwrap();
     fs::remove_file(palette).unwrap();
     fs::remove_file(reader).unwrap();
 
@@ -205,8 +219,9 @@ def trial(p):
     observe(c)
 "#;
     fs::write(root.join("colors.py"), py).unwrap();
-    // Unknown Python objects may have a stateful __bool__ method.
-    assert_eq!(fresh(), BTreeSet::from([18, 22]));
+    // Unknown objects can override __bool__, and named flags can be
+    // mutated through closures. Neither is proof of a fixed result.
+    assert_eq!(fresh(), BTreeSet::from([18, 20, 22]));
     // Even a capped recursive batch can use the local selector's exact return edges.
     let cycle = py.split("def trial").next().unwrap().to_owned()
         + r#"def trial(p):
@@ -429,4 +444,187 @@ observe($second);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// The first assignment is visible in the caller's SSA. The mutation is not.
+fn mutable_guards(cfg: &Config) {
+    for (ext, code) in [
+        (
+            "js",
+            r#"function choose(a, x, y) { if (a) return x; return y; }
+function trial() {
+    const x = paint();
+    const y = 'grey';
+    let f = false;
+    function flip() { f = true; }
+    flip();
+    const value = choose(f, x, y);
+    observe(value);
+}"#,
+        ),
+        (
+            "py",
+            r#"def choose(a, x, y):
+    if a: return x
+    return y
+
+def trial():
+    x = paint()
+    y = 'grey'
+    f = False
+    def flip():
+        nonlocal f
+        f = True
+    flip()
+    value = choose(f, x, y)
+    observe(value)"#,
+        ),
+        (
+            "rs",
+            r#"fn choose(a: bool, x: String, y: String) -> String { if a { return x; } return y; }
+fn trial() {
+    let x = paint();
+    let y = String::new();
+    let mut f = false;
+    let alias = &mut f;
+    *alias = true;
+    let value = choose(f, x, y);
+    observe(value);
+}"#,
+        ),
+        (
+            "php",
+            r#"<?php
+function choose($a, $x, $y) { if ($a) return $x; return $y; }
+function flip(&$flag) { $flag = true; }
+function trial() {
+    $x = paint();
+    $y = 'grey';
+    $f = false;
+    flip($f);
+    $value = choose($f, $x, $y);
+    observe($value);
+}"#,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(format!("colors.{ext}")), code).unwrap();
+        let line = code
+            .lines()
+            .position(|line| line.contains("observe("))
+            .unwrap()
+            + 1;
+        assert_eq!(
+            observations(scan_no_index(root.path(), cfg).unwrap()),
+            BTreeSet::from([line]),
+            "{ext}"
+        );
+    }
+}
+
+fn shadowed_selectors(cfg: &Config) {
+    let rust = r#"fn choose(a:bool,x:String,y:String) -> String {if a {return x;} return y;}
+fn other(_a:bool,x:String,_y:String) -> String {return x;}
+mod palette;
+fn trial() {
+    REBIND
+    let x = paint();
+    let y = String::new();
+    let v = choose(false,x,y);
+    observe(v);
+}
+fn paint() -> String { String::from("red") }
+fn observe(v:String) { println!("{v}"); }
+fn main() { trial(); }
+"#;
+    let ruby = r#"def choose(a,x,y)
+    if a
+        return x
+    end
+    return y
+end
+def other(a,x,y)
+    return x
+end
+alias choose other
+def trial()
+    x = paint()
+    y = 'grey'
+    v = choose(false,x,y)
+    observe(v)
+end
+def paint() 'red' end
+def observe(v) puts(v) end
+trial()
+"#;
+    let js = r#"import {choose} from './palette.js';
+function other(a,x,y) { return x; }
+function outer() {
+    const choose = other;
+    function trial() {
+        const x = paint();
+        const y = 'grey';
+        const v = choose(false,x,y);
+        observe(v);
+    }
+    trial();
+}
+function paint() { return 'red'; }
+function observe(v) { console.log(v); }
+outer();
+"#;
+    for (ext, code, support) in [
+        (
+            "rs",
+            rust.replace("REBIND", "use crate::other as choose;"),
+            ("palette.rs", ""),
+        ),
+        (
+            "rs",
+            rust.replace("REBIND", "use crate::palette::*;"),
+            (
+                "palette.rs",
+                "pub fn choose(_a:bool,x:String,_y:String) -> String { return x; }",
+            ),
+        ),
+        ("rb", ruby.to_owned(), ("unused.txt", "")),
+        (
+            "js",
+            js.to_owned(),
+            (
+                "palette.js",
+                "export function choose(a,x,y) { if (a) { return x; } return y; }",
+            ),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db = temp.path().join("index.sqlite");
+        fs::write(root.join(format!("main.{ext}")), &code).unwrap();
+        fs::write(root.join(support.0), support.1).unwrap();
+        let line = code
+            .lines()
+            .position(|line| line.trim() == "observe(v);" || line.trim() == "observe(v)")
+            .unwrap()
+            + 1;
+        let expected = BTreeSet::from([line]);
+        assert_eq!(
+            observations(scan_no_index(&root, cfg).unwrap()),
+            expected,
+            "{code}"
+        );
+        for _ in 0..2 {
+            let findings = scan_with_index_parallel(
+                "adaptive",
+                Indexer::init(&db).unwrap(),
+                cfg,
+                false,
+                &root,
+            )
+            .unwrap();
+            assert_eq!(observations(findings), expected, "{code}");
+        }
+    }
 }

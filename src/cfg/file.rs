@@ -440,6 +440,18 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         python_imports
     };
 
+    if crate::utils::analysis_options::adaptive_summaries()
+        && let Some(lang) = Lang::from_slug(if lang == "tsx" { "typescript" } else { lang })
+    {
+        crate::summary::selector::mark_direct_import_calls(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            lang,
+            &local_imports,
+        );
+    }
+
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
     // Only the operator policy labels environment reads as operator config
     // and needs each read's name checked.

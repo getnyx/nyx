@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 #[path = "selector_syntax.rs"]
 mod syntax;
-pub(crate) use syntax::extract;
+pub(crate) use syntax::{extract, mark_direct_import_calls};
 
 const TRUE: [u8; 3] = [0xf0, 0xcc, 0xaa];
 
@@ -29,26 +29,6 @@ fn definition(ssa: &SsaBody, value: SsaValue) -> Option<&SsaInst> {
         .body
         .iter()
         .find(|inst| inst.value == value)
-}
-
-fn constant_guard(caller: &SsaBody, value: SsaValue, text: &str) -> Option<bool> {
-    // Copy propagation can even erase a same-name computation (`p = !p`).
-    // The original definitions remain indexed after dead code elimination.
-    let name = caller.value_defs.get(value.0 as usize)?.var_name.as_ref()?;
-    if caller
-        .value_defs
-        .iter()
-        .filter(|d| d.var_name.as_ref() == Some(name))
-        .nth(1)
-        .is_some()
-    {
-        return None;
-    }
-    match text {
-        "true" | "True" => Some(true),
-        "false" | "False" => Some(false),
-        _ => None,
-    }
 }
 
 impl Selector {
@@ -117,7 +97,9 @@ impl Selector {
                 // preprocessor. C++ assignments may use a custom conversion.
                 [_] if matches!(lang, Lang::C | Lang::Go | Lang::Cpp) => continue,
                 [v] => match &definition(caller, *v)?.op {
-                    SsaOp::Const(Some(text)) => constant_guard(caller, *v, text)?,
+                    // One SSA definition does not rule out a write through
+                    // a closure, a mutable alias or a by-reference argument.
+                    // Only literals at this call prove a constant value.
                     SsaOp::Param { .. } if !caller.synthetic_externals.contains(v) => {
                         // PHP can coerce the same value differently for each
                         // formal. Python truth tests can invoke user code.
@@ -442,7 +424,7 @@ mod tests {
 
     #[test]
     fn unscoped_guards_do_not_erase_proven_constants_or_supply_payloads() {
-        let code = "def trial(p):\n    f = False\n    t = True\n    x = paint()\n    y = 'grey'\n    choose(f,p,t,x,y)\n";
+        let code = "def trial(p):\n    x = paint()\n    y = 'grey'\n    choose(False,p,True,x,y)\n";
         let (_, body) = lower("python", code);
         let mut caller = crate::ssa::lower_to_ssa(&body.graph, body.entry, None, true).unwrap();
         optimize_ssa(&mut caller, &body.graph, None);
@@ -462,7 +444,7 @@ mod tests {
             guards: vec![0, 1, 2],
             returns: vec![(3, 0x01), (4, 0xfe)],
         };
-        assert_eq!(s.feasible(&caller, args, node, Lang::Go), Some(0xff));
+        assert_eq!(s.feasible(&caller, args, node, Lang::Go), Some(0x0a));
         assert_eq!(
             s.feasible(&caller, args, node, Lang::JavaScript),
             Some(0x0a)
@@ -557,7 +539,7 @@ mod tests {
                 [
                     (Some(0x81), Some(0xff)),
                     (Some(0xa5), Some(0xff)),
-                    (Some(0x0c), Some(0x0c)),
+                    (None, None),
                     (Some(0x04), Some(0x04)),
                     (Some(0xff), Some(0xff)),
                     (None, None),

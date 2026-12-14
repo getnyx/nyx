@@ -720,6 +720,20 @@ pub(in crate::cfg) fn selector_arguments(call: Node, lang: &str, code: &[u8]) ->
     if direct(call, lang).is_none() {
         return Vec::new();
     }
+    if lang == "python"
+        && let Some(function) = call.child_by_field_name("function")
+        && let Ok(name) = function.utf8_text(code)
+        && let Some(path) = crate::ssa::type_facts::file_import_path(name)
+        && !crate::cfg::python_bindings::BINDINGS.with_borrow(|bindings| {
+            bindings
+                .as_ref()
+                .and_then(|b| b.qualify_imported(function, code))
+                .as_ref()
+                == Some(&path)
+        })
+    {
+        return Vec::new();
+    }
     let Some(args) = call.child_by_field_name("arguments") else {
         return Vec::new();
     };

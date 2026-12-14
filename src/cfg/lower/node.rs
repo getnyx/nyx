@@ -2565,12 +2565,6 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
 
-    let assigned_bool = if defines.is_some() && uses.is_empty() && rmw.is_none() {
-        literals::assigned_bool(ast, lang, code)
-    } else {
-        None
-    };
-
     let const_collection = rmw.is_none()
         && defines.is_some()
         && uses.is_empty()
@@ -2791,6 +2785,11 @@ pub(in crate::cfg) fn push_node<'a>(
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     } = condition_facts(ast, lang, code);
+    let flag_assignments = null_check
+        .as_ref()
+        .filter(|test| test.direct)
+        .and_then(|test| literals::flag_assignments(ast, &test.var, lang, code))
+        .map(Box::new);
 
     // Detect parameterized SQL queries: arg 0 is a string literal with
     // placeholder patterns ($1, ?, %s, :name) and >= 2 args present.
@@ -3556,6 +3555,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         js_record_read: None,
         js_record_operand: false,
+        selector_direct_import: false,
         bson_structure: None,
         bson_decode_destination: None,
         python_value,
@@ -3653,7 +3653,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
-        assigned_bool,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
@@ -3738,6 +3738,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         js_record_read: None,
         js_record_operand: false,
+        selector_direct_import: false,
         bson_structure: None,
         bson_decode_destination: None,
         python_value,
@@ -3838,7 +3839,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
-        assigned_bool,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
