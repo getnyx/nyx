@@ -84,7 +84,14 @@ enum Storage {
 
 /// Proven target of each local pointer of one function, by pointer name, with
 /// the byte span from the pointer's declaration to the end of its block.
-type FunctionTargets = BTreeMap<String, (String, usize, usize)>;
+type FunctionTargets = BTreeMap<String, FunctionTarget>;
+
+struct FunctionTarget {
+    name: String,
+    start: usize,
+    end: usize,
+    compound_scope: bool,
+}
 
 struct FileFunction {
     params: Params,
@@ -113,8 +120,6 @@ struct Cache {
     path: PathBuf,
     /// Proven pointer targets per function span.
     functions: BTreeMap<(usize, usize), FunctionTargets>,
-    /// Lexical bindings used to distinguish labeled C++ callbacks from direct calls.
-    cpp_bindings: BTreeMap<(usize, usize), super::cpp_references::Scan>,
 }
 
 thread_local! {
@@ -157,44 +162,23 @@ pub(in crate::cfg) fn spelled_callee(
     }
     match super::helpers::c_callee_local_pointer(call, &callee, code) {
         Some((name, func)) => {
-            let target =
-                proven_target(call, func, name, lang, code).unwrap_or_else(|| format!("(*{name})"));
+            let target = proven_target(call, func, name, lang, code, false)
+                .unwrap_or_else(|| format!("(*{name})"));
             (target, true)
         }
         None => (callee, false),
     }
 }
 
-/// Whether a labeled C++ call uses a local callable visible at its call site.
-pub(in crate::cfg) fn visible_cpp_local_callable(
+/// A labeled C++ call keeps its label and requires a proven callback binding
+/// in a braced block before reference-writeback analysis treats it as indirect.
+pub(in crate::cfg) fn proven_labeled_cpp_callback(
     call: Node<'_>,
     spelling: &str,
     code: &[u8],
 ) -> bool {
-    let Some((name, function)) = super::helpers::c_callee_local_pointer(call, spelling, code)
-    else {
-        return false;
-    };
-    if std::iter::successors(call.parent(), |node| node.parent())
-        .take_while(|&ancestor| ancestor != function)
-        .any(|ancestor| {
-            matches!(
-                ancestor.fkind(),
-                "lambda_expression" | "class_specifier" | "struct_specifier" | "union_specifier"
-            )
-        })
-    {
-        return false;
-    }
-    CURRENT.with_borrow_mut(|cell| {
-        let mut local = Cache::default();
-        let cache = cell.as_mut().unwrap_or(&mut local);
-        cache
-            .cpp_bindings
-            .entry((function.start_byte(), function.end_byte()))
-            .or_insert_with(|| super::cpp_references::scan(function, code))
-            .has_visible_declaration(name, call.start_byte())
-    })
+    super::helpers::c_callee_local_pointer(call, spelling, code)
+        .is_some_and(|(name, func)| proven_target(call, func, name, "cpp", code, true).is_some())
 }
 
 /// The proven target of the call `call` through the local pointer `name` of
@@ -205,6 +189,7 @@ fn proven_target(
     name: &str,
     lang: &str,
     code: &[u8],
+    require_compound_scope: bool,
 ) -> Option<String> {
     if !plain_identifier(name) {
         return None;
@@ -217,7 +202,6 @@ fn proven_target(
             functions,
             header_macros,
             path,
-            ..
         } = cell.as_mut().unwrap_or(&mut local);
         let file = file.get_or_insert_with(|| {
             let mut root = func;
@@ -238,12 +222,13 @@ fn proven_target(
         let targets = functions
             .entry((func.start_byte(), func.end_byte()))
             .or_insert_with(|| function_targets(func, lang, code, file));
-        let (target, start, end) = targets.get(name)?;
-        let functions = file.functions.get(target)?;
-        (call.start_byte() >= *start
-            && call.end_byte() <= *end
+        let target = targets.get(name)?;
+        let functions = file.functions.get(&target.name)?;
+        (call.start_byte() >= target.start
+            && call.end_byte() <= target.end
+            && (!require_compound_scope || target.compound_scope)
             && functions.iter().all(|f| f.params.accepts(arity)))
-        .then(|| target.clone())
+        .then(|| target.name.clone())
     })
 }
 
@@ -808,12 +793,12 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
         .iter()
         .filter_map(|(name, uses)| {
             let target = pointer_target(name, uses, lang, code, &parents)?;
-            let functions = file.functions.get(&target.0)?;
-            if file.macro_names.contains(&target.0)
-                || file.macro_words.contains(&target.0)
-                || declared.contains(target.0.as_str())
+            let functions = file.functions.get(&target.name)?;
+            if file.macro_names.contains(&target.name)
+                || file.macro_words.contains(&target.name)
+                || declared.contains(target.name.as_str())
                 || (lang == "cpp"
-                    && (file.cpp_ambiguous.contains(&target.0)
+                    && (file.cpp_ambiguous.contains(&target.name)
                         || !matches!(functions.as_slice(), [f]
                             if f.start <= func.start_byte() && func.end_byte() <= f.scope_end)))
             {
@@ -834,7 +819,7 @@ fn pointer_target<'t>(
     lang: &str,
     code: &[u8],
     parents: &Parents<'t>,
-) -> Option<(String, usize, usize)> {
+) -> Option<FunctionTarget> {
     let mut declaration = None;
     let mut targets = BTreeSet::new();
     for id in uses {
@@ -888,9 +873,10 @@ fn pointer_target<'t>(
     if targets.next().is_some() || target == name || !plain_identifier(target) {
         return None;
     }
-    Some((
-        target.to_string(),
-        declaration.start_byte(),
-        block.end_byte(),
-    ))
+    Some(FunctionTarget {
+        name: target.to_string(),
+        start: declaration.start_byte(),
+        end: block.end_byte(),
+        compound_scope: block.fkind() == "compound_statement",
+    })
 }

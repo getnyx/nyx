@@ -2687,7 +2687,7 @@ pub(in crate::cfg) fn push_node<'a>(
                 .child_by_field_name("function")
                 .and_then(|function| function.utf8_text(code).ok())
                 .is_some_and(|spelling| {
-                    super::super::c_function_pointers::visible_cpp_local_callable(
+                    super::super::c_function_pointers::proven_labeled_cpp_callback(
                         cn, spelling, code,
                     )
                 });

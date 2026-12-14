@@ -733,8 +733,21 @@ int run() {
 }
 "#;
     let unrelated = "{ void (*popen)(char *&) = &inspect; (void)popen; }";
-    for (before, after) in [(unrelated, ""), ("", unrelated)] {
-        let caller = caller.replace("BEFORE", before).replace("AFTER", after);
+    let prototype = format!("void popen(char *&); {unrelated}");
+    let callers = [
+        caller.replace("BEFORE", unrelated).replace("AFTER", ""),
+        caller.replace("BEFORE", "").replace("AFTER", unrelated),
+        caller.replace("BEFORE", &prototype).replace("AFTER", ""),
+        caller
+            .replace("int run()", "int run(bool flag)")
+            .replace("BEFORE", "")
+            .replace(
+                "popen(cur);",
+                "if (flag) void (*popen)(char *&) = &inspect; else popen(cur);",
+            )
+            .replace("AFTER", ""),
+    ];
+    for caller in callers {
         assert!(one(&caller.replace("SINK_ARG", "cur")));
         assert!(!one(&caller.replace("SINK_ARG", "saved")));
     }

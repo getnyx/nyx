@@ -116,19 +116,13 @@ fn scope_end(decl: Node<'_>, func: Node<'_>) -> usize {
 /// Every name declared in `func` outside nested lambdas and local classes,
 /// the reference bindings among them, and the names those nested bodies use.
 #[derive(Default)]
-pub(super) struct Scan {
+struct Scan {
     decls: BTreeMap<String, Vec<Decl>>,
     bindings: Vec<Binding>,
     nested_names: BTreeSet<String>,
 }
 
 impl Scan {
-    pub(super) fn has_visible_declaration(&self, name: &str, position: usize) -> bool {
-        self.decls
-            .get(name)
-            .is_some_and(|decls| visible(decls, position).is_some())
-    }
-
     fn add(
         &mut self,
         ident: Node<'_>,
@@ -195,7 +189,7 @@ fn builtin_pointer_type<'a>(decl: Node<'a>, mut d: Node<'a>) -> Option<Node<'a>>
     }
 }
 
-pub(super) fn scan(func: Node<'_>, code: &[u8]) -> Scan {
+fn scan(func: Node<'_>, code: &[u8]) -> Scan {
     let mut out = Scan::default();
     let mut stack = vec![(func, false)];
     while let Some((n, nested)) = stack.pop() {
