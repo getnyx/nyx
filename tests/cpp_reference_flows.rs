@@ -696,12 +696,15 @@ int run() {
         ("main.cpp", &caller.replace("BY_VALUE_OVERLOAD", by_value)),
         ("inspect.hpp", reference),
     ]));
-    assert!(command_flow(&[
-        (
-            "main.cpp",
-            &caller.replace("BY_VALUE_OVERLOAD", "#include \"value.hpp\""),
-        ),
-        ("inspect.hpp", reference),
-        ("value.hpp", by_value),
-    ]));
+    let header_caller = caller.replace("BY_VALUE_OVERLOAD", "#include \"value.hpp\"");
+    for header in [by_value, "void unrelated(), inspect(char *value);\n"] {
+        assert!(
+            command_flow(&[
+                ("main.cpp", &header_caller),
+                ("inspect.hpp", reference),
+                ("value.hpp", header),
+            ]),
+            "{header}"
+        );
+    }
 }

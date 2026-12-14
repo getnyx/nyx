@@ -969,7 +969,7 @@ pub struct CppReferenceHeaders(BTreeMap<PathBuf, BTreeMap<String, Vec<Signature>
 
 impl CppReferenceHeaders {
     pub(crate) fn collect(files: &[PathBuf]) -> Option<Self> {
-        use super::cpp_variadic_defaults::{file_items, named_function};
+        use super::cpp_variadic_defaults::file_items;
 
         if !files
             .iter()
@@ -1003,9 +1003,20 @@ impl CppReferenceHeaders {
                 {
                     continue;
                 }
-                if let Some((name, decl)) = named_function(item, &code)
-                    && let Some(params) = decl.child_by_field_name("parameters")
-                {
+                for declarator in item.children_by_field_name("declarator", &mut item.walk()) {
+                    let Some(decl) = super::params::c_function_declarator_from(declarator) else {
+                        continue;
+                    };
+                    let Some(name) = decl
+                        .child_by_field_name("declarator")
+                        .filter(|name| name.kind() == "identifier")
+                        .and_then(|name| node_str(name, &code))
+                    else {
+                        continue;
+                    };
+                    let Some(params) = decl.child_by_field_name("parameters") else {
+                        continue;
+                    };
                     by_name
                         .entry(name.to_owned())
                         .or_default()
