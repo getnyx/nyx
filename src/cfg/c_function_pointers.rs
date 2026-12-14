@@ -18,7 +18,8 @@
 //! declaration or outside its block, functions with inline assembly, a target
 //! whose name the function declares again (a parameter, local or nested
 //! function), and two or more distinct targets. C++ additionally requires
-//! an unambiguous free-function binding and built-in pointer tests.
+//! an unambiguous free-function binding and built-in pointer tests. The
+//! macro scan requires ordinary identifiers and does not join physical lines.
 use super::fast_kind::FastKind;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -154,6 +155,9 @@ fn proven_target(
     lang: &str,
     code: &[u8],
 ) -> Option<String> {
+    if !plain_identifier(name) {
+        return None;
+    }
     let arity = call_arity(call)?;
     CURRENT.with_borrow_mut(|cell| {
         let mut local = Cache::default();
@@ -294,12 +298,25 @@ fn unqualified_name(mut n: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+fn plain_identifier(name: &str) -> bool {
+    name.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 fn macro_tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
 }
 
 fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
+    // Splicing can hide a directive or change the spelling of a token before
+    // macro expansion. These facts are derived from the unspliced source.
+    if code
+        .split_inclusive(|&byte| byte == b'\n')
+        .any(|line| line.ends_with(b"\\\n") || line.ends_with(b"\\\r\n"))
+    {
+        return FileFacts::default();
+    }
     let mut facts = FileFacts::default();
     let cpp = lang == "cpp";
     let has_macros = code.windows(b"define".len()).any(|w| w == b"define");
@@ -359,6 +376,9 @@ fn file_facts(root: Node<'_>, lang: &str, code: &[u8]) -> FileFacts {
             "preproc_def" | "preproc_function_def" => {
                 if let Some(name) = n.child_by_field_name("name") {
                     let name = text(name, code);
+                    if !plain_identifier(name) {
+                        return FileFacts::default();
+                    }
                     facts.macro_names.insert(name.to_string());
                     if let Some(v) = n.child_by_field_name("value") {
                         let replacement = text(v, code);
@@ -765,7 +785,7 @@ fn pointer_target<'t>(
     }
     let mut targets = targets.into_iter();
     let target = targets.next()?;
-    if targets.next().is_some() || target == name {
+    if targets.next().is_some() || target == name || !plain_identifier(target) {
         return None;
     }
     Some((

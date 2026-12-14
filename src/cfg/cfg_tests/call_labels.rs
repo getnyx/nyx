@@ -1395,6 +1395,16 @@ void f(char *s) {
 }
 ",
         ),
+        // GNU extended identifiers do not match the ordinary macro-token scan.
+        (
+            "c",
+            "#define RESET() (cb$1 = other)\nvoid f(char *s) {\n void (*cb$1)(char *) = run;\n RESET();\n cb$1(s);\n}\n",
+        ),
+        // A physical line splice can hide a macro directive from the parser.
+        (
+            "c",
+            "#de\\\nfine run other\nvoid f(char *s) {\n void (*h)(char *) = run;\n h(s);\n}\n",
+        ),
         // Token paste can write a pointer without spelling its name.
         (
             "c",
