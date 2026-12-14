@@ -396,12 +396,18 @@ impl Default for DatabaseConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ModelGapReport {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) written: std::sync::Arc<std::sync::OnceLock<same_file::Handle>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct OutputConfig {
     /// CLI-only destination. A project configuration cannot request file writes.
     #[serde(skip)]
-    pub model_gaps: Option<std::path::PathBuf>,
+    pub model_gaps: Option<ModelGapReport>,
 
     /// The default output format.
     pub default_format: OutputFormat,

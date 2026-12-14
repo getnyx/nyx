@@ -33,15 +33,22 @@ pub(super) fn build_and_analyse_call_graph(
         sccs = cg_analysis.sccs.len(),
         "call graph built"
     );
-    if let Some(path) = &cfg.output.model_gaps {
-        let report = call_graph.model_priorities(cfg);
-        let bytes = serde_json::to_vec_pretty(&report).map_err(std::io::Error::other)?;
+    if let Some(report) = &cfg.output.model_gaps {
+        let rows = call_graph.model_priorities(cfg);
+        let bytes = serde_json::to_vec_pretty(&rows).map_err(std::io::Error::other)?;
         use std::io::Write;
-        std::fs::File::create_new(path)
-            .and_then(|mut file| file.write_all(&bytes))
+        let written = std::fs::File::create_new(&report.path)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                same_file::Handle::from_file(file)
+            })
             .map_err(|e| {
-                std::io::Error::new(e.kind(), format!("cannot write {} ({e})", path.display()))
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot write {} ({e})", report.path.display()),
+                )
             })?;
+        let _ = report.written.set(written);
     }
     Ok((call_graph, cg_analysis))
 }

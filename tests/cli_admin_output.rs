@@ -205,17 +205,30 @@ fn model_gaps_rank_callers_on_fresh_and_cached_scans() {
     fs::create_dir(&root).unwrap();
     fs::write(
         root.join("a.py"),
-        "def red(x):\n    blend(x)\n    blend(x)\n    tint(x)\n",
+        "def red(items, x):
+    items.append(x)
+    items[0] = x
+    blend(items[0])
+    blend(x)
+",
     )
     .unwrap();
     fs::write(root.join("b.py"), "def blue(x):\n    blend(x)\n").unwrap();
 
-    for (i, mode) in ["off", "auto", "auto"].iter().enumerate() {
+    let scans = [
+        ("full", "off"),
+        ("full", "auto"),
+        ("full", "auto"),
+        ("cfg", "off"),
+        ("taint", "rebuild"),
+    ];
+    for (i, (mode, index)) in scans.into_iter().enumerate() {
         let report = home.path().join(format!("models-{i}.json"));
         let assert = nyx(home.path())
             .arg("scan")
             .arg(&root)
-            .args(["--index", mode, "--format", "json", "--model-gaps"])
+            .args(["--mode", mode, "--index", index])
+            .args(["--format", "json", "--model-gaps"])
             .arg(&report)
             .assert()
             .success();
@@ -226,8 +239,7 @@ fn model_gaps_rank_callers_on_fresh_and_cached_scans() {
         assert_eq!(
             rows,
             serde_json::json!([
-                {"language":"python", "callee":"blend", "callers":2, "files":2},
-                {"language":"python", "callee":"tint", "callers":1, "files":1}
+                {"language":"python", "callee":"blend", "callers":2, "files":2}
             ])
         );
     }
@@ -242,4 +254,84 @@ fn model_gaps_rank_callers_on_fresh_and_cached_scans() {
         .failure()
         .stderr(predicate::str::contains("cannot write"));
     assert_eq!(fs::read_to_string(occupied).unwrap(), "keep");
+}
+
+#[test]
+fn model_gaps_rejects_the_baseline_output_path_before_writing() {
+    let home = tempfile::tempdir().unwrap();
+    let output = home.path().join("out.json");
+    nyx(home.path())
+        .current_dir(home.path())
+        .args(["scan", ".", "--model-gaps", "out.json", "--baseline-write"])
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--model-gaps and --baseline-write",
+        ));
+    assert!(!output.exists());
+}
+
+#[test]
+fn model_gaps_keeps_the_report_when_baseline_symlink_aliases_it() {
+    let home = tempfile::tempdir().unwrap();
+    let report = home.path().join("models.json");
+    let baseline = home.path().join("baseline.json");
+    std::os::unix::fs::symlink("models.json", &baseline).unwrap();
+    check_model_gaps_output_alias(home.path(), &report, &baseline);
+}
+
+#[test]
+fn model_gaps_keeps_the_report_when_baseline_parent_creation_aliases_it() {
+    let home = tempfile::tempdir().unwrap();
+    let report = home.path().join("models.json");
+    let baseline = home.path().join("new-dir").join("..").join("models.json");
+    check_model_gaps_output_alias(home.path(), &report, &baseline);
+}
+
+fn check_model_gaps_output_alias(home: &Path, report: &Path, baseline: &Path) {
+    let input = home.join("a.py");
+    fs::write(&input, "def one(x):\n    blend(x)\n").unwrap();
+    nyx(home)
+        .arg("scan")
+        .arg(input)
+        .args(["--index", "off", "--model-gaps"])
+        .arg(report)
+        .arg("--baseline-write")
+        .arg(baseline)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--model-gaps and --baseline-write",
+        ));
+    let rows: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"language":"python", "callee":"blend", "callers":1, "files":1}
+        ])
+    );
+}
+
+#[test]
+fn model_gaps_can_write_alongside_a_separate_baseline() {
+    let home = tempfile::tempdir().unwrap();
+    let input = home.path().join("a.py");
+    let report = home.path().join("models.json");
+    let baseline = home.path().join("baseline.json");
+    fs::write(&input, "def one(x): blend(x)\n").unwrap();
+    fs::write(&baseline, "longer than the new contents").unwrap();
+    nyx(home.path())
+        .arg("scan")
+        .arg(&input)
+        .args(["--index", "off", "--model-gaps"])
+        .arg(&report)
+        .arg("--baseline-write")
+        .arg(&baseline)
+        .assert()
+        .success();
+    let rows: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(rows[0]["callee"], "blend");
+    let entries: serde_json::Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+    assert_eq!(entries, serde_json::json!([]));
 }

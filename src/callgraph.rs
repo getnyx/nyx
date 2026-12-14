@@ -138,9 +138,26 @@ impl CallGraph {
 }
 
 fn has_call_model(language: Lang, callee: &str, rules: &LangAnalysisRules) -> bool {
+    use crate::ssa::pointsto::classify_container_op;
     use crate::symex::strings::{classify_string_method, classify_transform_method};
     let lang = language.as_str();
-    !labels::classify_all_ctx(lang, callee, Some(&rules.extra_labels), None).is_empty()
+    // CFG lowering assigns these calls their semantics directly. Other
+    // double-underscore names can be genuine user-defined functions.
+    matches!(
+        callee,
+        "__index_get__"
+            | "__index_set__"
+            | "__selected_property_write__"
+            | "__flask_html_body__"
+            | "__python_session_store__"
+            | "__go_session_claim__"
+            | "__go_session_key__"
+            | "__nest_html_body__"
+            | "__nest_redirect__"
+            | "__spring_html_body__"
+            | "__spring_redirect__"
+    ) || classify_container_op(callee, language).is_some()
+        || !labels::classify_all_ctx(lang, callee, Some(&rules.extra_labels), None).is_empty()
         || !labels::classify_gated_sink(lang, callee, |_| None, |_| None, |_| true).is_empty()
         || labels::arg_propagation(lang, callee).is_some()
         || labels::output_param_source_positions(lang, callee).is_some()
@@ -2231,7 +2248,9 @@ mod tests {
                 "input",
                 "len",
                 "asyncio.gather",
-                "custom_format",
+                "__flask_html_body__",
+                "__python_session_store__",
+                "__custom_format__",
                 "factory(1).render",
                 "",
             ],
@@ -2240,7 +2259,7 @@ mod tests {
         let mut config = Config::default();
         let rows = graph.model_priorities(&config);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].callee, "custom_format");
+        assert_eq!(rows[0].callee, "__custom_format__");
         config
             .analysis
             .languages
@@ -2248,7 +2267,7 @@ mod tests {
             .or_default()
             .rules
             .push(ConfigLabelRule {
-                matchers: vec!["custom_format".into()],
+                matchers: vec!["__custom_format__".into()],
                 kind: RuleKind::Sanitizer,
                 cap: CapName::HtmlEscape,
                 case_sensitive: true,
