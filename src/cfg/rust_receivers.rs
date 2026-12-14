@@ -313,7 +313,7 @@ fn pattern_binds(pattern: Node, name: &str, code: &[u8]) -> bool {
 
 /// The declaration of a name visible at a use: a `let` with its annotation
 /// and initialiser, or a function formal with its type.
-enum Declared<'t> {
+pub(super) enum Declared<'t> {
     Let {
         ty: Option<Node<'t>>,
         value: Option<Node<'t>>,
@@ -324,7 +324,7 @@ enum Declared<'t> {
 /// Resolve the local or formal `name` visible at `from`.  `None` when the
 /// name is bound by a pattern other than a single identifier, or by a closure
 /// formal or a `for` / `match` / `if let` pattern, which shadow it.
-fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option<Declared<'t>> {
+pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option<Declared<'t>> {
     let mut child = from;
     let mut cur = from.parent();
     while let Some(p) = cur {
@@ -365,6 +365,17 @@ fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option<Declared<'
                 if p.child_by_field_name("pattern")
                     .is_some_and(|pat| pattern_binds(pat, name, code))
                 {
+                    return None;
+                }
+            }
+            "if_expression" | "while_expression" => {
+                if p.child_by_field_name("condition").is_some_and(|cond| {
+                    cond.fkind() == "let_condition"
+                        && child.start_byte() >= cond.end_byte()
+                        && cond
+                            .child_by_field_name("pattern")
+                            .is_some_and(|pat| pattern_binds(pat, name, code))
+                }) {
                     return None;
                 }
             }

@@ -209,6 +209,16 @@ pub(in crate::cfg) fn push_node<'a>(
             labels.push(DataLabel::Sink(Cap::XPATH_INJECTION));
         }
     }
+    let rust_xpath = (lang == "rust")
+        .then(|| scope.and_then(|root| rust_xpath::statement_sink(root, code)))
+        .flatten();
+    if let Some((call, _)) = rust_xpath
+        && let Some((callee, span)) = call_node_ident_with_span(call, lang, code)
+    {
+        text = callee;
+        inner_text_span = Some(span);
+        labels.push(DataLabel::Sink(Cap::XPATH_INJECTION));
+    }
 
     // `let v: Box<dyn Plugin> = toml::from_str(&s)?;` picks the concrete type
     // from the document exactly like the turbofish form, but the dyn target
@@ -928,6 +938,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // Hoist call-node lookup: reused for gated sinks and arg_uses.
     let mut call_ast = java_xpath_call
         .or(rust_native_sink.map(|(call, _)| call))
+        .or(rust_xpath.map(|(call, _)| call))
         .or_else(|| scope.and_then(|s| find_call_node(s, lang)));
     if lang == "python"
         && let Some((start, end)) = inner_callee_span
@@ -1199,6 +1210,7 @@ pub(in crate::cfg) fn push_node<'a>(
     }
     let mut sink_payload_args = go_log_positions
         .or(java_response_format_payload)
+        .or_else(|| rust_xpath.map(|(_, slot)| vec![slot]))
         .or_else(|| {
             (java_batch_sink
                 || java_xpath_call.is_some()
@@ -2799,6 +2811,7 @@ pub(in crate::cfg) fn push_node<'a>(
         || sqlite_prepare_sink.is_some()
         || django_html_write_payload.is_some()
         || java_xpath_call.is_some()
+        || rust_xpath.is_some()
         || xpath_gate_labelled
         || pathlib_operand.is_some()
         || go_template_inputs.is_some()
@@ -2948,6 +2961,18 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    if let Some((call, slot)) = rust_xpath
+        && let Some(payload) = arg_uses.get_mut(slot)
+        && let Some(arg) = call.child_by_field_name("arguments").and_then(|args| {
+            args.named_children(&mut args.walk())
+                .filter(|arg| !arg.is_extra())
+                .nth(slot)
+        })
+    {
+        payload.extend(literals::extract_rust_format_macro_named_idents_in(
+            arg, code,
+        ));
+    }
     #[cfg(not(feature = "dynamic"))]
     let python_value = if let Some(predicate) = python_predicate {
         arg_uses = predicate.arg_uses;

@@ -94,7 +94,16 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
             sinks
         }
 
-        "rust" => rust_native_calls::nested_sinks(ast, code),
+        "rust" => {
+            let mut sinks = rust_native_calls::nested_sinks(ast, code);
+            let next = rust_xpath::nested_sinks(ast, code);
+            if !next.is_empty() {
+                sinks.extend(next);
+                sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));
+                sinks.dedup();
+            }
+            sinks
+        }
         "java" => java_xpath::nested_sinks(ast, code),
         "go" => {
             let mut sinks = language::go::mixed_go_template_sinks(
