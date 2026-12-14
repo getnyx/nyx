@@ -1,5 +1,7 @@
 #[path = "rust_box_borrow.rs"]
 pub(crate) mod box_borrow;
+#[path = "rust_crypto.rs"]
+pub(crate) mod crypto;
 #[path = "rust_parsed_addresses.rs"]
 pub(crate) mod parsed_addresses;
 use crate::evidence::Confidence;
@@ -12,6 +14,7 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// Patterns here focus on **unsafe memory**, **panicking APIs**, and structural
 /// code-quality signals specific to Rust.
 pub const PATTERNS: &[Pattern] = &[
+    crypto::WEAK_RANDOM,
     // ── Tier A: Memory Safety (unsafe) ─────────────────────────────────
     Pattern {
         id: "rs.memory.transmute",
