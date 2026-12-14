@@ -2800,6 +2800,11 @@ pub(in crate::cfg) fn push_node<'a>(
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     } = condition_facts(ast, lang, code);
+    let flag_assignments = null_check
+        .as_ref()
+        .filter(|test| test.direct)
+        .and_then(|test| literals::flag_assignments(ast, &test.var, lang, code))
+        .map(Box::new);
 
     // Detect parameterized SQL queries: arg 0 is a string literal with
     // placeholder patterns ($1, ?, %s, :name) and >= 2 args present.
@@ -3665,6 +3670,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
@@ -3852,6 +3858,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {

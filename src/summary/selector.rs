@@ -238,6 +238,40 @@ mod tests {
     }
 
     #[test]
+    fn conditional_values_and_chained_tests_share_guard_masks() {
+        for (lang, code) in [
+            (
+                "python",
+                "def choose(a,b,x,y):\n    return x if a else (y if b else x)\n",
+            ),
+            (
+                "python",
+                "def choose(a,b,x,y):\n    if a: return x\n    elif b: return y\n    else: return x\n",
+            ),
+            (
+                "php",
+                "<?php function choose($a,$b,$x,$y){if($a) return $x; elseif($b) return $y; else return $x;}",
+            ),
+            (
+                "javascript",
+                "function choose(a,b,x,y){return a ? x : (!(b) ? (x) : y);}",
+            ),
+            (
+                "ruby",
+                "def choose(a,b,x,y)\n return x if a\n b ? y : x\nend\n",
+            ),
+            (
+                "rust",
+                "fn choose(a:bool,b:bool,x:i32,y:i32)->i32{return if a {x} else if b {y} else {x};}",
+            ),
+        ] {
+            let s = selector(lang, code).unwrap_or_else(|| panic!("{lang}: {code}"));
+            assert_eq!(s.guards, [0, 1]);
+            assert_eq!(s.returns, [(2, 0xf3), (3, 0x0c)]);
+        }
+    }
+
+    #[test]
     fn rejects_effectful_signatures_and_hidden_initializers() {
         for (lang, code) in [
             (
@@ -355,13 +389,37 @@ mod tests {
             "if (a) { x++; return x; } return y;",
             "if (a) { if (a) return x; } return y;",
             "if (a) if (b) if (c) if (d) return x; return y;",
+            "return a ? log(x) : y;",
+            "return a ? x : (y, x);",
+            "return !!a ? x : y;",
+            "return a ? (a ? x : y) : y;",
+            "a ? x : y;",
         ] {
             let code = format!("function choose(a,b,c,d,x,y) {{ {body} }}");
             assert!(selector("javascript", &code).is_none(), "{body}");
         }
-        let deleted =
-            "def choose(a,x,y):\n    if a:\n        del x\n        return x\n    return y\n";
-        assert!(selector("python", deleted).is_none());
+        for (lang, code) in [
+            (
+                "python",
+                "def choose(a,x,y):\n    if a:\n        del x\n        return x\n    return y\n",
+            ),
+            (
+                "python",
+                "def choose(a,x,y):\n    return (x if a else y),\n",
+            ),
+            ("php", "<?php function choose($a,$x,$y){return $a ?: $y;}"),
+            (
+                "ruby",
+                "def choose(a,x,y)\n if a then x else return y end\n y\nend\n",
+            ),
+            (
+                "ruby",
+                "def choose(a,x,y)\n return (if a then x end)\n y\nend\n",
+            ),
+            ("rust", "fn choose(a:bool,x:i32,y:i32){if a {x;} else {y;}}"),
+        ] {
+            assert!(selector(lang, code).is_none(), "{code}");
+        }
     }
 
     #[test]

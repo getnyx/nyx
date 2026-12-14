@@ -15,6 +15,9 @@ use crate::cfg::*;
 pub struct NullCheck {
     pub var: String,
     pub null_on_true: bool,
+    /// The expression tests the name itself, possibly negated, without a comparison.
+    #[serde(default)]
+    pub direct: bool,
 }
 
 impl NullCheck {

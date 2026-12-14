@@ -4242,6 +4242,7 @@ mod tests {
             condition_negated: false,
             null_check: Some(crate::cfg::NullCheck {
                 var: "f".into(),
+                direct: true,
                 null_on_true: false,
             }),
             ..Default::default()
@@ -4305,6 +4306,7 @@ mod tests {
             condition_negated: true,
             null_check: Some(crate::cfg::NullCheck {
                 var: "f".into(),
+                direct: true,
                 null_on_true: true,
             }),
             ..Default::default()
@@ -4406,6 +4408,7 @@ mod tests {
             condition_vars: vec!["err".into()],
             null_check: Some(crate::cfg::NullCheck {
                 var: "err".into(),
+                direct: false,
                 null_on_true: false,
             }),
             ..Default::default()
