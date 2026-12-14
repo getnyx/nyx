@@ -1723,13 +1723,18 @@ pub fn extract_ssa_func_summary_full(
     let all_param_values: std::collections::HashSet<SsaValue> =
         param_info.iter().map(|(_, _, v)| *v).collect();
 
-    let return_mask = straight_line_return_mask(
-        ssa,
-        cfg,
-        param_count,
-        formal_destructured_fields,
-        base_aliases,
-    );
+    // The per-parameter probes also record writes through reference parameters.
+    let return_mask = if out_reference_params.is_some_and(|params| !params.is_empty()) {
+        None
+    } else {
+        straight_line_return_mask(
+            ssa,
+            cfg,
+            param_count,
+            formal_destructured_fields,
+            base_aliases,
+        )
+    };
 
     // For each return block whose returned value is not itself a parameter:
     // the parameters that value depends on (see
@@ -4248,6 +4253,44 @@ mod tests {
         )
         .unwrap();
         (lang, ssa, body)
+    }
+
+    #[test]
+    fn straight_line_return_keeps_reference_parameter_write() {
+        let (lang, ssa, body) = lower_summary_example(
+            "paint.cpp",
+            "int paint(int shade, int &out) { out = shade; return shade; }",
+        );
+        let params = &body.meta.params;
+        assert_eq!(
+            straight_line_return_mask(&ssa, &body.graph, params.len(), None, None),
+            Some(1)
+        );
+        let summary = extract_ssa_func_summary_full(
+            &ssa,
+            &body.graph,
+            &FuncSummaries::default(),
+            None,
+            lang,
+            "paint.cpp",
+            &crate::state::symbol::SymbolInterner::from_cfg(&body.graph),
+            params.len(),
+            None,
+            None,
+            Some(params),
+            None,
+            None,
+            None,
+            None,
+            Some(&body.meta.out_reference_params),
+        );
+        assert!(
+            summary
+                .reference_writes
+                .params
+                .iter()
+                .any(|&(from, to, caps)| from == 0 && to == 1 && !caps.is_empty())
+        );
     }
 
     #[test]
