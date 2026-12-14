@@ -1,5 +1,5 @@
 use crate::errors::NyxResult;
-use crate::utils::config::{AnalysisRulesConfig, CapName, Config, ConfigLabelRule, RuleKind};
+use crate::utils::config::{CapName, Config, ConfigLabelRule, RuleKind};
 use console::style;
 use std::fs;
 use std::path::Path;
@@ -292,29 +292,97 @@ fn read_local_config(path: &Path) -> NyxResult<Config> {
         .map_err(|error| format!("Could not parse {} ({error})", path.display()).into())
 }
 
-/// Write only the non-default portions to nyx.local.
+/// Patch changed keys in the original document. Re-serializing Config would
+/// drop comments, fields unknown to this version, and explicit defaults.
 pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
-    // Write analysis + profiles + server settings to nyx.local.
-    let mut local = Config {
-        analysis: config.analysis.clone(),
-        profiles: config.profiles.clone(),
-        server: config.server.clone(),
-        ..Config::default()
-    };
+    use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-    // Strip empty language entries
-    local.analysis.languages.retain(|_, v| {
-        !v.rules.is_empty() || !v.terminators.is_empty() || !v.event_handlers.is_empty()
-    });
-
-    // If no analysis rules and no disabled rules, clear the analysis section
-    if local.analysis.languages.is_empty() && local.analysis.disabled_rules.is_empty() {
-        local.analysis = AnalysisRulesConfig::default();
+    #[derive(Clone, Copy)]
+    enum Scope {
+        Config,
+        Profiles,
+        Nested,
     }
 
-    let toml_str =
-        toml::to_string_pretty(&local).map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(path, toml_str)?;
+    impl Scope {
+        fn child(self, key: &str) -> Self {
+            if matches!(self, Self::Config) && key == "profiles" {
+                Self::Profiles
+            } else {
+                Self::Nested
+            }
+        }
+    }
+
+    fn patch(out: &mut dyn TableLike, before: &dyn TableLike, after: &dyn TableLike, scope: Scope) {
+        let empty = Table::new();
+        for (key, value) in before.iter() {
+            if after.contains_key(key) {
+                continue;
+            }
+            if !matches!(scope, Scope::Profiles)
+                && let Some(previous) = value.as_table_like()
+                && let Some(target) = out.get_mut(key).and_then(Item::as_table_like_mut)
+            {
+                // A sparse table is absent when its last customized value
+                // returns to the default. Remove only previously changed keys.
+                patch(target, previous, &empty, scope.child(key));
+                if !target.is_empty() {
+                    continue;
+                }
+            }
+            out.remove(key);
+        }
+        for (key, value) in after.iter() {
+            let previous = before.get(key);
+            if let (Some(target), Some(new)) = (
+                out.get_mut(key).and_then(|t| t.as_table_like_mut()),
+                value.as_table_like(),
+            ) {
+                // The source can contain explicit defaults or unknown keys
+                // even when its entire subtree is absent from the diff.
+                let old = previous.and_then(|t| t.as_table_like()).unwrap_or(&empty);
+                patch(target, old, new, scope.child(key));
+            } else if !previous.is_some_and(|old| {
+                // Converting arrays of tables to inline values includes their
+                // contents and nested tables, unlike Item's display form.
+                let text = |item: &Item| item.clone().into_value().ok().map(|v| v.to_string());
+                text(old) == text(value)
+            }) {
+                out.insert(key, value.clone());
+            }
+        }
+    }
+
+    let original = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let old: Config = toml::from_str(&original).map_err(|e| e.to_string())?;
+    let document = |text: &str| text.parse::<DocumentMut>().map_err(|e| e.to_string());
+    let mut edited = document(&original)?;
+    // Server callers hold an effective config that can include temporary
+    // profile values. Only these three sections are writable through this API.
+    let editable = |cfg: &Config| Config {
+        analysis: cfg.analysis.clone(),
+        profiles: cfg.profiles.clone(),
+        server: cfg.server.clone(),
+        ..Config::default()
+    };
+    let before = document(&diff_from_defaults_toml(&editable(&old))?)?;
+    let after = document(&diff_from_defaults_toml(&editable(config))?)?;
+    patch(
+        edited.as_table_mut(),
+        before.as_table(),
+        after.as_table(),
+        Scope::Config,
+    );
+    let updated = edited.to_string();
+    if original != updated {
+        toml::from_str::<Config>(&updated).map_err(|e| e.to_string())?;
+        fs::write(path, updated)?;
+    }
     Ok(())
 }
 
@@ -333,14 +401,62 @@ mod tests {
             "html_escape",
         )
         .unwrap();
+        add_rule(
+            dir.path(),
+            "javascript",
+            "escapeText",
+            "sanitizer",
+            "html_escape",
+        )
+        .unwrap();
 
         let content = fs::read_to_string(dir.path().join("nyx.local")).unwrap();
         let config: Config = toml::from_str(&content).unwrap();
         let js = config.analysis.languages.get("javascript").unwrap();
-        assert_eq!(js.rules.len(), 1);
+        assert_eq!(js.rules.len(), 2);
         assert_eq!(js.rules[0].matchers, vec!["escapeHtml"]);
         assert_eq!(js.rules[0].kind, RuleKind::Sanitizer);
         assert_eq!(js.rules[0].cap, CapName::HtmlEscape);
+        assert_eq!(js.rules[1].matchers, vec!["escapeText"]);
+    }
+
+    #[test]
+    fn editing_a_rule_preserves_unrelated_user_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = r#"# local choices
+[scanner]
+mode = "ast"
+[output]
+max_low = 73
+[analysis.engine]
+adaptive_summaries = false
+[analysis.languages.python.auth]
+enabled = false
+[future]
+keep_me = true
+"#;
+        fs::write(&path, original).unwrap();
+        add_terminator(dir.path(), "javascript", "finish").unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        assert!(new.contains("# local choices"));
+        let before: toml::Value = toml::from_str(original).unwrap();
+        let mut after: toml::Value = toml::from_str(&new).unwrap();
+        after["analysis"]["languages"]
+            .as_table_mut()
+            .unwrap()
+            .remove("javascript");
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn editing_keeps_an_explicit_default_in_a_previously_unchanged_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = "[analysis.engine]\nparse_timeout_ms = 10000 # keep this\n";
+        fs::write(&path, original).unwrap();
+        add_terminator(dir.path(), "python", "finish").unwrap();
+        assert!(fs::read_to_string(path).unwrap().contains(original));
     }
 
     #[test]
@@ -373,11 +489,60 @@ mod tests {
     fn add_terminator_works() {
         let dir = tempfile::tempdir().unwrap();
         add_terminator(dir.path(), "javascript", "process.exit").unwrap();
+        add_terminator(dir.path(), "javascript", "finish").unwrap();
 
         let content = fs::read_to_string(dir.path().join("nyx.local")).unwrap();
         let config: Config = toml::from_str(&content).unwrap();
         let js = config.analysis.languages.get("javascript").unwrap();
-        assert_eq!(js.terminators, vec!["process.exit"]);
+        assert_eq!(js.terminators, vec!["process.exit", "finish"]);
+    }
+
+    #[test]
+    fn saving_server_settings_keeps_operator_config_separate_from_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = "[output]\nmax_low = 73 # local budget\n[profiles.review]\nmode = 'ast'\n";
+        fs::write(&path, original).unwrap();
+        let mut effective = read_local_config(&path).unwrap();
+        effective.apply_profile("review").unwrap();
+        effective
+            .profiles
+            .get_mut("review")
+            .unwrap()
+            .include_quality = Some(true);
+        effective.server.triage_sync = !effective.server.triage_sync;
+        save_local_config(&path, &effective).unwrap();
+
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("max_low = 73 # local budget"));
+        assert!(!saved_text.contains("[scanner]"));
+        let saved = read_local_config(&path).unwrap();
+        assert_eq!(saved.profiles["review"].include_quality, Some(true));
+        assert_eq!(saved.server.triage_sync, effective.server.triage_sync);
+    }
+
+    #[test]
+    fn resetting_the_last_server_setting_keeps_unrelated_keys_and_deletes_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let default = Config::default();
+        let original = format!(
+            "[server]\ntriage_sync = {}\nport = {} # explicit port\nfuture_key = true\n\
+             [profiles.retired]\nmode = 'ast'\nfuture_key = true\n",
+            !default.server.triage_sync, default.server.port
+        );
+        fs::write(&path, original).unwrap();
+        let mut effective = read_local_config(&path).unwrap();
+        effective.server.triage_sync = default.server.triage_sync;
+        effective.profiles.remove("retired");
+        save_local_config(&path, &effective).unwrap();
+
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("# explicit port\nfuture_key = true"));
+        assert!(!saved_text.contains("triage_sync"));
+        assert!(!saved_text.contains("retired"));
+        let saved = read_local_config(&path).unwrap();
+        assert_eq!(saved.server.triage_sync, default.server.triage_sync);
     }
 
     #[test]

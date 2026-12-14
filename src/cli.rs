@@ -31,15 +31,21 @@ impl Commands {
     /// Whether the report on stdout is machine-readable.
     pub fn is_structured_output(&self, config: &crate::utils::config::Config) -> bool {
         match self {
-            Commands::Scan { explain_engine, .. } => {
-                !explain_engine && self.effective_format(config) != OutputFormat::Console
+            Commands::Scan {
+                explain_engine,
+                explain_config,
+                ..
+            } => {
+                !explain_engine
+                    && !explain_config
+                    && self.effective_format(config) != OutputFormat::Console
             }
             Commands::Surface { format, .. } => *format != SurfaceFormat::Text,
             Commands::Rules {
                 action: RulesAction::List { json, .. },
             } => *json,
             Commands::Config {
-                action: ConfigAction::Show { .. } | ConfigAction::Path,
+                action: ConfigAction::Show { .. } | ConfigAction::Path | ConfigAction::Check { .. },
             }
             | Commands::Repro {
                 print_path: true, ..
@@ -62,12 +68,19 @@ impl Commands {
     /// Commands whose output stands on its own without configuration or timing notes.
     pub fn is_informational(&self) -> bool {
         match self {
-            Commands::Scan { explain_engine, .. } => *explain_engine,
+            Commands::Scan {
+                explain_engine,
+                explain_config,
+                ..
+            } => *explain_engine || *explain_config,
             Commands::List { .. } => true,
             Commands::Rules { .. } => true,
             Commands::Surface { .. } => true,
             Commands::Config { action } => {
-                matches!(action, ConfigAction::Show { .. } | ConfigAction::Path)
+                matches!(
+                    action,
+                    ConfigAction::Show { .. } | ConfigAction::Path | ConfigAction::Check { .. }
+                )
             }
             Commands::Index { action } => matches!(action, IndexAction::Status { .. }),
             Commands::Repro { .. } => true,
@@ -235,6 +248,26 @@ pub enum Commands {
         #[arg(default_value = ".")]
         path: String,
 
+        /// Use this trusted project TOML.
+        #[arg(
+            long = "config",
+            value_name = "FILE",
+            conflicts_with = "trust_project_config"
+        )]
+        config_file: Option<std::path::PathBuf>,
+
+        /// Trust nyx.toml at the scan root and its inherited settings.
+        #[arg(long)]
+        trust_project_config: bool,
+
+        /// Print configuration sources and resolved TOML, then exit.
+        #[arg(long, conflicts_with = "explain_engine")]
+        explain_config: bool,
+
+        /// Include portable finding fingerprints in JSON.
+        #[arg(long, help_heading = "Output")]
+        fingerprints: bool,
+
         /// Index mode: auto (default), off (no index), rebuild (force rebuild)
         #[arg(long, value_enum, default_value_t = IndexMode::Auto, help_heading = "Analysis")]
         index: IndexMode,
@@ -252,8 +285,8 @@ pub enum Commands {
         severity: Option<String>,
 
         /// Analysis mode: full (default), ast, cfg, taint
-        #[arg(long, value_enum, default_value_t = ScanMode::Full, help_heading = "Analysis")]
-        mode: ScanMode,
+        #[arg(long, value_enum, help_heading = "Analysis")]
+        mode: Option<ScanMode>,
 
         /// Named scan profile to apply (e.g. quick, full, ci, taint_only, conservative_large_repo)
         ///
@@ -326,20 +359,20 @@ pub enum Commands {
         include_quality: bool,
 
         /// Maximum total LOW findings to show
-        #[arg(long, default_value_t = 20, help_heading = "Output")]
-        max_low: u32,
+        #[arg(long, help_heading = "Output")]
+        max_low: Option<u32>,
 
         /// Maximum LOW findings per file
-        #[arg(long, default_value_t = 1, help_heading = "Output")]
-        max_low_per_file: u32,
+        #[arg(long, help_heading = "Output")]
+        max_low_per_file: Option<u32>,
 
         /// Maximum LOW findings per rule
-        #[arg(long, default_value_t = 10, help_heading = "Output")]
-        max_low_per_rule: u32,
+        #[arg(long, help_heading = "Output")]
+        max_low_per_rule: Option<u32>,
 
         /// Number of example locations in rollup findings
-        #[arg(long, default_value_t = 5, help_heading = "Output")]
-        rollup_examples: u32,
+        #[arg(long, help_heading = "Output", value_parser = clap::value_parser!(u32).range(1..))]
+        rollup_examples: Option<u32>,
 
         /// Show all instances for a specific rule (bypasses rollup for that rule)
         #[arg(long, help_heading = "Output")]
@@ -723,6 +756,11 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum ConfigAction {
+    /// Validate local configuration and a project directory or TOML file.
+    Check {
+        #[arg(default_value = ".")]
+        path: std::path::PathBuf,
+    },
     /// Print configuration as TOML.  By default shows only the values
     /// that differ from built-in defaults.  Pass `--all` for the full
     /// effective configuration.

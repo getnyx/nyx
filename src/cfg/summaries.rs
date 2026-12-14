@@ -85,6 +85,8 @@ pub(in crate::cfg) fn build_callee_site(
 
     CalleeSite {
         name: callee.to_string(),
+        has_return_model: info.call.callee.as_deref() == Some(callee)
+            && info.call.model_return_args.is_some(),
         arity,
         receiver,
         qualifier,

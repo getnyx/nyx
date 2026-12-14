@@ -790,7 +790,7 @@ pub fn scan_with_index_parallel_observer(
 
         let mut diags: Vec<Diag> = diag_map.into_iter().flat_map(|(_, v)| v).collect();
         let post_process_start = std::time::Instant::now();
-        post_process_diags(&mut diags, cfg);
+        post_process_diags(&mut diags, cfg, scan_root);
         if let Some(p) = progress {
             p.record_post_process_ms(post_process_start.elapsed().as_millis() as u64);
             p.set_stage(ScanStage::Complete);
@@ -1082,7 +1082,7 @@ pub fn scan_with_index_parallel_observer(
     // filtering, if ever needed, belongs in the analysis layer, not here.
 
     let post_process_start = std::time::Instant::now();
-    post_process_diags(&mut diags, cfg);
+    post_process_diags(&mut diags, cfg, scan_root);
     if let Some(p) = progress {
         p.record_post_process_ms(post_process_start.elapsed().as_millis() as u64);
         p.set_stage(ScanStage::Complete);

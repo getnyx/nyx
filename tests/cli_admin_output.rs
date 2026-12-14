@@ -335,3 +335,39 @@ fn model_gaps_can_write_alongside_a_separate_baseline() {
     let entries: serde_json::Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
     assert_eq!(entries, serde_json::json!([]));
 }
+
+#[test]
+fn scan_mode_inherits_config_and_profile_until_explicitly_overridden() {
+    let home = tempfile::tempdir().unwrap();
+    let path = nyx(home.path())
+        .args(["config", "path"])
+        .output()
+        .unwrap()
+        .stdout;
+    let dir = Path::new(std::str::from_utf8(&path).unwrap().trim());
+    fs::write(
+        dir.join("nyx.local"),
+        "[scanner]\nmode='ast'\n[profiles.check]\nmode='full'\n",
+    )
+    .unwrap();
+    for (args, expected) in [
+        (&[][..], "off"),
+        (&["--profile", "check"][..], "on"),
+        (&["--profile", "check", "--mode", "ast"][..], "off"),
+    ] {
+        let out = nyx(home.path())
+            .args(["scan", "--explain-engine"])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains("CFG construction") && line.contains(expected)),
+            "{stdout}"
+        );
+    }
+}

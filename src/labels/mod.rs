@@ -82,6 +82,7 @@ pub(crate) use receivers::{
 pub(crate) use registry::builtin_sink_method_names;
 pub(crate) use registry::{CLASSIFIERS, is_excluded};
 pub use registry::{lookup, param_config};
+pub(crate) use runtime_rules::is_qualified_call_name;
 pub use runtime_rules::{
     LangAnalysisRules, build_lang_rules, framework_rules_for_lang_pub, lookup_receiver_validator,
 };

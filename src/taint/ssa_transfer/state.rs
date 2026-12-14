@@ -7,7 +7,7 @@
 //!   `abstract_state`.
 //! * [`BindingKey`] / [`seed_lookup`] for cross-body taint seeding.
 //! * Observability globals and overrides for worklist iterations and
-//!   origin truncation (`MAX_ORIGINS`, `WORKLIST_SAFETY_CAP`, etc.).
+//!   origin truncation (`MAX_ORIGINS`, `DEFAULT_WORKLIST_LIMIT`, etc.).
 //! * The merge-join helpers used by [`Lattice::join`] / [`Lattice::leq`].
 
 use crate::abstract_interp::{self, AbstractState};
@@ -32,13 +32,6 @@ use std::sync::Arc;
 // `engine_notes_tests.rs` can force a tiny cap to trigger truncation
 // on small fixtures.
 
-/// Default safety cap on taint worklist iterations.  Deliberately large so
-/// well-formed programs never hit it; the cap exists to bound adversarial
-/// inputs that would otherwise loop forever.  Observable and override-able
-/// via [`set_worklist_cap_override`] / [`max_worklist_iterations`] for
-/// tests; production behaviour unchanged.
-pub(super) const WORKLIST_SAFETY_CAP: usize = 100_000;
-
 static WORKLIST_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 /// Records the MAX iteration count observed across every
@@ -54,7 +47,7 @@ pub(super) static MAX_WORKLIST_ITERATIONS: std::sync::atomic::AtomicUsize =
 pub(super) static WORKLIST_CAP_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Test-only override for [`WORKLIST_SAFETY_CAP`].  `cap = 0` restores the
+/// Test-only override for the configured worklist budget.  `cap = 0` restores the
 /// default.  Intended exclusively for the engine-notes regression tests
 /// that need to force a worklist cap-hit on tiny fixtures.
 #[doc(hidden)]
@@ -64,7 +57,11 @@ pub fn set_worklist_cap_override(cap: usize) {
 
 pub(super) fn effective_worklist_cap() -> usize {
     let o = WORKLIST_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-    if o == 0 { WORKLIST_SAFETY_CAP } else { o }
+    if o == 0 {
+        crate::utils::analysis_options::worklist_limit()
+    } else {
+        o
+    }
 }
 
 /// Observability hook: records the max iteration count used by any

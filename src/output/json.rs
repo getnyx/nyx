@@ -28,10 +28,26 @@ pub fn build_findings_json(
     chains: &[ChainFinding],
     verdict_diff: Option<&Value>,
 ) -> Value {
+    build_report(diags, chains, verdict_diff, None)
+}
+
+pub(crate) fn build_report(
+    diags: &[Diag],
+    chains: &[ChainFinding],
+    verdict_diff: Option<&Value>,
+    fingerprint_root: Option<&std::path::Path>,
+) -> Value {
     let chain_member_of = build_chain_member_map(chains);
     let findings: Vec<Value> = diags
         .iter()
-        .map(|d| diag_to_value(d, &chain_member_of))
+        .map(|d| {
+            let mut row = diag_to_value(d, &chain_member_of);
+            if let Some(root) = fingerprint_root {
+                row["fingerprint"] =
+                    crate::server::models::compute_portable_fingerprint(d, root).into();
+            }
+            row
+        })
         .collect();
 
     let chains_array: Vec<Value> = chains
@@ -123,6 +139,19 @@ mod tests {
             dynamic_verdict: None,
             reverify_reason: None,
         }
+    }
+
+    #[test]
+    fn portable_fingerprints_are_opt_in_and_match_triage() {
+        let root = std::path::Path::new("project");
+        let mut d = diag(0);
+        d.path = root.join("a.py").to_string_lossy().into_owned();
+        let expected = crate::server::models::compute_portable_fingerprint(&d, root);
+        let findings = [d];
+        let plain = build_findings_json(&findings, &[], None);
+        assert!(plain["findings"][0].get("fingerprint").is_none());
+        let report = build_report(&findings, &[], None, Some(root));
+        assert_eq!(report["findings"][0]["fingerprint"], expected);
     }
 
     #[test]

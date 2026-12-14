@@ -18,7 +18,95 @@ Run `nyx config path` to see the exact directory on your system.
 
 Nyx starts with built-in defaults and creates `nyx.conf` as a reference on first use. It reads `nyx.local` for user overrides. Start with an empty `nyx.local` and add only the settings you need. Leave optional fields unset to inherit their defaults. TOML has no `null` literal.
 
-For `nyx scan`, named profiles are applied before command-line options. In 0.9.0 the CLI supplies defaults for `--mode`, `--max-low`, `--max-low-per-file`, `--max-low-per-rule`, and `--rollup-examples` on every run. Pass those flags explicitly to select other values.
+For `nyx scan`, settings apply in this order, with later values taking precedence.
+
+1. Built-in defaults and your `nyx.local`
+2. Inherited project files, then the project file
+3. The selected `--profile` and `--engine-profile`
+4. Explicit command-line options
+
+Omitting `--mode`, `--max-low`, `--max-low-per-file`, `--max-low-per-rule` or `--rollup-examples` keeps the configured value. Supplying the default value explicitly resets it for this invocation.
+
+## Project configuration
+
+Project settings can affect scan coverage, function models, and the findings in the report. Pass `--trust-project-config` to load `nyx.toml` from the target directory or beside a single target file. Discovery is limited to that directory. Pass `--config FILE` to select a specific trusted file.
+
+```sh
+nyx config check .                         # validate local and project settings
+nyx config check config/team.toml          # validate a specific project file
+nyx scan . --explain-config                # show operator settings
+nyx scan . --trust-project-config          # use trusted repository settings
+nyx scan . --config config/team.toml       # use a specific trusted file
+```
+
+For automated scans of external checkouts, omit both options to skip project TOML.
+
+```toml
+# nyx.toml
+extends = ["config/team.toml"]
+
+[scanner]
+excluded_directories = ["generated"]
+
+[analysis.engine]
+parse_timeout_ms = 5000
+max_worklist_iterations = 50000
+
+[output]
+max_low_per_file = 3
+
+[policy.severity]
+example = "High"
+
+[[policy.overrides]]
+paths = ["fixtures/**", "examples/*.py"]
+severity = { example = "Low" }
+```
+
+Omit `extends` for a standalone file. Parents load depth-first in list order, once per canonical file. Paths are relative to the declaring file and must resolve inside the top-level file's directory. Nyx rejects cycles, non-TOML files, files over 1 MiB, and more than 16 distinct files. Project exclusions are additive. Profiles merge by field across files.
+
+Only these project settings are accepted. Keep machine settings, output destinations and verification options in local configuration or CLI flags.
+
+| Section | Keys |
+| --- | --- |
+| `scanner` | `mode`, `min_severity`, `include_nonprod`, `max_file_size_mb`, `excluded_extensions`, `excluded_directories`, `excluded_files` |
+| `performance` | `max_depth` |
+| `analysis.engine` | `parse_timeout_ms` (positive), `max_worklist_iterations` (1–100000) |
+| `analysis.languages.<slug>` | `models` |
+| `output` | `default_format`, `max_results`, `min_score`, `min_confidence`, `require_converged`, `include_quality`, `show_all`, `max_low`, `max_low_per_file`, `max_low_per_rule`, `rollup_examples`, `show_chain_constituents` |
+| `profiles.<name>` | `mode`, `min_severity`, `max_file_size_mb`, `include_nonprod`, `default_format`, `max_results`, `min_score`, `show_all`, `include_quality`, `max_depth` |
+| `policy` | `severity`, `overrides`, `exceptions` |
+
+### Custom function models
+
+Use a model when Nyx cannot see a dependency's body and you know which arguments contribute to its return value. For example, if an external `formatDisplayName` builds its result from the given and family names, use this in `nyx.toml` or `nyx.local`.
+
+```toml
+[[analysis.languages.typescript.models]]
+function = "formatDisplayName"
+returns_from = [0, 1]
+```
+
+`returns_from` contains distinct zero-based positions of explicit positional arguments. A method's receiver has no position. The function name must match the exact spelling of the call, including the qualifier when present. Nyx uses the same names it prints in `--model-gaps`.
+
+Models work with C, C++, Go, Java, JavaScript, PHP, Python, Ruby, Rust, and TypeScript. Models describe return dependencies only. Callees resolved to project code still use their inferred behavior. A call falls back to ordinary analysis when its positions cannot be determined, including named or spread arguments and calls with too few arguments. An incorrect model can hide a real flow, so verify the dependency before committing a model. Inherited files can define models and a later definition for the same language and name replaces an earlier one.
+
+With `nyx scan . --model-gaps gaps.json`, a call site covered by a custom model contributes nothing to the report. A caller with another uncovered site for the same function still counts. Model edits invalidate cached analysis so indexed scans use the current settings.
+
+### Report policy
+
+Replace `example` with a rule ID, without a parenthetical location suffix. Use `High`, `Medium` or `Low`. A path override applies to matching rules under the scan root. Use forward slashes, `*` for a single path component and `**` for recursive matches. Later matching entries win. Policy applies to existing results before ranking, result limits and CLI severity filters. It cannot restore a result excluded by the scanner's minimum severity.
+
+Get portable fingerprints with `nyx scan . --format json --fingerprints`. Copy the 64 lowercase hex digits from a finding into an exception.
+
+```toml
+[[policy.exceptions]]
+fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+reason = "Temporary fixture tracked in issue 42"
+expires = "2027-06-30"
+```
+
+Each fingerprint must be unique in the merged configuration and match exactly one finding. The exception applies through the end of the specified UTC date. Expired and ambiguous matches stay visible. Use `--show-suppressed --format json` to see suppressed entries and their triage notes. Policy edits apply to cached results. Changing an engine budget invalidates cached analysis.
 
 ## Merge Strategy
 
@@ -187,7 +275,8 @@ config/CLI surface is the stable path.
 | `context_sensitive` | bool | `true` | k=1 context-sensitive callee inlining for intra-file calls |
 | `adaptive_summaries` | bool | `true` | [Use caller arguments to narrow return flows](advanced-analysis.md#adaptive-summaries) in simple selectors (experimental) |
 | `backwards_analysis` | bool | `false` | Demand-driven backwards taint walk from sinks (adds scan time; default off) |
-| `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout; `0` disables the cap |
+| `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout. Local settings allow `0` to disable the cap |
+| `max_worklist_iterations` | int | `100000` | Per-function worklist budget, 1–100000. A smaller limit can truncate work |
 | `max_origins` | int | `32` | Maximum taint origins retained per lattice value. Excess origins are dropped deterministically (sorted by source location) and an `OriginsTruncated` engine note is recorded. CLI: `--max-origins`. |
 | `max_pointsto` | int | `32` | Maximum abstract heap objects retained per intra-procedural points-to set. Excess objects are dropped and a `PointsToTruncated` engine note is recorded. CLI: `--max-pointsto`. |
 | `env_sources` | string | `"operator"` | `"operator"`: an environment read that names its variable with a literal is operator input, not an attacker source; CGI request variables, `HTTP_*` and CI pull request metadata stay sources. `"attacker"`: every environment read is a source. CLI: `--env-sources`. See [environment sources](cli.md#environment-sources). |

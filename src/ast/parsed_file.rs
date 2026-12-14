@@ -105,6 +105,7 @@ impl<'a> ParsedFile<'a> {
             lang_rules.frameworks.extend(missing);
         }
         let has_lang_rules = !lang_rules.extra_labels.is_empty()
+            || !lang_rules.return_models.is_empty()
             || !lang_rules.terminators.is_empty()
             || !lang_rules.event_handlers.is_empty()
             || !lang_rules.frameworks.is_empty();

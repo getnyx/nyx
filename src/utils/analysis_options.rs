@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 /// Default parse timeout (milliseconds).  See [`AnalysisOptions::parse_timeout_ms`].
 pub const DEFAULT_PARSE_TIMEOUT_MS: u64 = 10_000;
 
+/// Project budgets can lower this safety limit.
+pub const DEFAULT_WORKLIST_LIMIT: u32 = 100_000;
+
 /// Default upper bound on the number of taint origins tracked per lattice
 /// value.  Raised from the historical `4` to `32` so realistic codebases
 /// with wide joins (many param sources, deep helper chains) no longer
@@ -156,6 +159,8 @@ pub struct AnalysisOptions {
     /// Per-file tree-sitter parse timeout in milliseconds.  `0` disables the
     /// cap entirely (not recommended outside of controlled benchmarks).
     pub parse_timeout_ms: u64,
+    /// Per-function limit for the SSA worklist.
+    pub max_worklist_iterations: u32,
     /// Maximum taint origins retained per lattice value.
     ///
     /// Controls both [`crate::taint::domain::VarTaint::origins`] and
@@ -194,6 +199,7 @@ impl Default for AnalysisOptions {
             symex: SymexOptions::default(),
             backwards_analysis: false,
             parse_timeout_ms: DEFAULT_PARSE_TIMEOUT_MS,
+            max_worklist_iterations: DEFAULT_WORKLIST_LIMIT,
             max_origins: DEFAULT_MAX_ORIGINS,
             max_pointsto: DEFAULT_MAX_POINTSTO,
             env_sources: EnvSourcePolicy::BUILD_DEFAULT,
@@ -250,10 +256,16 @@ pub fn reinstall(opts: AnalysisOptions) {
 /// installed bit also sees the scalar fields.  Bit 3 = `env_sources` is
 /// [`EnvSourcePolicy::Attacker`]. Bit 4 enables adaptive summaries.
 static HOT_FLAGS: AtomicU8 = AtomicU8::new(0);
+static HOT_WORKLIST_LIMIT: AtomicU32 = AtomicU32::new(DEFAULT_WORKLIST_LIMIT);
 static HOT_MAX_ORIGINS: AtomicU32 = AtomicU32::new(0);
 static HOT_MAX_POINTSTO: AtomicU32 = AtomicU32::new(0);
 
 fn publish_hot(opts: &AnalysisOptions) {
+    HOT_WORKLIST_LIMIT.store(
+        opts.max_worklist_iterations
+            .clamp(1, DEFAULT_WORKLIST_LIMIT),
+        Ordering::Relaxed,
+    );
     HOT_MAX_ORIGINS.store(opts.max_origins, Ordering::Relaxed);
     HOT_MAX_POINTSTO.store(opts.max_pointsto, Ordering::Relaxed);
     let flags = 1u8
@@ -291,6 +303,7 @@ pub fn current() -> AnalysisOptions {
             smt: env_bool_default("NYX_SMT", true),
         },
         backwards_analysis: env_bool_default("NYX_BACKWARDS", false),
+        max_worklist_iterations: DEFAULT_WORKLIST_LIMIT,
         parse_timeout_ms: env_u64_default("NYX_PARSE_TIMEOUT_MS", DEFAULT_PARSE_TIMEOUT_MS),
         max_origins: env_u32_default("NYX_MAX_ORIGINS", DEFAULT_MAX_ORIGINS).max(MIN_MAX_ORIGINS),
         max_pointsto: env_u32_default("NYX_MAX_POINTSTO", DEFAULT_MAX_POINTSTO)
@@ -333,6 +346,10 @@ pub fn adaptive_summaries() -> bool {
 /// Same value as `current().abstract_interpretation`, without the per-call env scan.
 pub fn abstract_interpretation() -> bool {
     hot_flags().map_or_else(|| env_fallback().abstract_interpretation, |f| f & 4 != 0)
+}
+
+pub(crate) fn worklist_limit() -> usize {
+    HOT_WORKLIST_LIMIT.load(Ordering::Relaxed) as usize
 }
 
 /// Same value as `current().max_origins`, without the per-call env scan.
@@ -442,6 +459,7 @@ mod tests {
         assert!(opts.symex.smt);
         assert!(!opts.backwards_analysis, "backwards analysis defaults off");
         assert_eq!(opts.parse_timeout_ms, DEFAULT_PARSE_TIMEOUT_MS);
+        assert_eq!(opts.max_worklist_iterations, DEFAULT_WORKLIST_LIMIT);
         assert_eq!(opts.max_origins, DEFAULT_MAX_ORIGINS);
         assert_eq!(opts.max_pointsto, DEFAULT_MAX_POINTSTO);
         assert_eq!(opts.env_sources, EnvSourcePolicy::BUILD_DEFAULT);
@@ -495,6 +513,7 @@ mod tests {
             },
             backwards_analysis: true,
             parse_timeout_ms: 5_000,
+            max_worklist_iterations: 500,
             max_origins: 64,
             max_pointsto: 48,
             env_sources: EnvSourcePolicy::Operator,

@@ -1,3 +1,5 @@
+pub mod project;
+
 use crate::cli::OutputFormat;
 use crate::errors::NyxResult;
 use crate::labels::Cap;
@@ -408,6 +410,9 @@ pub struct OutputConfig {
     /// CLI-only destination. A project configuration cannot request file writes.
     #[serde(skip)]
     pub model_gaps: Option<ModelGapReport>,
+    /// Include portable fingerprints in CLI JSON.
+    #[serde(skip)]
+    pub fingerprints: bool,
 
     /// The default output format.
     pub default_format: OutputFormat,
@@ -505,6 +510,7 @@ impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             model_gaps: None,
+            fingerprints: false,
             default_format: OutputFormat::Console,
             quiet: false,
             max_results: None,
@@ -602,11 +608,50 @@ pub struct ConfigLabelRule {
     pub case_sensitive: bool,
 }
 
+/// Describe which explicit argument positions can contribute to the return value
+/// of an otherwise unmodeled call.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionModel {
+    pub function: String,
+    pub returns_from: Vec<usize>,
+}
+
+pub(super) fn validate_models(lang: &str, models: &[FunctionModel]) -> Result<(), String> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    if crate::symbol::Lang::from_slug(lang).is_none_or(|value| value.as_str() != lang) {
+        return Err(format!("expected a supported language slug, got {lang:?}"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for model in models {
+        let name = model.function.as_str();
+        if !crate::labels::is_qualified_call_name(name) || !names.insert(name) {
+            return Err(format!("expected a unique function name, got {name:?}"));
+        }
+        let mut positions = std::collections::HashSet::new();
+        if model.returns_from.is_empty()
+            || !model
+                .returns_from
+                .iter()
+                .all(|position| positions.insert(position))
+        {
+            return Err(format!(
+                "{name:?} needs a nonempty list of distinct positions in returns_from"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Per-language analysis configuration from config file.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct LanguageAnalysisConfig {
     pub rules: Vec<ConfigLabelRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<FunctionModel>,
     pub terminators: Vec<String>,
     pub event_handlers: Vec<String>,
     pub auth: AuthAnalysisConfig,
@@ -939,6 +984,8 @@ fn builtin_profile(name: &str) -> Option<ScanProfile> {
 #[serde(default)]
 #[derive(Default)]
 pub struct Config {
+    #[serde(skip_serializing_if = "project::Policy::is_empty")]
+    pub policy: project::Policy,
     pub scanner: ScannerConfig,
     pub database: DatabaseConfig,
     pub output: OutputConfig,
@@ -1238,6 +1285,49 @@ impl Config {
             });
         }
 
+        if let Err(message) = self.policy.validate() {
+            errors.push(ConfigError {
+                section: "policy".into(),
+                field: "validation".into(),
+                message,
+                kind: ConfigErrorKind::InvalidValue,
+            });
+        }
+        let cap = crate::utils::analysis_options::DEFAULT_WORKLIST_LIMIT;
+        if !(1..=cap).contains(&self.analysis.engine.max_worklist_iterations) {
+            errors.push(ConfigError {
+                section: "analysis.engine".into(),
+                field: "max_worklist_iterations".into(),
+                message: format!("must be between 1 and {cap}"),
+                kind: ConfigErrorKind::OutOfRange,
+            });
+        }
+        if self
+            .scanner
+            .max_file_size_mb
+            .into_iter()
+            .chain(self.profiles.values().filter_map(|p| p.max_file_size_mb))
+            .any(|n| n > u64::MAX / 1_048_576)
+        {
+            errors.push(ConfigError {
+                section: "scanner".into(),
+                field: "max_file_size_mb".into(),
+                message: "size in bytes would overflow".into(),
+                kind: ConfigErrorKind::OutOfRange,
+            });
+        }
+
+        for (language, rules) in &self.analysis.languages {
+            if let Err(message) = validate_models(language, &rules.models) {
+                errors.push(ConfigError {
+                    section: format!("analysis.languages.{language}"),
+                    field: "models".into(),
+                    kind: ConfigErrorKind::InvalidValue,
+                    message,
+                });
+            }
+        }
+
         // --- profiles ---
         for name in self.profiles.keys() {
             if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1272,6 +1362,7 @@ fn create_example_config(config_dir: &Path) -> NyxResult<()> {
 /// Merge user config into default config, preserving defaults where the user didn't
 /// supply new exclusions and overriding everything else.
 pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
+    default.policy = user.policy;
     // --- ScannerConfig ---
     default.scanner.mode = user.scanner.mode;
     default.scanner.min_severity = user.scanner.min_severity;
@@ -1328,6 +1419,7 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     default.output.max_low_per_file = user.output.max_low_per_file;
     default.output.max_low_per_rule = user.output.max_low_per_rule;
     default.output.rollup_examples = user.output.rollup_examples;
+    default.output.show_chain_constituents = user.output.show_chain_constituents;
 
     // --- PerformanceConfig ---
     default.performance.max_depth = user.performance.max_depth;
@@ -1370,8 +1462,11 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     // serde-merged with defaults (via #[serde(default)] per field), so any
     // omitted field retains the release default.
     default.analysis.engine = user.analysis.engine;
+    default.analysis.disabled_rules = user.analysis.disabled_rules;
     for (lang, user_lang_cfg) in user.analysis.languages {
         let entry = default.analysis.languages.entry(lang).or_default();
+
+        entry.models = user_lang_cfg.models;
 
         // Union-merge rules with dedup
         for rule in user_lang_cfg.rules {
@@ -1548,6 +1643,7 @@ fn merge_analysis_rules_unions_and_dedupes() {
     default_cfg.analysis.languages.insert(
         "javascript".into(),
         LanguageAnalysisConfig {
+            models: Vec::new(),
             rules: vec![ConfigLabelRule {
                 matchers: vec!["escapeHtml".into()],
                 kind: RuleKind::Sanitizer,
@@ -1564,6 +1660,7 @@ fn merge_analysis_rules_unions_and_dedupes() {
     user_cfg.analysis.languages.insert(
         "javascript".into(),
         LanguageAnalysisConfig {
+            models: Vec::new(),
             rules: vec![
                 ConfigLabelRule {
                     matchers: vec!["escapeHtml".into()],

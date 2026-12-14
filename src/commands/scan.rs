@@ -755,7 +755,7 @@ pub fn handle(
     );
 
     // Detect frameworks from project manifests and enrich the config.
-    let config = &{
+    let mut resolved_config = {
         let mut cfg = config.clone();
         if cfg.framework_ctx.is_none() {
             let fw = crate::utils::detect_frameworks(&scan_path);
@@ -766,6 +766,14 @@ pub fn handle(
         }
         cfg
     };
+    // Exceptions need the complete set of findings to check for ambiguous
+    // fingerprints. Apply the CLI limit after filtering suppressed findings.
+    let deferred_limit = if resolved_config.policy.exceptions.is_empty() {
+        None
+    } else {
+        resolved_config.output.max_results.take()
+    };
+    let config = &resolved_config;
 
     let is_machine = format == OutputFormat::Json || format == OutputFormat::Sarif;
     let suppress_status = config.output.quiet || is_machine;
@@ -837,6 +845,10 @@ pub fn handle(
             };
             (diags, surface_map)
         };
+    if let Some(limit) = deferred_limit {
+        resolved_config.output.max_results = Some(limit);
+    }
+    let config = &resolved_config;
 
     // Print the Preview-tier banner to stderr once, after file enumeration
     // completes and before the console output.  Suppressed under --quiet and
@@ -1030,8 +1042,12 @@ pub fn handle(
             let diff_value = verdict_diff
                 .as_ref()
                 .map(|d| serde_json::to_value(d).unwrap_or(serde_json::Value::Null));
-            let out =
-                crate::output::build_findings_json(&diags_for_output, &chains, diff_value.as_ref());
+            let out = crate::output::json::build_report(
+                &diags_for_output,
+                &chains,
+                diff_value.as_ref(),
+                config.output.fingerprints.then_some(triage_root.as_path()),
+            );
             let json = serde_json::to_string(&out)
                 .map_err(|e| crate::errors::NyxError::Msg(e.to_string()))?;
             println!("{json}");
@@ -1665,8 +1681,8 @@ fn unranked_output_order_is_by_location() {
         diag("a.py", 2, "r1"),
     ];
     let mut b: Vec<Diag> = a.iter().rev().cloned().collect();
-    post_process_diags(&mut a, &cfg);
-    post_process_diags(&mut b, &cfg);
+    post_process_diags(&mut a, &cfg, Path::new("."));
+    post_process_diags(&mut b, &cfg, Path::new("."));
     let key = |ds: &[Diag]| {
         ds.iter()
             .map(|d| (d.path.clone(), d.line, d.id.clone()))
@@ -1700,7 +1716,7 @@ fn post_processing_flags_inline_suppressions() {
             ..Default::default()
         })
         .collect();
-    post_process_diags(&mut diags, &Config::default());
+    post_process_diags(&mut diags, &Config::default(), Path::new("."));
     let flagged: Vec<(usize, bool)> = diags.iter().map(|d| (d.line, d.suppressed)).collect();
     assert_eq!(flagged, vec![(1, true), (2, false)]);
 }
@@ -2049,6 +2065,40 @@ mod prioritize_tests {
 
         let b_rollup = rollups.iter().find(|d| d.path == "b.rs").unwrap();
         assert_eq!(b_rollup.rollup.as_ref().unwrap().count, 2);
+    }
+
+    #[test]
+    fn fingerprints_keep_instances_and_rollups_keep_inactive_evidence_separate() {
+        let mut diags: Vec<_> = (1..=3)
+            .map(|line| {
+                make_diag(
+                    "a.rs",
+                    line,
+                    Severity::Low,
+                    "rs.quality.unwrap",
+                    FindingCategory::Quality,
+                )
+            })
+            .collect();
+        diags[0].suppressed = true;
+        diags[0].triage_note = "reviewed".into();
+        let mut cfg = default_config();
+        cfg.include_quality = true;
+        cfg.max_low_per_file = 3;
+        cfg.max_low_per_rule = 3;
+        cfg.fingerprints = true;
+        prioritize(&mut diags, &cfg, None);
+        assert_eq!(diags.len(), 3);
+        assert!(diags.iter().all(|d| d.rollup.is_none()));
+
+        cfg.fingerprints = false;
+        prioritize(&mut diags, &cfg, None);
+        assert_eq!(diags.len(), 2);
+        let suppressed = diags.iter().find(|d| d.suppressed).unwrap();
+        assert_eq!(suppressed.triage_note, "reviewed");
+        assert!(suppressed.rollup.is_none());
+        let rollup = diags.iter().find_map(|d| d.rollup.as_ref()).unwrap();
+        assert_eq!(rollup.count, 2);
     }
 
     #[test]
