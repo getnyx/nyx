@@ -22,6 +22,7 @@ pub mod field_flow;
 pub mod lifetime;
 
 pub mod points_to;
+pub mod selector;
 pub mod ssa_summary;
 
 use crate::labels::Cap;

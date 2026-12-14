@@ -437,6 +437,7 @@ mod tests {
                     crate::symbol::FuncKind::Function,
                     None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::all(),
@@ -486,6 +487,7 @@ mod tests {
                     crate::symbol::FuncKind::Function,
                     None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::all(),
@@ -731,6 +733,7 @@ mod tests {
                     crate::symbol::FuncKind::Function,
                     None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::ENV_VAR,
@@ -780,6 +783,7 @@ mod tests {
                     crate::symbol::FuncKind::Function,
                     None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::ENV_VAR,

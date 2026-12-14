@@ -634,6 +634,7 @@ fn resolve_callee_steps(
             // Try local summaries (already FuncKey-keyed)
             if let Some(ls) = transfer.local_summaries.get(real_key) {
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps: ls.source_caps,
                     sanitizer_caps: ls.sanitizer_caps,
                     sink_caps: ls.sink_caps,
@@ -716,6 +717,7 @@ fn resolve_callee_steps(
                     }
                 }
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps,
                     sanitizer_caps,
                     sink_caps,
@@ -962,6 +964,7 @@ fn resolve_callee_steps(
     if let Some(key) = resolve_local_func_key_query(transfer.local_summaries, &build_query()) {
         if let Some(ls) = transfer.local_summaries.get(&key) {
             return Some(ResolvedSummary {
+                selector: None,
                 source_caps: ls.source_caps,
                 sanitizer_caps: ls.sanitizer_caps,
                 sink_caps: ls.sink_caps,
@@ -1018,6 +1021,7 @@ fn resolve_callee_steps(
     if let Some(gs) = transfer.global_summaries {
         let widened = gs.resolve_callee_widened(&build_query());
         let convert = |fs: &crate::summary::FuncSummary| ResolvedSummary {
+            selector: None,
             source_caps: fs.source_caps(),
             sanitizer_caps: fs.sanitizer_caps(),
             sink_caps: fs.sink_caps(),
@@ -1091,6 +1095,7 @@ fn resolve_callee_steps(
             && let Some(fs) = gs.get_for_interop(&edge.to)
         {
             return Some(ResolvedSummary {
+                selector: None,
                 source_caps: fs.source_caps(),
                 sanitizer_caps: fs.sanitizer_caps(),
                 sink_caps: fs.sink_caps(),
@@ -1160,6 +1165,7 @@ fn resolve_callee_steps(
             // Try local summaries (already FuncKey-keyed)
             if let Some(ls) = transfer.local_summaries.get(real_key) {
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps: ls.source_caps,
                     sanitizer_caps: ls.sanitizer_caps,
                     sink_caps: ls.sink_caps,
@@ -1244,6 +1250,7 @@ fn resolve_callee_steps(
                     }
                 }
                 return Some(ResolvedSummary {
+                    selector: None,
                     source_caps,
                     sanitizer_caps,
                     sink_caps,
@@ -1527,6 +1534,7 @@ fn resolve_callee_steps(
                 ls.sink_caps
             };
             let mut resolved = ResolvedSummary {
+                selector: None,
                 source_caps: ls.source_caps,
                 sanitizer_caps: ls.sanitizer_caps,
                 sink_caps,
@@ -1638,6 +1646,7 @@ fn resolve_callee_steps(
             && let Some(fs) = gs.get_for_interop(&edge.to)
         {
             return Some(ResolvedSummary {
+                selector: None,
                 source_caps: fs.source_caps(),
                 sanitizer_caps: fs.sanitizer_caps(),
                 sink_caps: fs.sink_caps(),

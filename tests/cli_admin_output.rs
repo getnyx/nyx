@@ -91,6 +91,39 @@ fn engine_explanation_distinguishes_on_and_off_with_color_and_text() {
 }
 
 #[test]
+fn adaptive_summaries_are_enabled_and_cli_flags_override_config() {
+    let home = tempfile::tempdir().unwrap();
+    let check = |args: &[&str], expected: &str| {
+        nyx(home.path())
+            .args(["scan", "--explain-engine"])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR_FORCE", "0")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "{:<24} {expected}",
+                "Adaptive summaries:"
+            )));
+    };
+    for profile in ["fast", "balanced", "deep"] {
+        check(&["--engine-profile", profile], "on");
+    }
+    check(&["--adaptive-summaries", "--no-adaptive-summaries"], "off");
+
+    let output = nyx(home.path()).args(["config", "path"]).output().unwrap();
+    assert!(output.status.success());
+    let path = std::str::from_utf8(&output.stdout).unwrap();
+    fs::write(
+        Path::new(path.trim_end()).join("nyx.local"),
+        "[analysis.engine]\nadaptive_summaries = false\n",
+    )
+    .unwrap();
+    check(&["--engine-profile", "balanced"], "off");
+    check(&["--adaptive-summaries"], "on");
+}
+
+#[test]
 fn index_status_distinguishes_an_unindexed_project_from_an_invalid_path() {
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("unindexed-project");

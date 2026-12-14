@@ -2598,6 +2598,24 @@ fn lower_all_functions_from_bodies_inner(
             Err(_) => continue,
         };
         perf_lower_record(0, _t_lower.elapsed().as_micros());
+        // Read the original declaration before SSA rewrites can erase
+        // the difference between a bare return and an expression.
+        let selector = if crate::utils::analysis_options::adaptive_summaries()
+            && !file_cfg.entry_kinds.contains_key(&body.meta.span)
+            && !body
+                .graph
+                .node_weights()
+                .any(|n| !n.taint.labels.is_empty())
+            && (2..=ssa_transfer::MAX_PROBE_PARAMS).contains(&formal_params.len())
+        {
+            locator
+                .and_then(|loc| {
+                    crate::summary::selector::extract(loc, body.meta.span, formal_params, lang)
+                })
+                .map(Box::new)
+        } else {
+            None
+        };
         // Prune dead constant branches before the summary probe so a helper's
         // dead `else x = param` does not surface as a spurious param→return.
         prefold_dead_branches_for_summary(&mut func_ssa, &body.graph);
@@ -2685,6 +2703,7 @@ fn lower_all_functions_from_bodies_inner(
                 summary.param_return_paths.clear();
                 summary.source_caps = crate::labels::Cap::empty();
             }
+            summary.selector = selector;
             summary.entry_kind = file_cfg.entry_kinds.get(&body.meta.span).cloned();
             summary.java_constant_return_owner = file_cfg
                 .java_constant_return_owners

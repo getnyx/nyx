@@ -1960,6 +1960,7 @@ function consume() {
         global.insert_ssa(
             key,
             crate::summary::ssa_summary::SsaFuncSummary {
+                selector: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: crate::labels::Cap::all(),
@@ -1996,6 +1997,7 @@ function consume() {
         global.insert_ssa(
             key,
             crate::summary::ssa_summary::SsaFuncSummary {
+                selector: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: crate::labels::Cap::all(),

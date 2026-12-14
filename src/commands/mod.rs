@@ -83,6 +83,8 @@ pub fn handle_command(
             no_abstract_interp,
             context_sensitive,
             no_context_sensitive,
+            adaptive_summaries,
+            no_adaptive_summaries,
             symex,
             no_symex,
             cross_file_symex,
@@ -266,6 +268,12 @@ pub fn handle_command(
             }
             if no_context_sensitive {
                 engine.context_sensitive = false;
+            }
+            if adaptive_summaries {
+                engine.adaptive_summaries = true;
+            }
+            if no_adaptive_summaries {
+                engine.adaptive_summaries = false;
             }
             if symex {
                 engine.symex.enabled = true;
@@ -634,6 +642,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "Context sensitivity",
         engine.context_sensitive,
         "--context-sensitive / NYX_CONTEXT_SENSITIVE (k=1)",
+    );
+    row_flag(
+        "Adaptive summaries",
+        engine.adaptive_summaries,
+        "--adaptive-summaries / NYX_ADAPTIVE_SUMMARIES",
     );
     row_flag(
         "Constraint solving",

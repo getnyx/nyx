@@ -395,6 +395,17 @@ pub enum Commands {
         #[arg(long, overrides_with = "context_sensitive", help_heading = "Engine")]
         no_context_sensitive: bool,
 
+        /// Refine return flows through pure selectors using caller arguments (default: on)
+        #[arg(
+            long,
+            overrides_with = "no_adaptive_summaries",
+            help_heading = "Engine"
+        )]
+        adaptive_summaries: bool,
+        /// Disable adaptive summaries for pure selectors
+        #[arg(long, overrides_with = "adaptive_summaries", help_heading = "Engine")]
+        no_adaptive_summaries: bool,
+
         /// Enable the symex pipeline (default: on)
         #[arg(long, overrides_with = "no_symex", help_heading = "Symex")]
         symex: bool,

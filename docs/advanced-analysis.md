@@ -89,6 +89,39 @@ any of them counts toward the slot being validated.
 
 ---
 
+## Adaptive summaries
+
+When a helper chooses between its arguments, Nyx uses values known at the
+call site to determine which arguments can carry taint to the result.
+This experimental analysis is on by default in all ten supported languages,
+even with inlining disabled.
+
+```javascript
+function choose(flag, left, right) {
+    if (flag) return left;
+    return right;
+}
+
+const result = choose(false, userInput, fallback);
+```
+
+Here, only `fallback` can reach `result`. If the flag is unknown, Nyx
+keeps both possible flows.
+
+**Limitations.** Nyx must resolve a direct call to a single helper with
+two to eight positional parameters. The helper can test up to three
+distinct parameters and must return a parameter directly on every path.
+Calls or mutations inside the helper prevent this refinement. A named
+variable initialized with a literal can still change through an alias.
+Nyx uses literals passed directly at the call and requires a matching
+import for cross-file calls.
+
+To disable it, run `nyx scan --no-adaptive-summaries` or set
+`adaptive_summaries = false` under `[analysis.engine]`. Library callers
+without installed engine options can set `NYX_ADAPTIVE_SUMMARIES=0`.
+
+---
+
 ## Field-sensitive points-to
 
 **What it does.** Runs a Steensgaard-style alias analysis that interns field
