@@ -165,18 +165,20 @@ pub fn handle_command(
             };
 
             // Analysis mode: explicit --mode wins, then deprecated flags
-            let effective_mode = if ast_only {
-                warn_dep("--ast-only", "--mode ast");
-                ScanMode::Ast
-            } else if cfg_only {
-                warn_dep("--cfg-only", "--mode cfg");
-                ScanMode::Cfg
-            } else if all_targets {
-                warn_dep("--all-targets", "--mode full");
-                ScanMode::Full
-            } else {
-                mode
-            };
+            let effective_mode = mode.or_else(|| {
+                if ast_only {
+                    warn_dep("--ast-only", "--mode ast");
+                    Some(ScanMode::Ast)
+                } else if cfg_only {
+                    warn_dep("--cfg-only", "--mode cfg");
+                    Some(ScanMode::Cfg)
+                } else if all_targets {
+                    warn_dep("--all-targets", "--mode full");
+                    Some(ScanMode::Full)
+                } else {
+                    None
+                }
+            });
 
             // Severity filter: explicit --severity wins, then --high-only
             let severity_filter = if let Some(ref expr) = severity {
@@ -201,13 +203,14 @@ pub fn handle_command(
 
             // ── Apply to config ─────────────────────────────────────────
 
-            match effective_mode {
-                ScanMode::Full => config.scanner.mode = AnalysisMode::Full,
-                ScanMode::Ast => config.scanner.mode = AnalysisMode::Ast,
-                ScanMode::Cfg => config.scanner.mode = AnalysisMode::Cfg,
-                ScanMode::Taint => config.scanner.mode = AnalysisMode::Taint,
+            if let Some(mode) = effective_mode {
+                config.scanner.mode = match mode {
+                    ScanMode::Full => AnalysisMode::Full,
+                    ScanMode::Ast => AnalysisMode::Ast,
+                    ScanMode::Cfg => AnalysisMode::Cfg,
+                    ScanMode::Taint => AnalysisMode::Taint,
+                };
             }
-
             if model_gaps.is_some() && config.scanner.mode == AnalysisMode::Ast {
                 return Err(crate::errors::NyxError::Msg(
                     "--model-gaps requires a call graph. Use --mode full, cfg or taint.".into(),
@@ -264,11 +267,18 @@ pub fn handle_command(
             if include_quality {
                 config.output.include_quality = true;
             }
-            // CLI values override config defaults (clap provides defaults)
-            config.output.max_low = max_low;
-            config.output.max_low_per_file = max_low_per_file;
-            config.output.max_low_per_rule = max_low_per_rule;
-            config.output.rollup_examples = rollup_examples;
+            if let Some(value) = max_low {
+                config.output.max_low = value;
+            }
+            if let Some(value) = max_low_per_file {
+                config.output.max_low_per_file = value;
+            }
+            if let Some(value) = max_low_per_rule {
+                config.output.max_low_per_rule = value;
+            }
+            if let Some(value) = rollup_examples {
+                config.output.rollup_examples = value;
+            }
 
             // ── Analysis engine toggles: resolve CLI → config ───────────
             // Each pair is a tri-state (flag set ⇒ true, no-flag set ⇒ false,

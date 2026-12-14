@@ -252,8 +252,8 @@ pub enum Commands {
         severity: Option<String>,
 
         /// Analysis mode: full (default), ast, cfg, taint
-        #[arg(long, value_enum, default_value_t = ScanMode::Full, help_heading = "Analysis")]
-        mode: ScanMode,
+        #[arg(long, value_enum, help_heading = "Analysis")]
+        mode: Option<ScanMode>,
 
         /// Named scan profile to apply (e.g. quick, full, ci, taint_only, conservative_large_repo)
         ///
@@ -326,20 +326,20 @@ pub enum Commands {
         include_quality: bool,
 
         /// Maximum total LOW findings to show
-        #[arg(long, default_value_t = 20, help_heading = "Output")]
-        max_low: u32,
+        #[arg(long, help_heading = "Output")]
+        max_low: Option<u32>,
 
         /// Maximum LOW findings per file
-        #[arg(long, default_value_t = 1, help_heading = "Output")]
-        max_low_per_file: u32,
+        #[arg(long, help_heading = "Output")]
+        max_low_per_file: Option<u32>,
 
         /// Maximum LOW findings per rule
-        #[arg(long, default_value_t = 10, help_heading = "Output")]
-        max_low_per_rule: u32,
+        #[arg(long, help_heading = "Output")]
+        max_low_per_rule: Option<u32>,
 
         /// Number of example locations in rollup findings
-        #[arg(long, default_value_t = 5, help_heading = "Output")]
-        rollup_examples: u32,
+        #[arg(long, help_heading = "Output", value_parser = clap::value_parser!(u32).range(1..))]
+        rollup_examples: Option<u32>,
 
         /// Show all instances for a specific rule (bypasses rollup for that rule)
         #[arg(long, help_heading = "Output")]

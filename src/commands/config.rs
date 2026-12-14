@@ -1,5 +1,5 @@
 use crate::errors::NyxResult;
-use crate::utils::config::{AnalysisRulesConfig, CapName, Config, ConfigLabelRule, RuleKind};
+use crate::utils::config::{CapName, Config, ConfigLabelRule, RuleKind};
 use console::style;
 use std::fs;
 use std::path::Path;
@@ -292,29 +292,50 @@ fn read_local_config(path: &Path) -> NyxResult<Config> {
         .map_err(|error| format!("Could not parse {} ({error})", path.display()).into())
 }
 
-/// Write only the non-default portions to nyx.local.
+/// Patch changed keys in the original document. Re-serializing Config would
+/// drop comments, fields unknown to this version, and explicit defaults.
 pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
-    // Write analysis + profiles + server settings to nyx.local.
-    let mut local = Config {
-        analysis: config.analysis.clone(),
-        profiles: config.profiles.clone(),
-        server: config.server.clone(),
-        ..Config::default()
-    };
+    use toml_edit::{DocumentMut, TableLike};
 
-    // Strip empty language entries
-    local.analysis.languages.retain(|_, v| {
-        !v.rules.is_empty() || !v.terminators.is_empty() || !v.event_handlers.is_empty()
-    });
-
-    // If no analysis rules and no disabled rules, clear the analysis section
-    if local.analysis.languages.is_empty() && local.analysis.disabled_rules.is_empty() {
-        local.analysis = AnalysisRulesConfig::default();
+    fn patch(out: &mut dyn TableLike, before: &dyn TableLike, after: &dyn TableLike) {
+        for (key, _) in before.iter() {
+            if !after.contains_key(key) {
+                out.remove(key);
+            }
+        }
+        for (key, value) in after.iter() {
+            let previous = before.get(key);
+            if previous.is_some_and(|old| old.to_string() == value.to_string()) {
+                continue;
+            }
+            if let (Some(target), Some(old), Some(new)) = (
+                out.get_mut(key).and_then(|t| t.as_table_like_mut()),
+                previous.and_then(|t| t.as_table_like()),
+                value.as_table_like(),
+            ) {
+                patch(target, old, new);
+            } else {
+                out.insert(key, value.clone());
+            }
+        }
     }
 
-    let toml_str =
-        toml::to_string_pretty(&local).map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(path, toml_str)?;
+    let original = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let old: Config = toml::from_str(&original).map_err(|e| e.to_string())?;
+    let document = |text: &str| text.parse::<DocumentMut>().map_err(|e| e.to_string());
+    let mut edited = document(&original)?;
+    let before = document(&diff_from_defaults_toml(&old)?)?;
+    let after = document(&diff_from_defaults_toml(config)?)?;
+    patch(edited.as_table_mut(), before.as_table(), after.as_table());
+    let updated = edited.to_string();
+    if original != updated {
+        toml::from_str::<Config>(&updated).map_err(|e| e.to_string())?;
+        fs::write(path, updated)?;
+    }
     Ok(())
 }
 
@@ -341,6 +362,35 @@ mod tests {
         assert_eq!(js.rules[0].matchers, vec!["escapeHtml"]);
         assert_eq!(js.rules[0].kind, RuleKind::Sanitizer);
         assert_eq!(js.rules[0].cap, CapName::HtmlEscape);
+    }
+
+    #[test]
+    fn editing_a_rule_preserves_unrelated_user_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = r#"# local choices
+[scanner]
+mode = "ast"
+[output]
+max_low = 73
+[analysis.engine]
+adaptive_summaries = false
+[analysis.languages.python.auth]
+enabled = false
+[future]
+keep_me = true
+"#;
+        fs::write(&path, original).unwrap();
+        add_terminator(dir.path(), "javascript", "finish").unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        assert!(new.contains("# local choices"));
+        let before: toml::Value = toml::from_str(original).unwrap();
+        let mut after: toml::Value = toml::from_str(&new).unwrap();
+        after["analysis"]["languages"]
+            .as_table_mut()
+            .unwrap()
+            .remove("javascript");
+        assert_eq!(before, after);
     }
 
     #[test]
