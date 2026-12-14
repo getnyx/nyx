@@ -15,7 +15,8 @@
 
 use super::{Cfg, CondArith, FastKind, NodeInfo, ReferenceParam, node_str};
 use std::collections::{BTreeMap, BTreeSet};
-use tree_sitter::Node;
+use std::path::{Path, PathBuf};
+use tree_sitter::{Node, Parser};
 
 /// How a declarator declares its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,7 @@ struct Decl {
     start: usize,
     point: usize,
     scope_end: usize,
+    pointer_type: Option<(usize, usize)>,
 }
 
 /// `T &r = x;` with a plain name on the right and no storage class.
@@ -121,15 +123,57 @@ struct Scan {
 }
 
 impl Scan {
-    fn add(&mut self, ident: Node<'_>, code: &[u8], start: usize, scope_end: usize) {
+    fn add(
+        &mut self,
+        ident: Node<'_>,
+        code: &[u8],
+        decl: Node<'_>,
+        declarator: Option<Node<'_>>,
+        scope_end: usize,
+    ) {
         if let Some(name) = node_str(ident, code) {
             self.decls.entry(name.to_owned()).or_default().push(Decl {
-                start,
+                start: decl.start_byte(),
                 point: ident.end_byte(),
                 scope_end,
+                pointer_type: declarator
+                    .and_then(|d| builtin_pointer_type(decl, d))
+                    .map(|ty| (ty.start_byte(), ty.end_byte())),
             });
         }
     }
+}
+
+/// The pointee type of a simple, unqualified pointer or pointer reference.
+/// Restrict to built-in types so lookup cannot select an ADL-only overload
+/// or use a class conversion when binding the reference.
+fn builtin_pointer_type<'a>(decl: Node<'a>, mut d: Node<'a>) -> Option<Node<'a>> {
+    if d.fkind() == "init_declarator" {
+        d = d.child_by_field_name("declarator")?;
+    }
+    if !matches!(
+        d.fkind(),
+        "pointer_declarator" | "abstract_pointer_declarator"
+    ) || d
+        .named_children(&mut d.walk())
+        .any(|n| n.fkind() == "type_qualifier")
+    {
+        return None;
+    }
+    let ty = decl.child_by_field_name("type")?;
+    if ty.fkind() != "primitive_type"
+        || decl
+            .named_children(&mut decl.walk())
+            .any(|n| n.fkind() == "type_qualifier")
+    {
+        return None;
+    }
+    let name = d.child_by_field_name("declarator")?;
+    matches!(
+        name.fkind(),
+        "identifier" | "reference_declarator" | "abstract_reference_declarator"
+    )
+    .then_some(ty)
 }
 
 fn scan(func: Node<'_>, code: &[u8]) -> Scan {
@@ -159,19 +203,17 @@ fn scan(func: Node<'_>, code: &[u8]) -> Scan {
                     .and_then(|p| p.parent())
                     .filter(|p| p.fkind() == "catch_clause")
                     .unwrap_or(func);
-                if let Some((ident, _)) = n
-                    .child_by_field_name("declarator")
-                    .and_then(|d| declared_name(n, d))
+                if let Some(d) = n.child_by_field_name("declarator")
+                    && let Some((ident, _)) = declared_name(n, d)
                 {
-                    out.add(ident, code, n.start_byte(), owner.end_byte());
+                    out.add(ident, code, n, Some(d), owner.end_byte());
                 }
             }
             "for_range_loop" => {
-                if let Some((ident, _)) = n
-                    .child_by_field_name("declarator")
-                    .and_then(|d| declared_name(n, d))
+                if let Some(d) = n.child_by_field_name("declarator")
+                    && let Some((ident, _)) = declared_name(n, d)
                 {
-                    out.add(ident, code, n.start_byte(), n.end_byte());
+                    out.add(ident, code, n, Some(d), n.end_byte());
                 }
             }
             "structured_binding_declarator" => {
@@ -179,7 +221,7 @@ fn scan(func: Node<'_>, code: &[u8]) -> Scan {
                 let end = scope_end(owner, func);
                 for ident in n.named_children(&mut n.walk()) {
                     if ident.fkind() == "identifier" {
-                        out.add(ident, code, owner.start_byte(), end);
+                        out.add(ident, code, owner, None, end);
                     }
                 }
             }
@@ -190,7 +232,7 @@ fn scan(func: Node<'_>, code: &[u8]) -> Scan {
                     .collect();
                 for &d in &declarators {
                     if let Some((ident, _)) = declared_name(n, d) {
-                        out.add(ident, code, n.start_byte(), end);
+                        out.add(ident, code, n, Some(d), end);
                     }
                 }
                 let storage = n
@@ -640,6 +682,7 @@ pub(super) fn out_reference_params(
 
 /// A function the file declares with at least one reference parameter to a
 /// modifiable object.
+#[derive(Debug, serde::Serialize)]
 struct Signature {
     /// Arguments a call must pass (parameters without a default).
     required: usize,
@@ -650,6 +693,44 @@ struct Signature {
 }
 
 impl Signature {
+    fn from_parameters(list: Node<'_>, code: &[u8], include_indirect: bool) -> Self {
+        let mut sig = Self {
+            required: 0,
+            total: 0,
+            variadic: false,
+            references: Vec::new(),
+        };
+        for p in list.named_children(&mut list.walk()) {
+            match p.fkind() {
+                "parameter_declaration" | "optional_parameter_declaration" => {
+                    // `f(void)` declares no parameter.
+                    if p.child_by_field_name("declarator").is_none()
+                        && p.child_by_field_name("type")
+                            .and_then(|t| node_str(t, code))
+                            == Some("void")
+                    {
+                        continue;
+                    }
+                    if modifiable_reference_param(p)
+                        .is_some_and(|indirect| include_indirect || !indirect)
+                    {
+                        sig.references.push(sig.total);
+                    }
+                    if p.fkind() == "parameter_declaration" {
+                        sig.required = sig.total + 1;
+                    }
+                    sig.total += 1;
+                }
+                "variadic_parameter_declaration" => sig.variadic = true,
+                _ => {}
+            }
+        }
+        if list.children(&mut list.walk()).any(|c| c.kind() == "...") {
+            sig.variadic = true;
+        }
+        sig
+    }
+
     fn accepts(&self, args: usize) -> bool {
         args >= self.required && (self.variadic || args <= self.total)
     }
@@ -689,43 +770,329 @@ fn reference_signatures(root: Node<'_>, code: &[u8]) -> BTreeMap<String, Vec<Sig
         ) else {
             continue;
         };
-        let mut sig = Signature {
-            required: 0,
-            total: 0,
-            variadic: false,
-            references: Vec::new(),
-        };
-        for p in list.named_children(&mut list.walk()) {
-            match p.fkind() {
-                "parameter_declaration" | "optional_parameter_declaration" => {
-                    // `f(void)` declares no parameter.
-                    if p.child_by_field_name("declarator").is_none()
-                        && p.child_by_field_name("type")
-                            .and_then(|t| node_str(t, code))
-                            == Some("void")
-                    {
-                        continue;
-                    }
-                    if modifiable_reference_param(p).is_some() {
-                        sig.references.push(sig.total);
-                    }
-                    if p.fkind() == "parameter_declaration" {
-                        sig.required = sig.total + 1;
-                    }
-                    sig.total += 1;
-                }
-                "variadic_parameter_declaration" => sig.variadic = true,
-                _ => {}
-            }
-        }
-        if list.children(&mut list.walk()).any(|c| c.kind() == "...") {
-            sig.variadic = true;
-        }
+        let sig = Signature::from_parameters(list, code, true);
         if !sig.references.is_empty() {
             out.entry(name.to_owned()).or_default().push(sig);
         }
     }
     out
+}
+
+/// A stand-alone call to a visible no-op needs no new definition of a
+/// pointer it receives by reference. Keeping the reaching definition also
+/// keeps copies of that pointer tied to the buffer they share.
+fn no_op_pointer_calls(root: Node<'_>, code: &[u8]) -> BTreeSet<usize> {
+    use super::cpp_variadic_defaults::named_function;
+
+    // The proof searches the unexpanded source for competing declarations.
+    // Do not rely on it where preprocessing can hide one.
+    if code
+        .windows(2)
+        .any(|w| matches!(w, b"\\\n" | b"\\\r" | b"\\u" | b"\\U" | b"%:" | b"??"))
+        || root.named_children(&mut root.walk()).any(|item| {
+            item.kind().starts_with("preproc_")
+                && (item.kind() != "preproc_include"
+                    || item
+                        .child_by_field_name("path")
+                        .is_none_or(|p| p.kind() != "system_lib_string"))
+        })
+    {
+        return BTreeSet::new();
+    }
+    let after_includes = root
+        .named_children(&mut root.walk())
+        .filter(|item| item.kind() == "preproc_include")
+        .map(|item| item.end_byte())
+        .max()
+        .unwrap_or(0);
+    let mut candidates = BTreeMap::new();
+    for item in root.named_children(&mut root.walk()) {
+        if item.fkind() != "function_definition"
+            || item.has_error()
+            || item.start_byte() < after_includes
+        {
+            continue;
+        }
+        let Some((name, decl)) = named_function(item, code) else {
+            continue;
+        };
+        let Some(body) = item.child_by_field_name("body") else {
+            continue;
+        };
+        let Some(params) = decl.child_by_field_name("parameters") else {
+            continue;
+        };
+        let formals: Option<Vec<_>> = params
+            .named_children(&mut params.walk())
+            .filter(|p| !p.is_extra())
+            .map(|p| {
+                if p.fkind() != "parameter_declaration"
+                    || modifiable_reference_param(p) != Some(true)
+                {
+                    return None;
+                }
+                let decl = p.child_by_field_name("declarator")?;
+                let ty = builtin_pointer_type(p, decl).and_then(|ty| code.get(ty.byte_range()))?;
+                let name = declared_name(p, decl).and_then(|(name, _)| node_str(name, code));
+                Some((ty, name))
+            })
+            .collect();
+        if let Some(formals) = formals.filter(|params| !params.is_empty())
+            && params
+                .children(&mut params.walk())
+                .all(|n| n.kind() != "...")
+            && body
+                .named_children(&mut body.walk())
+                .filter(|n| !n.is_extra())
+                .all(|stmt| {
+                    if stmt.fkind() == "return_statement" {
+                        return stmt.named_children(&mut stmt.walk()).all(|n| n.is_extra());
+                    }
+                    if stmt.fkind() != "expression_statement" {
+                        return false;
+                    }
+                    let Some(expr) = stmt
+                        .named_children(&mut stmt.walk())
+                        .find(|n| !n.is_extra())
+                    else {
+                        return true;
+                    };
+                    // An explicit `(void) arg` on a built-in pointer only discards its value.
+                    expr.fkind() == "cast_expression"
+                        && expr
+                            .child_by_field_name("type")
+                            .and_then(|t| node_str(t, code))
+                            == Some("void")
+                        && expr
+                            .child_by_field_name("value")
+                            .filter(|v| v.fkind() == "identifier")
+                            .and_then(|v| node_str(v, code))
+                            .is_some_and(|name| {
+                                formals.iter().any(|(_, formal)| *formal == Some(name))
+                            })
+                })
+            && let Some(ident) = decl.child_by_field_name("declarator")
+        {
+            candidates.insert(name, (ident.start_byte(), item.end_byte(), formals));
+        }
+    }
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut shadowed = BTreeSet::new();
+    let mut caller_names = BTreeMap::new();
+    let mut result = Vec::new();
+    let mut stack = vec![(root, None)];
+    while let Some((n, caller)) = stack.pop() {
+        let caller = match n.fkind() {
+            "function_definition" if n.parent() == Some(root) && !n.has_error() => Some(n),
+            "function_definition" | "lambda_expression" | "field_declaration_list" => None,
+            "using_declaration" => return BTreeSet::new(),
+            other if n.parent() != Some(root) && other.starts_with("preproc_") => {
+                return BTreeSet::new();
+            }
+            _ => caller,
+        };
+        stack.extend(n.named_children(&mut n.walk()).map(|child| (child, caller)));
+        if !matches!(n.fkind(), "identifier" | "field_identifier") {
+            continue;
+        }
+        let Some((name, (declaration, after, formals))) =
+            node_str(n, code).and_then(|name| candidates.get_key_value(name))
+        else {
+            continue;
+        };
+        if n.start_byte() == *declaration {
+            continue;
+        }
+        let Some(call) = n.parent().filter(|call| {
+            call.fkind() == "call_expression" && call.child_by_field_name("function") == Some(n)
+        }) else {
+            shadowed.insert(*name);
+            continue;
+        };
+        let Some(statement) = call
+            .parent()
+            .filter(|p| p.fkind() == "expression_statement")
+        else {
+            continue;
+        };
+        let Some(caller) = caller.filter(|caller| named_function(*caller, code).is_some()) else {
+            continue;
+        };
+        let Some(arguments) = call.child_by_field_name("arguments") else {
+            continue;
+        };
+        if call.start_byte() < *after || arguments.named_child_count() != formals.len() {
+            continue;
+        }
+        let scan = caller_names
+            .entry(caller.start_byte())
+            .or_insert_with(|| scan(caller, code));
+        if arguments
+            .named_children(&mut arguments.walk())
+            .zip(formals)
+            .all(|(arg, (formal, _))| {
+                arg.fkind() == "identifier"
+                    && node_str(arg, code)
+                        .and_then(|name| scan.decls.get(name))
+                        .filter(|decls| decls.len() <= 16)
+                        .and_then(|decls| visible(decls, arg.start_byte()))
+                        .and_then(|decl| decl.pointer_type)
+                        .and_then(|(start, end)| code.get(start..end))
+                        == Some(*formal)
+            })
+        {
+            result.push((*name, statement.start_byte()));
+        }
+    }
+    result
+        .into_iter()
+        .filter_map(|(name, offset)| (!shadowed.contains(name)).then_some(offset))
+        .collect()
+}
+
+/// Reference signatures declared in the scanned headers. Only a preceding,
+/// direct quoted include makes a header's free functions visible to a caller.
+/// A header declaration alone leaves pointer rebinding unknown. Only
+/// references to value objects receive a fresh definition from this pass.
+#[derive(Debug)]
+pub struct CppReferenceHeaders(BTreeMap<PathBuf, BTreeMap<String, Vec<Signature>>>);
+
+impl CppReferenceHeaders {
+    pub(crate) fn collect(files: &[PathBuf]) -> Option<Self> {
+        use super::cpp_variadic_defaults::{file_items, named_function};
+
+        if !files
+            .iter()
+            .any(|p| crate::utils::ext::lowercase_ext(p) == Some("cpp"))
+        {
+            return None;
+        }
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .ok()?;
+        let mut headers = BTreeMap::new();
+        for path in files {
+            let is_header = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["h", "hh", "hpp", "hxx", "h++"]
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            });
+            if !is_header {
+                continue;
+            }
+            let Ok(code) = std::fs::read(path) else {
+                continue;
+            };
+            if !code.contains(&b'&') {
+                continue;
+            }
+            let Some(tree) = parser.parse(&code, None) else {
+                continue;
+            };
+            let mut by_name: BTreeMap<String, Vec<Signature>> = BTreeMap::new();
+            for item in file_items(tree.root_node(), &code) {
+                if !matches!(item.kind(), "declaration" | "function_definition") || item.has_error()
+                {
+                    continue;
+                }
+                if let Some((name, decl)) = named_function(item, &code)
+                    && let Some(params) = decl.child_by_field_name("parameters")
+                {
+                    by_name
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(Signature::from_parameters(params, &code, false));
+                }
+            }
+            if by_name
+                .values()
+                .flatten()
+                .any(|sig| !sig.references.is_empty())
+            {
+                headers.insert(path.clone(), by_name);
+            }
+        }
+        (!headers.is_empty()).then_some(Self(headers))
+    }
+
+    pub(crate) fn fingerprint(&self) -> u64 {
+        crate::summary::deps::fp_value(&self.0)
+    }
+
+    pub(crate) fn apply(&self, file: &Path, root: Node<'_>, code: &[u8], cfg: &mut super::FileCfg) {
+        let Some(parent) = file.parent() else { return };
+        let mut visible: BTreeMap<&str, Vec<(usize, &Signature)>> = BTreeMap::new();
+        for item in super::cpp_variadic_defaults::file_items(root, code) {
+            if item.kind() != "preproc_include" {
+                continue;
+            }
+            let Some(header) = item
+                .child_by_field_name("path")
+                .filter(|p| p.kind() == "string_literal")
+                .and_then(|p| node_str(p, code))
+                .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
+                .and_then(|s| self.0.get(&parent.join(s)))
+            else {
+                continue;
+            };
+            for (name, signatures) in header {
+                visible
+                    .entry(name)
+                    .or_default()
+                    .extend(signatures.iter().map(|sig| (item.end_byte(), sig)));
+            }
+        }
+        if visible.is_empty() {
+            return;
+        }
+        for body in &mut cfg.bodies {
+            if !body.meta.func_key.as_ref().is_some_and(|key| {
+                key.kind == crate::symbol::FuncKind::Function && key.container.is_empty()
+            }) {
+                continue;
+            }
+            for info in body.graph.node_weights_mut() {
+                if info.call.outer_callee.is_some() || info.call.receiver.is_some() {
+                    continue;
+                }
+                let Some(signatures) = info
+                    .call
+                    .callee
+                    .as_deref()
+                    .and_then(|name| visible.get(name))
+                else {
+                    continue;
+                };
+                let mut accepted = signatures
+                    .iter()
+                    .filter(|(after, s)| {
+                        *after <= info.ast.span.0 && s.accepts(info.call.arg_uses.len())
+                    })
+                    .map(|(_, s)| s);
+                let Some(first) = accepted.next() else {
+                    continue;
+                };
+                let mut positions: Vec<usize> = first
+                    .references
+                    .iter()
+                    .copied()
+                    .filter(|&pos| plain_argument(info, pos).is_some())
+                    .collect();
+                // The gathered declarations of this arity must agree about the slot.
+                for sig in accepted {
+                    positions.retain(|pos| sig.references.contains(pos));
+                }
+                positions.append(&mut info.call.reference_out_args);
+                positions.sort_unstable();
+                positions.dedup();
+                info.call.reference_out_args = positions;
+            }
+        }
+    }
 }
 
 /// The variable a call argument names when it is a plain name, the only
@@ -777,10 +1144,17 @@ pub(super) fn mark_reference_arguments(bodies: &mut [super::BodyCfg], root: Node
     } else {
         BTreeMap::new()
     };
+    let no_op_calls = if signatures.is_empty() {
+        BTreeSet::new()
+    } else {
+        no_op_pointer_calls(root, code)
+    };
     for body in bodies.iter_mut() {
         for idx in body.graph.node_indices() {
             let info = &mut body.graph[idx];
-            if info.call.outer_callee.is_some() {
+            if info.call.outer_callee.is_some()
+                || (info.taint.labels.is_empty() && no_op_calls.contains(&info.ast.span.0))
+            {
                 continue;
             }
             let Some(callee) = info.call.callee.as_deref() else {

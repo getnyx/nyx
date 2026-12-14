@@ -40,6 +40,8 @@ mod c_labels;
 mod c_identifier_macros;
 mod cpp_containers;
 mod cpp_references;
+#[doc(hidden)]
+pub use cpp_references::CppReferenceHeaders;
 pub(crate) use cpp_references::reference_writeback_names;
 mod cpp_variadic_defaults;
 pub use cpp_variadic_defaults::CppVariadicDefaults;

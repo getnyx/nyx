@@ -632,3 +632,44 @@ int run() {
     assert!(one(&alias.replace("SINK_ARG", "line")));
     assert!(one(&alias.replace("SINK_ARG", "view")));
 }
+
+#[test]
+fn reference_declared_in_an_included_header_keeps_earlier_copies() {
+    let caller = LOAD_CALLER.replace("void load_line(std::string &dst);", "#include \"load.hpp\"");
+    let header = "#ifndef LOAD_HPP\n#define LOAD_HPP\n#include <string>\nvoid load_line(std::string &);\n#endif\n";
+    for (sink_arg, expected) in [("kept", false), ("line", true)] {
+        assert_eq!(
+            command_flow(&[
+                ("load.hpp", header),
+                ("load.cpp", LOAD),
+                ("main.cpp", &caller.replace("SINK_ARG", sink_arg)),
+            ]),
+            expected,
+            "{sink_arg}"
+        );
+    }
+}
+
+#[test]
+fn pointer_copy_shares_buffer_after_no_op_reference_call() {
+    let caller = r#"#include <stdio.h>
+#include <stdlib.h>
+static void inspect(char *&a, char *&b) { INSPECT_BODY }
+int run() {
+    char line[64] = "uptime";
+    char fixed[64] = "date";
+    char *cur = line;
+    char *saved = cur;
+    char *unrelated = fixed;
+    inspect(cur, cur);
+    fgets(cur, 64, stdin);
+    return system(SINK_ARG);
+}
+"#;
+    for body in ["", "(void) a; (void) b;"] {
+        let caller = caller.replace("INSPECT_BODY", body);
+        assert!(one(&caller.replace("SINK_ARG", "saved")), "{body}");
+        assert!(one(&caller.replace("SINK_ARG", "cur")), "{body}");
+        assert!(!one(&caller.replace("SINK_ARG", "unrelated")), "{body}");
+    }
+}
