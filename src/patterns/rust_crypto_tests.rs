@@ -62,6 +62,25 @@ mod nested {
 }
 
 #[test]
+fn value_bindings_shadow_imported_free_functions() {
+    let source = r#"
+use fastrand::u64;
+fn mint() {
+    let nonce = u64(..);
+    {
+        let mut u64 = |_| 0u64;
+        u64 = |_| 1u64;
+        let session_token = u64(..);
+    }
+    let (u64, _) = (|_| 2u64, ());
+    let session_token = u64(..);
+    let nested = || { let csrf_token = u64(..); };
+}
+"#;
+    assert_eq!(findings(WEAK_RANDOM, source, uses_weak_random), [4]);
+}
+
+#[test]
 fn random_generator_assignment_and_shadowing_reset_the_proof() {
     let source = r#"
 use rand::rngs::StdRng;

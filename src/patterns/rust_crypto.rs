@@ -375,11 +375,7 @@ fn canonical_path(node: Node<'_>, code: &[u8]) -> Option<String> {
         if matches!(scope.kind(), "source_file" | "declaration_list" | "block") {
             if tail.is_empty()
                 && node.kind() == "identifier"
-                && (local_declaration(node, head, code).is_some()
-                    || std::iter::successors(node.parent(), |n| n.parent())
-                        .find(|n| matches!(n.kind(), "function_item" | "closure_expression"))
-                        .and_then(|n| n.child_by_field_name("parameters"))
-                        .is_some_and(|p| pattern_binds(p, head, code)))
+                && local_value_shadows(node, head, code)
             {
                 return None;
             }
@@ -441,6 +437,50 @@ fn canonical_path(node: Node<'_>, code: &[u8]) -> Option<String> {
         }
         scope = scope.parent()?;
     }
+}
+
+/// A value can shadow a function import even when the value's definition
+/// cannot be determined, such as after assignment or destructuring.
+fn local_value_shadows(mut here: Node<'_>, name: &str, code: &[u8]) -> bool {
+    let mut remaining = 128;
+    while let Some(scope) = here.parent() {
+        match scope.kind() {
+            "block" => {
+                for preceding in
+                    std::iter::successors(here.prev_named_sibling(), |n| n.prev_named_sibling())
+                {
+                    remaining -= 1;
+                    if remaining == 0
+                        || (preceding.kind() == "let_declaration"
+                            && preceding
+                                .child_by_field_name("pattern")
+                                .is_some_and(|pattern| pattern_binds(pattern, name, code)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            "function_item" | "closure_expression" => {
+                let parameter = scope
+                    .child_by_field_name("parameters")
+                    .is_some_and(|params| pattern_binds(params, name, code));
+                if parameter || scope.kind() == "function_item" {
+                    return parameter;
+                }
+            }
+            "for_expression" | "match_arm" => {
+                if scope
+                    .child_by_field_name("pattern")
+                    .is_some_and(|pattern| pattern_binds(pattern, name, code))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        here = scope;
+    }
+    false
 }
 
 fn callee(call: Node<'_>) -> Option<Node<'_>> {
