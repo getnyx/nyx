@@ -28,7 +28,9 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                         continue;
                     }
                     let info = &cfg[inst.cfg_node];
-                    if info.js_record_operand && inst.var_name == info.taint.defines {
+                    if info.cross_body_operand != crate::cfg::CrossBodyOperand::None
+                        && inst.var_name == info.taint.defines
+                    {
                         continue;
                     }
                     // Flattened Python expressions can mention just one

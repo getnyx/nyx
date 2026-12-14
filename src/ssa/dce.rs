@@ -107,7 +107,8 @@ fn must_preserve(inst: &SsaInst, cfg: &Cfg) -> bool {
     }
 
     cfg.node_weight(inst.cfg_node).is_some_and(|info| {
-        (info.js_record_operand && inst.var_name == info.taint.defines)
+        (info.cross_body_operand == crate::cfg::CrossBodyOperand::Export
+            && inst.var_name == info.taint.defines)
             || info.taint.labels.iter().any(|l| {
                 matches!(
                     l,
@@ -281,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn catch_entry_keeps_binding_and_only_matching_record_operand() {
+    fn catch_entry_keeps_binding_and_only_matching_cross_body_export() {
         let (mut cfg, mut body) = make_body([
             vec![],
             vec![
@@ -293,7 +294,7 @@ mod tests {
         ]);
         body.exception_edges.push((BlockId(0), BlockId(1)));
         for inst in &mut body.blocks[1].body[2..] {
-            cfg[inst.cfg_node].js_record_operand = true;
+            cfg[inst.cfg_node].cross_body_operand = crate::cfg::CrossBodyOperand::Export;
             cfg[inst.cfg_node].taint.defines = Some("record".into());
         }
         body.blocks[1].body[2].var_name = Some("record".into());

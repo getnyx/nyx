@@ -386,8 +386,9 @@ pub(super) const SCHEMA: &str = r#"
 ///   function pointer after the one function it can hold.
 /// * `30` (`18` in dynamic builds), record taint C++ functions leave on
 ///   their reference parameters.
+/// * `31` (static-only builds), rebuild React effect state writes and their scalar origins.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "18"
 } else {
-    "30"
+    "31"
 };
