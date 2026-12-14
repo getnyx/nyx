@@ -471,13 +471,7 @@ impl HarnessSpec {
         diag: &Diag,
         ctx: &SpecDerivationCtx,
     ) -> Vec<(SpecCandidate, SpecScore)> {
-        // Construction alone identifies no database or browser operation to verify.
-        if matches!(
-            diag.id.as_str(),
-            crate::cfg::rust_returned_text::SQL_RULE
-                | crate::cfg::rust_returned_text::MARKUP_RULE
-                | crate::cfg::rust_returned_text::REFRESH_RULE
-        ) {
+        if is_static_only_rule(&diag.id) {
             return Vec::new();
         }
         let Some(evidence) = diag.evidence.as_ref() else {
@@ -1663,6 +1657,20 @@ fn lang_from_rule_prefix(prefix: &str) -> Option<Lang> {
         "cpp" => Some(Lang::Cpp),
         _ => None,
     }
+}
+
+/// These findings identify a construction or an ignored check without
+/// specifying an operation that the dynamic verifier can test.
+pub(super) fn is_static_only_rule(id: &str) -> bool {
+    matches!(
+        id,
+        crate::cfg::rust_returned_text::SQL_RULE
+            | crate::cfg::rust_returned_text::MARKUP_RULE
+            | crate::cfg::rust_returned_text::REFRESH_RULE
+            | crate::cfg::rust_unverified_auth::JWT_UNVERIFIED_RULE
+            | crate::cfg::rust_unverified_auth::UNENFORCED_VERIFICATION_RULE
+            | crate::cfg::rust_unverified_auth::UNENFORCED_PERMISSION_RULE
+    )
 }
 
 /// Map the second segment of a Nyx rule id (e.g. `cmdi`, `xss`, `sqli`,

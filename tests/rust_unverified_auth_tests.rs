@@ -5,8 +5,7 @@
 //! `rs.auth.unenforced_permission_check`).
 //!
 //! Each fixture marks the lines a rule must report with a trailing
-//! `// <rule id>` comment; every other line must stay silent.  The rules are
-//! compiled only into the static build.
+//! `// <rule id>` comment; every other line must stay silent.
 
 mod common;
 
@@ -37,6 +36,11 @@ fn assert_marked(fixtures: &[(&str, &str)]) {
         .into_iter()
         .filter(|d| RULES.contains(&d.id.as_str()))
         .map(|d| {
+            #[cfg(feature = "dynamic")]
+            assert!(matches!(
+                nyx_scanner::dynamic::spec::HarnessSpec::from_finding(&d),
+                Err(nyx_scanner::evidence::UnsupportedReason::SpecDerivationFailed)
+            ));
             let stem = std::path::Path::new(&d.path)
                 .file_stem()
                 .unwrap()
@@ -46,11 +50,7 @@ fn assert_marked(fixtures: &[(&str, &str)]) {
             (stem, d.line, d.id)
         })
         .collect();
-    if cfg!(feature = "dynamic") {
-        assert!(actual.is_empty(), "{actual:#?}");
-    } else {
-        assert_eq!(actual, expected);
-    }
+    assert_eq!(actual, expected);
 }
 
 #[test]

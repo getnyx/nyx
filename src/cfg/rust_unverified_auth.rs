@@ -27,6 +27,10 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
+pub(crate) const JWT_UNVERIFIED_RULE: &str = "rs.authn.jwt_unverified";
+pub(crate) const UNENFORCED_VERIFICATION_RULE: &str = "rs.authn.unenforced_verification";
+pub(crate) const UNENFORCED_PERMISSION_RULE: &str = "rs.auth.unenforced_permission_check";
+
 /// Functions larger than this are generated code; the rules stay silent there
 /// rather than walk them repeatedly.
 const MAX_FUNCTION_BYTES: usize = 64 * 1024;
@@ -55,23 +59,23 @@ impl Finding {
     pub(crate) fn diagnostic(&self) -> (&'static str, &'static str) {
         match self.kind {
             Kind::UnverifiedToken => (
-                "rs.authn.jwt_unverified",
+                JWT_UNVERIFIED_RULE,
                 "Claims decoded from the payload segment of a request token decide this result, but the token's signature is never checked. Verify the signature over the header and payload before trusting a claim.",
             ),
             Kind::Discarded(Domain::Authentication) => (
-                "rs.authn.unenforced_verification",
+                UNENFORCED_VERIFICATION_RULE,
                 "The result of a credential verification is discarded, so the request proceeds whether or not the check passed.",
             ),
             Kind::Discarded(Domain::Authorization) => (
-                "rs.auth.unenforced_permission_check",
+                UNENFORCED_PERMISSION_RULE,
                 "The result of a permission check is discarded, so the action proceeds whether or not the check passed.",
             ),
             Kind::Unenforced(Domain::Authentication) => (
-                "rs.authn.unenforced_verification",
+                UNENFORCED_VERIFICATION_RULE,
                 "When this credential verification fails, the branch it guards has no effect, so the request proceeds anyway.",
             ),
             Kind::Unenforced(Domain::Authorization) => (
-                "rs.auth.unenforced_permission_check",
+                UNENFORCED_PERMISSION_RULE,
                 "When this permission check fails, the branch it guards has no effect, so the action proceeds anyway.",
             ),
         }

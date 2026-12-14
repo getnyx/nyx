@@ -404,7 +404,6 @@ impl ParsedFile<'_> {
                     }
                 }
             }
-            #[cfg(not(feature = "dynamic"))]
             for finding in &self.file_cfg.rust_unverified_auth {
                 let (id, message) = finding.diagnostic();
                 emit(
