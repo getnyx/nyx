@@ -1,4 +1,4 @@
-//! Resolve standard filesystem and libc shell calls through Rust imports.
+//! Resolve modeled free functions and constructors through Rust imports.
 use super::fast_kind::FastKind;
 use super::helpers::node_str;
 use crate::labels::Cap;
@@ -17,10 +17,16 @@ struct Names {
 }
 
 thread_local! {
-    static CALLS: RefCell<HashMap<usize, Cap>> = RefCell::default();
+    static CALLS: RefCell<HashMap<usize, Call>> = RefCell::default();
 }
 
-pub(super) struct Scope(HashMap<usize, Cap>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Sink(Cap),
+    OpenSqlite,
+}
+
+pub(super) struct Scope(HashMap<usize, Call>);
 
 type Packages = BTreeMap<String, Option<String>>;
 
@@ -37,7 +43,11 @@ impl Drop for Scope {
 }
 
 pub(super) fn is_path_sink(call: Node) -> bool {
-    CALLS.with_borrow(|calls| calls.get(&call.id()) == Some(&Cap::FILE_IO))
+    CALLS.with_borrow(|calls| calls.get(&call.id()) == Some(&Call::Sink(Cap::FILE_IO)))
+}
+
+pub(super) fn opens_sqlite(call: Node) -> bool {
+    CALLS.with_borrow(|calls| calls.get(&call.id()) == Some(&Call::OpenSqlite))
 }
 
 pub(super) fn statement_sink<'t>(ast: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Cap)> {
@@ -46,7 +56,10 @@ pub(super) fn statement_sink<'t>(ast: Node<'t>, code: &[u8]) -> Option<(Node<'t>
             return None;
         }
         let call = super::rust_collections::statement_value(ast, code)?;
-        Some((call, *calls.get(&call.id())?))
+        match calls.get(&call.id())? {
+            Call::Sink(cap) => Some((call, *cap)),
+            Call::OpenSqlite => None,
+        }
     })
 }
 
@@ -106,7 +119,7 @@ fn spelling<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     node_str(node, code).map(|s| s.trim_start_matches("r#"))
 }
 
-fn collect(root: Node, code: &[u8], packages: Option<&Packages>) -> HashMap<usize, Cap> {
+fn collect(root: Node, code: &[u8], packages: Option<&Packages>) -> HashMap<usize, Call> {
     if !root.utf8_text(code).is_ok_and(|text| {
         [
             "metadata",
@@ -115,6 +128,7 @@ fn collect(root: Node, code: &[u8], packages: Option<&Packages>) -> HashMap<usiz
             "create_dir",
             "system",
             "popen",
+            "Connection",
         ]
         .iter()
         .any(|word| text.contains(word))
@@ -239,7 +253,7 @@ fn resolved_call(
     names: &[Names],
     code: &[u8],
     packages: Option<&Packages>,
-) -> Option<Cap> {
+) -> Option<Call> {
     let mut node = call.child_by_field_name("function")?;
     if node.fkind() == "generic_function" {
         node = node.child_by_field_name("function")?;
@@ -274,11 +288,23 @@ fn resolved_call(
         };
         let Some(path) = path else {
             return match segments.as_slice() {
-                [leaf, "fs"] if head == "std" && supported_leaf(leaf) => Some(Cap::FILE_IO),
+                [leaf, "fs"] if head == "std" && supported_leaf(leaf) => {
+                    Some(Call::Sink(Cap::FILE_IO))
+                }
                 ["system" | "popen"]
                     if packages.and_then(|deps| deps.get(head)?.as_deref()) == Some("libc") =>
                 {
-                    Some(Cap::SHELL_ESCAPE)
+                    Some(Call::Sink(Cap::SHELL_ESCAPE))
+                }
+                [
+                    "open"
+                    | "open_in_memory"
+                    | "open_with_flags"
+                    | "open_in_memory_with_flags"
+                    | "open_with_flags_and_vfs",
+                    "Connection",
+                ] if packages.and_then(|deps| deps.get(head)?.as_deref()) == Some("rusqlite") => {
+                    Some(Call::OpenSqlite)
                 }
                 _ => None,
             };
@@ -386,7 +412,7 @@ pub(super) fn nested_sinks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Node<'t>> {
         let mut sinks = Vec::new();
         let mut pending = vec![root];
         while let Some(n) = pending.pop() {
-            if calls.contains_key(&n.id())
+            if matches!(calls.get(&n.id()), Some(Call::Sink(_)))
                 && (Some(n) != primary || inline_path_read(n, code).is_some())
             {
                 sinks.push(n);
@@ -443,7 +469,11 @@ mod tests {
         let packages = BTreeMap::from([("ffi".to_owned(), Some("libc".to_owned()))]);
         let calls = collect(tree.root_node(), src, Some(&packages));
         assert_eq!(calls.len(), 2);
-        assert!(calls.values().all(|cap| *cap == Cap::SHELL_ESCAPE));
+        assert!(
+            calls
+                .values()
+                .all(|call| *call == Call::Sink(Cap::SHELL_ESCAPE))
+        );
         assert!(collect(tree.root_node(), src, None).is_empty());
     }
 }

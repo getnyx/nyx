@@ -86,6 +86,11 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    let rust_sql_header = if lang == "rust" {
+        scope.and_then(|s| rust_receivers::sqlite_query_condition(s, code))
+    } else {
+        None
+    };
     if let Some((callee, span)) =
         rust_native_sink.and_then(|(call, _)| call_node_ident_with_span(call, lang, code))
     {
@@ -942,6 +947,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // Hoist call-node lookup: reused for gated sinks and arg_uses.
     let mut call_ast = java_xpath_call
         .or(rust_native_sink.map(|(call, _)| call))
+        .or(rust_sql_header)
         .or(rust_query_sink.map(|(call, _, _)| call))
         .or_else(|| scope.and_then(|s| find_call_node(s, lang)));
     if lang == "python"
@@ -1330,6 +1336,13 @@ pub(in crate::cfg) fn push_node<'a>(
             {
                 matches.push(crate::labels::GateMatch {
                     label: DataLabel::Sink(cap),
+                    payload_args: &[0],
+                    object_destination_fields: &[],
+                });
+            }
+            if rust_sql_header == Some(cn) {
+                matches.push(crate::labels::GateMatch {
+                    label: DataLabel::Sink(Cap::SQL_QUERY),
                     payload_args: &[0],
                     object_destination_fields: &[],
                 });

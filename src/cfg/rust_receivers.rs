@@ -302,7 +302,7 @@ fn self_field_is_connection(expr: Node, code: &[u8], info: &FileInfo) -> bool {
 
 /// Whether the pattern binds `name`.
 fn pattern_binds(pattern: Node, name: &str, code: &[u8]) -> bool {
-    if pattern.fkind() == "identifier"
+    if matches!(pattern.fkind(), "identifier" | "shorthand_field_identifier")
         && pattern
             .utf8_text(code)
             .is_ok_and(|token| token.trim_start_matches("r#") == name.trim_start_matches("r#"))
@@ -378,15 +378,25 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
                     return None;
                 }
             }
+            "let_chain"
+                if p.named_children(&mut p.walk())
+                    .take_while(|part| part.end_byte() <= child.start_byte())
+                    .any(|part| {
+                        part.fkind() == "let_condition"
+                            && part
+                                .child_by_field_name("pattern")
+                                .is_some_and(|pattern| pattern_binds(pattern, name, code))
+                    }) =>
+            {
+                return None;
+            }
             "if_expression" | "while_expression" => {
                 if p.child_by_field_name("consequence")
                     .or_else(|| p.child_by_field_name("body"))
                     == Some(child)
-                    && let Some(binding) = p
+                    && let Some((binding, pattern)) = p
                         .child_by_field_name("condition")
-                        .filter(|n| n.fkind() == "let_condition")
-                    && let Some(pattern) = binding.child_by_field_name("pattern")
-                    && pattern_binds(pattern, name, code)
+                        .and_then(|condition| conditional_binding(condition, name, code))
                 {
                     return Some(Declared::Pattern { binding, pattern });
                 }
@@ -416,6 +426,24 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
     None
 }
 
+fn conditional_binding<'t>(
+    condition: Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<(Node<'t>, Node<'t>)> {
+    let mut cursor = condition.walk();
+    condition
+        .named_children(&mut cursor)
+        .filter(|_| condition.fkind() == "let_chain")
+        .chain((condition.fkind() == "let_condition").then_some(condition))
+        .filter(|part| part.fkind() == "let_condition")
+        .filter_map(|part| {
+            let pattern = part.child_by_field_name("pattern")?;
+            pattern_binds(pattern, name, code).then_some((part, pattern))
+        })
+        .last()
+}
+
 /// Resolve the local, formal or binding `name` visible at `from`: its
 /// annotation, else the initialiser it was bound to.
 fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, depth: u32) -> bool {
@@ -427,8 +455,64 @@ fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, dep
         Some(Declared::Formal(ty)) => ty
             .and_then(|t| text_of(t, code))
             .is_some_and(|ty| type_is_db_connection(&ty, info.rusqlite)),
-        Some(Declared::Pattern { .. }) | None => false,
+        Some(Declared::Pattern { binding, pattern }) => sqlite_result(binding, pattern, name, code),
+        None => false,
     }
+}
+
+fn sqlite_result(binding: Node, pattern: Node, name: &str, code: &[u8]) -> bool {
+    let prove = || {
+        if binding.fkind() != "let_condition" || pattern.fkind() != "tuple_struct_pattern" {
+            return None;
+        }
+        let variant = pattern.child_by_field_name("type")?;
+        let path = crate::rust_resolve::lexical_module_path(variant, code)?;
+        if !matches!(
+            path.trim_start_matches("::"),
+            "Ok" | "std::result::Result::Ok" | "core::result::Result::Ok"
+        ) {
+            return None;
+        }
+        let mut cursor = pattern.walk();
+        let mut fields = pattern
+            .named_children(&mut cursor)
+            .filter(|field| *field != variant && !field.is_extra());
+        let identifier = fields.next()?;
+        if identifier.fkind() != "identifier"
+            || fields.next().is_some()
+            || !pattern_binds(identifier, name, code)
+        {
+            return None;
+        }
+        binding.child_by_field_name("value")
+    };
+    prove().is_some_and(super::rust_native_calls::opens_sqlite)
+}
+
+/// A query in a let condition still parses its SQL operand before the
+/// statement's success or failure decides which branch runs.
+pub(super) fn sqlite_query_condition<'t>(condition: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    if condition.fkind() != "let_condition" {
+        return None;
+    }
+    let call = peel_wrappers(condition.child_by_field_name("value")?);
+    let function = call.child_by_field_name("function")?;
+    let method = function.child_by_field_name("field")?;
+    if !matches!(
+        super::helpers::node_str(method, code)?,
+        "prepare" | "prepare_cached" | "execute" | "execute_batch" | "query_row"
+    ) {
+        return None;
+    }
+    let receiver = function.child_by_field_name("value")?;
+    if receiver.fkind() != "identifier" {
+        return None;
+    }
+    let name = super::helpers::node_str(receiver, code)?;
+    let Declared::Pattern { binding, pattern } = declaration(receiver, name, code)? else {
+        return None;
+    };
+    sqlite_result(binding, pattern, name, code).then_some(call)
 }
 
 /// A `std`, `tokio` or `async-std` UDP socket type, under the wrappers
@@ -497,5 +581,62 @@ fn is_udp_socket(expr: Node, code: &[u8], depth: u32) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfg::{fast_kind, rust_native_calls};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn sqlite_connection_is_in_scope_after_matching_ok() {
+        let src = br#"
+            use sql::Connection as Sqlite;
+            fn check() {
+                let conn = Other::new();
+                if let Ok(conn) = Sqlite::open_in_memory() {
+                    if let Ok(statement) = conn.prepare("SELECT 1") {}
+                    if let Some(Wrapper { conn }) = other() {
+                        conn.prepare("shorthand");
+                    }
+                    let r#conn = Other::new();
+                    conn.prepare("raw shadow");
+                } else {
+                    conn.prepare("alternate");
+                }
+                if let Ok(conn) = Other::open() {
+                    conn.prepare("lookalike");
+                }
+                conn.prepare("outside");
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let _kinds = fast_kind::install(&tree.language(), "rust");
+        let packages = BTreeMap::from([("sql".to_owned(), Some("rusqlite".to_owned()))]);
+        let _calls = rust_native_calls::Scope::enter(tree.root_node(), src, Some(&packages));
+        populate(&tree, src);
+        let mut nodes = vec![tree.root_node()];
+        let mut typed = Vec::new();
+        let mut conditions = Vec::new();
+        while let Some(node) = nodes.pop() {
+            if node.fkind() == "call_expression"
+                && call_receiver_decl_type(node, src) == Some(TypeKind::DatabaseConnection)
+            {
+                typed.push(node.utf8_text(src).unwrap());
+            }
+            if let Some(call) = sqlite_query_condition(node, src) {
+                conditions.push(call.utf8_text(src).unwrap());
+            }
+            nodes.extend(node.named_children(&mut node.walk()));
+        }
+        clear();
+        assert_eq!(typed, [r#"conn.prepare("SELECT 1")"#]);
+        assert_eq!(conditions, typed);
     }
 }

@@ -721,7 +721,7 @@ impl AuthCargoManifest {
 fn modeled_package(name: &str) -> bool {
     matches!(
         name,
-        "std" | "bcrypt" | "argon2" | "pwhash" | "libpasta" | "tracing" | "log" | "libc"
+        "std" | "bcrypt" | "argon2" | "pwhash" | "libpasta" | "tracing" | "log" | "libc" | "rusqlite"
     )
 }
 
