@@ -1,5 +1,5 @@
 //! Preprocessor facts from headers selected by the project scan.
-use super::{c_identifier_macros, plain_identifier, text};
+use super::{c_identifier_macros, plain_identifier, text, unqualified_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use tree_sitter::{Node, Parser};
@@ -28,8 +28,10 @@ impl Include {
 }
 
 #[derive(Debug, Default)]
-struct Header {
-    macros: Vec<(String, String)>,
+pub(super) struct Header {
+    pub(super) macros: Vec<(String, String)>,
+    pub(super) function_names: BTreeSet<String>,
+    pub(super) using_directive: bool,
     includes: Vec<Include>,
     unsupported: bool,
 }
@@ -60,6 +62,25 @@ impl Header {
                         .push((name.to_owned(), replacement.to_owned()));
                 }
                 "preproc_include" => header.includes.push(Include::from_node(node, source)),
+                "preproc_call" if unmodeled_include(node, source) => {
+                    header.unsupported = true;
+                    break;
+                }
+                "function_declarator" => {
+                    if let Some(name) = node
+                        .child_by_field_name("declarator")
+                        .and_then(unqualified_name)
+                    {
+                        header.function_names.insert(text(name, source).to_owned());
+                    }
+                }
+                "using_declaration" => {
+                    if let Some(name) = super::cpp_using_name(node) {
+                        header.function_names.insert(text(name, source).to_owned());
+                    } else {
+                        header.using_directive = true;
+                    }
+                }
                 _ => pending.extend(node.named_children(&mut node.walk())),
             }
         }
@@ -142,32 +163,40 @@ impl CallbackMacroHeaders {
         &self.fingerprint
     }
 
-    fn resolve(&self, source: &Path, include: &Path) -> Option<&PathBuf> {
-        let local = normalize(&source.parent()?.join(include));
-        if let Some((path, _)) = self.headers.get_key_value(&local) {
-            return Some(path);
+    fn resolve(&self, source: &Path, include: &Path, quoted: bool) -> Result<Option<&PathBuf>, ()> {
+        if quoted && let Some(parent) = source.parent() {
+            let local = normalize(&parent.join(include));
+            if let Some((path, _)) = self.headers.get_key_value(&local) {
+                return Ok(Some(path));
+            }
         }
-        // A configured include directory may differ from the caller's folder.
-        // Use a unique matching suffix and avoid guessing across duplicate names.
-        let candidates = self.names.get(include.file_name()?)?;
-        let mut matching = candidates.iter().filter(|entry| entry.ends_with(include));
-        let path = matching.next()?;
-        matching.next().is_none().then_some(path)
+        // Include directories are outside the source snapshot. A unique
+        // selected suffix can contribute facts, but an ambiguous suffix
+        // cannot be treated as an external system header.
+        let Some(candidates) = include.file_name().and_then(|name| self.names.get(name)) else {
+            return Ok(None);
+        };
+        let mut matching = candidates.iter().filter(|path| path.ends_with(include));
+        let chosen = matching.next();
+        if matching.next().is_some() {
+            return Err(());
+        }
+        Ok(chosen)
     }
 
-    pub(super) fn visit_macros(
+    pub(super) fn visit_headers(
         &self,
         source: &Path,
         includes: &[Include],
-        mut visit: impl FnMut(&str, &str),
+        mut visit: impl FnMut(&Header),
     ) -> Option<()> {
         let mut pending: Vec<_> = includes.iter().map(|include| (source, include)).collect();
         let mut visited = BTreeSet::new();
         while let Some((source, include)) = pending.pop() {
             let path = match include {
-                Include::Quoted(path) => self.resolve(source, path)?,
+                Include::Quoted(path) => self.resolve(source, path, true).ok()??,
                 Include::Angle(path) => {
-                    let Some(header) = self.resolve(source, path) else {
+                    let Some(header) = self.resolve(source, path, false).ok()? else {
                         continue;
                     };
                     header
@@ -181,11 +210,20 @@ impl CallbackMacroHeaders {
             if header.unsupported {
                 return None;
             }
-            for (name, replacement) in &header.macros {
-                visit(name, replacement);
-            }
+            visit(header);
             pending.extend(header.includes.iter().map(|entry| (path.as_path(), entry)));
         }
         Some(())
     }
+}
+
+/// Includes which the grammar leaves as generic preprocessor calls.
+pub(super) fn unmodeled_include(node: Node<'_>, source: &[u8]) -> bool {
+    node.child_by_field_name("directive")
+        .is_some_and(|directive| {
+            matches!(
+                text(directive, source).trim_start_matches('#').trim(),
+                "include_next" | "import"
+            )
+        })
 }

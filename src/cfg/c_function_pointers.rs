@@ -317,6 +317,14 @@ fn unqualified_name(mut n: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+fn cpp_using_name(node: Node<'_>) -> Option<Node<'_>> {
+    let first = node.child(1)?;
+    if matches!(first.kind(), "namespace" | "enum") {
+        return None;
+    }
+    named(node).next().and_then(unqualified_name)
+}
+
 fn plain_identifier(name: &str) -> bool {
     name.bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -340,7 +348,8 @@ fn file_facts(
     let mut facts = FileFacts::default();
     let cpp = lang == "cpp";
     let has_directives = code.windows(b"define".len()).any(|w| w == b"define")
-        || code.windows(b"include".len()).any(|w| w == b"include");
+        || code.windows(b"include".len()).any(|w| w == b"include")
+        || code.windows(b"import".len()).any(|w| w == b"import");
     let mut includes = Vec::new();
     let mut paste = Vec::new();
     let mut macro_users = BTreeMap::<String, BTreeSet<String>>::new();
@@ -384,12 +393,7 @@ fn file_facts(
                 }
             }
             "using_declaration" if cpp => {
-                // A direct using-declaration introduces one spelling. A
-                // namespace directive or using-enum can introduce other names.
-                if let Some(first) = n.child(1)
-                    && !matches!(first.fkind(), "namespace" | "enum")
-                    && let Some(leaf) = named(n).next().and_then(unqualified_name)
-                {
+                if let Some(leaf) = cpp_using_name(n) {
                     facts.cpp_ambiguous.insert(text(leaf, code).to_string());
                 } else {
                     facts.cpp_using_directive = true;
@@ -408,6 +412,9 @@ fn file_facts(
                 }
             }
             "preproc_include" => includes.push(Include::from_node(n, code)),
+            "preproc_call" if callback_headers::unmodeled_include(n, code) => {
+                return FileFacts::default();
+            }
             _ => {}
         }
         let child_scope = match kind {
@@ -438,8 +445,16 @@ fn file_facts(
     }
     if let Some(headers) = header_macros {
         if headers
-            .visit_macros(path, &includes, |name, replacement| {
-                record_macro(&mut facts, &mut paste, &mut macro_users, name, replacement);
+            .visit_headers(path, &includes, |header| {
+                if cpp {
+                    facts
+                        .cpp_ambiguous
+                        .extend(header.function_names.iter().cloned());
+                    facts.cpp_using_directive |= header.using_directive;
+                }
+                for (name, replacement) in &header.macros {
+                    record_macro(&mut facts, &mut paste, &mut macro_users, name, replacement);
+                }
             })
             .is_none()
         {
