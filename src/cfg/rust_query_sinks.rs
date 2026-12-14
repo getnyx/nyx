@@ -127,7 +127,3 @@ fn payload_slot(call: Node, code: &[u8]) -> Option<(Cap, usize)> {
     }
     None
 }
-
-pub(super) fn escapes_ldap_filter(root: Node, code: &[u8]) -> bool {
-    ENABLED.get().ldap && rust_ldap::escapes_filter(root, code)
-}

@@ -224,11 +224,6 @@ pub(in crate::cfg) fn push_node<'a>(
         inner_text_span = Some(span);
         labels.push(DataLabel::Sink(cap));
     }
-    if lang == "rust" && scope.is_some_and(|root| rust_query_sinks::escapes_ldap_filter(root, code))
-    {
-        labels.push(DataLabel::Sanitizer(Cap::LDAP_INJECTION));
-    }
-
     // `let v: Box<dyn Plugin> = toml::from_str(&s)?;` picks the concrete type
     // from the document exactly like the turbofish form, but the dyn target
     // sits on the declaration, not in the callee text.

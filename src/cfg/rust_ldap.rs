@@ -3,6 +3,8 @@
 use super::fast_kind::FastKind;
 use super::rust_collections::statement_value;
 use super::rust_receivers::{Declared, declaration};
+use super::rust_request::unshadowed_format;
+use super::rust_shell_words::immutable_local;
 use crate::rust_resolve::external_api_path;
 use tree_sitter::Node;
 
@@ -28,7 +30,7 @@ pub(super) fn payload_slot(call: Node, code: &[u8]) -> Option<usize> {
         .named_children(&mut cursor)
         .filter(|arg| !arg.is_extra());
     let filter = args.nth(slot)?;
-    if args.count() != 1 || escapes_filter(filter, code) {
+    if args.count() != 1 || escaped_assertion_value(filter, code).is_some() {
         return None;
     }
     Some(slot)
@@ -42,40 +44,82 @@ fn search_slot(name: &str) -> Option<usize> {
     }
 }
 
-pub(super) fn escapes_filter(root: Node, code: &[u8]) -> bool {
-    let Some(mut value) = statement_value(root, code) else {
-        return false;
+/// `ldap_escape` protects a filter's assertion value. Preserve the report
+/// when escaped text occupies the attribute or another part of the filter.
+fn escaped_assertion_value(filter: Node, code: &[u8]) -> Option<()> {
+    let mut format = statement_value(filter, code)?;
+    if format.fkind() == "identifier" {
+        format = statement_value(
+            immutable_local(format, spelling(format, code)?, code)?,
+            code,
+        )?;
+    }
+    if !unshadowed_format(format, code) {
+        return None;
+    }
+    let tokens = format
+        .named_child(1)
+        .filter(|node| node.fkind() == "token_tree")?;
+    let mut cursor = tokens.walk();
+    let mut args = tokens
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let literal = args.next()?;
+    if !matches!(literal.fkind(), "string_literal" | "raw_string_literal")
+        || literal.named_child_count() != 1
+    {
+        return None;
+    }
+    let template = literal
+        .named_child(0)
+        .filter(|content| content.fkind() == "string_content")?
+        .utf8_text(code)
+        .ok()?;
+    let (attribute, value) = template
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .split_once('=')?;
+    if !attribute.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        || !attribute
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+    {
+        return None;
+    }
+    let (prefix, hole_and_suffix) = value.split_once('{')?;
+    let (capture, suffix) = hole_and_suffix.split_once('}')?;
+    if prefix
+        .bytes()
+        .chain(suffix.bytes())
+        .any(|ch| ch.is_ascii_control() || b"{}()*\\".contains(&ch))
+    {
+        return None;
+    }
+    let (site, name) = match (capture, args.next(), args.next()) {
+        ("", Some(arg), None) if arg.fkind() == "identifier" => (arg, spelling(arg, code)?),
+        (name, None, None) if !name.is_empty() => (format, name),
+        _ => return None,
     };
-    for _ in 0..6 {
-        let Some((callee, args)) = call_parts(value) else {
-            return false;
-        };
-        if callee.fkind() == "field_expression" {
-            if !matches!(
-                callee
-                    .child_by_field_name("field")
-                    .and_then(|field| spelling(field, code)),
-                Some("as_ref" | "into_owned" | "to_string")
-            ) || args
+    let mut escaped = immutable_local(site, name, code)?;
+    let (callee, args) = call_parts(escaped)?;
+    if callee.fkind() == "field_expression" {
+        if spelling(callee.child_by_field_name("field")?, code)? != "into_owned"
+            || args
                 .named_children(&mut args.walk())
                 .any(|arg| !arg.is_extra())
-            {
-                return false;
-            }
-            let Some(receiver) = callee.child_by_field_name("value") else {
-                return false;
-            };
-            value = receiver;
-        } else {
-            return path(callee, code).as_deref() == Some("ldap3::ldap_escape")
-                && args
-                    .named_children(&mut args.walk())
-                    .filter(|arg| !arg.is_extra())
-                    .count()
-                    == 1;
+        {
+            return None;
         }
+        escaped = callee.child_by_field_name("value")?;
     }
-    false
+    let (callee, args) = call_parts(escaped)?;
+    (path(callee, code).as_deref() == Some("ldap3::ldap_escape")
+        && args
+            .named_children(&mut args.walk())
+            .filter(|arg| !arg.is_extra())
+            .count()
+            == 1)
+        .then_some(())
 }
 
 fn is_ldap_receiver(value: Node, code: &[u8], depth: u8) -> bool {

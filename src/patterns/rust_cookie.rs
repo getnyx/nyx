@@ -309,6 +309,11 @@ fn unparen(mut value: Node) -> Node {
         value.kind(),
         "parenthesized_expression" | "reference_expression"
     ) {
+        if value.kind() == "reference_expression"
+            && children(value).any(|node| node.kind() == "mutable_specifier")
+        {
+            break;
+        }
         let Some(inner) = value.child_by_field_name("value").or_else(|| one(value)) else {
             break;
         };

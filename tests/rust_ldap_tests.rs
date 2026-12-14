@@ -34,6 +34,21 @@ fn rust_ldap_search_tracks_filters_on_verified_receivers() {
             false,
         ),
         (
+            "escaped_positional_assertion",
+            r#"let escaped = ldap3::ldap_escape(&input); let _ = client.search("dc=example", ldap3::Scope::Subtree, &format!("(uid={})", escaped), ["cn"]).await;"#,
+            false,
+        ),
+        (
+            "escaped_filter_attribute",
+            r#"let escaped = ldap3::ldap_escape(&input).into_owned(); let filter = format!("({escaped}=active)"); let _ = client.search("dc=example", ldap3::Scope::Subtree, &filter, ["cn"]).await;"#,
+            true,
+        ),
+        (
+            "escaped_whole_filter",
+            r#"let filter = ldap3::ldap_escape(&input); let _ = client.search("dc=example", ldap3::Scope::Subtree, &filter, ["cn"]).await;"#,
+            true,
+        ),
+        (
             "fixed_filter",
             r#"let _ = client.search("dc=example", ldap3::Scope::Subtree, "(objectClass=person)", [input]).await;"#,
             false,

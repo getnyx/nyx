@@ -407,6 +407,22 @@ pub(crate) fn external_api_name(
         if matches!(head, "self" | "super" | "crate") {
             return None;
         }
+        if scope
+            .child_by_field_name("type_parameters")
+            .is_some_and(|parameters| {
+                parameters
+                    .named_children(&mut parameters.walk())
+                    .any(|parameter| {
+                        parameter.kind() == "type_parameter"
+                            && parameter
+                                .child_by_field_name("name")
+                                .and_then(|name| name.utf8_text(src).ok())
+                                .is_some_and(|name| name.trim_start_matches("r#") == head)
+                    })
+            })
+        {
+            return None;
+        }
         if matches!(scope.kind(), "source_file" | "declaration_list" | "block") {
             if scope.named_children(&mut scope.walk()).any(|item| {
                 (matches!(
@@ -825,6 +841,37 @@ mod tests {
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
         parser.parse(src, None).unwrap()
+    }
+
+    #[test]
+    fn external_api_paths_respect_generic_type_parameters() {
+        let src = r#"
+            use sxd_xpath::Factory as Builder;
+            fn plain() { Builder::new(); }
+            fn shadow<Builder: LocalFactory>() { Builder::new(); }
+            impl<r#Builder: LocalFactory> Local<Builder> {
+                fn shadow(&self) { Builder::new(); }
+            }
+        "#;
+        let tree = parse(src);
+        let mut pending = vec![tree.root_node()];
+        let mut resolved = Vec::new();
+        while let Some(node) = pending.pop() {
+            if node.kind() == "call_expression"
+                && let Some(callee) = node.child_by_field_name("function")
+            {
+                resolved.push((
+                    callee.start_byte(),
+                    external_api_path(callee, callee, src.as_bytes(), &["sxd_xpath"]),
+                ));
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        resolved.sort_unstable_by_key(|(position, _)| *position);
+        assert_eq!(
+            resolved.into_iter().map(|(_, api)| api).collect::<Vec<_>>(),
+            [Some("sxd_xpath::Factory::new".to_owned()), None, None]
+        );
     }
 
     // ── derive_module_path ─────────────────────────────────────────────

@@ -87,6 +87,12 @@ fn axum(value: String, attrs: &str) {
     Headers([(COOKIE, Cookie::build(("session", "token")).secure(false).partitioned(true).to_string())]);
 }
 
+fn mutated_cookie(value: String) {
+    let cookie = &mut Cookie::new("session", value);
+    cookie.set_secure(true);
+    Headers([(COOKIE, cookie.to_string())]);
+}
+
 fn local_macro() {
     macro_rules! format { ($ignored:expr) => { "session=token; Secure" }; }
     Headers([(COOKIE, format!("session=token"))]);
