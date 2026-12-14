@@ -5,7 +5,7 @@
 //! rewrite chains between its source and the template. Without such a chain
 //! the `HTML_ESCAPE` capability decides, which proves safety only where
 //! entity escaping does.
-use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate, Need};
+use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate, Need, RendererMacroScope};
 use crate::cfg::rust_returned_text::ProjectRead;
 use crate::taint::ssa_transfer::calls::resolve::resolve_callee;
 use crate::taint::ssa_transfer::sinks::labels::defining_inst;
@@ -466,7 +466,9 @@ pub(in crate::taint::ssa_transfer) fn payload_verdict(
             }
             SsaOp::Call { .. } => {
                 let template = info.rust_html_template.as_deref()?;
-                if mutated && template.is_renderer_result {
+                if template.is_renderer_result
+                    && (mutated || transfer.context_depth != 0 || !RendererMacroScope::proven())
+                {
                     return None;
                 }
                 return Some(

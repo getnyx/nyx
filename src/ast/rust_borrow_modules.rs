@@ -37,7 +37,8 @@ pub(super) fn relocated(
         let mut nodes = vec![tree.root_node()];
         while let Some(node) = nodes.pop() {
             if node.kind() == "mod_item" && node.child_by_field_name("body").is_none() {
-                for candidate in module_paths(file, node, &bytes)? {
+                let (paths, _) = module_paths(file, node, &bytes)?;
+                for candidate in paths {
                     if let Some(child) = candidate.canonicalize().ok().and_then(|c| known.get(&c))
                         && scopes.standard_map_scope(child)
                         && relocated.insert((*child).clone())
@@ -60,8 +61,9 @@ pub(in crate::ast) fn module_paths(
     file: &Path,
     module: Node,
     bytes: &[u8],
-) -> Option<Vec<PathBuf>> {
+) -> Option<(Vec<PathBuf>, bool)> {
     let mut dirs = vec![file.parent()?.to_owned(), file.with_extension("")];
+    let mut overridden = false;
     let mut modules: Vec<_> = std::iter::successors(Some(module), |n| n.parent())
         .filter(|n| n.kind() == "mod_item")
         .collect();
@@ -103,6 +105,7 @@ pub(in crate::ast) fn module_paths(
                 }
             }
         }
+        overridden |= !paths.is_empty();
         if use_default {
             if item == module {
                 paths.push(PathBuf::from(format!("{name}.rs")));
@@ -119,5 +122,5 @@ pub(in crate::ast) fn module_paths(
             .flat_map(|dir| paths.iter().map(move |path| dir.join(path)))
             .collect();
     }
-    Some(dirs)
+    Some((dirs, overridden))
 }

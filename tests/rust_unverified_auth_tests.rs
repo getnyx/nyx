@@ -711,27 +711,72 @@ fn password_helper_runs() {
 
 #[test]
 fn cargo_packages_with_modeled_aliases_keep_their_own_behavior() {
+    assert_cargo_checks_enforced(
+        "site-policy",
+        "site-log",
+        r#"
+[dependencies]
+bcrypt = { package = "site-policy", path = "policy" }
+tracing = { package = "site-log", path = "log" }
+"#,
+    );
+}
+
+#[test]
+fn cargo_packages_with_source_overrides_keep_their_own_behavior() {
+    for manifest in [
+        r#"
+[dependencies]
+bcrypt = { path = "policy" }
+tracing = { workspace = true }
+
+[workspace.dependencies]
+tracing = { path = "log" }
+"#,
+        r#"
+[dependencies]
+bcrypt = "0.1.0"
+tracing = "0.1.0"
+
+[patch.crates-io]
+local-policy = { package = "bcrypt", path = "policy" }
+tracing = { path = "log" }
+"#,
+        r#"
+[dependencies]
+bcrypt = "0.1.0"
+tracing = "0.1.0"
+
+[replace]
+"bcrypt:0.1.0" = { path = "policy" }
+"tracing:0.1.0" = { path = "log" }
+"#,
+    ] {
+        assert_cargo_checks_enforced("bcrypt", "tracing", manifest);
+    }
+}
+
+fn assert_cargo_checks_enforced(policy: &str, logging: &str, dependencies: &str) {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir(&src).unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),
-        r#"
+        format!(
+            r#"
 [package]
 name = "site"
 version = "0.1.0"
 edition = "2024"
-
-[dependencies]
-bcrypt = { package = "site-policy", path = "policy" }
-tracing = { package = "site-log", path = "log" }
-"#,
+{dependencies}
+"#
+        ),
     )
     .unwrap();
     for (folder, name, code) in [
         (
             "policy",
-            "site-policy",
+            policy,
             r#"
 pub fn verify(scope: &str) -> Result<(), &'static str> {
     if scope == "public" { Ok(()) } else { Err("restricted") }
@@ -740,7 +785,7 @@ pub fn verify(scope: &str) -> Result<(), &'static str> {
         ),
         (
             "log",
-            "site-log",
+            logging,
             r#"
 #[macro_export]
 macro_rules! warn {

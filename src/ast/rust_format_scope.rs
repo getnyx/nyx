@@ -7,7 +7,24 @@ use tree_sitter::Node;
 /// Check possible declaring files once per file with a confirmed candidate.
 /// A macro defined before a module declaration is visible within that module.
 pub(super) fn inherits_format(file: &Path, root: Option<&Path>) -> bool {
-    inherits(file, root, |path, descendants| {
+    inherits_format_with_targets(file, root, &[])
+}
+
+/// A renderer's own format macro needs an unambiguous Cargo module scope.
+pub(super) fn renderer_format_uncertain(file: &Path, root: Option<&Path>) -> bool {
+    let Some(root) = root else { return true };
+    if !file.starts_with(root) {
+        return true;
+    }
+    let Some(targets) = cargo_targets(file, root) else {
+        return true;
+    };
+    may_relocate_module(file, root, &targets)
+        || inherits_format_with_targets(file, Some(root), &targets)
+}
+
+fn inherits_format_with_targets(file: &Path, root: Option<&Path>, targets: &[PathBuf]) -> bool {
+    inherits(file, root, targets, |path, descendants| {
         check_source(path, declares_macros, |scope, bytes| {
             declares_after_format(scope, descendants, bytes)
         })
@@ -21,7 +38,7 @@ pub(super) fn inherits_format_in(
     root: Option<&Path>,
     scopes: &super::RustCrateScopes,
 ) -> bool {
-    inherits(file, root, |path, descendants| {
+    inherits(file, root, &[], |path, descendants| {
         check_crate_source(scopes, path, declares_macros, |scope, bytes| {
             declares_after_format(scope, descendants, bytes)
         })
@@ -35,17 +52,12 @@ fn declares_macros(bytes: &[u8]) -> bool {
 fn inherits(
     file: &Path,
     root: Option<&Path>,
+    targets: &[PathBuf],
     ambiguous: impl Fn(&Path, &[&std::ffi::OsStr]) -> bool,
 ) -> bool {
     let Some(root) = root else { return true };
     if !file.starts_with(root) {
         return false;
-    }
-    let Some(targets) = cargo_targets(file, root) else {
-        return true;
-    };
-    if may_relocate_module(file, root, &targets) {
-        return true;
     }
     let Some(mut dir) = file.parent() else {
         return true;
@@ -97,8 +109,8 @@ fn inherits(
     true
 }
 
-/// An out-of-directory Cargo target can reach the file through a module
-/// path override at any depth. Such a route can carry textual macros.
+/// A Cargo target can reach the file through a module path override at any
+/// depth. Such a route can carry textual macros missed by a directory walk.
 fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
     use std::collections::BTreeSet;
     const MAX_FILES: usize = 128;
@@ -107,11 +119,13 @@ fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
 
     let mut pending: Vec<_> = targets
         .iter()
-        .filter(|path| {
-            path.parent()
-                .is_some_and(|parent| !file.starts_with(parent))
+        .filter(|path| *path != file)
+        .map(|path| {
+            let outside = path
+                .parent()
+                .is_some_and(|parent| !file.starts_with(parent));
+            (path.clone(), outside)
         })
-        .cloned()
         .collect();
     if pending.is_empty() {
         return false;
@@ -121,16 +135,22 @@ fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
     };
     let mut visited = BTreeSet::new();
     let mut declarations = 0;
-    while let Some(path) = pending.pop() {
+    while let Some((path, redirected)) = pending.pop() {
         let path = match path.canonicalize() {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return true,
         };
-        if path == file || !path.starts_with(&root) {
+        if path == file {
+            if redirected {
+                return true;
+            }
+            continue;
+        }
+        if !path.starts_with(&root) {
             return true;
         }
-        if !visited.insert(path.clone()) {
+        if !visited.insert((path.clone(), redirected)) {
             continue;
         }
         if visited.len() > MAX_FILES {
@@ -138,7 +158,7 @@ fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
         }
         if check_source(
             &path,
-            |bytes| bytes.windows(3).any(|w| w == b"mod") || bytes.contains(&b'!'),
+            |bytes| bytes.windows(3).any(|w| w == b"mod") || declares_macros(bytes),
             |scope, bytes| {
                 let mut scopes = vec![scope];
                 while let Some(scope) = scopes.pop() {
@@ -158,7 +178,7 @@ fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
                                     scopes.push(body);
                                     continue;
                                 }
-                                let Some(children) =
+                                let Some((children, overridden)) =
                                     super::rust_crate_scope::module_paths(&path, item, bytes)
                                 else {
                                     return true;
@@ -166,9 +186,18 @@ fn may_relocate_module(file: &Path, root: &Path, targets: &[PathBuf]) -> bool {
                                 if pending.len() + children.len() > MAX_PENDING {
                                     return true;
                                 }
-                                pending.extend(children);
+                                pending.extend(
+                                    children
+                                        .into_iter()
+                                        .map(|child| (child, redirected || overridden)),
+                                );
                             }
                             "macro_invocation" => return true,
+                            "extern_crate_declaration"
+                                if crate::rust_resolve::has_uncertain_attribute(item, bytes) =>
+                            {
+                                return true;
+                            }
                             _ => {}
                         }
                     }
@@ -900,10 +929,10 @@ path = "src/presentation.rs"
         .unwrap();
         let format = "macro_rules! format { ($($t:tt)*) => { String::new() } }";
         fs::write(&parent, format!("{format}\nmod view;\nfn main() {{}}")).unwrap();
-        assert!(inherits_format(&child, Some(root)));
+        assert!(renderer_format_uncertain(&child, Some(root)));
         fs::write(&parent, format!("mod view;\n{format}\nfn main() {{}}")).unwrap();
-        assert!(!inherits_format(&child, Some(root)));
-        assert!(inherits_format(&child, Some(&src)));
+        assert!(!renderer_format_uncertain(&child, Some(root)));
+        assert!(renderer_format_uncertain(&child, Some(&src)));
     }
 
     #[test]
@@ -928,7 +957,7 @@ path = "src/presentation.rs"
             "pub fn caption() -> String { format!(\"Caption\") }",
         )
         .unwrap();
-        assert!(inherits_format(&child, Some(root)));
+        assert!(renderer_format_uncertain(&child, Some(root)));
     }
 
     #[test]
@@ -966,8 +995,8 @@ fn main() {}
         for file in [&selected, &other] {
             fs::write(file, "pub fn text() -> String { format!(\"Caption\") }").unwrap();
         }
-        assert!(inherits_format(&selected, Some(root)));
-        assert!(!inherits_format(&other, Some(root)));
+        assert!(renderer_format_uncertain(&selected, Some(root)));
+        assert!(!renderer_format_uncertain(&other, Some(root)));
 
         fs::write(
             root.join("tools/presentation.rs"),
@@ -983,7 +1012,37 @@ fn main() {}
         fs::write(root.join("views/nested/mod.rs"), "mod caption;").unwrap();
         let nested = root.join("views/nested/caption.rs");
         fs::write(&nested, "pub fn text() -> String { format!(\"Caption\") }").unwrap();
-        assert!(inherits_format(&nested, Some(root)));
-        assert!(!inherits_format(&other, Some(root)));
+        assert!(renderer_format_uncertain(&nested, Some(root)));
+        assert!(!renderer_format_uncertain(&other, Some(root)));
+    }
+
+    #[test]
+    fn conventional_and_relocated_routes_keep_separate_macro_proofs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("views")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"presenter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("main.rs"),
+            "mod ordinary; macro_rules! format { ($($t:tt)*) => { String::new() } } mod bridge; fn main() {}",
+        )
+        .unwrap();
+        fs::write(
+            src.join("bridge.rs"),
+            "#[path = \"views/caption.rs\"] mod view;",
+        )
+        .unwrap();
+        let ordinary = src.join("ordinary.rs");
+        let relocated = src.join("views/caption.rs");
+        for file in [&ordinary, &relocated] {
+            fs::write(file, "pub fn text() -> String { format!(\"Caption\") }").unwrap();
+        }
+        assert!(renderer_format_uncertain(&relocated, Some(root)));
+        assert!(!renderer_format_uncertain(&ordinary, Some(root)));
     }
 }

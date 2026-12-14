@@ -13,6 +13,7 @@ use super::literals::rust_encoded_maps::{MapShape, char_map_shape, rust_method_r
 use super::rust_format_dirs::StringAccessor;
 use crate::cfg::BodyCfg;
 use crate::labels::{Cap, DataLabel};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -72,6 +73,31 @@ pub struct HtmlTemplate {
     pub holes: Vec<TemplateHole>,
     /// The annotation describes the value returned by a renderer call.
     pub is_renderer_result: bool,
+}
+
+thread_local! {
+    static RENDERER_MACRO_PROVEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// File-local authorization for claims that depend on a renderer's macro.
+/// Project-dependent facts are checked after preparing the CFG, so a cached
+/// CFG cannot keep a proof after a different file changes the macro scope.
+pub(crate) struct RendererMacroScope(bool);
+
+impl RendererMacroScope {
+    pub(crate) fn enter(proven: bool) -> Self {
+        Self(RENDERER_MACRO_PROVEN.replace(proven))
+    }
+
+    pub(crate) fn proven() -> bool {
+        RENDERER_MACRO_PROVEN.get()
+    }
+}
+
+impl Drop for RendererMacroScope {
+    fn drop(&mut self) {
+        RENDERER_MACRO_PROVEN.set(self.0);
+    }
 }
 
 /// One rewrite of a character escaping chain.

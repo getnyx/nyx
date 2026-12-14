@@ -350,7 +350,7 @@ impl RustCrateScopes {
     pub(crate) fn has_auth_dependency_names(&self) -> bool {
         self.auth_manifests
             .values()
-            .any(|manifest| !manifest.deps.is_empty())
+            .any(|manifest| !manifest.deps.is_empty() || !manifest.auth_overrides.is_empty())
     }
 
     pub(crate) fn retain_only_auth_dependencies(self) -> Self {
@@ -368,9 +368,6 @@ impl RustCrateScopes {
             .ancestors()
             .find(|dir| self.auth_manifests.contains_key(*dir))?;
         let manifest = self.auth_manifests.get(package)?;
-        if manifest.deps.is_empty() {
-            return None;
-        }
         let workspace = if let Some(workspace) = &manifest.workspace {
             let workspace = package.join(workspace).canonicalize().ok();
             workspace
@@ -382,24 +379,35 @@ impl RustCrateScopes {
                     .get(dir)
                     .filter(|manifest| manifest.workspace_deps.is_some())
             })
+        };
+        let is_overridden = |package: &str| {
+            manifest.auth_overrides.contains(package)
+                || workspace.is_some_and(|manifest| manifest.auth_overrides.contains(package))
+        };
+        let mut names: BTreeMap<_, _> = manifest
+            .deps
+            .iter()
+            .map(|(alias, source)| {
+                let package = match source {
+                    Some(AuthDependency::Package(package)) => Some(package),
+                    Some(AuthDependency::Workspace(key)) => workspace
+                        .and_then(|manifest| manifest.workspace_deps.as_ref())
+                        .and_then(|deps| deps.get(key)),
+                    None => None,
+                }
+                .filter(|package| !is_overridden(package))
+                .cloned();
+                (alias.clone(), package)
+            })
+            .collect();
+        for package in manifest.auth_overrides.iter().chain(
+            workspace
+                .into_iter()
+                .flat_map(|manifest| &manifest.auth_overrides),
+        ) {
+            names.entry(package.clone()).or_insert(None);
         }
-        .and_then(|workspace| workspace.workspace_deps.as_ref());
-        Some(
-            manifest
-                .deps
-                .iter()
-                .map(|(alias, source)| {
-                    let package = match source {
-                        Some(AuthDependency::Package(package)) => Some(package.clone()),
-                        Some(AuthDependency::Workspace(key)) => {
-                            workspace.and_then(|deps| deps.get(key)).cloned()
-                        }
-                        None => None,
-                    };
-                    (alias.clone(), package)
-                })
-                .collect(),
-        )
+        (!names.is_empty()).then_some(names)
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {
@@ -595,37 +603,38 @@ struct AuthCargoManifest {
     deps: BTreeMap<String, Option<AuthDependency>>,
     workspace: Option<PathBuf>,
     workspace_deps: Option<BTreeMap<String, String>>,
+    auth_overrides: BTreeSet<String>,
 }
 
 impl AuthCargoManifest {
     fn new(manifest: &toml::Table) -> Self {
-        let modeled_crate = |name: &str| {
-            matches!(
-                name,
-                "std" | "bcrypt" | "argon2" | "pwhash" | "libpasta" | "tracing" | "log"
-            )
-        };
+        let mut auth_overrides = cargo_auth_overrides(manifest);
+        auth_overrides.retain(|name| modeled_auth_package(name));
         let mut deps = BTreeMap::new();
         let mut relevant = BTreeSet::new();
         for (name, spec) in cargo_dependency_tables(manifest).flatten() {
             let alias = name.replace('-', "_");
             let package = dependency_package(name, spec);
             let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-            if inherited || modeled_crate(alias.as_str()) || modeled_crate(package) {
+            if inherited || modeled_auth_package(&alias) || modeled_auth_package(package) {
                 relevant.insert(alias.clone());
             }
-            let source = if inherited {
-                AuthDependency::Workspace(name.clone())
-            } else {
-                AuthDependency::Package(package.to_owned())
-            };
-            deps.entry(alias)
-                .and_modify(|current: &mut Option<AuthDependency>| {
-                    if current.as_ref() != Some(&source) {
-                        *current = None;
-                    }
-                })
-                .or_insert(Some(source));
+            let source = default_registry_source(spec).then(|| {
+                if inherited {
+                    AuthDependency::Workspace(name.clone())
+                } else {
+                    AuthDependency::Package(package.to_owned())
+                }
+            });
+            match deps.entry(alias) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(source);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) if slot.get() != &source => {
+                    slot.insert(None);
+                }
+                _ => {}
+            }
         }
         deps.retain(|alias, _| relevant.contains(alias));
         let workspace = manifest
@@ -639,6 +648,7 @@ impl AuthCargoManifest {
                 .and_then(toml::Value::as_table)
                 .into_iter()
                 .flatten()
+                .filter(|(_, spec)| default_registry_source(spec))
                 .map(|(name, spec)| (name.clone(), dependency_package(name, spec).to_owned()))
                 .collect()
         });
@@ -646,8 +656,61 @@ impl AuthCargoManifest {
             deps,
             workspace,
             workspace_deps,
+            auth_overrides,
         }
     }
+}
+
+fn modeled_auth_package(name: &str) -> bool {
+    matches!(
+        name,
+        "std" | "bcrypt" | "argon2" | "pwhash" | "libpasta" | "tracing" | "log"
+    )
+}
+
+/// A package name identifies the modeled API only when Cargo uses the default registry.
+fn default_registry_source(spec: &toml::Value) -> bool {
+    ["path", "git", "registry-index"]
+        .into_iter()
+        .all(|key| spec.get(key).is_none())
+        && spec
+            .get("registry")
+            .is_none_or(|registry| registry.as_str() == Some("crates-io"))
+}
+
+fn cargo_auth_overrides(manifest: &toml::Table) -> BTreeSet<String> {
+    let mut overridden = BTreeSet::new();
+    if let Some(sources) = manifest.get("patch").and_then(toml::Value::as_table) {
+        for (source, patches) in sources {
+            // Alternate registry sources already lack default-registry provenance.
+            if matches!(
+                source.trim_end_matches('/'),
+                "crates-io"
+                    | "https://github.com/rust-lang/crates.io-index"
+                    | "https://index.crates.io"
+                    | "sparse+https://index.crates.io"
+            ) && let Some(patches) = patches.as_table()
+            {
+                overridden.extend(
+                    patches
+                        .iter()
+                        .map(|(name, spec)| dependency_package(name, spec).to_owned()),
+                );
+            }
+        }
+    }
+    if let Some(replacements) = manifest.get("replace").and_then(toml::Value::as_table) {
+        for id in replacements.keys() {
+            // Cargo package IDs can prefix the original name and version with a source URL.
+            let name_version = id
+                .rsplit_once('#')
+                .map_or(id.as_str(), |(_, package)| package);
+            if let Some((name, _)) = name_version.split_once([':', '@']) {
+                overridden.insert(name.to_owned());
+            }
+        }
+    }
+    overridden
 }
 
 fn dependency_package<'a>(name: &'a str, spec: &'a toml::Value) -> &'a str {
@@ -665,7 +728,9 @@ mod auth_dependency_tests {
         let manifest = r#"
             [dependencies]
             bcrypt = { package = "site-policy", version = "1" }
-            password-service = { package = "bcrypt", version = "1" }
+            password-service = { package = "bcrypt", version = "1", registry = "crates-io" }
+            custom-bcrypt = { package = "bcrypt", version = "1", registry = "internal" }
+            local-argon = { package = "argon2", git = "https://example.invalid/argon2" }
             audit = { package = "site-audit", version = "1" }
             log = { workspace = true }
 
@@ -674,6 +739,7 @@ mod auth_dependency_tests {
 
             [workspace.dependencies]
             log = { package = "site-log", version = "1" }
+            local-bcrypt = { package = "bcrypt", path = "policy" }
         "#
         .parse()
         .unwrap();
@@ -687,10 +753,14 @@ mod auth_dependency_tests {
             Some(AuthDependency::Package("bcrypt".into()))
         );
         assert_eq!(manifest.deps["audit"], None);
+        assert_eq!(manifest.deps["custom_bcrypt"], None);
+        assert_eq!(manifest.deps["local_argon"], None);
         assert_eq!(
             manifest.deps["log"],
             Some(AuthDependency::Workspace("log".into()))
         );
-        assert_eq!(manifest.workspace_deps.unwrap()["log"], "site-log");
+        let workspace_deps = manifest.workspace_deps.unwrap();
+        assert_eq!(workspace_deps["log"], "site-log");
+        assert!(!workspace_deps.contains_key("local-bcrypt"));
     }
 }
