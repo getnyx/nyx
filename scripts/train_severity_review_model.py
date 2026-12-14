@@ -213,8 +213,10 @@ def metrics(labels, predictions):
 
 
 def score_threshold(labels, logits, threshold):
-    confidence, predictions = logits.softmax(dim=1).max(dim=1)
-    selected = confidence >= threshold
+    probabilities = logits.softmax(dim=1)
+    confidence, predictions = probabilities.max(dim=1)
+    unique_winner = (probabilities == confidence[:, None]).sum(dim=1) == 1
+    selected = (confidence >= threshold) & unique_winner
     counts = []
     for index in range(CLASS_COUNT):
         accepted = selected & (predictions == index)

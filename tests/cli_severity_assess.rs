@@ -1,6 +1,7 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::{Value, json};
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 fn fixture(root: &TempDir) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
@@ -8,8 +9,8 @@ fn fixture(root: &TempDir) -> (std::path::PathBuf, std::path::PathBuf, std::path
     let facts = root.path().join("evidence.json");
     let model = root.path().join("model.json");
     let document = json!({"findings": [
-        {"finding_id":"raise","path":"a.rs","line":4,"severity":"Low","confidence":"Medium"},
-        {"finding_id":"lower","path":"b.rs","line":5,"severity":"Medium","confidence":"Low"},
+        {"finding_id":"raise","stable_hash":101,"path":"a.rs","line":4,"severity":"Low","confidence":"Medium"},
+        {"finding_id":"lower","stable_hash":102,"path":"b.rs","line":5,"severity":"Medium","confidence":"Low"},
         {"finding_id":"high","path":"c.rs","line":6,"severity":"High","confidence":"High"},
         {"stable_hash": 12345678901234567890u64, "path":"d.rs","line":7,"severity":"Low"},
         {"finding_id":"suppressed","path":"e.rs","line":8,"severity":"Low","suppressed":true},
@@ -216,4 +217,179 @@ fn a_biased_model_needs_evidence_and_abstentions_preserve_critical_adjudication(
             .to_hex()
             .to_string()
     );
+}
+
+const RAISE_ALIAS: &str = "stable-0000000000000065";
+const LOWER_ALIAS: &str = "stable-0000000000000066";
+
+fn assessment_command(scan: &Path, facts: &Path, model: &Path) -> assert_cmd::Command {
+    let mut command = cargo_bin_cmd!("nyx");
+    command
+        .arg("severity-assess")
+        .arg("--input")
+        .arg(scan)
+        .arg("--evidence")
+        .arg(facts)
+        .arg("--model")
+        .arg(model);
+    command
+}
+
+fn rewrite_scan(scan: &Path, document: &Value, evidence: &mut Value) {
+    let bytes = serde_json::to_vec(document).unwrap();
+    evidence["scan_blake3"] = json!(blake3::hash(&bytes).to_hex().to_string());
+    fs::write(scan, bytes).unwrap();
+}
+
+#[test]
+fn repeated_native_ids_use_distinct_stable_ids_and_require_unambiguous_evidence() {
+    let root = TempDir::new().unwrap();
+    let (scan, facts, model) = fixture(&root);
+    let mut document: Value = serde_json::from_slice(&fs::read(&scan).unwrap()).unwrap();
+    let mut evidence: Value = serde_json::from_slice(&fs::read(&facts).unwrap()).unwrap();
+    document["findings"][0]["finding_id"] = json!("repeated");
+    document["findings"][1]["finding_id"] = json!("repeated");
+    rewrite_scan(&scan, &document, &mut evidence);
+
+    let records = evidence["findings"].as_object_mut().unwrap();
+    let raise = records.remove("raise").unwrap();
+    let lower = records.remove("lower").unwrap();
+    records.insert(RAISE_ALIAS.to_owned(), raise.clone());
+    records.insert(LOWER_ALIAS.to_owned(), lower);
+    evidence["groups"][0]["finding_ids"] = json!([LOWER_ALIAS, RAISE_ALIAS]);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+
+    let result = assessment_command(&scan, &facts, &model).assert().success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|row| {
+            row["finding_id"] == RAISE_ALIAS && row["effective_severity"] == "Medium"
+        })
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|row| { row["finding_id"] == LOWER_ALIAS && row["effective_severity"] == "Low" })
+    );
+    assert_eq!(
+        report["critical_groups"][0]["finding_ids"],
+        json!([RAISE_ALIAS, LOWER_ALIAS])
+    );
+    assert_eq!(
+        report["critical_groups"][0]["effective_severity"],
+        "Critical"
+    );
+
+    evidence["findings"]["repeated"] = raise;
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "finding evidence refers to ambiguous finding \"repeated\"",
+        ));
+
+    evidence["findings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("repeated");
+    evidence["groups"][0]["finding_ids"][0] = json!("repeated");
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "group refers to ambiguous finding \"repeated\"",
+        ));
+}
+
+#[test]
+fn accepts_unique_stable_aliases_and_normalizes_evidence_and_groups() {
+    let root = TempDir::new().unwrap();
+    let (scan, facts, model) = fixture(&root);
+    let mut evidence: Value = serde_json::from_slice(&fs::read(&facts).unwrap()).unwrap();
+    let records = evidence["findings"].as_object_mut().unwrap();
+    let lower = records.remove("lower").unwrap();
+    records.insert(LOWER_ALIAS.to_owned(), lower.clone());
+    evidence["groups"][0]["finding_ids"] = json!(["lower", RAISE_ALIAS]);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+
+    let result = assessment_command(&scan, &facts, &model).assert().success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["finding_id"] == "lower" && row["effective_severity"] == "Low" })
+    );
+    assert_eq!(
+        report["critical_groups"][0]["finding_ids"],
+        json!(["lower", "raise"])
+    );
+
+    evidence["findings"]["lower"] = lower;
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "duplicate evidence for \"lower\"",
+        ));
+
+    evidence["findings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lower");
+    let mut equivalent_group = evidence["groups"][0].clone();
+    equivalent_group["finding_ids"] = json!(["raise", LOWER_ALIAS]);
+    evidence["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(equivalent_group);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("duplicated group"));
+
+    evidence["groups"].as_array_mut().unwrap().pop();
+    evidence["groups"][0]["finding_ids"] = json!(["lower", LOWER_ALIAS]);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("two to four distinct findings"));
+}
+
+#[test]
+fn colliding_stable_hashes_require_unique_native_ids() {
+    let root = TempDir::new().unwrap();
+    let (scan, facts, model) = fixture(&root);
+    let mut document: Value = serde_json::from_slice(&fs::read(&scan).unwrap()).unwrap();
+    let mut evidence: Value = serde_json::from_slice(&fs::read(&facts).unwrap()).unwrap();
+    document["findings"][1]["stable_hash"] = json!(101);
+    rewrite_scan(&scan, &document, &mut evidence);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model).assert().success();
+
+    evidence["groups"][0]["finding_ids"][0] = json!(RAISE_ALIAS);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "group refers to ambiguous finding",
+        ));
+
+    document["findings"][1]["finding_id"] = json!("raise");
+    rewrite_scan(&scan, &document, &mut evidence);
+    fs::write(&facts, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assessment_command(&scan, &facts, &model)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "finding at a.rs:4 has no unique identity",
+        ));
 }

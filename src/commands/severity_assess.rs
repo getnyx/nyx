@@ -77,22 +77,16 @@ enum Confidence {
 }
 
 impl Finding {
-    fn id(&self) -> Result<String, String> {
-        self.finding_id
-            .as_ref()
-            .filter(|id| !id.trim().is_empty())
-            .cloned()
-            .or_else(|| {
-                self.stable_hash
-                    .filter(|hash| *hash != 0)
-                    .map(|hash| format!("stable-{hash:016x}"))
-            })
-            .ok_or_else(|| {
-                format!(
-                    "finding at {}:{} has no stable identity",
-                    self.path, self.line
-                )
-            })
+    fn aliases(&self) -> [Option<String>; 2] {
+        [
+            self.finding_id
+                .as_ref()
+                .filter(|id| !id.trim().is_empty())
+                .cloned(),
+            self.stable_hash
+                .filter(|hash| *hash != 0)
+                .map(|hash| format!("stable-{hash:016x}")),
+        ]
     }
 
     fn reference(&self) -> String {
@@ -304,27 +298,63 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], path: &Path) -> NyxResult<T> {
 
 fn checked_evidence(
     items: &[Finding],
-    evidence: &Evidence,
+    evidence: &mut Evidence,
 ) -> Result<BTreeMap<String, usize>, String> {
     if evidence.schema_version != 1 {
         return Err("expected evidence schema version 1".into());
     }
-    let mut ids = BTreeMap::new();
-    for (index, finding) in items.iter().enumerate() {
-        if finding.suppressed || super::scan::is_terminal_triage_state(&finding.triage_state) {
-            continue;
-        }
-        let id = finding.id()?;
-        if ids.insert(id.clone(), index).is_some() {
-            return Err(format!("duplicate finding identity {id:?}"));
+
+    let active: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, finding)| {
+            !finding.suppressed && !super::scan::is_terminal_triage_state(&finding.triage_state)
+        })
+        .map(|(index, finding)| (index, finding.aliases()))
+        .collect();
+    let mut aliases = BTreeMap::new();
+    for (index, keys) in &active {
+        for alias in keys.iter().flatten() {
+            aliases
+                .entry(alias.as_str())
+                .and_modify(|owner| {
+                    if *owner != Some(*index) {
+                        *owner = None;
+                    }
+                })
+                .or_insert(Some(*index));
         }
     }
-    for (id, record) in &evidence.findings {
-        if !ids.contains_key(id) {
-            return Err(format!(
-                "evidence refers to unknown or suppressed finding {id:?}"
-            ));
-        }
+
+    let mut ids = BTreeMap::new();
+    let mut canonical = vec![None; items.len()];
+    for (index, keys) in &active {
+        let id = keys
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .find(|alias| aliases.get(alias) == Some(&Some(*index)))
+            .ok_or_else(|| {
+                format!(
+                    "finding at {} has no unique identity",
+                    items[*index].reference()
+                )
+            })?;
+        ids.insert(id.to_owned(), *index);
+        canonical[*index] = Some(id);
+    }
+    let resolve = |key: &str, source: &str| match aliases.get(key) {
+        Some(Some(index)) => Ok(canonical[*index]
+            .expect("active finding has a canonical ID")
+            .to_owned()),
+        Some(None) => Err(format!("{source} refers to ambiguous finding {key:?}")),
+        None => Err(format!(
+            "{source} refers to unknown or suppressed finding {key:?}"
+        )),
+    };
+
+    for (key, record) in std::mem::take(&mut evidence.findings) {
+        let id = resolve(&key, "finding evidence")?;
         if (record.affected_scope_confirmed
             || record.mitigation_confirmed
             || record.corroborated
@@ -334,6 +364,14 @@ fn checked_evidence(
             return Err(format!(
                 "finding evidence for {id:?} needs supporting references"
             ));
+        }
+        if evidence.findings.insert(id.clone(), record).is_some() {
+            return Err(format!("duplicate evidence for {id:?}"));
+        }
+    }
+    for group in &mut evidence.groups {
+        for member in &mut group.finding_ids {
+            *member = resolve(member, "group")?;
         }
     }
     Ok(ids)
@@ -533,13 +571,13 @@ fn run(
     let evidence_path =
         evidence_path.ok_or_else(|| NyxError::Msg("an evidence file is required".into()))?;
     let evidence_bytes = read_bytes(evidence_path)?;
-    let evidence: Evidence = parse(&evidence_bytes, evidence_path)?;
+    let mut evidence: Evidence = parse(&evidence_bytes, evidence_path)?;
     if evidence.scan_blake3 != digest {
         return Err(NyxError::Msg(
             "evidence does not match the scan BLAKE3 digest".into(),
         ));
     }
-    let ids = checked_evidence(&scan.findings, &evidence).map_err(NyxError::Msg)?;
+    let ids = checked_evidence(&scan.findings, &mut evidence).map_err(NyxError::Msg)?;
     let groups = groups(&scan.findings, &ids, &evidence).map_err(NyxError::Msg)?;
     let blank = FindingEvidence::default();
     let mut output = io::stdout().lock();

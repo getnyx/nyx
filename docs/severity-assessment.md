@@ -23,9 +23,12 @@ Adjudicated findings retain the direction recorded in the evidence.
 ## Evidence file
 
 Bind the evidence file to the exact scan bytes with the digest printed by
-`--digest`. Keys in `findings` are the scan's `finding_id`, or the
-`stable_hash` written as `stable-` followed by 16 lowercase hexadecimal
-digits. References identify records from the independent evidence review.
+`--digest`. Finding evidence keys and group member IDs may use an unambiguous
+`finding_id` or nonzero `stable_hash` written as `stable-` followed by 16
+lowercase hexadecimal digits. The assessment uses the unique native ID when
+available and falls back to the unique stable hash. Each active finding must
+have an unambiguous ID. Use only one alias per finding in the evidence map or
+within a group. References identify records from the independent evidence review.
 
 ```json
 {
