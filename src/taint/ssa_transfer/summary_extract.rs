@@ -1654,6 +1654,51 @@ pub fn extract_ssa_func_summary_full(
     // [`crate::summary::ssa_summary::ReferenceWrites`].  `None` elsewhere.
     out_reference_params: Option<&[crate::cfg::ReferenceParam]>,
 ) -> crate::summary::ssa_summary::SsaFuncSummary {
+    let cp = crate::ssa::const_prop::const_propagate(ssa);
+    extract_ssa_func_summary_with_constants(
+        ssa,
+        &cp,
+        cfg,
+        local_summaries,
+        global_summaries,
+        lang,
+        namespace,
+        interner,
+        param_count,
+        module_aliases,
+        locator,
+        formal_param_names,
+        ssa_summaries,
+        formal_destructured_fields,
+        param_types,
+        base_aliases,
+        out_reference_params,
+    )
+}
+
+/// Borrow facts for the same immutable SSA body as the caller.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint) fn extract_ssa_func_summary_with_constants(
+    ssa: &SsaBody,
+    probe_const_prop: &crate::ssa::const_prop::ConstPropResult,
+    cfg: &Cfg,
+    local_summaries: &FuncSummaries,
+    global_summaries: Option<&GlobalSummaries>,
+    lang: Lang,
+    namespace: &str,
+    interner: &crate::state::symbol::SymbolInterner,
+    param_count: usize,
+    module_aliases: Option<&HashMap<SsaValue, SmallVec<[String; 2]>>>,
+    locator: Option<&crate::summary::SinkSiteLocator<'_>>,
+    formal_param_names: Option<&[String]>,
+    ssa_summaries: Option<
+        &HashMap<crate::symbol::FuncKey, crate::summary::ssa_summary::SsaFuncSummary>,
+    >,
+    formal_destructured_fields: Option<&[Vec<String>]>,
+    param_types: Option<&[Option<TypeKind>]>,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+    out_reference_params: Option<&[crate::cfg::ReferenceParam]>,
+) -> crate::summary::ssa_summary::SsaFuncSummary {
     // The baseline probe and one probe per parameter all consult the same
     // summary map; let them share one scan of it.
     let _confinement = super::ConfinementGatesScope::enter(ssa_summaries, lang);
@@ -1685,8 +1730,7 @@ pub fn extract_ssa_func_summary_full(
             )
         });
     let local_type_facts_ref: Option<&TypeFactResult> = local_type_facts.as_ref();
-    let probe_const_prop = crate::ssa::const_prop::const_propagate(ssa);
-    let probe_const_values = probe_const_prop.values;
+    let probe_const_values = &probe_const_prop.values;
     let probe_points_to = crate::ssa::heap::analyze_points_to(ssa, cfg, Some(lang));
     use crate::summary::SinkSite;
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
@@ -1925,7 +1969,7 @@ pub fn extract_ssa_func_summary_full(
             global_seed: seed_ref,
             param_seed: None,
             receiver_seed: None,
-            const_values: Some(&probe_const_values),
+            const_values: Some(probe_const_values),
             type_facts: local_type_facts_ref,
             xml_parser_config: None,
             xpath_config: None,
@@ -2206,7 +2250,7 @@ pub fn extract_ssa_func_summary_full(
             global_seed: seed_ref,
             param_seed: None,
             receiver_seed: None,
-            const_values: Some(&probe_const_values),
+            const_values: Some(probe_const_values),
             type_facts: local_type_facts_ref,
             xml_parser_config: None,
             xpath_config: None,
@@ -3402,14 +3446,14 @@ pub fn extract_ssa_func_summary_full(
     let param_index_of: HashMap<SsaValue, usize> =
         param_info.iter().map(|(idx, _, v)| (*v, *idx)).collect();
     let confines_path_params =
-        detect_path_confining_predicate_params(ssa, &probe_const_values, &param_index_of);
+        detect_path_confining_predicate_params(ssa, probe_const_values, &param_index_of);
 
     // Assert-guard path confinement (CVE-2021-21234): a `void` guard method
     // that `Assert.isTrue(p.startsWith(base))`-throws unless its path arg is
     // contained under a fixed prefix.  Consumed unconditionally at the call
     // site by `apply_call_post_confinement`.
     let asserts_path_confined_params =
-        detect_assert_path_confined_params(ssa, &probe_const_values, &param_index_of);
+        detect_assert_path_confined_params(ssa, probe_const_values, &param_index_of);
     // `Result`-returning rejection-guard parameters (`ensure_safe_path_component(
     // x)?` returning `Err` — rattler CVE-2026-53956).  Kept separate from the
     // self-proving assert guards above because the confinement is applied only
