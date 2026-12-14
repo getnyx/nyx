@@ -295,7 +295,7 @@ fn read_local_config(path: &Path) -> NyxResult<Config> {
 /// Patch changed keys in the original document. Re-serializing Config would
 /// drop comments, fields unknown to this version, and explicit defaults.
 pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
-    use toml_edit::{DocumentMut, TableLike};
+    use toml_edit::{DocumentMut, Item, TableLike};
 
     fn patch(out: &mut dyn TableLike, before: &dyn TableLike, after: &dyn TableLike) {
         for (key, _) in before.iter() {
@@ -305,9 +305,6 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
         }
         for (key, value) in after.iter() {
             let previous = before.get(key);
-            if previous.is_some_and(|old| old.to_string() == value.to_string()) {
-                continue;
-            }
             if let (Some(target), Some(new)) = (
                 out.get_mut(key).and_then(|t| t.as_table_like_mut()),
                 value.as_table_like(),
@@ -317,7 +314,12 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
                 let empty = toml_edit::Table::new();
                 let old = previous.and_then(|t| t.as_table_like()).unwrap_or(&empty);
                 patch(target, old, new);
-            } else {
+            } else if !previous.is_some_and(|old| {
+                // Converting arrays of tables to inline values includes their
+                // contents and nested tables, unlike Item's display form.
+                let text = |item: &Item| item.clone().into_value().ok().map(|v| v.to_string());
+                text(old) == text(value)
+            }) {
                 out.insert(key, value.clone());
             }
         }
@@ -331,8 +333,16 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
     let old: Config = toml::from_str(&original).map_err(|e| e.to_string())?;
     let document = |text: &str| text.parse::<DocumentMut>().map_err(|e| e.to_string());
     let mut edited = document(&original)?;
-    let before = document(&diff_from_defaults_toml(&old)?)?;
-    let after = document(&diff_from_defaults_toml(config)?)?;
+    // Server callers hold an effective config that can include temporary
+    // profile values. Only these three sections are writable through this API.
+    let editable = |cfg: &Config| Config {
+        analysis: cfg.analysis.clone(),
+        profiles: cfg.profiles.clone(),
+        server: cfg.server.clone(),
+        ..Config::default()
+    };
+    let before = document(&diff_from_defaults_toml(&editable(&old))?)?;
+    let after = document(&diff_from_defaults_toml(&editable(config))?)?;
     patch(edited.as_table_mut(), before.as_table(), after.as_table());
     let updated = edited.to_string();
     if original != updated {
@@ -436,11 +446,36 @@ keep_me = true
     fn add_terminator_works() {
         let dir = tempfile::tempdir().unwrap();
         add_terminator(dir.path(), "javascript", "process.exit").unwrap();
+        add_terminator(dir.path(), "javascript", "finish").unwrap();
 
         let content = fs::read_to_string(dir.path().join("nyx.local")).unwrap();
         let config: Config = toml::from_str(&content).unwrap();
         let js = config.analysis.languages.get("javascript").unwrap();
-        assert_eq!(js.terminators, vec!["process.exit"]);
+        assert_eq!(js.terminators, vec!["process.exit", "finish"]);
+    }
+
+    #[test]
+    fn saving_server_settings_keeps_operator_config_separate_from_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = "[output]\nmax_low = 73 # local budget\n[profiles.review]\nmode = 'ast'\n";
+        fs::write(&path, original).unwrap();
+        let mut effective = read_local_config(&path).unwrap();
+        effective.apply_profile("review").unwrap();
+        effective
+            .profiles
+            .get_mut("review")
+            .unwrap()
+            .include_quality = Some(true);
+        effective.server.triage_sync = !effective.server.triage_sync;
+        save_local_config(&path, &effective).unwrap();
+
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("max_low = 73 # local budget"));
+        assert!(!saved_text.contains("[scanner]"));
+        let saved = read_local_config(&path).unwrap();
+        assert_eq!(saved.profiles["review"].include_quality, Some(true));
+        assert_eq!(saved.server.triage_sync, effective.server.triage_sync);
     }
 
     #[test]

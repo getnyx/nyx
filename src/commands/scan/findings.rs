@@ -566,6 +566,11 @@ pub(crate) fn prioritize(
     };
 
     if config.show_all {
+        if let Some(max) = config.max_results {
+            let before = diags.len();
+            diags.truncate(max as usize);
+            stats.max_results_dropped = before - diags.len();
+        }
         return stats;
     }
 
@@ -643,10 +648,14 @@ fn rollup_findings(
     config: &crate::utils::config::OutputConfig,
     show_instances: Option<&str>,
 ) {
+    // Portable fingerprints identify individual findings.
+    if config.fingerprints {
+        return;
+    }
     // Identify which diags are eligible for rollup
     let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (i, d) in diags.iter().enumerate() {
-        if d.severity != Severity::Low {
+        if d.severity != Severity::Low || super::is_inactive_for_cli(d) {
             continue;
         }
         if d.category != FindingCategory::Quality {

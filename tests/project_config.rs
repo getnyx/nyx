@@ -233,6 +233,64 @@ fn rejects_unknown_unsafe_and_malformed_settings() {
 }
 
 #[test]
+fn policy_exceptions_preserve_active_findings_under_a_result_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("project");
+    fs::create_dir(&root).unwrap();
+    for name in ["first.rs", "second.rs"] {
+        fs::write(
+            root.join(name),
+            "fn color(v: Option<u32>) -> u32 { v.unwrap() }\n",
+        )
+        .unwrap();
+    }
+    let scan = |index| {
+        let mut cmd = nyx(home.path());
+        cmd.arg("scan").arg(&root).args([
+            "--index",
+            index,
+            "--no-verify",
+            "--include-quality",
+            "--format",
+            "json",
+        ]);
+        cmd
+    };
+    let baseline = scan("off").arg("--fingerprints").assert().success();
+    let baseline: serde_json::Value =
+        serde_json::from_slice(&baseline.get_output().stdout).unwrap();
+    let fingerprint = baseline["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["path"].as_str().unwrap().ends_with("first.rs"))
+        .unwrap()["fingerprint"]
+        .as_str()
+        .unwrap();
+    fs::write(
+        root.join("nyx.toml"),
+        format!(
+            "[output]\nmax_results=1\n[[policy.exceptions]]\n\
+            fingerprint='{fingerprint}'\nreason='reviewed'\nexpires='9999-01-01'\n"
+        ),
+    )
+    .unwrap();
+    for (index, all) in [("off", false), ("auto", false), ("auto", true)] {
+        let mut cmd = scan(index);
+        cmd.args(["--trust-project-config", "--fail-on", "low"]);
+        if all {
+            cmd.arg("--all");
+        }
+        let scan_result = cmd.assert().code(1);
+        let report: serde_json::Value =
+            serde_json::from_slice(&scan_result.get_output().stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0]["path"].as_str().unwrap().ends_with("second.rs"));
+    }
+}
+
+#[test]
 fn explicit_config_and_single_file_discovery() {
     let tmp = tempfile::tempdir().unwrap();
     let h = tmp.path();

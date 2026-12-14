@@ -39,7 +39,7 @@ nyx scan . --trust-project-config          # use trusted repository settings
 nyx scan . --config config/team.toml       # use a specific trusted file
 ```
 
-For automated scans of external checkouts, omit both options to use operator settings.
+For automated scans of external checkouts, omit both options to skip project TOML.
 
 ```toml
 # nyx.toml
