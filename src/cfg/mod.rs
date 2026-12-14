@@ -68,8 +68,11 @@ mod go_redirect_origin;
 mod go_response_media;
 mod go_text_template;
 pub use go_mongo::MongoPackages;
-#[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
+pub(crate) mod go_private_keys;
+#[doc(hidden)]
+pub use go_private_keys::GoPrivateKeys;
+mod go_session;
 
 mod helpers;
 mod hierarchy;

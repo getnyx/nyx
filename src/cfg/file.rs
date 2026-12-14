@@ -220,6 +220,13 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             packages,
             std::path::Path::new(file_path),
         );
+        let gorilla_stores = go_mongo::gorilla_stores(
+            tree.root_node(),
+            code,
+            std::path::Path::new(file_path),
+            packages,
+            &imports,
+        );
         let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
         let predeclared = packages.map_or(0, |p| {
             p.unshadowed_predeclared(std::path::Path::new(file_path))
@@ -231,6 +238,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
                 websocket_destinations,
                 logs,
                 response_bodies,
+                gorilla_stores,
                 build_top_level,
             )
         })

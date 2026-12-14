@@ -962,6 +962,7 @@ struct GoImportState {
     has_database_driver: bool,
     append_logs: super::go_append_log::Sites,
     response_bodies: super::go_mongo::response_body::Reads,
+    gorilla_stores: HashSet<String>,
     websocket_destinations: HashMap<usize, &'static [usize]>,
     declarations: GoLocalDeclarations,
     function: Option<(usize, usize, Vec<String>)>,
@@ -1054,6 +1055,16 @@ pub(super) fn go_file_imports(path: &str) -> bool {
     GO_IMPORT_VIEW.with_borrow(|view| view.imports.iter().any(|i| i.path == path))
 }
 
+pub(super) fn go_package_session_store(name: &str) -> bool {
+    GO_IMPORT_VIEW.with_borrow(|view| {
+        view.gorilla_stores.contains(name) && !view.imports.iter().any(|import| import.name == name)
+    })
+}
+
+pub(super) fn go_package_has_session_stores() -> bool {
+    GO_IMPORT_VIEW.with_borrow(|view| !view.gorilla_stores.is_empty())
+}
+
 pub(super) fn go_imports_database_driver() -> bool {
     GO_IMPORT_VIEW.with_borrow(|view| view.has_database_driver)
 }
@@ -1124,6 +1135,7 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
         HashMap::new(),
         Default::default(),
         Default::default(),
+        Default::default(),
         f,
     )
 }
@@ -1135,6 +1147,7 @@ pub(super) fn with_go_file_imports<R>(
     websocket_destinations: HashMap<usize, &'static [usize]>,
     append_logs: super::go_append_log::Sites,
     response_bodies: super::go_mongo::response_body::Reads,
+    gorilla_stores: HashSet<String>,
     f: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<GoImportState>);
@@ -1157,6 +1170,7 @@ pub(super) fn with_go_file_imports<R>(
                 websocket_destinations,
                 append_logs,
                 response_bodies,
+                gorilla_stores,
                 ..GoImportState::default()
             },
         )

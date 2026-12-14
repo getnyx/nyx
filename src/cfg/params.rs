@@ -1235,12 +1235,11 @@ pub(super) fn go_receiver_alias_frame(
     code: &[u8],
 ) -> crate::labels::ReceiverAliasFrame {
     let mut frame = Vec::new();
-    #[cfg(not(feature = "dynamic"))]
-    // Archive entries, tar headers and SSH requests proven from how each
-    // name is bound (formals included); see `go_peer_values`.
+    // Archive entries, tar headers, SSH requests (static builds) and web
+    // sessions proven from how each name is bound (formals included); see
+    // `go_peer_values`.
     let peer = super::go_peer_values::peer_value_prefixes(func_node, code);
 
-    #[cfg(not(feature = "dynamic"))]
     let peer_prefix = |name: &str| {
         peer.iter()
             .find(|(n, _)| n == name)
@@ -1282,6 +1281,7 @@ pub(super) fn go_receiver_alias_frame(
                         frame.push((format!("{n}.{field}"), Some(field_prefix)));
                     });
                 }
+                let prefix = prefix.or_else(|| peer_prefix(&n));
                 frame.push((n, prefix));
             }
         }
@@ -1325,7 +1325,6 @@ pub(super) fn go_receiver_alias_frame(
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
     for (name, prefix) in &peer {
         if !frame.iter().any(|(n, _)| n == name) {
             frame.push((name.clone(), Some(*prefix)));
@@ -1347,7 +1346,6 @@ thread_local! {
 
 pub(super) fn clear_go_struct_typed_fields() {
     GO_STRUCT_TYPED_FIELDS.with(|c| *c.borrow_mut() = None);
-    #[cfg(not(feature = "dynamic"))]
     super::go_peer_values::clear();
 }
 

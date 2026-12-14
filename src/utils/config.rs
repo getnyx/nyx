@@ -178,7 +178,7 @@ impl FromStr for CapName {
             "xxe" => Ok(Self::Xxe),
             "prototype_pollution" | "proto_pollution" => Ok(Self::PrototypePollution),
             "log_injection" => Ok(Self::LogInjection),
-            "trust_boundary" => Ok(Self::TrustBoundary),
+            "trust_boundary" | "trustbound" => Ok(Self::TrustBoundary),
             "all" => Ok(Self::All),
             _ => Err(format!(
                 "invalid cap name: {s:?} (expected env_var, html_escape, shell_escape, \
@@ -1021,6 +1021,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Unexported Go signing keys with a complete package-use snapshot.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub go_private_keys: Option<std::sync::Arc<crate::cfg::GoPrivateKeys>>,
     /// Flask parser and response settings on applications that register a blueprint.
     #[cfg(not(feature = "dynamic"))]
     #[doc(hidden)]
@@ -1096,6 +1100,7 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "go_private_keys": self.go_private_keys.as_deref().map(|keys| keys.fingerprint()),
             "cpp_variadic_defaults": self.cpp_variadic_defaults.as_deref().map(|p| p.fingerprint()),
             "cpp_reference_headers": self.cpp_reference_headers.as_deref().map(|p| p.fingerprint()),
             "callback_macro_headers": self.callback_macro_headers.as_deref().map(|p| p.fingerprint()),

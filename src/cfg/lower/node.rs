@@ -1960,6 +1960,13 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    if lang == "go"
+        && (crate::patterns::go_jwt::checked_session_token(ast, code)
+            || crate::cfg::go_session::provider_access_token(ast, code))
+    {
+        labels.push(DataLabel::Sanitizer(Cap::TRUST_BOUNDARY));
+    }
+
     // Go `filepath.Ext` / `path.Ext` cannot carry a traversal (see
     // `go_std_extension_call`).
     if lang == "go"
