@@ -19,6 +19,11 @@ pub(crate) struct RustProjectScope {
     pub(crate) standard_vectors: bool,
 }
 
+pub(crate) struct CfgProjectScope<'a> {
+    pub(crate) rust: RustProjectScope,
+    pub(crate) callback_macro_headers: Option<&'a std::sync::Arc<super::CallbackMacroHeaders>>,
+}
+
 /// Build an intraprocedural CFG and return (graph, entry_node).
 ///
 /// * Walks the Tree‑Sitter AST.
@@ -41,9 +46,12 @@ pub(crate) fn build_cfg<'a>(
         file_path,
         analysis_rules,
         None,
-        RustProjectScope {
-            standard_maps: true,
-            standard_vectors: false,
+        CfgProjectScope {
+            rust: RustProjectScope {
+                standard_maps: true,
+                standard_vectors: false,
+            },
+            callback_macro_headers: None,
         },
     )
 }
@@ -54,7 +62,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     file_path: &str,
     analysis_rules: Option<&LangAnalysisRules>,
     packages: Option<&MongoPackages>,
-    project: RustProjectScope,
+    project: CfgProjectScope<'_>,
 ) -> FileCfg {
     debug!(target: "cfg", "Building CFG for {:?}", tree.root_node());
     // Node kinds and their classes for this file's grammar, read by
@@ -62,6 +70,8 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     let _kind_table = fast_kind::install(&tree.language(), lang);
     let _macro_operands = matches!(lang, "c" | "cpp")
         .then(|| c_identifier_macros::FileScope::enter(tree.root_node(), code));
+    let _function_pointers = matches!(lang, "c" | "cpp")
+        .then(|| c_function_pointers::FileScope::enter(project.callback_macro_headers, file_path));
     let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _template_compilers =
         is_js_ts_lang(lang).then(|| js_template_compilers::FileScope::enter(tree, code));
@@ -168,8 +178,10 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     let ts_purifier = matches!(lang, "typescript" | "tsx")
         && js_package_calls::import_assignment(tree.root_node(), code, "isomorphic-dompurify")
             .is_some();
+    let mut python_sessions = None;
     let exits = if lang == "python" {
         python_bindings::with_bindings(tree.root_node(), code, || {
+            python_sessions = python_session::FileScope::enter(tree.root_node(), code);
             if python_imports.is_empty() {
                 build_top_level()
             } else {
@@ -177,7 +189,12 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             }
         })
     } else if lang == "rust" {
-        super::rust_std_names::with_file_scope(tree.root_node(), code, project, build_top_level)
+        super::rust_std_names::with_file_scope(
+            tree.root_node(),
+            code,
+            project.rust,
+            build_top_level,
+        )
     } else if lang == "java" {
         java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "go" {
@@ -202,14 +219,19 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             std::path::Path::new(file_path),
         );
         let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
-        super::imports::with_go_file_imports(
-            imports,
-            package,
-            websocket_destinations,
-            logs,
-            response_bodies,
-            build_top_level,
-        )
+        let predeclared = packages.map_or(0, |p| {
+            p.unshadowed_predeclared(std::path::Path::new(file_path))
+        });
+        super::go_constants::with_file_scope(code, predeclared, || {
+            super::imports::with_go_file_imports(
+                imports,
+                package,
+                websocket_destinations,
+                logs,
+                response_bodies,
+                build_top_level,
+            )
+        })
     } else if is_js_ts_lang(lang) {
         crate::cfg::language::js_properties::selected_record::with_file_scope(
             tree.root_node(),
@@ -302,12 +324,14 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             param_types: Vec::new(),
             param_destructured_fields: Vec::new(),
             param_count: 0,
+            local_event_callback: false,
             span: (0, code.len()),
             parent_body_id: None,
             func_key: None,
             auth_decorators: Vec::new(),
             param_route_capture: Vec::new(),
             declared_names: top_declared_names,
+            out_reference_params: Vec::new(),
         },
         graph: g,
         entry,
@@ -325,12 +349,14 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             param_types: Vec::new(),
             param_destructured_fields: Vec::new(),
             param_count: 0,
+            local_event_callback: false,
             span: (0, code.len()),
             parent_body_id: None,
             func_key: None,
             auth_decorators: Vec::new(),
             param_route_capture: Vec::new(),
             declared_names: top_declared_names,
+            out_reference_params: Vec::new(),
             field_accessor: None,
             param_classes: Vec::new(),
         },
@@ -343,12 +369,21 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     // Nested functions are pushed before their parents during build_sub,
     // so the Vec may be out of order before this sort.
     bodies.sort_by_key(|b| b.meta.id);
+    if is_js_ts_lang(lang) {
+        js_event_callbacks::lower(&mut bodies, &mut summaries, tree.root_node(), code, lang);
+    }
     if lang == "python" {
         python_returned_closure::resolve_calls(&mut bodies, tree.root_node(), code);
+    }
+    if let Some(sessions) = python_sessions {
+        sessions.insert_sinks(&mut bodies);
     }
 
     drop_written_file_scope_literals(&mut bodies, lang);
     literals::drop_address_taken_pointer_reads(&mut bodies, lang, tree.root_node(), code);
+    if lang == "cpp" {
+        cpp_references::mark_reference_arguments(&mut bodies, tree.root_node(), code);
+    }
 
     // Leading identifiers of URL-building strings (`API + id`) resolve against
     // the file's module-level string constants, now that every body exists.
@@ -356,6 +391,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     module_consts::resolve_root_idents(&mut bodies, lang, code);
     if lang == "rust" {
         literals::mark_rust_path_shapes(&mut bodies, tree.root_node(), code);
+        rust_html_flow::mark(&mut bodies, tree.root_node(), code);
         rust_spawn::mark_whole_command_names(&mut bodies, tree.root_node(), code);
     }
 
@@ -433,6 +469,18 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         python_imports
     };
 
+    if crate::utils::analysis_options::adaptive_summaries()
+        && let Some(lang) = Lang::from_slug(if lang == "tsx" { "typescript" } else { lang })
+    {
+        crate::summary::selector::mark_direct_import_calls(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            lang,
+            &local_imports,
+        );
+    }
+
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
     // Only the operator policy labels environment reads as operator config
     // and needs each read's name checked.
@@ -477,7 +525,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
-    #[cfg(not(feature = "dynamic"))]
+    if lang == "cpp" {
+        cpp_containers::mark(&mut bodies, tree.root_node(), code);
+    }
     let rust_credential_comparisons = if lang == "rust" {
         rust_credential::collect(tree.root_node(), code)
     } else {
@@ -489,7 +539,6 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     } else {
         Vec::new()
     };
-    #[cfg(not(feature = "dynamic"))]
     let rust_client_decisions = if lang == "rust" {
         rust_client_auth::collect(tree.root_node(), code)
     } else {
@@ -580,11 +629,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     };
 
     FileCfg {
-        #[cfg(not(feature = "dynamic"))]
         rust_credential_comparisons,
         #[cfg(not(feature = "dynamic"))]
         rust_unverified_auth,
-        #[cfg(not(feature = "dynamic"))]
         rust_client_decisions,
         bodies,
         summaries,

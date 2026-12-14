@@ -196,7 +196,6 @@ pub(crate) fn oversized_raw_slice<'s>(
                 .all(|mask| (requested & mask) > (bound & mask)),
         )
     });
-    #[cfg(not(feature = "dynamic"))]
     let oversized = oversized.or_else(|| collected_extent(call, decl?, size, src, scope));
     if !oversized?
         || !bounds.array_methods_unambiguous(call, src, |import| module_import(import, src, scope))
@@ -243,7 +242,6 @@ fn preceding_local(node: Node<'_>) -> Option<Node<'_>> {
 // The standard map yields one element per input. The count is an immutable
 // usize, so a callback cannot change it during collection. The fresh Vec has
 // no intervening uses that could initialize additional elements.
-#[cfg(not(feature = "dynamic"))]
 fn collected_extent(
     call: Node<'_>,
     decl: Node<'_>,
@@ -282,7 +280,6 @@ fn collected_extent(
     Some((1..=32767).contains(&super::usize_literal(extra, src)?))
 }
 
-#[cfg(not(feature = "dynamic"))]
 fn collected_count<'s>(decl: Node<'_>, src: &'s [u8], scope: CrateScope) -> Option<&'s str> {
     let collect = unparen(decl.child_by_field_name("value")?);
     let function = collect.child_by_field_name("function")?;

@@ -83,7 +83,9 @@ impl ParserHooks {
                     _ => None,
                 };
                 if let Some(id) = app.and_then(|app| app_constructor(app, code, bindings)) {
-                    self.apps.entry(id).or_default().formatter = true;
+                    let settings = self.apps.entry(id).or_default();
+                    settings.formatter = true;
+                    settings.any_formatter = true;
                 }
                 if parser_receiver(object, code, bindings) {
                     // A replacement parser method, schema class or default request can supply
@@ -226,12 +228,18 @@ fn app_constructor(mut app: Node, code: &[u8], bindings: &PythonBindings) -> Opt
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(super) struct AppSettings {
     pub(super) parser: bool,
+    /// The formatter may be replaced on an app that loads request fields with the default
+    /// parser.
     pub(super) formatter: bool,
+    /// The formatter may be replaced on any app, whatever parser it uses.
+    pub(super) any_formatter: bool,
 }
 
 impl AppSettings {
     fn set(&mut self, key: Option<&str>) {
+        let formatter = key.is_none_or(|k| k == "APISPEC_FORMAT_RESPONSE");
         self.parser |= key.is_none_or(|k| k == "APISPEC_WEBARGS_PARSER");
-        self.formatter |= key.is_none_or(|k| k == "APISPEC_FORMAT_RESPONSE");
+        self.formatter |= formatter;
+        self.any_formatter |= formatter;
     }
 }

@@ -413,6 +413,174 @@ impl Reach {
 
 /// Run Sparse Conditional Constant Propagation on an SSA body.
 ///
+/// Try a bounded scan when control flow is independent of the lattice.
+/// Otherwise start the general worklist solver from scratch.
+pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
+    try_ordered_propagation(body).unwrap_or_else(|| propagate_worklist(body))
+}
+
+/// Determine the final executable blocks in storage order. Backedges are
+/// fine unless they discover a block we have already skipped.
+fn fixed_reachability(body: &SsaBody) -> Option<Vec<bool>> {
+    let mut live = vec![false; body.blocks.len()];
+    *live.get_mut(body.entry.0 as usize)? = true;
+    for (idx, block) in body.blocks.iter().enumerate() {
+        if block.id.0 as usize != idx {
+            return None;
+        }
+        if !live[idx] {
+            continue;
+        }
+        let targets: &[BlockId] = match block.terminator {
+            Terminator::Branch {
+                cond,
+                true_blk,
+                false_blk,
+                ..
+            } => {
+                // SCCP never retracts an edge. A condition must be unknown
+                // even transiently, so require a missing mapping or a local
+                // definition that always evaluates to Top or Varying.
+                if let Some(&v) = body.cfg_node_map.get(&cond) {
+                    let inst = block.body.iter().rev().find(|i| i.value == v)?;
+                    match &inst.op {
+                        SsaOp::Const(Some(_)) | SsaOp::Phi(_) => return None,
+                        SsaOp::Assign(args) if args.len() == 1 => return None,
+                        SsaOp::Const(None)
+                        | SsaOp::Assign(_)
+                        | SsaOp::Call { .. }
+                        | SsaOp::FieldProj { .. }
+                        | SsaOp::Source
+                        | SsaOp::Param { .. }
+                        | SsaOp::SelfParam
+                        | SsaOp::CatchParam
+                        | SsaOp::Nop
+                        | SsaOp::Undef => {}
+                    }
+                }
+                &[true_blk, false_blk]
+            }
+            _ => &block.succs,
+        };
+        for &target in targets {
+            let seen = live.get_mut(target.0 as usize)?;
+            if !*seen && target.0 < block.id.0 {
+                return None;
+            }
+            *seen = true;
+        }
+    }
+    Some(live)
+}
+
+/// As in process_terminator, only branches override the successor list.
+/// Hand wide successor searches to the indexed solver to avoid quadratic
+/// work when many phis read from the same fanout.
+fn fixed_edge(body: &SsaBody, live: &[bool], from: BlockId, to: BlockId) -> Option<bool> {
+    if !*live.get(from.0 as usize)? {
+        return Some(false);
+    }
+    let pred = body.block(from);
+    match pred.terminator {
+        Terminator::Branch {
+            true_blk,
+            false_blk,
+            ..
+        } => Some(to == true_blk || to == false_blk),
+        _ if pred.succs.len() <= EDGE_LINEAR_LIMIT => Some(pred.succs.contains(&to)),
+        _ => None,
+    }
+}
+
+fn try_ordered_propagation(body: &SsaBody) -> Option<ConstPropResult> {
+    let live = fixed_reachability(body)?;
+    let mut values = vec![ConstLattice::Top; body.num_values()];
+    if !ordered_sweep::<true>(body, &live, &mut values)? {
+        // Keep the partial solution. After the first sweep only copies
+        // and phis can change. Require an unchanged sweep before returning.
+        for _ in 0..3 {
+            if ordered_sweep::<false>(body, &live, &mut values)? {
+                return Some(propagation_result(values, &live));
+            }
+        }
+        return None;
+    }
+    Some(propagation_result(values, &live))
+}
+
+/// With single assignment, a first-sweep read of a non-Top value sees its
+/// definition's final result for that sweep. Only a read of Top can become
+/// stale, and it cannot matter to a phi that already reached Varying.
+/// Later sweeps instead test for actual changes to the table.
+fn ordered_sweep<const FIRST: bool>(
+    body: &SsaBody,
+    live: &[bool],
+    values: &mut [ConstLattice],
+) -> Option<bool> {
+    use ConstLattice::{Top, Varying};
+    let mut stable = true;
+    for block in &body.blocks {
+        if !live[block.id.0 as usize] {
+            continue;
+        }
+        for phi in &block.phis {
+            let SsaOp::Phi(operands) = &phi.op else {
+                continue;
+            };
+            if !FIRST && *lookup_ref(values, phi.value) == Varying {
+                continue;
+            }
+            let mut result = Top;
+            let mut read_top = false;
+            for &(pred, src) in operands {
+                #[cfg(test)]
+                PHI_OPERAND_VISITS.with(|c| c.set(c.get() + 1));
+                if !fixed_edge(body, live, pred, block.id)? {
+                    continue;
+                }
+                let input = lookup_ref(values, src);
+                if *input == Top {
+                    read_top = true;
+                } else if *input != result {
+                    result = result.meet(input);
+                    if result == Varying {
+                        break;
+                    }
+                }
+            }
+            // A pending input could still widen this string to Varying.
+            // Avoid cloning it into a potentially long chain of copies.
+            if read_top && matches!(result, ConstLattice::Str(_)) {
+                return None;
+            }
+            let slot = values.get_mut(phi.value.0 as usize)?;
+            stable &= if FIRST {
+                !read_top || result == Varying
+            } else {
+                *slot == result
+            };
+            *slot = result;
+        }
+        for inst in &block.body {
+            if FIRST {
+                let result = eval_inst(inst, body, values);
+                stable &= result != Top || !matches!(inst.op, SsaOp::Assign(_));
+                *values.get_mut(inst.value.0 as usize)? = result;
+            } else if let SsaOp::Assign(args) = &inst.op
+                && let [src] = args.as_slice()
+                && lookup_ref(values, inst.value) != lookup_ref(values, *src)
+                && !body.call_writebacks.contains_key(&inst.value)
+            {
+                values[inst.value.0 as usize] = lookup(values, *src);
+                stable = false;
+            }
+        }
+    }
+    Some(stable)
+}
+
+/// General SCCP worklist solver.
+///
 /// Internal storage is dense `Vec`-indexed by [`SsaValue`] / [`BlockId`] to
 /// avoid the per-lookup `SipHash` cost of `HashMap<SsaValue, _>` /
 /// `HashSet<(BlockId, BlockId)>` that previously dominated the inner
@@ -424,7 +592,7 @@ impl Reach {
 /// that read it (per-instruction use lists), a phi absorbs a changed operand in
 /// constant time, and a block is queued at most once at a time however many
 /// incoming edges it gains.
-pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
+fn propagate_worklist(body: &SsaBody) -> ConstPropResult {
     let num_blocks = body.blocks.len();
     let num_values = body.value_defs.len();
 
@@ -468,7 +636,7 @@ pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
 
             // Evaluate body instructions
             for inst in &block.body {
-                let new_val = eval_inst(inst, &values);
+                let new_val = eval_inst(inst, body, &values);
                 if changed_from(&values, inst.value, &new_val) {
                     store(&mut values, inst.value, new_val);
                     ssa_worklist.push_back(inst.value);
@@ -521,7 +689,7 @@ pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
                         (phi, merged)
                     } else {
                         let inst = &block.body[slot - phi_count];
-                        (inst, eval_inst(inst, &values))
+                        (inst, eval_inst(inst, body, &values))
                     };
                     if changed_from(&values, inst.value, &new_val) {
                         store(&mut values, inst.value, new_val);
@@ -542,6 +710,10 @@ pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
         }
     }
 
+    propagation_result(values, &reach.executable_blocks)
+}
+
+fn propagation_result(values: Vec<ConstLattice>, executable_blocks: &[bool]) -> ConstPropResult {
     // A/B escape hatch (benchmark-only, off in production): reproduce the
     // pre-2026-07-15 per-value `HashMap<SsaValue, ConstLattice>` build so a
     // single binary can measure the result-materialisation delta via
@@ -560,7 +732,7 @@ pub fn const_propagate(body: &SsaBody) -> ConstPropResult {
     // The unreachable-blocks set is small (often empty), so building it from
     // a linear scan is fine.
     let mut unreachable_blocks: HashSet<BlockId> = HashSet::new();
-    for (i, exec) in reach.executable_blocks.iter().enumerate() {
+    for (i, exec) in executable_blocks.iter().enumerate() {
         if !exec {
             unreachable_blocks.insert(BlockId(i as u32));
         }
@@ -662,15 +834,17 @@ fn eval_phi(
 }
 
 /// Evaluate a single instruction.
-fn eval_inst(inst: &SsaInst, values: &[ConstLattice]) -> ConstLattice {
+fn eval_inst(inst: &SsaInst, body: &SsaBody, values: &[ConstLattice]) -> ConstLattice {
     match &inst.op {
         SsaOp::Const(Some(text)) => ConstLattice::parse(text),
         SsaOp::Const(None) => ConstLattice::Varying, // unknown constant
-        SsaOp::Assign(uses) if uses.len() == 1 => {
-            // Copy: propagate the source's value
+        SsaOp::Assign(uses)
+            if uses.len() == 1 && !body.call_writebacks.contains_key(&inst.value) =>
+        {
             lookup(values, uses[0])
         }
-        SsaOp::Assign(_) => ConstLattice::Varying, // expression with multiple uses
+        // Multiple operands or a reference argument the call may have changed.
+        SsaOp::Assign(_) => ConstLattice::Varying,
         SsaOp::Call { .. }
         | SsaOp::Source
         | SsaOp::Param { .. }
@@ -696,7 +870,7 @@ fn eval_inst(inst: &SsaInst, values: &[ConstLattice]) -> ConstLattice {
 /// Avoids the `Vec<SsaValue>` heap allocation that the previous
 /// `inst_uses(inst)` helper paid on every call.
 #[inline]
-fn inst_uses_each<F: FnMut(SsaValue, u32)>(inst: &SsaInst, mut f: F) {
+pub(super) fn inst_uses_each<F: FnMut(SsaValue, u32)>(inst: &SsaInst, mut f: F) {
     match &inst.op {
         SsaOp::Phi(operands) => {
             for (i, (_, v)) in operands.iter().enumerate() {
@@ -1228,6 +1402,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -1300,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_propagation_through_assign() {
+    fn reference_writeback_invalidates_the_old_constant() {
         // v0 = const("true"), v1 = assign(v0)
         let n0 = NodeIndex::new(0);
         let n1 = NodeIndex::new(1);
@@ -1327,7 +1502,7 @@ mod tests {
             preds: SmallVec::new(),
             succs: SmallVec::new(),
         };
-        let body = make_body(
+        let mut body = make_body(
             vec![block],
             vec![
                 ValueDef {
@@ -1351,6 +1526,17 @@ mod tests {
         assert_eq!(
             result.values.get(&SsaValue(1)),
             Some(&ConstLattice::Bool(true))
+        );
+
+        body.call_writebacks.insert(SsaValue(1), 0);
+        let result = const_propagate(&body);
+        assert_eq!(
+            result.values.get(&SsaValue(0)),
+            Some(&ConstLattice::Bool(true))
+        );
+        assert_eq!(
+            result.values.get(&SsaValue(1)),
+            Some(&ConstLattice::Varying)
         );
     }
 
@@ -1557,7 +1743,7 @@ mod tests {
 
                     // Evaluate body instructions
                     for inst in &block.body {
-                        let new_val = eval_inst(inst, &values);
+                        let new_val = eval_inst(inst, body, &values);
                         if changed_from(&values, inst.value, &new_val) {
                             store(&mut values, inst.value, new_val);
                             ssa_worklist.push_back(inst.value);
@@ -1613,7 +1799,7 @@ mod tests {
                         // Re-evaluate body instructions using this value
                         for inst in &block.body {
                             if inst_has_use_ref(inst, val) {
-                                let new_val = eval_inst(inst, &values);
+                                let new_val = eval_inst(inst, body, &values);
                                 if changed_from(&values, inst.value, &new_val) {
                                     store(&mut values, inst.value, new_val);
                                     ssa_worklist.push_back(inst.value);
@@ -1982,6 +2168,190 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordered_propagation_checks_actual_phi_edges() {
+        // A projection stays dynamic even on a constant receiver. Branch
+        // ignores extra successors, while both cleanup edges are live.
+        let projection = inst(
+            1,
+            SsaOp::FieldProj {
+                receiver: SsaValue(0),
+                field: FieldId::ELEM,
+                projected_type: None,
+            },
+        );
+        let blocks = vec![
+            blk(
+                0,
+                vec![],
+                vec![konst(0, "false"), projection, inst(2, SsaOp::Undef)],
+                branch(1, 1, 2),
+                &[],
+                &[1, 2, 3, 4],
+            ),
+            blk(
+                1,
+                vec![],
+                vec![konst(3, "17")],
+                Terminator::Return(None),
+                &[0],
+                &[4],
+            ),
+            blk(2, vec![], vec![], Terminator::Unreachable, &[0], &[4]),
+            blk(
+                3,
+                vec![],
+                vec![konst(4, "99")],
+                Terminator::Goto(BlockId(4)),
+                &[0],
+                &[4],
+            ),
+            blk(
+                4,
+                vec![phi_of(5, &[(0, 0), (1, 3), (2, 2), (3, 0)])],
+                vec![copy_of(6, 5)],
+                Terminator::Return(None),
+                &[0, 1, 2, 3],
+                &[],
+            ),
+        ];
+        let body = make_body(blocks, defs(&[0, 0, 0, 1, 3, 4, 4]));
+        let result = try_ordered_propagation(&body).unwrap();
+        assert_eq!(result.unreachable_blocks, HashSet::from([BlockId(3)]));
+        assert_eq!(result.values.0[1], ConstLattice::Varying);
+        assert_eq!(result.values.0[4], ConstLattice::Top);
+        assert_eq!(result.values.0[6], ConstLattice::Int(17));
+        assert_matches_reference(&body, "projection and cleanup edges");
+    }
+
+    #[test]
+    fn ordered_propagation_repairs_backedges_or_restarts() {
+        // Each sweep moves 7 one phi farther up the loop header. A short
+        // chain converges within the budget. A longer one must restart.
+        for n in [1, 2, 5] {
+            let phis = (1..=n).map(|i| phi_of(i, &[(0, 0), (2, i + 1)])).collect();
+            let blocks = vec![
+                blk(
+                    0,
+                    vec![],
+                    vec![inst(0, SsaOp::Undef)],
+                    Terminator::Goto(BlockId(1)),
+                    &[],
+                    &[1],
+                ),
+                blk(
+                    1,
+                    phis,
+                    vec![copy_of(n + 2, 1)],
+                    branch(99, 2, 3),
+                    &[0, 2],
+                    &[2, 3],
+                ),
+                blk(
+                    2,
+                    vec![],
+                    vec![konst(n + 1, "7")],
+                    Terminator::Goto(BlockId(1)),
+                    &[1],
+                    &[1],
+                ),
+                blk(3, vec![], vec![], Terminator::Return(None), &[1], &[]),
+            ];
+            let mut owners = vec![1; n as usize + 3];
+            owners[0] = 0;
+            owners[n as usize + 1] = 2;
+            let body = make_body(blocks, defs(&owners));
+            assert_eq!(try_ordered_propagation(&body).is_some(), n <= 2);
+            let result = const_propagate(&body);
+            assert_eq!(result.values.0[n as usize + 2], ConstLattice::Int(7));
+            assert_matches_reference(&body, "loop-carried chain");
+        }
+    }
+
+    #[test]
+    fn ordered_repair_does_not_restore_a_constant_after_a_writeback() {
+        // The self edge forces a repair sweep. The call may have changed
+        // v1, so neither it nor its copy may recover the original value.
+        let blocks = vec![
+            blk(
+                0,
+                vec![],
+                vec![konst(0, "7"), copy_of(1, 0), copy_of(2, 1)],
+                Terminator::Goto(BlockId(1)),
+                &[],
+                &[1],
+            ),
+            blk(
+                1,
+                vec![phi_of(3, &[(0, 0), (1, 3)])],
+                vec![],
+                branch(99, 1, 2),
+                &[0, 1],
+                &[1, 2],
+            ),
+            blk(2, vec![], vec![], Terminator::Return(None), &[1], &[]),
+        ];
+        let mut body = make_body(blocks, defs(&[0, 0, 0, 1]));
+        body.call_writebacks.insert(SsaValue(1), 0);
+        let result = try_ordered_propagation(&body).unwrap();
+        assert_eq!(result.values.0[3], ConstLattice::Int(7));
+        assert_eq!(result.values.0[1], ConstLattice::Varying);
+        assert_eq!(result.values.0[2], ConstLattice::Varying);
+        assert_matches_reference(&body, "writeback during ordered repair");
+    }
+
+    #[test]
+    fn ordered_propagation_restarts_before_copying_speculative_strings() {
+        let blocks = vec![
+            blk(
+                0,
+                vec![],
+                vec![konst(0, "'left'")],
+                branch(99, 1, 2),
+                &[],
+                &[1, 2],
+            ),
+            blk(
+                1,
+                vec![phi_of(1, &[(0, 0), (2, 3)])],
+                vec![copy_of(2, 1)],
+                Terminator::Return(Some(SsaValue(2))),
+                &[0, 2],
+                &[],
+            ),
+            blk(
+                2,
+                vec![],
+                vec![konst(3, "'right'")],
+                Terminator::Goto(BlockId(1)),
+                &[0],
+                &[1],
+            ),
+        ];
+        let body = make_body(blocks, defs(&[0, 1, 1, 2]));
+        assert!(try_ordered_propagation(&body).is_none());
+        assert_matches_reference(&body, "pending string input");
+    }
+
+    #[test]
+    fn ordered_propagation_rejects_late_discovery() {
+        let blocks = vec![
+            blk(0, vec![], vec![], Terminator::Goto(BlockId(2)), &[], &[2]),
+            blk(
+                1,
+                vec![],
+                vec![konst(0, "42")],
+                Terminator::Return(None),
+                &[2],
+                &[],
+            ),
+            blk(2, vec![], vec![], Terminator::Goto(BlockId(1)), &[0], &[1]),
+        ];
+        let body = make_body(blocks, defs(&[1]));
+        assert!(try_ordered_propagation(&body).is_none());
+        assert_matches_reference(&body, "late discovery");
+    }
+
     /// A switch-shaped body: block 0 fans out to `cases` blocks, each defines
     /// one constant and jumps to a single exit block, whose phi joins them all.
     /// `case_text(i)` is the constant of case `i`.
@@ -2172,6 +2542,7 @@ mod tests {
             blk(3, vec![], vec![], Terminator::Return(None), &[1], &[]),
         ];
         let body = make_body(blocks, defs(&[0, 1, 1, 2]));
+        assert!(try_ordered_propagation(&body).is_none());
         let result = const_propagate(&body);
         assert_eq!(
             result.values.get(&SsaValue(1)),

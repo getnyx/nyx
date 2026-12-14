@@ -88,12 +88,10 @@ fn inherits(
 
 /// An inline module or a path override can select a different type from the
 /// same-named sibling on disk. A partial source tree may omit its declaring file.
-#[cfg(not(feature = "dynamic"))]
 pub(crate) fn file_module_overridden(dir: &Path, name: &str, root: Option<&Path>) -> bool {
     matches!(file_module(dir, &[name], root), Declaration::Replaced)
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Declaration {
     Missing,
@@ -101,7 +99,6 @@ enum Declaration {
     Replaced,
 }
 
-#[cfg(not(feature = "dynamic"))]
 fn declaration(mut scope: Node, names: &[&str], bytes: &[u8]) -> Declaration {
     for (i, &name) in names.iter().enumerate().rev() {
         if crate::rust_resolve::uncertain_module_body(scope, bytes)
@@ -133,7 +130,6 @@ fn declaration(mut scope: Node, names: &[&str], bytes: &[u8]) -> Declaration {
     Declaration::Missing
 }
 
-#[cfg(not(feature = "dynamic"))]
 fn file_module(dir: &Path, names: &[&str], root: Option<&Path>) -> Declaration {
     let mut found = Declaration::Missing;
     for path in [
@@ -166,7 +162,6 @@ fn file_module(dir: &Path, names: &[&str], root: Option<&Path>) -> Declaration {
 /// Resolve the module containing a response decision or constructor. Loose files
 /// use the sibling convention. Within a crate, every out-of-line declaration
 /// must select the file that supplied the summary.
-#[cfg(not(feature = "dynamic"))]
 pub(crate) fn unambiguous_response_module(
     file: &Path,
     root: Option<&Path>,

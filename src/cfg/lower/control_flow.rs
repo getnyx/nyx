@@ -241,7 +241,15 @@ pub(in crate::cfg) fn build_if_arm<'a>(
             0,
             analysis_rules,
         );
-        connect_all(g, preds, cond, EdgeKind::Seq);
+        crate::cfg::conditions::connect_condition(
+            g,
+            cond_subtree.unwrap_or(ast),
+            cond,
+            preds,
+            EdgeKind::Seq,
+            code,
+            enclosing_func,
+        );
         (vec![cond], vec![cond])
     };
 

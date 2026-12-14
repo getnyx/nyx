@@ -583,6 +583,12 @@ pub(crate) fn with_source_contracts(
     let cpp_defaults = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .then(|| crate::cfg::CppVariadicDefaults::collect(files))
         .flatten();
+    let cpp_reference_headers = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .then(|| crate::cfg::CppReferenceHeaders::collect(files))
+        .flatten();
+    let callback_macro_headers = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .then(|| crate::cfg::CallbackMacroHeaders::collect(files))
+        .flatten();
     let (rust_includes, rust_crates) = crate::rust_resolve::rust_source_scopes(root, files)
         .map(|(includes, crates)| (Some(includes), crates))
         .unwrap_or_default();
@@ -593,6 +599,10 @@ pub(crate) fn with_source_contracts(
         && routes.is_none()
         && cpp_defaults.is_none()
         && cfg.cpp_variadic_defaults.is_none()
+        && cpp_reference_headers.is_none()
+        && cfg.cpp_reference_headers.is_none()
+        && callback_macro_headers.is_none()
+        && cfg.callback_macro_headers.is_none()
         && cfg.js_http_contracts.is_none()
         && mongo.is_none()
         && cfg.go_mongo_packages.is_none()
@@ -605,6 +615,8 @@ pub(crate) fn with_source_contracts(
     cfg.js_http_contracts = routes.map(std::sync::Arc::new);
     cfg.go_mongo_packages = mongo.map(std::sync::Arc::new);
     cfg.cpp_variadic_defaults = cpp_defaults.map(std::sync::Arc::new);
+    cfg.cpp_reference_headers = cpp_reference_headers.map(std::sync::Arc::new);
+    cfg.callback_macro_headers = callback_macro_headers.map(std::sync::Arc::new);
     #[cfg(not(feature = "dynamic"))]
     {
         cfg.flask_registrations = flask.map(std::sync::Arc::new);
@@ -907,16 +919,30 @@ pub fn handle(
 
     // ── Baseline write (§M6.5): persist current findings as stripped baseline
     if let Some(bw_path) = baseline_write {
-        if let Err(e) = crate::baseline::write_baseline(bw_path, &diags) {
-            tracing::warn!(path = %bw_path.display(), error = %e, "baseline-write failed");
-            if !suppress_status {
-                eprintln!(
-                    "{}  ·  {e}",
-                    style("Baseline write failed").yellow().bold().for_stderr()
-                );
+        use crate::baseline::{BaselineWrite, write_baseline_guarded};
+        let report = config
+            .output
+            .model_gaps
+            .as_ref()
+            .and_then(|report| report.written.get());
+        match write_baseline_guarded(bw_path, &diags, report) {
+            Ok(BaselineWrite::OutputConflict) => {
+                return Err(super::MODEL_GAPS_BASELINE_CONFLICT.into());
             }
-        } else if !suppress_status {
-            eprintln!("Saved baseline {}", bw_path.display());
+            Ok(BaselineWrite::Written) => {
+                if !suppress_status {
+                    eprintln!("Saved baseline {}", bw_path.display());
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %bw_path.display(), error = %e, "baseline-write failed");
+                if !suppress_status {
+                    eprintln!(
+                        "{}  ·  {e}",
+                        style("Baseline write failed").yellow().bold().for_stderr()
+                    );
+                }
+            }
         }
     }
 

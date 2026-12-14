@@ -12,6 +12,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
     let mentions = |word: &[u8]| code.windows(word.len()).any(|chunk| chunk == word);
     let track_ldap_values = mentions(b"ldap") || mentions(b"search");
     let bindings = (track_ldap_values
+        || (crate::utils::analysis_options::adaptive_summaries() && mentions(b"from "))
         || [
             b"flask".as_slice(),
             b"make_response",
@@ -20,12 +21,15 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"elementpath",
             b"configparser",
             b"lxml",
+            b"slugify",
             b"xml.sax",
             b"xml.dom",
             b"from xml import",
         ]
         .into_iter()
-        .any(mentions))
+        .any(mentions)
+        // Starlette and FastAPI request sessions (`python_session`).
+        || (mentions(b"session") && (mentions(b"starlette") || mentions(b"fastapi"))))
     .then(|| {
         let mut bindings = PythonBindings::build(root, code);
         bindings.track_ldap_values = track_ldap_values;
@@ -61,6 +65,10 @@ pub(crate) struct PythonBindings {
     pub(super) track_ldap_values: bool,
     #[cfg(not(feature = "dynamic"))]
     pub(super) flask_parser_hooks: std::cell::OnceCell<super::python_flask_fields::ParserHooks>,
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) flask_views: RefCell<
+        std::collections::BTreeMap<usize, Option<std::sync::Arc<super::python_flask_fields::View>>>,
+    >,
 }
 
 struct Binding {
@@ -526,6 +534,39 @@ impl PythonBindings {
         None
     }
 
+    /// The module-level class definition a name refers to at this use.
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn module_class<'t>(&self, expression: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+        let expression = unparen(expression);
+        if expression.kind() != "identifier" || self.has_non_ascii_identifiers {
+            return None;
+        }
+        let binding = self.resolve(expression, code)?;
+        matches!(binding.kind, BindingKind::Shadow)
+            .then(|| class_ending_at(expression, binding.position))
+            .flatten()
+    }
+
+    /// The class or value bound to `name` by the only module-level binding of that name.
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn module_binding<'t>(&self, root: Node<'t>, name: &str) -> Option<Node<'t>> {
+        if self.has_non_ascii_identifiers || self.external_writes.contains(name) {
+            return None;
+        }
+        let bindings = self.scopes.get(&root.id())?;
+        if bindings.contains_key("*") {
+            return None;
+        }
+        let [binding] = bindings.get(name)?.as_slice() else {
+            return None;
+        };
+        match binding.kind {
+            BindingKind::Value(span) => node_at_span(root, span),
+            BindingKind::Shadow => class_ending_at(root, binding.position),
+            _ => None,
+        }
+    }
+
     pub(super) fn may_write_nonlocal(&self, name: &str) -> bool {
         self.external_writes.contains(name)
     }
@@ -873,6 +914,21 @@ impl PythonBindings {
         }
         None
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn class_ending_at(node: Node, position: usize) -> Option<Node> {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let token = root.descendant_for_byte_range(position.checked_sub(1)?, position)?;
+    // A nested class (`class Meta`) can end at the same byte as the module-level class.
+    std::iter::successors(Some(token), |n| n.parent()).find(|n| {
+        n.kind() == "class_definition"
+            && n.end_byte() == position
+            && n.parent().is_some_and(|p| p.kind() == "module")
+    })
 }
 
 fn node_at_span(mut root: Node, (start, end): Span) -> Option<Node> {

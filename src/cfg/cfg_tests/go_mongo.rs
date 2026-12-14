@@ -182,3 +182,51 @@ fn mongo_uses_the_lookup_element_type_and_decode_receiver() {
         1
     );
 }
+
+#[test]
+fn predeclared_names_stay_unbound_only_when_no_package_file_declares_them() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |dir: &str, name: &str, src: &str| {
+        let dir = root.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, src).unwrap();
+        path
+    };
+    let plain = write(
+        "plain",
+        "handler.go",
+        "package plain\n// true\nfunc f() { len := 1; _ = len }",
+    );
+    let consts = write(
+        "consts",
+        "handler.go",
+        "package consts\nfunc f() bool { return true }",
+    );
+    let consts_decl = write(
+        "consts",
+        "consts.go",
+        "package consts\nconst (\n\tdebug = 1\n\ttrue = debug == 0\n)",
+    );
+    let skipped = write(
+        "skipped",
+        "handler.go",
+        "package skipped\nfunc f() int { return len(\"a\") }",
+    );
+    // A file the scan does not read still declares into the package.
+    write(
+        "skipped",
+        "len.go",
+        "package skipped\nfunc len(s string) int { return 0 }",
+    );
+    let files = vec![plain.clone(), consts.clone(), consts_decl, skipped.clone()];
+    let packages = crate::cfg::MongoPackages::collect(root.path(), &files).unwrap();
+    let all = crate::cfg::go_constants::ALL;
+    assert_eq!(packages.unshadowed_predeclared(&plain), all);
+    assert_eq!(packages.unshadowed_predeclared(&consts), all & !1);
+    assert_eq!(packages.unshadowed_predeclared(&skipped), all & !4);
+    assert_eq!(
+        packages.unshadowed_predeclared(&root.path().join("elsewhere/x.go")),
+        0
+    );
+}

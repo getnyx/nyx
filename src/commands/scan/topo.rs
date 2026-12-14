@@ -20,10 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Build the call graph from global summaries and run SCC/topo analysis.
 pub(super) fn build_and_analyse_call_graph(
     global_summaries: &GlobalSummaries,
-) -> (
-    crate::callgraph::CallGraph,
-    crate::callgraph::CallGraphAnalysis,
-) {
+    cfg: &Config,
+) -> crate::errors::NyxResult<(CallGraph, crate::callgraph::CallGraphAnalysis)> {
     let _span = tracing::info_span!("build_call_graph").entered();
     let call_graph = crate::callgraph::build_call_graph(global_summaries, &[]);
     let cg_analysis = crate::callgraph::analyse(&call_graph);
@@ -35,7 +33,24 @@ pub(super) fn build_and_analyse_call_graph(
         sccs = cg_analysis.sccs.len(),
         "call graph built"
     );
-    (call_graph, cg_analysis)
+    if let Some(report) = &cfg.output.model_gaps {
+        let rows = call_graph.model_priorities(cfg);
+        let bytes = serde_json::to_vec_pretty(&rows).map_err(std::io::Error::other)?;
+        use std::io::Write;
+        let written = std::fs::File::create_new(&report.path)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                same_file::Handle::from_file(file)
+            })
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot write {} ({e})", report.path.display()),
+                )
+            })?;
+        let _ = report.written.set(written);
+    }
+    Ok((call_graph, cg_analysis))
 }
 
 /// Log individual unresolved/ambiguous callees at debug level, deduplicated by callee name.

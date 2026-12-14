@@ -34,7 +34,7 @@
 //! | `Xss` | `innerHTML`, `document.write`, `insertAdjacentHTML` |
 //! | `Crypto` | `md5`, `sha1`, `Math.random` for security use |
 //! | `Secrets` | Hardcoded API keys (Go, JS, TS) |
-//! | `InsecureTransport` | `InsecureSkipVerify`, `fetch("http://...")` |
+//! | `InsecureTransport` | `InsecureSkipVerify`, TLS below 1.2, `fetch("http://...")` |
 //! | `Reflection` | `Class.forName`, `Method.invoke`, `constantize` |
 //! | `MemorySafety` | `transmute`, `unsafe`, `gets`, `strcpy`, `sprintf` |
 //! | `Prototype` | `__proto__` assignment, `Object.prototype.*` |
@@ -60,6 +60,7 @@ pub(crate) mod go_credential;
 pub(crate) mod go_jwt;
 pub(crate) mod go_rand;
 pub(crate) mod go_secrets;
+pub(crate) mod go_tls;
 mod java;
 pub mod javascript;
 mod php;

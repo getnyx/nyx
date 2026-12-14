@@ -284,7 +284,7 @@ impl ParsedFile<'_> {
             }
             self.file_cfg.body(id)
         };
-        let taint_results = crate::taint::analyse_file_with_lowered(
+        let mut taint_results = crate::taint::analyse_file_with_lowered(
             &self.file_cfg,
             #[cfg(not(feature = "dynamic"))]
             Some(&refined),
@@ -301,6 +301,14 @@ impl ParsedFile<'_> {
         if caller_lang == Lang::Rust {
             let inherited_format = std::cell::LazyCell::new(|| {
                 super::rust_format_scope::inherits_format(self.source.path, scan_root)
+            });
+            // A response constructor's body is judged as a `format!` template,
+            // which a macro inherited from a parent module can replace.
+            taint_results.retain(|finding| {
+                body_for_finding(finding.body_id).graph[finding.sink]
+                    .rust_html_response_ctor
+                    .is_none()
+                    || !*inherited_format
             });
             let consumed = std::cell::LazyCell::new(|| {
                 let mut sites = std::collections::HashSet::new();
@@ -365,7 +373,6 @@ impl ParsedFile<'_> {
                     stable_hash: 0,
                 });
             };
-            #[cfg(not(feature = "dynamic"))]
             if let Some(globals) = global_summaries {
                 for candidate in &self.file_cfg.rust_credential_comparisons {
                     if candidate.confirmed(globals, &namespace, self.source.path, scan_root)
@@ -650,6 +657,7 @@ impl ParsedFile<'_> {
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
                 noreturn_functions: Some(&noreturn_functions),
+                tree: Some(&self.source.tree),
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.

@@ -60,7 +60,7 @@ fn index_value(node: Node, len: usize, code: &[u8]) -> Option<usize> {
     (normalized < len).then_some(normalized)
 }
 
-fn constant(node: Node) -> bool {
+pub(super) fn constant(node: Node) -> bool {
     let node = unwrap_parens(node);
     match node.kind() {
         "string" => !named(node).any(|part| part.kind() == "interpolation"),

@@ -574,3 +574,216 @@ def other_word_unchecked():
 "#;
     assert_eq!(lang_taint_sink_lines(src, "python"), [23]);
 }
+
+#[test]
+fn python_request_data_stored_in_a_session_is_a_trust_boundary_sink() {
+    let src = r#"
+import flask
+from flask import request, session
+from flask import session as store
+from django.http import HttpRequest
+from starlette.requests import Request
+
+def item_value():
+    session["nick"] = request.form["nick"]
+
+def module_value():
+    label = request.args.get("name", "") + "-guest"
+    flask.session["label"] = label
+
+def item_key():
+    flag = request.form.get("flag")
+    session[flag] = "on"
+
+def defaulted():
+    store.setdefault("theme", request.args.get("theme"))
+
+def updated():
+    lang = request.form["lang"]
+    session.update({"lang": lang})
+
+def django_view(request: HttpRequest):
+    request.session["last_search"] = request.GET.get("q", "")
+
+async def starlette_view(request: Request):
+    target = request.query_params.get("next")
+    request.session["next"] = target
+"#;
+    assert_eq!(
+        lang_taint_sink_lines(src, "python"),
+        [9, 13, 17, 20, 24, 27, 31]
+    );
+}
+
+#[test]
+fn python_session_writes_without_request_data_or_resolved_session_stay_quiet() {
+    let src = r#"
+from flask import abort, request, session
+from werkzeug.security import check_password_hash
+
+LANGUAGES = ("en", "fr")
+TOGGLES = {"beta", "compact"}
+USERS = {"admin": "pbkdf2:sha256:1$a$b"}
+
+def constant():
+    session["agreed"] = True
+
+def converted():
+    session["page"] = int(request.args.get("page", "1"))
+
+def allowlisted():
+    choice = request.args.get("lang")
+    if choice not in LANGUAGES:
+        abort(400)
+    session["lang"] = choice
+
+def allowlisted_key():
+    name = request.args.get("name")
+    if name in TOGGLES:
+        session[name] = "on"
+
+def compared():
+    mode = request.args.get("mode")
+    if mode == "dark":
+        session["mode"] = mode
+
+def read_back():
+    session["copy"] = session.get("other")
+    session["mirror"] = session["other"]
+
+def local_dict():
+    session = {}
+    session["x"] = request.args.get("x")
+    return session
+
+def other_object(holder):
+    holder.session["x"] = request.args.get("x")
+
+def logged_in():
+    name = request.form["name"]
+    stored = USERS.get(name)
+    if stored is None or not check_password_hash(stored, request.form["password"]):
+        return "denied"
+    session["user"] = name
+"#;
+    assert!(lang_taint_sink_lines(src, "python").is_empty());
+}
+
+#[test]
+fn python_one_session_store_does_not_taint_the_next() {
+    let src = r#"
+from flask import request, session
+
+def carry():
+    session["origin"] = request.args.get("origin")
+    session["fixed"] = "constant"
+    session["copy"] = session.get("other")
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [5]);
+}
+
+#[test]
+fn python_session_booleans_and_lengths_carry_no_request_text() {
+    let src = r#"
+from flask import request, session
+
+def inline():
+    session["mail"] = request.form.get("mail") == "yes"
+    session["ref"] = request.args.get("ref") is not None
+    session["chars"] = len(request.form.get("text", ""))
+
+def through_locals():
+    wants = request.form.get("mail") in ("yes", "y")
+    absent = not request.args.get("ref")
+    session["wants"] = wants
+    session["both"] = wants and absent
+"#;
+    assert!(lang_taint_sink_lines(src, "python").is_empty());
+}
+
+#[test]
+fn python_session_values_that_keep_request_text_are_still_reported() {
+    let src = r#"
+from flask import request, session
+
+def len(text):
+    return text.strip()
+
+def or_default():
+    session["name"] = request.form.get("name") or "anon"
+
+def string_operand():
+    session["mixed"] = (request.form.get("a") == "1") and request.form.get("b")
+
+def rebound():
+    value = request.form.get("x") == "1"
+    if request.form.get("raw"):
+        value = request.form["raw"]
+    session["value"] = value
+
+def shadowed_len():
+    session["text"] = len(request.form["text"])
+
+def request_key():
+    name = request.form["name"]
+    session[name] = request.form.get("on") == "1"
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [8, 11, 17, 20, 24]);
+}
+
+#[test]
+fn python_environment_values_stored_in_a_session_stay_operator_config() {
+    let src = r#"
+import os
+from flask import request, session
+
+def region():
+    session["region"] = os.environ["REGION"]
+    session["zone"] = os.environ.get("ZONE", "a")
+
+def labelled():
+    session["label"] = os.environ.get("PREFIX", "") + request.form["label"]
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [10]);
+}
+
+#[test]
+fn python_session_reads_mixed_with_environment_values_stay_session_data() {
+    let src = r#"
+import os
+from flask import request, session
+
+def badge():
+    label = session.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+    session["badge"] = label
+
+def banner():
+    session["banner"] = f"{session.get('locale', 'en')}-{os.environ['SITE_CODE']}"
+
+def from_request():
+    label = request.args.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+    session["badge"] = label
+
+def joined():
+    return session.get("team", "") + os.environ.get("BADGE_SUFFIX", "")
+
+def store_joined():
+    session["joined"] = joined()
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [14]);
+}
+
+#[test]
+fn python_environment_values_mixed_with_partial_request_sources_keep_attacker_caps() {
+    let src = r#"
+import os
+import sqlite3
+from flask import request
+
+def raw_query():
+    text = os.environ.get("PREFIX", "") + request.query_string.decode()
+    conn = sqlite3.connect("app.db")
+    return conn.execute("SELECT * FROM t WHERE c = '" + text + "'").fetchall()
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [9]);
+}

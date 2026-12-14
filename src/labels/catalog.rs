@@ -357,7 +357,7 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
         severity: crate::patterns::Severity::Low,
         owasp_code: "A04",
         owasp_label: "Insecure Design",
-        description: "Request data selects a session key or supplies an unverified JWT claim stored in a session entry.",
+        description: "Request data selects a session key, is stored in a Python server-side session, or supplies an unverified JWT claim stored in a session entry.",
         default_enabled: true,
         emission_active: true,
     },

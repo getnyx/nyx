@@ -156,6 +156,13 @@ pub struct PythonLdapSearch {
     pub arguments_unknown: bool,
 }
 
+/// Start offsets of the two literal stores reaching a direct flag test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FlagAssignments {
+    pub true_at: usize,
+    pub false_at: usize,
+}
+
 /// Contiguous CFG node ranges emitted while lowering the two arms of an if.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IfArms {
@@ -197,6 +204,9 @@ pub struct NodeInfo {
     /// A named value read by another body through a lexical seed or a field summary.
     #[serde(skip)]
     pub(crate) cross_body_operand: CrossBodyOperand,
+    /// A bare call rooted in an unambiguous named import in this source file.
+    #[serde(skip)]
+    pub(crate) selector_direct_import: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,
@@ -218,6 +228,9 @@ pub struct NodeInfo {
     pub condition_vars: Vec<String>,
     /// For If nodes: whether the condition has a leading negation (`!` / `not`).
     pub condition_negated: bool,
+    /// Literal stores at the end of the immediately preceding if/else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) flag_assignments: Option<Box<FlagAssignments>>,
     /// Primitive string constrained to literal HTML-safe tokens by this condition.
     #[serde(default)]
     pub html_token_guard: Option<Box<str>>,
@@ -469,6 +482,28 @@ pub struct NodeInfo {
     /// Rust format of a trusted directory followed by one checked string operand.
     #[serde(default)]
     pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,
+    /// Rust `format!` with an HTML template: each substitution's operand and
+    /// what an escaper has to neutralise where it lands.
+    #[serde(skip)]
+    pub rust_html_template: Option<Box<crate::cfg::rust_html_flow::HtmlTemplate>>,
+    /// Rust chain of literal character rewrites (`replace`, per-character
+    /// maps) applied to one variable.
+    #[serde(skip)]
+    pub rust_escape_chain: Option<Box<crate::cfg::rust_html_flow::EscapeChain>>,
+    /// Rust `Type::ctor(text)` returned from a function declared to return
+    /// `Type`: an HTML body sink once the constructor is shown to store its
+    /// argument as the body.
+    #[serde(skip)]
+    pub rust_html_response_ctor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
+    /// Rust request read `recv.method(..)` on a formal that nothing in the
+    /// function rebinds: the formal's declared type and the method.
+    #[serde(skip)]
+    pub rust_source_accessor: Option<Box<crate::cfg::rust_format_dirs::StringAccessor>>,
+    /// Rust node defining a local that the function also writes in place
+    /// (`push_str`, a `&mut` borrow, `write!`), which the definition alone
+    /// does not describe.
+    #[serde(skip)]
+    pub rust_text_mutated: bool,
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,
@@ -478,12 +513,17 @@ pub struct NodeInfo {
     /// A string-preserving constructor stores its argument as the response body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_stores_response_body: bool,
+    /// On a Rust entry, the parameter the function returns escaped for HTML
+    /// text and quoted attributes by a per-character loop.
+    #[serde(skip)]
+    pub rust_html_escaper_param: Option<String>,
+    /// A Rust method of an impl block returns a constant on every path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_returns_constant: bool,
     /// Exact behavior of a keyed header or cookie getter or HTTP rejection constructor.
-    #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_credential_role: Option<crate::cfg::rust_credential::CredentialMethodRole>,
     /// Keyed header, cookie or query getter, or HTTP success or rejection constructor.
-    #[cfg(not(feature = "dynamic"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_client_role: Option<crate::cfg::rust_client_auth::MethodRole>,
     /// Rust only: this node binds the final component of a `std::path::Path`

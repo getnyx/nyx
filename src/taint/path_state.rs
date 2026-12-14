@@ -38,7 +38,7 @@ pub enum PredicateKind {
     /// and the **false branch is the validated path**.  Use inverted polarity
     /// when applying branch predicates.  A shell sink counts the value as
     /// guarded only once the rejected characters along the path cover
-    /// [`SHELL_GUARD_CHARS`] (see [`shell_metachars_rejected`]), or for the
+    /// `SHELL_GUARD_CHARS` (see `shell_metachars_rejected`), or for the
     /// dash-prefix argv check.
     ShellMetaValidated,
     /// Inline relative-URL validation held in one undecomposed condition:
@@ -155,7 +155,7 @@ pub enum PredicateKind {
     /// and the **false branch is the validated path**.  Use inverted polarity
     /// when applying branch predicates.  A shell sink counts the value as
     /// guarded only once the rejected characters along the path cover
-    /// [`SHELL_GUARD_CHARS`] (see [`shell_metachars_rejected`]), or for the
+    /// `SHELL_GUARD_CHARS` (see `shell_metachars_rejected`), or for the
     /// dash-prefix argv check.
     ShellMetaValidated,
     /// Inline relative-URL validation held in one undecomposed condition:

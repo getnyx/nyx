@@ -52,6 +52,17 @@ pub enum BodyKind {
     AnonymousFunction,
 }
 
+/// A C++ formal declared as a reference to a modifiable object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceParam {
+    /// Position in `BodyMeta::params`.
+    pub index: usize,
+    /// The referenced object is a pointer or an array (`char *&p`), so a
+    /// write through it without rebinding it lands in storage that copies
+    /// of the caller's pointer share.
+    pub indirect: bool,
+}
+
 /// Metadata for a single executable body.
 #[derive(Debug, Clone)]
 pub struct BodyMeta {
@@ -81,6 +92,8 @@ pub struct BodyMeta {
     /// being validated.  Closes the residual gap behind CVE-2026-25544.
     pub param_destructured_fields: Vec<Vec<String>>,
     pub param_count: usize,
+    /// The enclosing local dispatcher provides all callback argument flows.
+    pub(crate) local_event_callback: bool,
     pub span: (usize, usize),
     pub parent_body_id: Option<BodyId>,
     /// Canonical identity for this body.
@@ -126,6 +139,10 @@ pub struct BodyMeta {
     /// body does not bind (module-level or captured variables) leave the
     /// body.  Sorted and deduplicated; empty for other languages.
     pub declared_names: Vec<String>,
+    /// C++ only: the formals declared as references to a modifiable object
+    /// (`std::string &out`, `char *&p`).  Through them the body may write
+    /// objects its caller owns.  Sorted by position; empty elsewhere.
+    pub out_reference_params: Vec<ReferenceParam>,
     #[cfg(not(feature = "dynamic"))]
     /// Accessor shape of a method (a setter storing parameters into receiver
     /// fields, a getter returning one).  PHP only; `None` elsewhere and for
@@ -178,11 +195,9 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 /// All CFGs for a file.
 #[derive(Debug)]
 pub struct FileCfg {
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
     #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_unverified_auth: Vec<crate::cfg::rust_unverified_auth::Finding>,
-    #[cfg(not(feature = "dynamic"))]
     pub(crate) rust_client_decisions: Vec<crate::cfg::rust_client_auth::Decision>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,
@@ -291,5 +306,21 @@ impl BodyCfg {
             self.graph.add_edge(store, next, kind);
         }
         self.graph.add_edge(after, store, EdgeKind::Seq);
+    }
+
+    /// Insert a synthetic node that every path into `before` passes first.
+    pub(in crate::cfg) fn insert_before(&mut self, before: NodeIndex, node: NodeInfo) {
+        use petgraph::visit::EdgeRef;
+        let node = self.graph.add_node(node);
+        while let Some((edge, prev, kind)) = self
+            .graph
+            .edges_directed(before, petgraph::Direction::Incoming)
+            .next()
+            .map(|e| (e.id(), e.source(), *e.weight()))
+        {
+            self.graph.remove_edge(edge);
+            self.graph.add_edge(prev, node, kind);
+        }
+        self.graph.add_edge(node, before, EdgeKind::Seq);
     }
 }

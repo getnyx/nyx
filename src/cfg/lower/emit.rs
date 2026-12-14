@@ -91,6 +91,9 @@ pub(in crate::cfg) fn split_rmw_call(
                 next = node;
             }
             if let Some((mut write, arg)) = rust_string_mutation::writeback(ast) {
+                if let Some(cap) = crate::cfg::rust_html_flow::loop_escape_push_cap(ast, code) {
+                    write.taint.labels.push(DataLabel::Sanitizer(cap));
+                }
                 let destination = g[call_node].taint.defines.take();
                 if let Some(arg) = arg {
                     let function = g[call_node].ast.enclosing_func.clone();
@@ -200,6 +203,16 @@ pub(in crate::cfg) fn try_lower_subscript_write(
     };
     let lhs = assign_ast.child_by_field_name("left")?;
     if has_call_descendant(assign_ast, lang) {
+        return None;
+    }
+    // A Python session store stays one node that defines the session with
+    // the stored value, read by the sink `python_session` adds after it.
+    if lang == "python"
+        && crate::cfg::python_session::is_item_store((
+            assign_ast.start_byte(),
+            assign_ast.end_byte(),
+        ))
+    {
         return None;
     }
     let subscript_node = subscript_lhs_node(lhs, lang)?;

@@ -2576,13 +2576,12 @@ fn rust_raw_slice_checks_a_freshly_collected_byte_vector() {
         assert_eq!(
             findings.iter().any(|f| f.id == "rs.memory.raw_extent"
                 && Path::new(&f.path).file_stem().and_then(|s| s.to_str()) == Some(label)),
-            expected && !cfg!(feature = "dynamic"),
+            expected,
             "{label}"
         );
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[test]
 fn rust_collected_extent_checks_the_slice_modules_crate() {
     let root = tempfile::tempdir().unwrap();
@@ -2769,7 +2768,7 @@ fn rust_raw_pointer_requires_an_explicit_drop_of_its_box() {
                 .iter()
                 .any(|d| d.id == "rs.memory.dropped_box_borrow"
                     && Path::new(&d.path).file_stem().and_then(|s| s.to_str()) == Some(label)),
-            expected && !cfg!(feature = "dynamic"),
+            expected,
             "{label}"
         );
     }
@@ -2837,7 +2836,7 @@ fn rust_box_borrow_resolves_names_in_the_declaring_module() {
             .filter(|d| d.id == "rs.memory.dropped_box_borrow")
             .map(|d| Path::new(&d.path).file_stem().unwrap().to_str().unwrap())
             .collect();
-        if complete && !cfg!(feature = "dynamic") {
+        if complete {
             assert_eq!(names, ["qualified"]);
         } else {
             assert!(names.is_empty(), "{names:?}");
@@ -2878,7 +2877,7 @@ fn rust_box_borrow_checks_custom_crate_roots_and_included_files() {
             findings
                 .iter()
                 .any(|d| d.id == "rs.memory.dropped_box_borrow"),
-            expected && !cfg!(feature = "dynamic"),
+            expected,
             "{entry}"
         );
     }
@@ -2905,7 +2904,7 @@ fn rust_box_borrow_checks_each_access_to_the_released_allocation() {
         .iter()
         .filter(|d| d.id == "rs.memory.dropped_box_borrow")
         .count();
-    assert_eq!(count, if cfg!(feature = "dynamic") { 0 } else { 2 });
+    assert_eq!(count, 2);
 }
 
 #[test]
@@ -2959,14 +2958,6 @@ fn rust_box_borrow_tracks_redirected_modules_from_their_crate() {
             .map(|f| Path::new(&f.path).file_name().unwrap().to_str().unwrap())
             .collect();
         names.sort_unstable();
-        assert_eq!(
-            names,
-            if cfg!(feature = "dynamic") {
-                vec![]
-            } else {
-                expected
-            },
-            "{prefix} {attribute}"
-        );
+        assert_eq!(names, expected, "{prefix} {attribute}");
     }
 }

@@ -72,6 +72,10 @@ pub struct PythonReturnedClosure {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
+    /// Call through a C++ function pointer declared in the enclosing function.
+    /// Its callee may already name the resolved target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpp_indirect_call: bool,
     /// Format position of a resolved va_list call whose output can carry input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c_va_format: Option<u8>,
@@ -169,6 +173,10 @@ pub struct CallMeta {
     /// analysis (and future literal-aware passes) so they don't need the
     /// source bytes.
     pub arg_string_literals: Vec<Option<String>>,
+    /// Direct calls with only names or Boolean literals. An empty vector
+    /// declines specialization. None denotes a bare name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_bool_literals: Vec<Option<bool>>,
     /// Constant leading text of each positional argument that is a string
     /// built from a literal head (`"https://h/" + id`, a template literal, an
     /// f-string, `fmt.Sprintf("https://h/%s", id)`), parallel to
@@ -226,6 +234,13 @@ pub struct CallMeta {
     /// into `p`.
     #[serde(default)]
     pub out_param_names: Vec<String>,
+    /// C++ only.  Positions of the arguments that are a plain variable name
+    /// and bind a reference to a modifiable object in a function of this
+    /// call's name and arity that the file declares (`void fill(std::string
+    /// &out);`): the call may write that variable.  Sorted; set after the
+    /// function bodies are built.
+    #[serde(default)]
+    pub reference_out_args: Vec<usize>,
     /// C / C++ only.  Names the arguments mention only inside an operand
     /// that is never evaluated (`sizeof(*p)`, `decltype(p)`): the call
     /// reads no value or memory through them.
@@ -311,7 +326,7 @@ pub struct CallMeta {
     /// code flag (`Command::new("sh").arg("-c").arg(&script)`).  Set after
     /// lowering by `rust_spawn::mark_whole_command_names`; other languages
     /// read the same fact from `arg_bare_names`
-    /// (see [`super::NodeInfo::runs_shell_text_whole`]).
+    /// (see `NodeInfo::runs_shell_text_whole`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub whole_command_names: Vec<String>,
     /// A typed Dockerode Container.exec interprets the Cmd command operand.
@@ -378,6 +393,11 @@ pub struct CallMeta {
     /// `receiver` (see [`RustCollectionCall`]).  `None` for every other node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_collection: Option<RustCollectionCall>,
+    /// C++: family of the standard container the receiver of this
+    /// `recv.method(..)` write is declared as (see `cfg::cpp_containers`).
+    /// `None` for every other node, including receivers of unknown type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpp_container: Option<CppContainer>,
     /// Java: service kind of the call's receiver taken from its declared
     /// type (a field, formal or local such as `private JdbcTemplate jdbc;`).
     /// Spring injects these receivers, so no constructor in the method body
@@ -422,6 +442,19 @@ pub enum RustCollectionCall {
     /// empty list when it changes none.  Such a node has no SSA instruction
     /// of its own, so the pass reads its writes from here.
     HeaderWrites(Box<[Box<str>]>),
+}
+
+/// Family of a C++ standard library container, which decides the argument a
+/// write method stores (see `ssa::pointsto::classify_cpp_std_container_op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CppContainer {
+    /// `vector`, `deque`, `list`, `forward_list`, `inplace_vector`: element
+    /// writes other than at an end take a position first.
+    Sequence,
+    /// `set`, `map` and their `multi`, `unordered` and `flat` forms.
+    Associative,
+    /// `stack`, `queue`, `priority_queue`.
+    Adaptor,
 }
 
 /// The dynamic target of a Go decode sink.  Either way the decode is a

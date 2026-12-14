@@ -369,7 +369,6 @@ pub(super) const SCHEMA: &str = r#"
 /// * `18` (static-only builds), retain physical package sink paths and refresh property-key summaries.
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
 /// * `20` (static-only builds), refresh query provenance in property-write summaries.
-/// * `21` and `22` (static-only builds), rebuild React effect state writes and their scalar origins.
 /// * `23` (static-only builds), distinguish credential cookie lookups from keyed header lookups.
 /// * `24` (static-only builds), record cookie and query getter roles on Rust methods.
 /// * `25` (`12` in dynamic builds), mark Go response writes that follow a
@@ -377,9 +376,19 @@ pub(super) const SCHEMA: &str = r#"
 /// * `13` in builds with the `dynamic` feature, record JavaScript and TypeScript writes through
 ///   an object property selected by query input, as static-only builds have since `20`.
 /// * `26` (static-only builds), record query and form field lookups on Rust request methods.
-/// * `27` (static-only builds), rebuild React effect state writes together with the `26` lookups.
+/// * `14` (dynamic builds), record the credential and client roles of Rust
+///   request and response methods, as static builds do.
+/// * `27` (`15` in dynamic builds), C++ writes to a declared standard container
+///   store the argument their overload keeps.
+/// * `28` (`16` in dynamic builds), record Rust methods that return constants
+///   and Rust helpers that escape HTML with a per-character loop.
+/// * `29` (`17` in dynamic builds), name C and C++ calls through a local
+///   function pointer after the one function it can hold.
+/// * `30` (`18` in dynamic builds), record taint C++ functions leave on
+///   their reference parameters.
+/// * `31` (static-only builds), rebuild React effect state writes and their scalar origins.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "13"
+    "18"
 } else {
-    "27"
+    "31"
 };

@@ -60,26 +60,7 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         return true;
     }
     let sink_info = &ctx.cfg[sink];
-    let callee_desc = sink_info.call.callee.as_deref().unwrap_or("");
-    // Split callee description into parts and strip parenthesized arg portions.
-    // e.g. `exec.Command("echo", "health-ok").Run` → ["exec", "Command", "Run"]
-    let callee_parts: Vec<&str> = callee_desc
-        .split(['.', ':'])
-        .map(|p| p.split('(').next().unwrap_or(p))
-        .collect();
-    // When the callee was overridden by an inner call (e.g. `db.query` inside
-    // `Promise.all([db.query(...)])`), the outer callee's parts (e.g. "Promise",
-    // "all") also belong to the callee machinery, not to arguments.
-    let outer_parts: Vec<&str> = sink_info
-        .call
-        .outer_callee
-        .as_deref()
-        .map(|oc| {
-            oc.split(['.', ':'])
-                .map(|p| p.split('(').next().unwrap_or(p))
-                .collect()
-        })
-        .unwrap_or_default();
+    let (callee_desc, callee_parts, outer_parts) = callee_name_parts(sink_info);
     let sink_func = sink_info.ast.enclosing_func.as_deref();
 
     // Rust path and method pseudo-uses (`rust_name_is_path_or_method`) are
@@ -131,6 +112,32 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         // parameter (`const CMD = 'ls'` at module level).
         ident_bound_to_constant(ctx, sink_func, u)
     }) || ssa_all_sink_operands_constant(ctx, sink, callee_desc, &callee_parts, &outer_parts)
+}
+
+/// The sink's callee text and its name parts, which a call records among
+/// its uses but which are no arguments.
+fn callee_name_parts(info: &crate::cfg::NodeInfo) -> (&str, Vec<&str>, Vec<&str>) {
+    let callee_desc = info.call.callee.as_deref().unwrap_or("");
+    // Split callee description into parts and strip parenthesized arg portions.
+    // e.g. `exec.Command("echo", "health-ok").Run` → ["exec", "Command", "Run"]
+    let callee_parts: Vec<&str> = callee_desc
+        .split(['.', ':'])
+        .map(|p| p.split('(').next().unwrap_or(p))
+        .collect();
+    // When the callee was overridden by an inner call (e.g. `db.query` inside
+    // `Promise.all([db.query(...)])`), the outer callee's parts (e.g. "Promise",
+    // "all") also belong to the callee machinery, not to arguments.
+    let outer_parts: Vec<&str> = info
+        .call
+        .outer_callee
+        .as_deref()
+        .map(|oc| {
+            oc.split(['.', ':'])
+                .map(|p| p.split('(').next().unwrap_or(p))
+                .collect()
+        })
+        .unwrap_or_default();
+    (callee_desc, callee_parts, outer_parts)
 }
 
 /// SSA-backed fallback for `is_all_args_constant`.  Looks up the sink CFG
@@ -294,10 +301,11 @@ fn sink_payload_args_const(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
     // argument list can end with an implicit-uses group, so the positional
     // arity comes from the CFG node.
     let arity = ctx.cfg[sink].call.arg_uses.len();
-    payload_positions.iter().all(|&pos| match args.get(pos) {
+    let mut computed: Vec<SsaValue> = Vec::new();
+    let literal = payload_positions.iter().all(|&pos| match args.get(pos) {
         _ if payload_position_absent(ctx.lang, pos, arity) => true,
         Some(group) => group.iter().all(|v| {
-            matches!(
+            let known = matches!(
                 facts.const_values.get(v),
                 Some(
                     ConstLattice::Str(_)
@@ -305,10 +313,42 @@ fn sink_payload_args_const(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
                         | ConstLattice::Bool(_)
                         | ConstLattice::Null
                 )
-            )
+            );
+            // Go text computed from constants (`strings.Replace(LIT, LIT,
+            // table, 1)`) is checked below.
+            if !known && ctx.lang == Lang::Go {
+                computed.push(*v);
+            }
+            known || ctx.lang == Lang::Go
         }),
         None => false,
-    })
+    });
+    literal && (computed.is_empty() || go_operands_constant(ctx, sink, facts, &computed))
+}
+
+/// Whether the Go operands `values` of `sink` are constant by
+/// [`ssa_operand_constant`], which follows the standard pure string calls
+/// over constants, and none rests on a variable written where SSA does not
+/// see it ([`go_values_rest_on_aliased_def`]).
+fn go_operands_constant(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    facts: &BodyConstFacts,
+    values: &[SsaValue],
+) -> bool {
+    let (callee_desc, callee_parts, outer_parts) = callee_name_parts(&ctx.cfg[sink]);
+    let mut trace = GoPureCallTrace::default();
+    values.iter().all(|v| {
+        ssa_operand_constant(
+            ctx,
+            *v,
+            sink,
+            callee_desc,
+            &callee_parts,
+            &outer_parts,
+            &mut trace,
+        )
+    }) && !go_values_rest_on_aliased_def(ctx.cfg, &facts.ssa, trace.values.into_iter())
 }
 
 /// True when a gated sink's payload position lies past the end of the call's
@@ -1175,31 +1215,10 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
     src.get(start..end).unwrap_or(&[])
 }
 
-/// Go standard library calls, by package, whose result is spelled only by
-/// their arguments.
-const GO_PURE_STRING_CALLS: &[(&str, &[&str])] = &[
-    ("fmt", &["Sprintf", "Sprint", "Sprintln"]),
-    (
-        "strings",
-        &[
-            "ToUpper",
-            "ToLower",
-            "TrimSpace",
-            "Trim",
-            "TrimLeft",
-            "TrimRight",
-            "TrimPrefix",
-            "TrimSuffix",
-            "Replace",
-            "ReplaceAll",
-            "Repeat",
-        ],
-    ),
-];
-
 /// True when `v` is a free name that node `n` reads only as part of calls in
-/// [`GO_PURE_STRING_CALLS`]: the package (`fmt`), the function (`Sprintf`) or
-/// the whole callee of `fmt.Sprintf(..)`. None of them is a value, and those
+/// [`crate::labels::GO_PURE_STRING_CALLS`]: the package (`fmt`), the
+/// function (`Sprintf`) or the whole callee of `fmt.Sprintf(..)`. None of
+/// them is a value, and those
 /// calls build their result from their own arguments, which are operands of
 /// their own. The name and the package must be bound nowhere in the file and
 /// be no parameter in scope, so a local that shadows the package keeps its
@@ -1229,7 +1248,7 @@ fn go_pure_string_call_name(
             })
     };
     let pure = |pkg: &[u8], func: &[u8]| {
-        GO_PURE_STRING_CALLS
+        crate::labels::GO_PURE_STRING_CALLS
             .iter()
             .any(|(p, fs)| p.as_bytes() == pkg && fs.iter().any(|f| f.as_bytes() == func))
             && !bound(std::str::from_utf8(pkg).unwrap_or(""))
@@ -1241,7 +1260,7 @@ fn go_pure_string_call_name(
             return false;
         }
     } else if bound(name)
-        || !GO_PURE_STRING_CALLS
+        || !crate::labels::GO_PURE_STRING_CALLS
             .iter()
             .any(|(p, fs)| *p == name || fs.contains(&name))
     {
@@ -4338,6 +4357,20 @@ fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Ca
     } else {
         Cap::empty()
     };
+    // A Go `filepath.Ext` the CFG builder resolved through the file's imports
+    // clears FILE_IO in the nested-call tree, not through a label rule.  Only
+    // calls with no other call between them and the sink count, as an
+    // argument or an operand of one (`"/srv/x" + filepath.Ext(name)`).
+    if ctx.lang == Lang::Go
+        && let Some(tree) = info.call.nested_calls.as_deref()
+        && let Some(anchor) = tree.anchor
+    {
+        for call in &tree.calls {
+            if call.parent == Some(anchor) {
+                caps |= call.label_strip & Cap::FILE_IO;
+            }
+        }
+    }
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {
@@ -4368,11 +4401,9 @@ fn receiver_is_project_object(ctx: &AnalysisContext, callee: &str, leaf: &str) -
         ctx.func_summaries
             .keys()
             .any(|k| k.container.rsplit("::").next() == Some(name))
-            || ctx.global_summaries.is_some_and(|g| {
-                g.lookup_same_lang(ctx.lang, "__init__")
-                    .into_iter()
-                    .any(|(k, _)| k.container.rsplit("::").next() == Some(name))
-            })
+            || ctx
+                .global_summaries
+                .is_some_and(|g| g.has_constructor(ctx.lang, name))
     };
     ctx.cfg.node_weights().any(|info| {
         info.taint.defines.as_deref() == Some(recv)
@@ -4626,6 +4657,11 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 )
             )
         {
+            continue;
+        }
+        // A Go binding of a sanitizing call around the source
+        // (`k := kind(r.FormValue("n"))`) holds none of the sink's caps.
+        if go_value_is_sanitizing_call(ctx, info, sink_caps) {
             continue;
         }
         // Source node defines a variable that the sink reads → source-derived
@@ -5320,6 +5356,87 @@ fn elem_read_pinned(cfg: &crate::cfg::Cfg, sink_info: &crate::cfg::NodeInfo, v: 
     !sink_info.elem_base_unstable && defs <= 1
 }
 
+/// Whether the SSA summary of `callee` returns every parameter with `caps`
+/// stripped and adds no source of its own.  The local summary's sanitizer
+/// caps only say that a sanitizer is called somewhere in the body, not that
+/// its result is returned.
+fn summary_returns_stripped(ctx: &AnalysisContext, callee: &str, caps: Cap) -> bool {
+    let Some(ssa_summaries) = ctx.ssa_summaries else {
+        return false;
+    };
+    let leaf = callee_leaf_name(callee);
+    ssa_summaries
+        .iter()
+        .any(|(k, s)| k.lang == ctx.lang && k.name == leaf && summary_strips(s, caps))
+}
+
+fn summary_strips(s: &crate::summary::ssa_summary::SsaFuncSummary, caps: Cap) -> bool {
+    s.source_caps.is_empty()
+        && !s.param_to_return.is_empty()
+        && s.param_to_return
+            .iter()
+            .all(|(_, t)| matches!(t, TaintTransform::StripBits(c) if (caps & !*c).is_empty()))
+}
+
+/// Whether the value of the Go statement `info` is one call of a helper whose
+/// summary clears `caps`, with every operand of the statement inside that
+/// call.  A source call nested in its arguments (`k := kind(r.FormValue("n"))`)
+/// gives the statement its Source label and callee, but not the value it
+/// binds.
+///
+/// The call must name a function of this file without a qualifier, no local
+/// may rebind that name, and every summary of a free function of that name
+/// must clear `caps`: a method's summary does not cover its receiver, and a
+/// same-named method or local function value is another callee.  The helper's
+/// body must have no function literal, address-of or `goto`, which can make
+/// it return a value its summary does not show.  The names the statement binds must be locals whose writes the SSA form sees, since
+/// an assignment from a function literal or through a pointer
+/// (`fill(&k, r.FormValue("raw"))`) can replace the helper's value unseen.
+fn go_value_is_sanitizing_call(
+    ctx: &AnalysisContext,
+    info: &crate::cfg::NodeInfo,
+    caps: Cap,
+) -> bool {
+    if ctx.lang != Lang::Go || caps.is_empty() {
+        return false;
+    }
+    let (Some(tree), Some(syntax), Some(ssa_summaries)) = (
+        info.call.nested_calls.as_deref(),
+        ctx.tree,
+        ctx.ssa_summaries,
+    ) else {
+        return false;
+    };
+    let mut tops = (0u16..)
+        .zip(&tree.calls)
+        .filter(|(_, c)| c.parent.is_none());
+    let Some((top, call)) = tops.next() else {
+        return false;
+    };
+    if tops.next().is_some()
+        || !tree
+            .uses
+            .iter()
+            .all(|u| u.call.is_some_and(|c| tree.call_within(c, top)))
+    {
+        return false;
+    }
+    let mut free_functions = ssa_summaries.iter().filter(|(k, _)| {
+        k.lang == ctx.lang
+            && k.name == call.callee
+            && k.container.is_empty()
+            && k.kind == crate::symbol::FuncKind::Function
+    });
+    free_functions.clone().next().is_some()
+        && free_functions.all(|(_, s)| summary_strips(s, caps))
+        && super::go_values::helper_binding_visible(
+            syntax.root_node(),
+            ctx.source_bytes,
+            call.span,
+            &call.callee,
+        )
+}
+
 /// True when every value reaching the sink's payload positions comes, through
 /// copies, string building and joins, from calls to project functions whose
 /// summaries sanitize all of `sink_caps`, or is a constant.  At least one such
@@ -5357,25 +5474,10 @@ fn sink_payload_from_sanitizing_callee(
         return false;
     }
 
-    // The helper's SSA summary says what it returns: every parameter reaches
-    // the return with the sink's caps stripped, and the return adds no
-    // source.  The local summary's sanitizer caps only say that a sanitizer
-    // is called somewhere in the body, not that its result is returned.
-    let Some(ssa_summaries) = ctx.ssa_summaries else {
+    if ctx.ssa_summaries.is_none() {
         return false;
-    };
-    let sanitizes = |callee: &str| {
-        let leaf = callee_leaf_name(callee);
-        ssa_summaries.iter().any(|(k, s)| {
-            k.lang == ctx.lang
-                && k.name == leaf
-                && s.source_caps.is_empty()
-                && !s.param_to_return.is_empty()
-                && s.param_to_return.iter().all(|(_, t)| {
-                    matches!(t, TaintTransform::StripBits(c) if (sink_caps & !*c).is_empty())
-                })
-        })
-    };
+    }
+    let sanitizes = |callee: &str| summary_returns_stripped(ctx, callee, sink_caps);
 
     const MAX_VALUES: usize = 64;
     let mut seen: HashSet<SsaValue> = HashSet::new();
@@ -5411,6 +5513,11 @@ fn sink_payload_from_sanitizing_callee(
         match &def.op {
             SsaOp::Const(_) => {}
             SsaOp::Call { callee, .. } if sanitizes(callee) => found = true,
+            SsaOp::Call { .. }
+                if go_value_is_sanitizing_call(ctx, &ctx.cfg[def.cfg_node], sink_caps) =>
+            {
+                found = true
+            }
             SsaOp::Assign(uses) => stack.extend(uses.iter().copied()),
             SsaOp::Phi(operands) => stack.extend(operands.iter().map(|(_, v)| *v)),
             _ => return false,
@@ -5666,6 +5773,21 @@ impl CfgAnalysis for UnguardedSink {
             // (`cfg::go_response_media`): the taint engine drops
             // `HTML_ESCAPE` on the same node.
             if !has_taint && sink_caps == Cap::HTML_ESCAPE && ctx.cfg[*sink].non_html_response_write
+            {
+                continue;
+            }
+
+            // A Rust response constructor is an HTML sink only for an HTML
+            // template the taint engine judged unsafe where its value lands.
+            if !has_taint && ctx.cfg[*sink].rust_html_response_ctor.is_some() {
+                continue;
+            }
+
+            // A Rust HTML body written inline as a template: the taint
+            // engine judges each substitution where it lands.
+            if !has_taint
+                && sink_caps == Cap::HTML_ESCAPE
+                && ctx.cfg[*sink].rust_html_template.is_some()
             {
                 continue;
             }

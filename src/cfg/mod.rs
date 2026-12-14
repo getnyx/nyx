@@ -37,7 +37,14 @@ mod blocks;
 #[cfg(not(feature = "dynamic"))]
 mod c_labels;
 
+mod c_function_pointers;
+pub use c_function_pointers::CallbackMacroHeaders;
 mod c_identifier_macros;
+mod cpp_containers;
+mod cpp_references;
+#[doc(hidden)]
+pub use cpp_references::CppReferenceHeaders;
+pub(crate) use cpp_references::reference_writeback_names;
 mod cpp_variadic_defaults;
 pub use cpp_variadic_defaults::CppVariadicDefaults;
 
@@ -48,6 +55,7 @@ mod env_reads;
 
 mod fast_kind;
 mod go_append_log;
+mod go_constants;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_fixed_map_slots;
@@ -79,6 +87,7 @@ mod java_xpath;
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
 mod js_destination_sinks;
+mod js_event_callbacks;
 mod js_export_uses;
 mod js_host_guard;
 mod js_html_sanitizers;
@@ -121,6 +130,7 @@ mod python_literal_collections;
 pub mod python_predicate;
 mod python_request;
 mod python_returned_closure;
+mod python_session;
 pub(crate) use python_configparser::stored_option_value as python_config_stored_value;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
@@ -128,16 +138,15 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod python_xml_entities;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_client_auth;
 mod rust_collections;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_credential;
 mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_format_input;
 mod rust_fs;
+pub(crate) mod rust_html_flow;
 mod rust_meta_refresh;
 mod rust_receivers;
 mod rust_redirect_origin;
@@ -245,7 +254,7 @@ use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
 #[cfg(test)]
 pub(crate) use file::build_cfg;
-pub(crate) use file::{RustProjectScope, build_cfg_with_project_scope};
+pub(crate) use file::{CfgProjectScope, RustProjectScope, build_cfg_with_project_scope};
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
@@ -277,7 +286,7 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
+    CallMeta, CalleeNesting, CppContainer, GoDecodeTarget, HoistedSink, PythonConfigAccess,
     PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
@@ -286,7 +295,7 @@ pub use model::condition::{BinOp, CondArith, CondCall, CondVal, NullCheck};
 use model::condition::{MAX_COND_VARS, MAX_CONDITION_TEXT_LEN};
 pub use model::file::{
     BodyCfg, BodyId, BodyKind, BodyMeta, Cfg, FileCfg, FuncSummaries, ImportBinding,
-    ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
+    ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases, ReferenceParam,
 };
 pub use model::node::{
     AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, GoMacVerified,

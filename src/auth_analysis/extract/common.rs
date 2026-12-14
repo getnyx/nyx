@@ -21,7 +21,6 @@ mod syntax;
 mod tests;
 mod values;
 
-#[cfg(not(feature = "dynamic"))]
 pub(crate) use client_role::{deployment_key, is_proxy_identity_header};
 
 use crate::auth_analysis::config::{AuthAnalysisRules, strip_quotes};

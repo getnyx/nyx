@@ -983,6 +983,129 @@ pub(in crate::cfg) fn keyword_arg_value<'a>(
     None
 }
 
+/// True when `call` returns a slug of its text that names one entry of the directory it is
+/// joined to. python-slugify's `slugify` (the `slugify` module that awesome-slugify and
+/// unicode-slugify install too) and Django's `slugify` keep letters, digits, `_`, `-` and,
+/// for some options, `~` or spaces, and drop every `/`, `\`, `.` and `:`. The callee must
+/// resolve to the library through an import. An option that can keep or insert other
+/// characters (a pattern, replacement pairs, allowed characters, a separator) is refused
+/// unless it is a plain literal separator of those characters, as is any option this check
+/// does not know and any splat.
+pub(super) fn slug_path_component(call: Node, code: &[u8]) -> bool {
+    BINDINGS.with_borrow(|bindings| {
+        let Some(bindings) = bindings
+            .as_ref()
+            .filter(|b| b.imports_module("slugify") || b.imports_module("django"))
+        else {
+            return false;
+        };
+        let Some(path) = call
+            .child_by_field_name("function")
+            .and_then(|function| bindings.qualify_imported(function, code))
+        else {
+            return false;
+        };
+        let (max_positional, options): (usize, &[&str]) = match path.as_str() {
+            "slugify.slugify" | "slugify.slugify.slugify" => (
+                1,
+                &[
+                    "allow_unicode",
+                    "decimal",
+                    "entities",
+                    "hexadecimal",
+                    "lowercase",
+                    "max_length",
+                    "save_order",
+                    "separator",
+                    "stopwords",
+                    "word_boundary",
+                ],
+            ),
+            "django.utils.text.slugify" => (2, &["allow_unicode"]),
+            "django.template.defaultfilters.slugify" => (1, &[]),
+            _ => return false,
+        };
+        if bindings.attributes_may_be_written(&["slugify"]) {
+            return false;
+        }
+        let Some(args) = call
+            .child_by_field_name("arguments")
+            .filter(|args| args.fkind() == "argument_list" && !args.has_error())
+        else {
+            return false;
+        };
+        let mut positional = 0;
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            match arg.fkind() {
+                "comment" => {}
+                "list_splat" | "dictionary_splat" => return false,
+                "keyword_argument" => {
+                    let Some(name) = arg
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(code).ok())
+                    else {
+                        return false;
+                    };
+                    if !options.contains(&name)
+                        || (name == "separator"
+                            && !arg
+                                .child_by_field_name("value")
+                                .is_some_and(|value| plain_slug_separator(value, code)))
+                    {
+                        return false;
+                    }
+                }
+                _ => positional += 1,
+            }
+        }
+        (1..=max_positional).contains(&positional)
+    })
+}
+
+/// True when `call` is all of the value `statement` computes: the statement itself, or the
+/// right side of a plain assignment or a returned value, through parentheses. A call that is
+/// one operand of a larger expression is not.
+pub(super) fn call_is_whole_value(call: Node, statement: Node) -> bool {
+    let mut node = call;
+    while node != statement {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let whole = match parent.kind() {
+            "parenthesized_expression" | "expression_statement" | "return_statement" => {
+                parent.named_child_count() == 1
+            }
+            "assignment" => parent.child_by_field_name("right") == Some(node),
+            _ => false,
+        };
+        if !whole {
+            return false;
+        }
+        node = parent;
+    }
+    true
+}
+
+/// A string literal without escapes or interpolation made only of characters a slug keeps.
+fn plain_slug_separator(value: Node, code: &[u8]) -> bool {
+    let value = unparen(value);
+    if value.fkind() != "string" {
+        return false;
+    }
+    let mut cursor = value.walk();
+    value
+        .named_children(&mut cursor)
+        .all(|part| match part.fkind() {
+            "string_start" | "string_end" => true,
+            "string_content" => part.utf8_text(code).is_ok_and(|text| {
+                text.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '~' | ' '))
+            }),
+            _ => false,
+        })
+}
+
 /// True when `call` is `yaml.load(stream, Loader=<safe loader>)`, with the
 /// loader given by keyword or as the second positional argument. Only the
 /// loaders that never construct arbitrary Python objects count: `FullLoader`,

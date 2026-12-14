@@ -1,5 +1,202 @@
-//! Offsets of indexed stores from the beginning of a local array.
+//! Offsets of writes from the beginning of the object their pointer was
+//! derived from: a local array or a fresh allocation.
 use super::*;
+
+/// A write that starts at a proven element offset from its pointer.
+pub(super) enum Write<'t> {
+    /// `dest[i] = ..` directly in the counted loop `l`, first at its start.
+    Loop {
+        l: Node<'t>,
+        store: Node<'t>,
+        dest: Node<'t>,
+    },
+    /// A library call that writes from the first element of its destination:
+    /// one with a length of at least one, or an unbounded string copy.
+    Call {
+        call: Node<'t>,
+        dest: Node<'t>,
+        bound: Option<Node<'t>>,
+    },
+    /// `dest[k] = ..` with a constant `k`, or `*dest = ..`.
+    Store {
+        store: Node<'t>,
+        dest: Node<'t>,
+        index: Option<Node<'t>>,
+    },
+}
+
+impl<'t> Write<'t> {
+    pub(super) fn site(&self) -> Node<'t> {
+        match *self {
+            Write::Loop { store, .. } | Write::Store { store, .. } => store,
+            Write::Call { call, .. } => call,
+        }
+    }
+}
+
+/// Library calls whose write starts at the destination's first element:
+/// the argument holding their length, or `None` for an unbounded copy that
+/// always writes at least the terminator.  A concatenation starts at the end
+/// of the existing string and is not one of them.
+pub(super) fn writes_from_start(name: &str) -> Option<Option<usize>> {
+    match name {
+        "strcpy" | "wcscpy" => Some(None),
+        _ => copy_fn(name)
+            .filter(|spec| spec.kind == WriteKind::Exact && spec.name == name)
+            .map(|spec| Some(spec.bound_arg)),
+    }
+}
+
+/// A write whose first element lies before the start of its object on
+/// every path that reaches it.  The pointer must lead back, through local
+/// definitions only, to a local array or a fresh allocation, and nothing in
+/// the function may compare it or the pointers it came from with another
+/// address, since such a test can keep the write from running.
+pub(super) fn underwrite<'t>(
+    facts: &BodyFacts<'_, 't, '_>,
+    write: &Write<'t>,
+) -> Option<CfgFinding> {
+    let (site, dest) = match *write {
+        Write::Loop { store, dest, .. } | Write::Store { store, dest, .. } => (store, dest),
+        Write::Call { call, dest, .. } => (call, dest),
+    };
+    let node = facts.node_covering(site)?;
+    let unit = facts.syn.element_unit(dest)?;
+    let origin = upper_offset(facts, node, dest, &unit)?;
+    if origin.offset >= 0 {
+        return None;
+    }
+    let mut budget = 24;
+    let start = match *write {
+        Write::Loop { l, .. } => first_index(facts, &counted_loop(&facts.syn, l)?)?,
+        Write::Call { call, bound, .. } => {
+            // A local definition or macro can replace the library function.
+            let name = callee_name(call, facts.syn.code)?;
+            if !facts.lengths.library_call(facts.root, call, name) {
+                return None;
+            }
+            if let Some(bound) = bound
+                && facts.eval_at(bound, node)?.count.lo.is_none_or(|lo| lo < 1)
+            {
+                return None;
+            }
+            0
+        }
+        Write::Store { index, .. } => match index {
+            Some(index) => constant(facts, index, &mut budget)?,
+            None => 0,
+        },
+    };
+    let first = origin.offset.checked_add(start)?;
+    if first >= 0
+        || facts
+            .lengths
+            .macro_can_precede(facts.root, facts.syn.body, site)
+        || checked(&facts.syn, &origin.names, site)
+    {
+        return None;
+    }
+    let distance = first.unsigned_abs();
+    let unit = if distance == 1 { "element" } else { "elements" };
+    let object = if origin.allocated {
+        "allocation"
+    } else {
+        "array"
+    };
+    let dest = facts.syn.text(strip(dest));
+    let message = match *write {
+        Write::Loop { .. } => format!(
+            "The first indexed write through `{dest}` is at least {distance} {unit} before its {object}"
+        ),
+        Write::Call { call, .. } => format!(
+            "{} writes through `{dest}`, which points at least {distance} {unit} before its {object}",
+            callee_name(call, facts.syn.code)?
+        ),
+        Write::Store { .. } => {
+            format!("The write through `{dest}` is at least {distance} {unit} before its {object}")
+        }
+    };
+    Some(CfgFinding {
+        rule_id: "cfg-buffer-underwrite".into(),
+        ..finding(
+            (site.start_byte(), site.end_byte()),
+            node,
+            Confidence::High,
+            message,
+        )
+    })
+}
+
+/// Whether the function may test an address computed from one of `names`
+/// before the write at `site`: an ordering comparison anywhere
+/// (`if (p >= buf)`, but not `i < sizeof buf`), or a call that is not a
+/// write and receives one of the pointers before the write ends.  Such a
+/// call can be a range check (`if (inside(buf, n, p))`) or abort when the
+/// pointer is out of range, and either keeps the write from running.
+fn checked(syn: &FnSyntax, names: &[Node], site: Node) -> bool {
+    let all: Vec<&str> = names.iter().map(|name| syn.text(*name)).collect();
+    // A call that fills or reads the array itself (`memset(buf, ..)`) does
+    // not test where the moved pointer is.
+    let pointers: Vec<&str> = names
+        .iter()
+        .filter(|name| {
+            syn.lookup(syn.text(**name), **name)
+                .is_some_and(|d| matches!(syn.shape(d), LocalShape::Pointer { .. }))
+        })
+        .map(|name| syn.text(*name))
+        .collect();
+    let mut stack = vec![syn.body];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.named_children(&mut n.walk()));
+        let (mut operands, matched): (Vec<Node>, &[&str]) = if n.kind() == "binary_expression"
+            && n.child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.kind(), "<" | "<=" | ">" | ">="))
+        {
+            (
+                ["left", "right"]
+                    .into_iter()
+                    .filter_map(|side| n.child_by_field_name(side))
+                    .collect(),
+                &all,
+            )
+        } else if n.kind() == "call_expression"
+            && n.id() != site.id()
+            && n.start_byte() < site.end_byte()
+            && !callee_name(n, syn.code).is_some_and(|name| {
+                copy_fn(name).is_some()
+                    || writes_from_start(name).is_some()
+                    || matches!(name, "strcat" | "wcscat")
+            })
+        {
+            (call_args(n), &pointers)
+        } else {
+            continue;
+        };
+        while let Some(e) = operands.pop() {
+            let e = strip(e);
+            match e.kind() {
+                "identifier" => {
+                    if matched.contains(&syn.text(e)) {
+                        return true;
+                    }
+                }
+                "binary_expression"
+                    if e.child_by_field_name("operator")
+                        .is_some_and(|op| matches!(op.kind(), "+" | "-")) =>
+                {
+                    operands.extend(e.child_by_field_name("left"));
+                    operands.extend(e.child_by_field_name("right"));
+                }
+                "conditional_expression" => {
+                    operands.extend(e.child_by_field_name("consequence"));
+                    operands.extend(e.child_by_field_name("alternative"));
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
 
 /// The index stored in the counter on entry, when the first comparison is
 /// certainly true. A narrowing cast or implicit conversion can change either
@@ -208,17 +405,48 @@ pub(super) fn converted(facts: &BodyFacts, ty: Node, value: i64) -> Option<i64> 
     (0..=max).contains(&value).then_some(value)
 }
 
+/// The largest element offset a pointer expression can hold from the start
+/// of the object it points into, with the names the proof followed.
+pub(super) struct Origin<'t> {
+    pub(super) offset: i64,
+    /// Some path starts at a fresh allocation rather than a local array.
+    pub(super) allocated: bool,
+    /// Pointers and arrays whose values the offset depends on.
+    pub(super) names: Vec<Node<'t>>,
+}
+
 /// Largest element offset on any incoming path. Each input must lead back to
-/// a local array with the same element unit. An unknown pointer may already
-/// point inside a larger allocation.
+/// a local array with the same element unit, or to the result of an
+/// allocation, which is the start of a fresh object. An unknown pointer may
+/// already point inside a larger allocation.
 pub(super) fn upper_offset<'t>(
     facts: &BodyFacts<'_, 't, '_>,
     at: NodeIndex,
     base: Node<'t>,
     unit: &Unit,
-) -> Option<i64> {
+) -> Option<Origin<'t>> {
     let mut budget = MAX_DEF_WALK;
-    expression(facts, at, base, unit, &mut budget, 0)
+    let mut origin = Origin {
+        offset: 0,
+        allocated: false,
+        names: Vec::new(),
+    };
+    let offset = expression(facts, at, base, unit, &mut budget, 0, &mut origin)?;
+    Some(Origin { offset, ..origin })
+}
+
+/// `malloc`, `calloc`, `realloc`, `alloca` or a `new` expression without
+/// placement, possibly cast: a pointer to the start of a new object.
+fn fresh_object<'t>(facts: &BodyFacts<'_, 't, '_>, value: Node<'t>) -> bool {
+    let value = strip(value);
+    match value.kind() {
+        "call_expression" => callee_name(value, facts.syn.code).is_some_and(|name| {
+            allocator_size_args(name).is_some()
+                && facts.lengths.library_call(facts.root, value, name)
+        }),
+        "new_expression" => value.child_by_field_name("placement").is_none(),
+        _ => false,
+    }
 }
 
 fn expression<'t>(
@@ -228,6 +456,7 @@ fn expression<'t>(
     unit: &Unit,
     budget: &mut usize,
     depth: usize,
+    origin: &mut Origin<'t>,
 ) -> Option<i64> {
     *budget = budget.checked_sub(1)?;
     if depth > 24 {
@@ -252,23 +481,23 @@ fn expression<'t>(
         let rhs = strip_parens(expr.child_by_field_name("value")?);
         // A cast may only preserve the unit of the pointer expression on its
         // right. Its declared element type must be the same built-in type.
-        let mut origin = rhs;
-        while origin.kind() == "binary_expression" {
+        let mut leftmost = rhs;
+        while leftmost.kind() == "binary_expression" {
             *budget = budget.checked_sub(1)?;
-            origin = strip_parens(origin.child_by_field_name("left")?);
+            leftmost = strip_parens(leftmost.child_by_field_name("left")?);
         }
-        if origin.kind() != "identifier" {
+        if leftmost.kind() != "identifier" {
             return None;
         }
         let source = facts
             .syn
-            .lookup(facts.syn.text(origin), origin)?
+            .lookup(facts.syn.text(leftmost), leftmost)?
             .decl
             .child_by_field_name("type")?;
         if source.kind() != ty.kind() || facts.syn.text(source) != facts.syn.text(ty) {
             return None;
         }
-        return expression(facts, at, rhs, unit, budget, depth + 1);
+        return expression(facts, at, rhs, unit, budget, depth + 1, origin);
     }
     if expr.kind() == "binary_expression" {
         let right = strip_parens(expr.child_by_field_name("right")?);
@@ -283,6 +512,7 @@ fn expression<'t>(
             unit,
             budget,
             depth + 1,
+            origin,
         )?;
         return match facts.syn.text(expr.child_by_field_name("operator")?) {
             "+" => base.checked_add(step),
@@ -293,6 +523,7 @@ fn expression<'t>(
     if expr.kind() != "identifier" || facts.syn.element_unit(expr).as_ref() != Some(unit) {
         return None;
     }
+    origin.names.push(expr);
     let name = facts.syn.text(expr);
     let decl = facts.syn.lookup(name, expr)?;
     if matches!(facts.syn.shape(decl), LocalShape::Array { .. }) {
@@ -342,7 +573,12 @@ fn expression<'t>(
             }
             _ => return None,
         };
-        let next = expression(facts, inst.cfg_node, rhs, unit, budget, depth + 1)?;
+        let next = if fresh_object(facts, rhs) {
+            origin.allocated = true;
+            0
+        } else {
+            expression(facts, inst.cfg_node, rhs, unit, budget, depth + 1, origin)?
+        };
         upper = Some(upper.map_or(next, |old| old.max(next)));
     }
     upper

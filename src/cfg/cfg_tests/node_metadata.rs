@@ -185,6 +185,7 @@ fn clone_preserves_all_sub_structs() {
             sink_reaching_uses: Some(vec!["a".into()]),
             kwargs: vec![("shell".into(), vec!["True".into()])],
             arg_string_literals: vec![Some("lit".into())],
+            arg_bool_literals: Vec::new(),
             arg_string_prefixes: vec![None],
             arg_bare_names: 0b1,
             arg_raw_string_mask: 0b10,
@@ -267,6 +268,7 @@ fn clone_preserves_all_sub_structs() {
             sink_reaching_uses: Some(vec!["a".into()]),
             kwargs: vec![("shell".into(), vec!["True".into()])],
             arg_string_literals: vec![Some("lit".into())],
+            arg_bool_literals: Vec::new(),
             arg_string_prefixes: vec![None],
             arg_const_names: vec![None, Some("PHP_URL_HOST".into())],
             arg_bare_names: 0b1,
@@ -486,6 +488,24 @@ fn cond_arith_eval_is_sound() {
     assert_eq!(
         CondArith::Bin(BinOp::Mul, lit(i64::MAX), lit(2)).eval(&r86),
         None
+    );
+    // A left shift that drops a bit or reaches the sign overflows too
+    // (`1 << 63` is a positive constant in Go).
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(1), lit(63)).eval(&r86),
+        None
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(3), lit(62)).eval(&r86),
+        None
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(-1), lit(63)).eval(&r86),
+        Some(CondVal::Int(i64::MIN))
+    );
+    assert_eq!(
+        CondArith::Bin(BinOp::LeftShift, lit(5), lit(2)).eval(&r86),
+        Some(CondVal::Int(20))
     );
 
     // Bare integer at the top level is not a branch condition → eval_bool None.

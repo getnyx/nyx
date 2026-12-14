@@ -22,6 +22,11 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
             if let SsaOp::Assign(uses) = &inst.op {
                 if uses.len() == 1 {
                     let src = uses[0];
+                    // A variable's definition after a call that may write it
+                    // through a reference parameter is a new value of it.
+                    if body.call_writebacks.contains_key(&inst.value) {
+                        continue;
+                    }
                     let info = &cfg[inst.cfg_node];
                     if info.cross_body_operand != crate::cfg::CrossBodyOperand::None
                         && inst.var_name == info.taint.defines
@@ -313,6 +318,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
@@ -397,6 +403,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
@@ -468,6 +475,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (cfg, body)
     }
@@ -593,6 +601,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 0, "two-operand Assign is not a copy");
@@ -675,6 +684,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 1, "v1 should be eliminated");
@@ -775,6 +785,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 1);
@@ -826,6 +837,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 0);
@@ -969,6 +981,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);

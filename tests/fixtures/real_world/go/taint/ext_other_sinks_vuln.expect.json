@@ -1,0 +1,59 @@
+{
+  "description": "The extension still comes from the request, so HTML, SQL and shell sinks keep reporting it; only the path traversal reading is cleared.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "go",
+    "file-extension"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        15,
+        15
+      ],
+      "notes": "extension reaches a non-path sink"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "notes": "extension reaches a non-path sink"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        17,
+        17
+      ],
+      "notes": "extension reaches a non-path sink"
+    },
+    {
+      "rule_id": "go.sqli.query_concat",
+      "must_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "notes": "concatenated query"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "must_match": true,
+      "line_range": [
+        17,
+        17
+      ],
+      "notes": "shell command"
+    }
+  ]
+}

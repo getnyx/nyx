@@ -121,6 +121,38 @@ jobs:
           docker run --rm eclipse-temurin:21-jre-jammy java -version
           docker run --rm php:8-cli php --version
 
+      - name: Restore Java fixture dependencies
+        if: matrix.shard == 2
+        id: maven-fixture-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.m2/repository
+          key: nyx-maven-${{ runner.os }}-${{ runner.arch }}-3.8.1-${{ hashFiles('tests/dynamic_fixtures/java/*/pom.xml') }}
+
+      - name: Prefetch Java fixture dependencies
+        if: matrix.shard == 2 && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.maven-fixture-cache.outputs.cache-hit != 'true'
+        id: maven-fixture-prefetch
+        continue-on-error: true
+        run: |
+          staging=$(mktemp -d "$RUNNER_TEMP/nyx-maven-fixtures.XXXXXX")
+          for pom in "$GITHUB_WORKSPACE"/tests/dynamic_fixtures/java/*/pom.xml; do
+            cp "$pom" "$staging/pom.xml"
+            (
+              cd "$staging"
+              mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+                -DincludeScope=test -DoutputDirectory=lib
+            )
+          done
+
+      - name: Save Java fixture dependencies
+        if: steps.maven-fixture-prefetch.outcome == 'success' && steps.maven-fixture-cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.maven-fixture-cache.outputs.cache-primary-key }}
+
       - name: Dynamic suite (process + docker backends)
         run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --features dynamic
 

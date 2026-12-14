@@ -141,6 +141,19 @@ pub fn diags_to_baseline_entries(diags: &[Diag]) -> Vec<BaselineEntry> {
 /// The file contains only `stable_hash`, `dynamic_verdict`, `severity`,
 /// `path`, and `rule_id` — no source code snippets or flow steps.
 pub fn write_baseline(path: &Path, diags: &[Diag]) -> crate::errors::NyxResult<()> {
+    write_baseline_guarded(path, diags, None).map(|_| ())
+}
+
+pub(crate) enum BaselineWrite {
+    Written,
+    OutputConflict,
+}
+
+pub(crate) fn write_baseline_guarded(
+    path: &Path,
+    diags: &[Diag],
+    report: Option<&same_file::Handle>,
+) -> crate::errors::NyxResult<BaselineWrite> {
     let entries = diags_to_baseline_entries(diags);
     let json = serde_json::to_string_pretty(&entries)
         .map_err(|e| crate::errors::NyxError::Msg(format!("baseline serialize error: {e}")))?;
@@ -154,7 +167,31 @@ pub fn write_baseline(path: &Path, diags: &[Diag]) -> crate::errors::NyxResult<(
             ))
         })?;
     }
-    std::fs::write(path, json).map_err(|e| {
+    let write = || -> std::io::Result<BaselineWrite> {
+        let Some(report) = report else {
+            std::fs::write(path, json)?;
+            return Ok(BaselineWrite::Written);
+        };
+        // Resolve aliases on the same open file that will receive the baseline.
+        // Opening without truncation also handles links to the new report.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut destination = same_file::Handle::from_file(file)?;
+        if &destination == report {
+            return Ok(BaselineWrite::OutputConflict);
+        }
+        let file = destination.as_file_mut();
+        if file.metadata()?.is_file() {
+            file.set_len(0)?;
+        }
+        use std::io::Write;
+        file.write_all(json.as_bytes())?;
+        Ok(BaselineWrite::Written)
+    };
+    write().map_err(|e| {
         crate::errors::NyxError::Msg(format!("cannot write baseline {}: {e}", path.display()))
     })
 }
