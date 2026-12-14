@@ -113,7 +113,7 @@ impl<'a> Hooks<'a, '_> {
         let ([_, state, _, setter, _] | [_, state, _, setter, _, _]) = parts.as_slice() else {
             return None;
         };
-        if !is_value_identifier(state) || !is_value_identifier(setter) {
+        if !is_value_identifier(*state) || !is_value_identifier(*setter) {
             return None;
         }
         Some((*state, *setter))
@@ -681,11 +681,24 @@ fn dead_branch_edges<'a>(
             } else {
                 super::EdgeKind::True
             };
+            // Lowering can also leave a Seq edge from the test to the
+            // first instruction of an arm.
             dead.extend(
                 body.graph
                     .edges(node)
-                    .filter(|e| *e.weight() == excluded)
-                    .map(|e| e.id()),
+                    .filter(|edge| {
+                        let parallel = || body.graph.edges_connecting(node, edge.target());
+                        *edge.weight() == excluded
+                            || *edge.weight() == super::EdgeKind::Seq
+                                && parallel().any(|e| *e.weight() == excluded)
+                                && !parallel().any(|e| {
+                                    matches!(
+                                        *e.weight(),
+                                        super::EdgeKind::True | super::EdgeKind::False
+                                    ) && *e.weight() != excluded
+                                })
+                    })
+                    .map(|edge| edge.id()),
             );
         }
     }
@@ -1100,7 +1113,6 @@ fn updater_results<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::cfg::CrossBodyOperand;
 
     fn assert_exports(update: &str, expected: &[&str]) {
@@ -1123,7 +1135,7 @@ mod tests {
             .set_language(&tree_sitter_javascript::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(&code, None).unwrap();
-        assert!(!tree.root_node().has_error());
+        assert!(!tree.root_node().has_error(), "{update}");
         let cfg = crate::cfg::build_cfg(&tree, code.as_bytes(), "javascript", "preview.js", None);
         let mut exported: Vec<_> = cfg
             .bodies
@@ -1190,6 +1202,16 @@ mod tests {
              };
              write(updater);",
             &["window.location.search"],
+        );
+        assert_exports(
+            "write(window.location.hash);
+             const updater = previous => {
+                 const text = window.location.search;
+                 if (true) return previous + text;
+                 else return window.location.href;
+             };
+             write(updater);",
+            &["window.location.hash", "window.location.search"],
         );
         assert_exports(
             "write(() => {
@@ -1272,7 +1294,7 @@ mod tests {
     #[test]
     fn only_unbound_undefined_resets_the_previous_value() {
         assert_exports(
-            "write(window.location.hash); write(undefined => undefined);",
+            "write(window.location.hash); write((undefined) => undefined);",
             &["window.location.hash"],
         );
         assert_exports(
