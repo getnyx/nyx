@@ -96,7 +96,7 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
 
         "rust" => {
             let mut sinks = rust_native_calls::nested_sinks(ast, code);
-            let next = rust_xpath::nested_sinks(ast, code);
+            let next = rust_query_sinks::nested_sinks(ast, code);
             if !next.is_empty() {
                 sinks.extend(next);
                 sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));

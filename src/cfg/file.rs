@@ -84,7 +84,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     let _rust_native_calls = (lang == "rust").then(|| {
         rust_native_calls::Scope::enter(tree.root_node(), code, project.rust_auth_packages)
     });
-    let _rust_xpath = (lang == "rust").then(|| rust_xpath::Scope::enter(code));
+    let _rust_query_sinks = (lang == "rust").then(|| rust_query_sinks::Scope::enter(code));
     let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);

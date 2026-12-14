@@ -302,7 +302,11 @@ fn self_field_is_connection(expr: Node, code: &[u8], info: &FileInfo) -> bool {
 
 /// Whether the pattern binds `name`.
 fn pattern_binds(pattern: Node, name: &str, code: &[u8]) -> bool {
-    if pattern.fkind() == "identifier" && text_of(pattern, code).as_deref() == Some(name) {
+    if pattern.fkind() == "identifier"
+        && pattern
+            .utf8_text(code)
+            .is_ok_and(|token| token.trim_start_matches("r#") == name.trim_start_matches("r#"))
+    {
         return true;
     }
     let mut c = pattern.walk();
@@ -319,11 +323,14 @@ pub(super) enum Declared<'t> {
         value: Option<Node<'t>>,
     },
     Formal(Option<Node<'t>>),
+    Pattern {
+        binding: Node<'t>,
+        pattern: Node<'t>,
+    },
 }
 
-/// Resolve the local or formal `name` visible at `from`.  `None` when the
-/// name is bound by a pattern other than a single identifier, or by a closure
-/// formal or a `for` / `match` / `if let` pattern, which shadow it.
+/// Resolve a visible name to a declaration, including destructuring in a
+/// local or an `if let`. Closure formals and other patterns stop the lookup.
 pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option<Declared<'t>> {
     let mut child = from;
     let mut cur = from.parent();
@@ -346,7 +353,10 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
                         continue;
                     }
                     if pattern.fkind() != "identifier" {
-                        return None;
+                        return Some(Declared::Pattern {
+                            binding: decl,
+                            pattern,
+                        });
                     }
                     return Some(Declared::Let {
                         ty: decl.child_by_field_name("type"),
@@ -369,14 +379,16 @@ pub(super) fn declaration<'t>(from: Node<'t>, name: &str, code: &[u8]) -> Option
                 }
             }
             "if_expression" | "while_expression" => {
-                if p.child_by_field_name("condition").is_some_and(|cond| {
-                    cond.fkind() == "let_condition"
-                        && child.start_byte() >= cond.end_byte()
-                        && cond
-                            .child_by_field_name("pattern")
-                            .is_some_and(|pat| pattern_binds(pat, name, code))
-                }) {
-                    return None;
+                if p.child_by_field_name("consequence")
+                    .or_else(|| p.child_by_field_name("body"))
+                    == Some(child)
+                    && let Some(binding) = p
+                        .child_by_field_name("condition")
+                        .filter(|n| n.fkind() == "let_condition")
+                    && let Some(pattern) = binding.child_by_field_name("pattern")
+                    && pattern_binds(pattern, name, code)
+                {
+                    return Some(Declared::Pattern { binding, pattern });
                 }
             }
             "function_item" => {
@@ -415,7 +427,7 @@ fn ident_is_connection(from: Node, name: &str, code: &[u8], info: &FileInfo, dep
         Some(Declared::Formal(ty)) => ty
             .and_then(|t| text_of(t, code))
             .is_some_and(|ty| type_is_db_connection(&ty, info.rusqlite)),
-        None => false,
+        Some(Declared::Pattern { .. }) | None => false,
     }
 }
 
