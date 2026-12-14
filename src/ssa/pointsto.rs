@@ -166,7 +166,7 @@ pub fn is_cpp_std_container_clear(callee: &str, info: &NodeInfo) -> bool {
 /// * `push_front`, the adaptor `push`, and the `*_range` writes store their
 ///   value or range; the sequence `insert_range(pos, range)` its second.
 ///
-/// Reads and the other writes keep the name-only model of [`classify_cpp`].
+/// Reads and the other writes keep the name-only model of `classify_cpp`.
 pub fn classify_cpp_std_container_op(
     method: &str,
     family: CppContainer,
