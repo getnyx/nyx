@@ -274,6 +274,10 @@ pub enum Commands {
         #[arg(long, help_heading = "Analysis")]
         explain_engine: bool,
 
+        /// Write unresolved function names ranked by distinct callers to a new JSON file.
+        #[arg(long, value_name = "PATH", help_heading = "Output")]
+        model_gaps: Option<std::path::PathBuf>,
+
         /// Scan all targets (alias for --mode full)
         #[arg(long, hide = true)]
         all_targets: bool,

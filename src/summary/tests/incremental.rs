@@ -364,3 +364,29 @@ fn input_call_leaves_index_answers_and_replays() {
         deps::fp_bool(false)
     );
 }
+
+#[test]
+fn arity_read_invalidates_only_for_matching_candidates() {
+    let mut gs = GlobalSummaries::new();
+    let read = |gs: &GlobalSummaries| {
+        let guard = deps::start_trace();
+        let count = gs.keys_with_arity(Lang::Java, "mix", 2).count();
+        (count, guard.finish())
+    };
+    let (count, missing) = read(&gs);
+    assert_eq!(count, 0);
+    let (key, summary) = free_summary("a.java", "mix", 1, 0);
+    gs.insert(key, summary);
+    assert!(missing.holds(&gs));
+    let (key, summary) = free_summary("b.java", "mix", 2, 0);
+    gs.insert(key, summary);
+    assert!(!missing.holds(&gs));
+    let (count, hit) = read(&gs);
+    assert_eq!(count, 1);
+    let (key, summary) = free_summary("c.java", "mix", 3, 0);
+    gs.insert(key, summary);
+    assert!(hit.holds(&gs));
+    let (key, summary) = free_summary("d.java", "mix", 2, 0);
+    gs.insert(key, summary);
+    assert!(!hit.holds(&gs));
+}

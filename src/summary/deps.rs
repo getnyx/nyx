@@ -107,6 +107,10 @@ pub enum NamedRead {
     /// resolver makes, so a new function that shares a name with the callee
     /// only invalidates the analyses whose resolution it changes.
     Resolve(ResolveRead),
+    /// Whether this class has a constructor in the project.
+    HasConstructor(Lang, String),
+    /// Only same-name keys with the requested argument count.
+    LangNameArity(Lang, String, usize),
 }
 #[cfg(not(feature = "dynamic"))]
 /// Every other read, keyed by its lookup arguments.
@@ -151,6 +155,10 @@ pub enum NamedRead {
     /// The callers of a leaf name, grouped by their own leaf name
     /// (`GlobalSummaries::leaf_callers`).
     LeafCallers(Lang, String),
+    /// Whether this class has a constructor in the project.
+    HasConstructor(Lang, String),
+    /// Only same-name keys with the requested argument count.
+    LangNameArity(Lang, String, usize),
 }
 
 #[cfg(feature = "dynamic")]

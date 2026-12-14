@@ -4401,11 +4401,9 @@ fn receiver_is_project_object(ctx: &AnalysisContext, callee: &str, leaf: &str) -
         ctx.func_summaries
             .keys()
             .any(|k| k.container.rsplit("::").next() == Some(name))
-            || ctx.global_summaries.is_some_and(|g| {
-                g.lookup_same_lang(ctx.lang, "__init__")
-                    .into_iter()
-                    .any(|(k, _)| k.container.rsplit("::").next() == Some(name))
-            })
+            || ctx
+                .global_summaries
+                .is_some_and(|g| g.has_constructor(ctx.lang, name))
     };
     ctx.cfg.node_weights().any(|info| {
         info.taint.defines.as_deref() == Some(recv)

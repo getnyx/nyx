@@ -42,6 +42,9 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 
 ### Scanner, browser UI, and installation
 
+- Use `nyx scan --model-gaps <PATH>` to list potential missing function models by distinct caller and file counts.
+- Reuse indexed results after unrelated constructor and overload edits.
+- Analyze simple multi-parameter returns in one pass.
 - Track which value was assigned alongside a Boolean flag when the flag is tested right after a branch. Recognize equivalent conditional expressions and explicit returns in selector helpers.
 - Use caller arguments to narrow the possible return values of simple selectors in all ten languages. This experimental analysis is enabled by default. Use `--no-adaptive-summaries` to disable it.
 - Preserve taint through Node and Python path joins and recognize their filename sanitizers. Keep a helper’s own source in cross-file return summaries even when the return also depends on a parameter or capture. Header reads no longer inherit a header-write sink. [#210](https://github.com/getnyx/nyx/pull/210) · [#216](https://github.com/getnyx/nyx/pull/216)

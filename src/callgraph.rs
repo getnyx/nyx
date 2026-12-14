@@ -11,11 +11,13 @@
 //! functions.
 
 use crate::interop::InteropEdge;
+use crate::labels::{self, LangAnalysisRules};
 use crate::rust_resolve::RustUseMap;
 use crate::summary::{
     CallReceiver, CalleeQuery, CalleeResolution, GlobalSummaries, classify_call_receiver,
 };
 use crate::symbol::{FuncKey, Lang};
+use crate::utils::config::Config;
 use petgraph::graph::NodeIndex;
 use petgraph::prelude::*;
 use smallvec::SmallVec;
@@ -60,6 +62,110 @@ pub struct CallGraph {
     pub unresolved_not_found: Vec<UnresolvedCallee>,
     /// Callee strings that matched multiple candidates.
     pub unresolved_ambiguous: Vec<AmbiguousCallee>,
+}
+
+/// Coverage estimate for a potential function model, based on direct callers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ModelPriority {
+    pub language: Lang,
+    pub callee: String,
+    /// Distinct caller identities, independent of call-site frequency.
+    pub callers: usize,
+    /// Distinct files containing those callers.
+    pub files: usize,
+}
+
+impl CallGraph {
+    /// Rank unresolved names within each language by caller count, then file
+    /// count and qualified name. Ambiguous calls have candidate definitions
+    /// already. Models requiring argument or import context may still appear.
+    pub fn model_priorities(&self, config: &Config) -> Vec<ModelPriority> {
+        use std::collections::HashSet;
+
+        let mut groups: HashMap<(Lang, &str), HashSet<&FuncKey>> = HashMap::new();
+        for call in &self.unresolved_not_found {
+            let language = call.caller.lang;
+            let mut callee = call.callee_name.trim();
+            if language == Lang::Rust {
+                callee = trim_trailing_turbofish(callee);
+            }
+            // Raw callees can contain entire expressions. Keep qualified
+            // names, but never report arguments or source fragments.
+            if callee.is_empty()
+                || !callee
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_$.:\\!?->".contains(c))
+            {
+                continue;
+            }
+            groups
+                .entry((language, callee))
+                .or_default()
+                .insert(&call.caller);
+        }
+
+        // Look up rules once per language and models once per distinct name.
+        let mut rules = HashMap::new();
+        let mut rows = Vec::new();
+        for ((language, callee), callers) in groups {
+            let active = rules
+                .entry(language)
+                .or_insert_with(|| labels::build_lang_rules(config, language.as_str()));
+            if has_call_model(language, callee, active) {
+                continue;
+            }
+            let files = callers
+                .iter()
+                .map(|key| key.namespace.as_str())
+                .collect::<HashSet<_>>();
+            rows.push(ModelPriority {
+                language,
+                callee: callee.to_owned(),
+                callers: callers.len(),
+                files: files.len(),
+            });
+        }
+        rows.sort_unstable_by(|a, b| {
+            a.language
+                .as_str()
+                .cmp(b.language.as_str())
+                .then_with(|| b.callers.cmp(&a.callers))
+                .then_with(|| b.files.cmp(&a.files))
+                .then_with(|| a.callee.cmp(&b.callee))
+        });
+        rows
+    }
+}
+
+fn has_call_model(language: Lang, callee: &str, rules: &LangAnalysisRules) -> bool {
+    use crate::ssa::pointsto::classify_container_op;
+    use crate::symex::strings::{classify_string_method, classify_transform_method};
+    let lang = language.as_str();
+    // CFG lowering assigns these calls their semantics directly. Other
+    // double-underscore names can be genuine user-defined functions.
+    matches!(
+        callee,
+        "__index_get__"
+            | "__index_set__"
+            | "__selected_property_write__"
+            | "__flask_html_body__"
+            | "__python_session_store__"
+            | "__go_session_claim__"
+            | "__go_session_key__"
+            | "__nest_html_body__"
+            | "__nest_redirect__"
+            | "__spring_html_body__"
+            | "__spring_redirect__"
+    ) || classify_container_op(callee, language).is_some()
+        || !labels::classify_all_ctx(lang, callee, Some(&rules.extra_labels), None).is_empty()
+        || !labels::classify_gated_sink(lang, callee, |_| None, |_| None, |_| true).is_empty()
+        || labels::arg_propagation(lang, callee).is_some()
+        || labels::output_param_source_positions(lang, callee).is_some()
+        || labels::lookup_receiver_validator(lang, callee).is_some()
+        || labels::is_promise_combinator(lang, callee).is_some()
+        || labels::is_promise_callback_method(lang, callee_leaf_name(callee))
+        || classify_string_method(callee, &[], language).is_some()
+        || classify_transform_method(callee, language).is_some()
 }
 
 /// Result of SCC / topological analysis on the call graph.
@@ -2089,6 +2195,86 @@ mod tests {
         assert!(cg.unresolved_ambiguous.is_empty());
     }
 
+    #[test]
+    fn model_priorities_rank_distinct_callers_by_language() {
+        let summaries = vec![
+            make_summary(
+                "one",
+                "a.rs",
+                "rust",
+                0,
+                vec![
+                    "sorter",
+                    "sorter",
+                    "local",
+                    "wide",
+                    "b::format_item",
+                    "a::format_item",
+                ],
+            ),
+            make_summary("two", "a.rs", "rust", 0, vec!["sorter::<u8>", "local"]),
+            make_summary("one", "b.rs", "rust", 0, vec!["sorter", "wide"]),
+            make_summary("one", "a.py", "python", 0, vec!["sorter"]),
+        ];
+        let mut graph = build_call_graph(&merge_summaries(summaries, None), &[]);
+        let config = Config::default();
+        let rows = graph.model_priorities(&config);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.language, r.callee.as_str(), r.callers, r.files))
+                .collect::<Vec<_>>(),
+            [
+                (Lang::Python, "sorter", 1, 1),
+                (Lang::Rust, "sorter", 3, 2),
+                (Lang::Rust, "wide", 2, 2),
+                (Lang::Rust, "local", 2, 1),
+                (Lang::Rust, "a::format_item", 1, 1),
+                (Lang::Rust, "b::format_item", 1, 1),
+            ]
+        );
+        graph.unresolved_not_found.reverse();
+        assert_eq!(graph.model_priorities(&config), rows);
+    }
+
+    #[test]
+    fn model_priorities_skip_modeled_calls_and_expressions() {
+        use crate::utils::config::{CapName, ConfigLabelRule, RuleKind};
+        let caller = make_summary(
+            "one",
+            "a.py",
+            "python",
+            0,
+            vec![
+                "input",
+                "len",
+                "asyncio.gather",
+                "__flask_html_body__",
+                "__python_session_store__",
+                "__custom_format__",
+                "factory(1).render",
+                "",
+            ],
+        );
+        let graph = build_call_graph(&merge_summaries(vec![caller], None), &[]);
+        let mut config = Config::default();
+        let rows = graph.model_priorities(&config);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].callee, "__custom_format__");
+        config
+            .analysis
+            .languages
+            .entry("python".into())
+            .or_default()
+            .rules
+            .push(ConfigLabelRule {
+                matchers: vec!["__custom_format__".into()],
+                kind: RuleKind::Sanitizer,
+                cap: CapName::HtmlEscape,
+                case_sensitive: true,
+            });
+        assert!(graph.model_priorities(&config).is_empty());
+    }
+
     // ── ambiguous callee → recorded as ambiguous ─────────────────────────
 
     #[test]
@@ -2107,6 +2293,7 @@ mod tests {
         assert_eq!(cg.unresolved_ambiguous.len(), 1);
         assert_eq!(cg.unresolved_ambiguous[0].callee_name, "helper");
         assert_eq!(cg.unresolved_ambiguous[0].candidates.len(), 2);
+        assert!(cg.model_priorities(&Config::default()).is_empty());
     }
 
     // ── diamond topo order (callee-first) ────────────────────────────────
