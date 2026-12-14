@@ -830,19 +830,17 @@ where
         n.utf8_text(self.code).unwrap_or("")
     }
 
-    /// The library `n` names when it is an identifier for an imported JWT
-    /// package that no binding in the scope shadows.
+    /// The JWT library imported under this qualifier at its point of use.
     fn package(&self, n: Node<'t>) -> Option<Library> {
-        if n.kind() != "identifier" {
-            return None;
-        }
         let name = self.text(n);
         let lib = self
             .imports
             .iter()
             .find(|(local, _)| local == name)
             .map(|(_, lib)| *lib)?;
-        self.bindings(name).is_empty().then_some(lib)
+        crate::cfg::go_import_at(n, self.code)
+            .and_then(|import| library_for_path(&import.path))
+            .filter(|actual| *actual == lib)
     }
 
     /// A type `<jwt>.<name>`, pointer or not.  `new(jwt.Parser)` parses its
@@ -868,12 +866,7 @@ where
             _ => return false,
         };
         ty.is_some_and(|n| self.text(n) == name)
-            && pkg.is_some_and(|p| {
-                let pkg = self.text(p);
-                self.imports.iter().any(|(local, lib)| {
-                    local == pkg && *lib == Library::JwtGo && self.bindings(pkg).is_empty()
-                })
-            })
+            && pkg.is_some_and(|p| self.package(p) == Some(Library::JwtGo))
     }
 
     /// Every binding of `name` in the scope, its formals and receiver

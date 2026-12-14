@@ -133,6 +133,18 @@ fn checked_token(stmt: Node, code: &[u8]) -> Option<()> {
     if exit.kind() != "return_statement" || exit.named_child_count() != 0 {
         return None;
     }
+    // A short declaration in the function body can reassign a named
+    // return value. In that case the bare failure return exports the token.
+    if let Some(result) = crate::labels::go_redeclared_parameter(stmt, token, code)
+        .and_then(|name| name.parent())
+        .and_then(|decl| decl.parent())
+        && result
+            .parent()
+            .and_then(|func| func.child_by_field_name("result"))
+            == Some(result)
+    {
+        return None;
+    }
     match preceding {
         [] => Some(()),
         [prev] => {
@@ -146,8 +158,7 @@ fn checked_token(stmt: Node, code: &[u8]) -> Option<()> {
             };
             let is_http = |n: Node| {
                 n.kind() == "identifier"
-                    && crate::cfg::go_import_binding(ctx.text(n))
-                        .is_some_and(|i| i.path == "net/http")
+                    && crate::cfg::go_import_at(n, code).is_some_and(|i| i.path == "net/http")
             };
             (is_http(http)
                 && writer.kind() == "identifier"
@@ -360,7 +371,7 @@ fn env_key_bytes(ctx: &Ctx, value: Node) -> bool {
         return false;
     };
     pkg.kind() == "identifier"
-        && crate::cfg::go_import_binding(ctx.text(pkg)).is_some_and(|i| i.path == "os")
+        && crate::cfg::go_import_at(pkg, ctx.code).is_some_and(|i| i.path == "os")
         && matches!(call_args(call).as_slice(), [n] if n.kind() == "interpreted_string_literal")
 }
 
@@ -449,4 +460,72 @@ fn jwt_package_at(recv: Node, code: &[u8]) -> bool {
     recv.kind() == "identifier"
         && crate::cfg::go_import_at(recv, code)
             .is_some_and(|import| library_for_path(&import.path) == Some(Library::JwtGo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_parse_requires_sdk_receiver_and_no_implicit_token_return() {
+        let code = br#"package fixture
+import (
+    "github.com/golang-jwt/jwt/v5"
+    "os"
+)
+
+type FixtureToken = jwt.Token
+type adapter struct{}
+func (adapter) Parse(func(*FixtureToken) (interface{}, error)) (*FixtureToken, error) {
+    return nil, nil
+}
+
+func checked(raw string) {
+    token, err := jwt.Parse(raw, func(_ *jwt.Token) (interface{}, error) {
+        return []byte(os.Getenv("SIGNING_KEY")), nil
+    })
+    if err != nil { return }
+    _ = token
+}
+func named(raw string) (token *jwt.Token) {
+    token, err := jwt.Parse(raw, func(_ *jwt.Token) (interface{}, error) {
+        return []byte(os.Getenv("SIGNING_KEY")), nil
+    })
+    if err != nil { return }
+    return
+}
+func shadowed(value adapter) {
+    type jwt = adapter
+    token, err := jwt.Parse(value, func(_ *FixtureToken) (interface{}, error) {
+        return []byte(os.Getenv("SIGNING_KEY")), nil
+    })
+    if err != nil { return }
+    _ = token
+}
+"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut outcomes = Vec::new();
+        for statement in
+            descendants(tree.root_node()).filter(|n| n.kind() == "short_var_declaration")
+        {
+            let function = outer_function(statement).unwrap();
+            outcomes.push((
+                function
+                    .child_by_field_name("name")
+                    .unwrap()
+                    .utf8_text(code)
+                    .unwrap(),
+                checked_session_token(statement, code),
+            ));
+        }
+        assert_eq!(
+            outcomes,
+            [("checked", true), ("named", false), ("shadowed", false)]
+        );
+    }
 }

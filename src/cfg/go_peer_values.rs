@@ -180,6 +180,12 @@ pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(Stri
         .child_by_field_name("receiver")
         .into_iter()
         .chain(func_node.child_by_field_name("parameters"))
+        .chain(
+            func_node
+                .child_by_field_name("result")
+                .filter(|r| r.fkind() == "parameter_list"),
+        )
+        .chain(func_node.child_by_field_name("type_parameters"))
     {
         collect_formals(list, code, &mut bindings);
     }
@@ -252,7 +258,12 @@ fn collect_formals<'a>(
     let mut cursor = list.walk();
     for param in list.named_children(&mut cursor) {
         let kind = param.fkind();
-        if kind != "parameter_declaration" && kind != "variadic_parameter_declaration" {
+        if !matches!(
+            kind,
+            "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "type_parameter_declaration"
+        ) {
             continue;
         }
         let declared = if kind == "parameter_declaration" {
@@ -350,7 +361,10 @@ fn collect_bindings<'a>(
             }
         }
         "func_literal" => {
-            if let Some(params) = n.child_by_field_name("parameters") {
+            for params in n.child_by_field_name("parameters").into_iter().chain(
+                n.child_by_field_name("result")
+                    .filter(|r| r.fkind() == "parameter_list"),
+            ) {
                 let mut shadow = HashMap::new();
                 collect_formals(params, code, &mut shadow);
                 for name in shadow.into_keys() {
@@ -519,7 +533,7 @@ fn call_result(
     let operand = func.child_by_field_name("operand")?;
     let method = text_of(func.child_by_field_name("field")?, code)?;
     if idx == 0
-        && let Some(ty) = session_result(operand, &method, env, bindings, pk, code)
+        && let Some(ty) = session_result(operand, &method, env, pk, code)
     {
         return Some(ty);
     }
@@ -571,37 +585,36 @@ fn session_result(
     operand: Node<'_>,
     method: &str,
     env: &HashMap<&str, PeerType>,
-    bindings: &HashMap<String, Vec<Binding<'_>>>,
     pk: &Packages,
     code: &[u8],
 ) -> Option<PeerType> {
     let store_method = matches!(method, "Get" | "New");
     if operand.fkind() == "identifier" {
         let recv = text_of(operand, code)?;
-        if store_method && is_package_store(operand, &recv, code) {
+        if store_method
+            && (is_package_store(operand, &recv, code)
+                || env.get(recv.as_str()) == Some(&PeerType::GorillaStore))
+        {
             return Some(PeerType::GorillaSession);
         }
-        if !bindings.contains_key(&recv) {
-            let ty = if Packages::is(&pk.gorilla_sessions, &recv) {
-                matches!(method, "NewCookieStore" | "NewFilesystemStore")
-                    .then_some(PeerType::GorillaStore)
-            } else if Packages::is(&pk.echo_session, &recv) {
-                (method == "Get").then_some(PeerType::GorillaSession)
-            } else if Packages::is(&pk.gin_sessions, &recv) {
-                matches!(method, "Default" | "DefaultMany").then_some(PeerType::GinSession)
-            } else if Packages::is(&pk.scs, &recv) {
-                (method == "New").then_some(PeerType::ScsManager)
-            } else {
-                None
-            };
-            if ty.is_some() {
-                return ty;
-            }
-        } else if store_method && env.get(recv.as_str()) == Some(&PeerType::GorillaStore) {
-            return Some(PeerType::GorillaSession);
+        let ty = if Packages::is(&pk.gorilla_sessions, &recv) {
+            matches!(method, "NewCookieStore" | "NewFilesystemStore")
+                .then_some(PeerType::GorillaStore)
+        } else if Packages::is(&pk.echo_session, &recv) {
+            (method == "Get").then_some(PeerType::GorillaSession)
+        } else if Packages::is(&pk.gin_sessions, &recv) {
+            matches!(method, "Default" | "DefaultMany").then_some(PeerType::GinSession)
+        } else if Packages::is(&pk.scs, &recv) {
+            (method == "New").then_some(PeerType::ScsManager)
+        } else {
+            None
+        };
+        if ty.is_some() && !crate::labels::go_name_bound_locally(operand, &recv, code) {
+            return ty;
         }
     }
-    // `sessions.GetRegistry(r).Get(store, name)`
+    // Syntactic GetRegistry chains qualify only when the package name
+    // resolves to the import at the inner call.
     if method == "Get"
         && operand.fkind() == "call_expression"
         && let Some(inner) = operand
@@ -611,11 +624,9 @@ fn session_result(
             inner.child_by_field_name("operand"),
             inner.child_by_field_name("field"),
         )
-        && q.fkind() == "identifier"
-        && let Some(q) = text_of(q, code)
-        && !bindings.contains_key(&q)
-        && Packages::is(&pk.gorilla_sessions, &q)
         && text_of(f, code).as_deref() == Some("GetRegistry")
+        && super::go_import_at(q, code)
+            .is_some_and(|import| import.path == "github.com/gorilla/sessions")
     {
         return Some(PeerType::GorillaSession);
     }
@@ -705,7 +716,24 @@ mod tests {
                     == Some(func)
             })
             .unwrap();
-        let out = peer_value_prefixes(f, src.as_bytes());
+        let code = src.as_bytes();
+        let imports = super::super::go_imports(root, code);
+        let stores = crate::cfg::go_mongo::gorilla_stores(
+            root,
+            code,
+            std::path::Path::new("fixture.go"),
+            None,
+            &imports,
+        );
+        let out = crate::cfg::imports::with_go_file_imports(
+            imports,
+            "p",
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            stores,
+            || peer_value_prefixes(f, code),
+        );
         clear();
         out
     }
@@ -791,7 +819,7 @@ func b(in <-chan *ssh.Request) {
     }
 
     #[test]
-    fn gorilla_session_from_store_signature_and_declared_type() {
+    fn gorilla_session_from_typed_store_and_declared_type() {
         let src = r#"package p
 import ("net/http"; "github.com/gorilla/sessions")
 var store = sessions.NewCookieStore([]byte("k"))
@@ -814,7 +842,7 @@ func reg(r *http.Request) {
     }
 
     #[test]
-    fn store_signature_without_import_needs_request_and_two_results() {
+    fn store_signature_without_type_evidence_does_not_prove_session() {
         let src = r#"package p
 import "net/http"
 func h(w http.ResponseWriter, r *http.Request) {
@@ -831,12 +859,47 @@ func notRequest(key string) {
 	s.Values["x"] = 1
 }
 "#;
-        assert_eq!(
-            prefixes(src, "h"),
-            vec![("session".into(), "GorillaSession")]
-        );
+        assert!(prefixes(src, "h").is_empty());
         assert!(prefixes(src, "one").is_empty());
         assert!(prefixes(src, "notRequest").is_empty());
+    }
+
+    #[test]
+    fn session_constructor_and_registry_resolve_import_at_use() {
+        let src = r#"package p
+import sessions "github.com/gorilla/sessions"
+
+type document struct { Values map[string]string }
+type catalog struct{}
+func (catalog) Get(any, string) (*document, error) { return nil, nil }
+
+type factory struct{}
+func (factory) NewCookieStore([]byte) catalog { return catalog{} }
+type registry interface { GetRegistry() catalog }
+
+func result() (sessions factory) {
+    store := sessions.NewCookieStore(nil)
+    doc, _ := store.Get(nil, "sample")
+    _ = doc.Values
+    return
+}
+func generic[sessions registry](value sessions) {
+    doc, _ := sessions.GetRegistry(value).Get(nil, "sample")
+    _ = doc.Values
+}
+func beforeShadow() {
+    store := sessions.NewCookieStore(nil)
+    s, _ := store.Get(nil, "sample")
+    _ = s.Values
+    { sessions := factory{}; _ = sessions }
+}
+"#;
+        assert!(prefixes(src, "result").is_empty());
+        assert!(prefixes(src, "generic").is_empty());
+        assert_eq!(
+            prefixes(src, "beforeShadow"),
+            vec![("s".into(), "GorillaSession")]
+        );
     }
 
     #[test]
