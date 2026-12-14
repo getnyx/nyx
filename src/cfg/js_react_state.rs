@@ -213,16 +213,6 @@ impl<'a> Hooks<'a, '_> {
             && super::literals::is_unshadowed_string(callee, self.code)
     }
 
-    fn html_sanitizer(&self, call: Node<'a>, callee: Node<'a>) -> bool {
-        self.sanitizer_calls
-            .contains(&(call.start_byte(), call.end_byte()))
-            || member(callee, self.code).is_some_and(|(object, method)| {
-                method == "sanitize"
-                    && node_str(object, self.code) == Some("DOMPurify")
-                    && self.binding(object).is_none()
-            })
-    }
-
     fn direct_replacement(&self, value: Node<'a>) -> bool {
         match value.kind() {
             "member_expression" | "subscript_expression" | "array" | "object" => true,
@@ -270,7 +260,8 @@ impl<'a> Hooks<'a, '_> {
                 }
             },
             "call_expression" => field("function").is_some_and(|callee| {
-                self.html_sanitizer(value, callee)
+                self.sanitizer_calls
+                    .contains(&(value.start_byte(), value.end_byte()))
                     || self.string_conversion(callee)
                         && sole_argument(value).is_some_and(independent)
             }),
@@ -993,6 +984,37 @@ fn is_updater(value: Node) -> bool {
 type UpdaterResults<'a> = smallvec::SmallVec<[(Node<'a>, Option<NodeIndex>); 4]>;
 type DeadEdges = HashSet<petgraph::graph::EdgeIndex>;
 
+fn resumes_after_finally(
+    body: &BodyCfg,
+    at: NodeIndex,
+    statement: Node,
+    updater: Node,
+    dead: &DeadEdges,
+) -> bool {
+    // A clause can resume this return only if it encloses the statement and
+    // the statement is outside its cleanup. An explicit return during cleanup
+    // supersedes the pending value.
+    let cleanup_ends: smallvec::SmallVec<[usize; 4]> =
+        std::iter::successors(statement.parent(), |node| node.parent())
+            .take_while(|node| *node != updater)
+            .filter_map(|node| node.child_by_field_name("finalizer"))
+            .filter(|clause| statement.end_byte() <= clause.start_byte())
+            .map(|clause| clause.end_byte())
+            .collect();
+    let graph = petgraph::visit::EdgeFiltered::from_fn(&body.graph, |edge| {
+        !dead.contains(&edge.id())
+            && (edge.source() == at || body.graph[edge.source()].kind != StmtKind::Return)
+    });
+    let mut pending = petgraph::visit::Dfs::new(&graph, at);
+    while let Some(node) = pending.next(&graph) {
+        let info = &body.graph[node];
+        if info.finally_tail && cleanup_ends.contains(&info.ast.span.0) {
+            return true;
+        }
+    }
+    false
+}
+
 fn updater_results<'a>(
     updater: Node<'a>,
     root: Node<'a>,
@@ -1029,12 +1051,9 @@ fn updater_results<'a>(
             });
             continue;
         }
-        // A source in the original return can survive cleanup. The tail only
-        // continues that return and has no corresponding expression.
-        if info.finally_return || info.finally_tail {
-            all_replace = false;
-        }
         if info.finally_tail {
+            // A synthetic tail resumes a pending return. It has no expression.
+            all_replace = false;
             continue;
         }
         let (start, end) = info.ast.span;
@@ -1045,6 +1064,12 @@ fn updater_results<'a>(
             all_replace = false;
             continue;
         };
+        if info.finally_return {
+            if !resumes_after_finally(body, at, statement, updater, dead) {
+                continue;
+            }
+            all_replace = false;
+        }
         saw_return = true;
         if let Some(result) = statement
             .named_children(&mut statement.walk())
@@ -1175,6 +1200,33 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_that_does_not_complete_discards_the_pending_value() {
+        assert_exports(
+            "write(window.location.hash);
+             write(() => {
+                 try { return window.location.search; }
+                 finally { return 'fixed'; }
+             });",
+            &[],
+        );
+        assert_exports(
+            "write(window.location.hash);
+             write(() => {
+                 try { return window.location.search; }
+                 finally { throw new Error('cleanup stopped'); }
+             });",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "write(() => {
+                 try { return window.location.search; }
+                 finally { if (flag) return 'fixed'; }
+             });",
+            &["window.location.search"],
+        );
+    }
+
+    #[test]
     fn default_imported_dompurify_is_a_proven_replacement() {
         assert_exports_with_imports(
             "import Clean from 'dompurify';",
@@ -1190,6 +1242,15 @@ mod tests {
         assert_exports_with_imports(
             "import Clean from './unrelated';",
             "write(window.location.hash); write(previous => Clean.sanitize(previous));",
+            &["window.location.hash"],
+        );
+        assert_exports_with_imports(
+            "import Clean from 'dompurify';",
+            "write(window.location.hash); write(previous => Clean.sanitize(previous, flag));",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "write(window.location.hash); write(previous => DOMPurify.sanitize(previous));",
             &["window.location.hash"],
         );
     }

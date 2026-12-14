@@ -168,7 +168,8 @@ export function Preview() {{
 
 #[test]
 fn registered_effects_publish_the_last_reachable_write() {
-    const IMPORTS: &str = "import React, {useState, useEffect} from 'react';";
+    const IMPORTS: &str =
+        "import React, {useState, useEffect} from 'react'; import DOMPurify from 'dompurify';";
     const RAW: &str = "write(window.location.hash);";
     const FIXED: &str = "write('fixed');";
     let setup = "const [value, write] = useState('');";
