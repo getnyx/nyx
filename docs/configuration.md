@@ -175,7 +175,7 @@ Release-grade switches for the optional analysis passes.  Each toggle has a
 matching CLI flag (pair of `--foo` / `--no-foo`) that overrides the config
 value for a single run.  These used to be `NYX_*` environment variables
 (`NYX_CONSTRAINT`, `NYX_ABSTRACT_INTERP`, `NYX_SYMEX`, `NYX_CROSS_FILE_SYMEX`,
-`NYX_SYMEX_INTERPROC`, `NYX_CONTEXT_SENSITIVE`, `NYX_BACKWARDS`,
+`NYX_SYMEX_INTERPROC`, `NYX_CONTEXT_SENSITIVE`, `NYX_ADAPTIVE_SUMMARIES`, `NYX_BACKWARDS`,
 `NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`, `NYX_ENV_SOURCES`); those env vars are still honored as a
 fallback default when nyx is used as a library (no CLI entry point), but the
 config/CLI surface is the stable path.
@@ -185,7 +185,7 @@ config/CLI surface is the stable path.
 | `constraint_solving` | bool | `true` | Path-constraint solving (prunes infeasible paths in taint) |
 | `abstract_interpretation` | bool | `true` | Interval / string / bit abstract domains carried through the SSA worklist |
 | `context_sensitive` | bool | `true` | k=1 context-sensitive callee inlining for intra-file calls |
-| `adaptive_summaries` | bool | `true` | [Experimental caller-specific return summaries](advanced-analysis.md#adaptive-summaries) for simple selectors in all ten languages |
+| `adaptive_summaries` | bool | `true` | [Use caller arguments to narrow return flows](advanced-analysis.md#adaptive-summaries) in simple selectors (experimental) |
 | `backwards_analysis` | bool | `false` | Demand-driven backwards taint walk from sinks (adds scan time; default off) |
 | `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout; `0` disables the cap |
 | `max_origins` | int | `32` | Maximum taint origins retained per lattice value. Excess origins are dropped deterministically (sorted by source location) and an `OriginsTruncated` engine note is recorded. CLI: `--max-origins`. |

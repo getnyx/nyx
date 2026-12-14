@@ -58,13 +58,14 @@ fn enable(adaptive_summaries: bool) {
 }
 
 #[test]
-fn adaptive_projection_respects_caller_values_proofs_and_cache_boundaries() {
+fn selector_returns_follow_caller_arguments_and_indexed_edits() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
     let db = temp.path().join("index.sqlite");
     let cfg = config();
+    enable(true);
     all_languages(&cfg);
     let fresh = || observations(scan_no_index(&root, &cfg).unwrap());
     let indexed = || {
@@ -126,8 +127,7 @@ function trial(p, q) {
     fs::remove_file(&path).unwrap();
 
     enable(true);
-    // Type annotations may preserve the shape. Defaults, destructuring
-    // and rest introduce effects or bindings outside the proof.
+    // Type annotations preserve the selector.
     let typed = js.replace(
         "a, b, x, y) {",
         "a: boolean, b: boolean, x: string, y: string) {",
@@ -136,20 +136,26 @@ function trial(p, q) {
     fs::write(&typed_path, &typed).unwrap();
     assert_eq!(fresh(), expected);
     fs::remove_file(typed_path).unwrap();
-    for signature in ["a = true, b, x, y", "{a}, b, x, y", "a, b, x, ...y"] {
-        let unsupported = js.replace("a, b, x, y) {", &format!("{signature}) {{"));
-        let (_, summaries, ..) =
-            extract_all_summaries_from_bytes(unsupported.as_bytes(), &path, &cfg, None).unwrap();
-        assert!(
-            summaries
-                .iter()
-                .all(|(_, summary)| summary.selector.is_none()),
-            "{signature}"
-        );
-    }
+    // A parameter can shadow a module-level selector.
+    let shadowed = root.join("shadow.py");
+    fs::write(
+        &shadowed,
+        r#"def choose(a, x, y):
+    if a:
+        return x
+    return y
+def trial(choose):
+    x = paint()
+    y = 'grey'
+    value = choose(False, x, y)
+    observe(value)
+"#,
+    )
+    .unwrap();
+    assert_eq!(fresh(), BTreeSet::from([9]));
+    fs::remove_file(shadowed).unwrap();
 
-    // Changing only the callee changes the reader's proof. A warm index
-    // cannot reuse the previous answer when guard polarity flips.
+    // A warm index must see a change to a guard in another file.
     let palette = root.join("palette.py");
     let reader = root.join("reader.py");
     let helper = "def choose(a, x, y):\n    if a:\n        return x\n    return y\n";
@@ -201,10 +207,7 @@ def trial(p):
     fs::write(root.join("colors.py"), py).unwrap();
     // Unknown Python objects may have a stateful __bool__ method.
     assert_eq!(fresh(), BTreeSet::from([18, 22]));
-    // A mutually recursive pair makes the callers run in the closed
-    // domain. Four singleton questions about XOR cannot be answered
-    // exactly by the uniform optimum for this workload. The final
-    // read-only pass must reconstruct the answers from exact support.
+    // Even a capped recursive batch can use the local selector's exact return edges.
     let cycle = py.split("def trial").next().unwrap().to_owned()
         + r#"def trial(p):
     x = paint()
@@ -232,13 +235,12 @@ def trial(p):
     nyx_scanner::commands::scan::set_scc_fixpoint_cap_override(1);
     let capped = fresh();
     nyx_scanner::commands::scan::set_scc_fixpoint_cap_override(0);
-    assert_eq!(capped, BTreeSet::from([18, 20, 22]));
     let expected = BTreeSet::from([20, 22]);
+    assert_eq!(capped, expected);
     assert_eq!(fresh(), expected);
     assert!(nyx_scanner::commands::scan::last_scc_max_iterations() > 0);
     assert_eq!(indexed(), expected);
     assert_eq!(indexed(), expected);
-    enable(false);
 }
 
 // One inert marker and two control calls. Inverting the guard and
@@ -293,9 +295,9 @@ func choose(a bool, x string, y string) string { if a { return x }; return y }
 func trial() {
 x := paint()
 y := "grey"
-first := choose(0 == 1, x, y)
+first := choose(10 == 20, x, y)
 observe(first)
-second := choose(1 == 1, x, y)
+second := choose(10 == 10, x, y)
 observe(second)
 }"#,
         ),

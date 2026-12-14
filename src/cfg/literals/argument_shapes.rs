@@ -753,7 +753,12 @@ pub(in crate::cfg) fn selector_arguments(call: Node, lang: &str, code: &[u8]) ->
                     }
                     let x = a.utf8_text(code).ok()?;
                     let y = b.utf8_text(code).ok()?;
-                    (matches!(x, "0" | "1") && matches!(y, "0" | "1")).then_some(Some(x == y))
+                    // Canonical decimal spellings compare exactly even for
+                    // integer constants too large for a machine word.
+                    let decimal = |n: &str| {
+                        (n == "0" || !n.starts_with('0')) && n.bytes().all(|b| b.is_ascii_digit())
+                    };
+                    (decimal(x) && decimal(y)).then_some(Some(x == y))
                 }
                 ("c" | "cpp", "number_literal") => match arg.utf8_text(code).ok()? {
                     "0" => Some(Some(false)),

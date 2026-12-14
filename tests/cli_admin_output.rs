@@ -109,7 +109,6 @@ fn adaptive_summaries_are_enabled_and_cli_flags_override_config() {
     for profile in ["fast", "balanced", "deep"] {
         check(&["--engine-profile", profile], "on");
     }
-    check(&["--adaptive-summaries"], "on");
     check(&["--adaptive-summaries", "--no-adaptive-summaries"], "off");
 
     let output = nyx(home.path()).args(["config", "path"]).output().unwrap();

@@ -2,8 +2,8 @@
 //! Bit `n` describes valuation `n`, with the first guard most significant.
 //! Unused guard positions leave both bit values feasible.
 
-use crate::cfg::NodeInfo;
 use crate::ssa::{SsaBody, SsaInst, SsaOp, SsaValue};
+use crate::{cfg::NodeInfo, symbol::Lang};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -51,59 +51,31 @@ fn constant_guard(caller: &SsaBody, value: SsaValue, text: &str) -> Option<bool>
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GuardFacts {
-    Equality,
-    Constants,
-    Literals,
-}
-
 impl Selector {
-    pub(crate) fn question(
+    /// A set bit represents a guard assignment consistent with the call.
+    pub(crate) fn feasible(
         &self,
         caller: &SsaBody,
         args: &[SmallVec<[SsaValue; 2]>],
         info: &NodeInfo,
+        lang: Lang,
     ) -> Option<u8> {
-        self.feasible(caller, args, info, GuardFacts::Equality)
-    }
-
-    /// In languages with user-defined truth tests, two tests of one unknown
-    /// value need not agree. Constants still constrain the answer.
-    pub(crate) fn question_without_equality(
-        &self,
-        caller: &SsaBody,
-        args: &[SmallVec<[SsaValue; 2]>],
-        info: &NodeInfo,
-    ) -> Option<u8> {
-        self.feasible(caller, args, info, GuardFacts::Constants)
-    }
-
-    /// In Go, predeclared Boolean names can be shadowed. C macros can
-    /// change the meaning of a name before parsing. Use only literals
-    /// validated directly at the call, never a textual SSA constant.
-    pub(crate) fn question_literals_only(
-        &self,
-        caller: &SsaBody,
-        args: &[SmallVec<[SsaValue; 2]>],
-        info: &NodeInfo,
-    ) -> Option<u8> {
-        self.feasible(caller, args, info, GuardFacts::Literals)
-    }
-
-    fn feasible(
-        &self,
-        caller: &SsaBody,
-        args: &[SmallVec<[SsaValue; 2]>],
-        info: &NodeInfo,
-        facts: GuardFacts,
-    ) -> Option<u8> {
+        if !(2..=8).contains(&self.arity)
+            || !(1..=3).contains(&self.guards.len())
+            || self
+                .guards
+                .iter()
+                .enumerate()
+                .any(|(i, &g)| g >= self.arity || self.guards[..i].contains(&g))
+            || self.returns.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return None;
+        }
         let call = &info.call;
         // SSA may append an implicit group containing the callee name.
         let explicit = args.get(..call.arg_uses.len())?;
         if explicit.len() != self.arity
             || call.arg_bool_literals.len() != self.arity
-            || explicit.len() > u64::BITS as usize
             || !call.kwargs.is_empty()
             || !call.kw_arg_positions.is_empty()
             || call.receiver.is_some()
@@ -141,11 +113,18 @@ impl Selector {
                     Some(value) => value,
                     None => continue,
                 },
-                [_] if facts == GuardFacts::Literals => continue,
+                // Boolean names can be shadowed in Go or expanded by the C
+                // preprocessor. C++ assignments may use a custom conversion.
+                [_] if matches!(lang, Lang::C | Lang::Go | Lang::Cpp) => continue,
                 [v] => match &definition(caller, *v)?.op {
                     SsaOp::Const(Some(text)) => constant_guard(caller, *v, text)?,
                     SsaOp::Param { .. } if !caller.synthetic_externals.contains(v) => {
-                        if facts == GuardFacts::Equality {
+                        // PHP can coerce the same value differently for each
+                        // formal. Python truth tests can invoke user code.
+                        if matches!(
+                            lang,
+                            Lang::JavaScript | Lang::TypeScript | Lang::Rust | Lang::Java
+                        ) {
                             if let Some((_, previous)) = unknowns.iter().find(|(u, _)| u == v) {
                                 feasible &= !(previous ^ yes);
                             } else {
@@ -284,6 +263,18 @@ mod tests {
                 "async function choose(a,x,y){ if(a) return x; return y; }",
             ),
             (
+                "javascript",
+                "function choose(a=true,x,y){if(a) return x; return y;}",
+            ),
+            (
+                "javascript",
+                "function choose({a},x,y){if(a) return x; return y;}",
+            ),
+            (
+                "javascript",
+                "function choose(a,x,...y){if(a) return x; return y;}",
+            ),
+            (
                 "typescript",
                 "function choose(a=true,x:string,y:string){ if(a) return x; return y; }",
             ),
@@ -413,18 +404,21 @@ mod tests {
             guards: vec![0, 1, 2],
             returns: vec![(3, 0x01), (4, 0xfe)],
         };
-        assert_eq!(s.question_literals_only(&caller, args, node), Some(0xff));
-        assert_eq!(s.question(&caller, args, node), Some(0x0a));
-        assert_eq!(s.question_without_equality(&caller, args, node), Some(0x0a));
+        assert_eq!(s.feasible(&caller, args, node, Lang::Go), Some(0xff));
+        assert_eq!(
+            s.feasible(&caller, args, node, Lang::JavaScript),
+            Some(0x0a)
+        );
+        assert_eq!(s.feasible(&caller, args, node, Lang::Python), Some(0x0a));
         s.returns[0].0 = 1;
-        assert_eq!(s.question_without_equality(&caller, args, node), None);
+        assert_eq!(s.feasible(&caller, args, node, Lang::Python), None);
         s.guards = vec![0, 2];
         s.returns = vec![(3, 0x0c), (4, 0xf3)];
-        assert_eq!(s.question_without_equality(&caller, args, node), Some(0x0c));
+        assert_eq!(s.feasible(&caller, args, node, Lang::Python), Some(0x0c));
     }
 
     #[test]
-    fn caller_questions_use_exact_arguments_even_after_optimization() {
+    fn caller_arguments_are_checked_even_after_optimization() {
         let s = selector(
             "javascript",
             "function choose(a,b,c,x,y) {
@@ -484,11 +478,19 @@ mod tests {
                     }
                     let node = &body.graph[inst.cfg_node];
                     if node.call.arg_bool_literals.first() == Some(&Some(false)) {
-                        assert_eq!(s.question_literals_only(&caller, args, node), Some(0x04));
+                        assert_eq!(s.feasible(&caller, args, node, Lang::Go), Some(0x04));
                     }
+                    assert_eq!(
+                        s.feasible(&caller, args, node, Lang::Cpp),
+                        s.feasible(&caller, args, node, Lang::Go)
+                    );
+                    assert_eq!(
+                        s.feasible(&caller, args, node, Lang::Php),
+                        s.feasible(&caller, args, node, Lang::Python)
+                    );
                     Some((
-                        s.question(&caller, args, node),
-                        s.question_without_equality(&caller, args, node),
+                        s.feasible(&caller, args, node, Lang::JavaScript),
+                        s.feasible(&caller, args, node, Lang::Python),
                     ))
                 })
                 .collect();

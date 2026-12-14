@@ -303,7 +303,6 @@ impl ResolveMemoEntry {
 }
 
 struct ResolveMemoFrame {
-    plans: Option<Box<adaptive::Plans>>,
     /// Address of the [`SsaTaintTransfer`] the entries were computed for.
     owner: usize,
     entries: rustc_hash::FxHashMap<u64, SmallVec<[ResolveMemoEntry; 1]>>,
@@ -343,7 +342,6 @@ impl ResolveMemoScope {
         }
         RESOLVE_MEMO.with(|m| {
             m.borrow_mut().push(ResolveMemoFrame {
-                plans: None,
                 owner: std::ptr::from_ref(transfer) as usize,
                 entries: Default::default(),
             });
@@ -360,23 +358,6 @@ impl Drop for ResolveMemoScope {
             });
         }
     }
-}
-
-/// Adaptive plans have the same lifetime and owner as callee resolution.
-/// A run with the memo disabled computes the identical projection uncached.
-pub(in crate::taint::ssa_transfer) fn with_plans<R>(
-    transfer: &SsaTaintTransfer,
-    f: impl FnOnce(&mut adaptive::Plans) -> R,
-) -> R {
-    RESOLVE_MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        if let Some(frame) = memo.last_mut()
-            && frame.owner == std::ptr::from_ref(transfer) as usize
-        {
-            return f(frame.plans.get_or_insert_with(Default::default));
-        }
-        f(&mut adaptive::Plans::default())
-    })
 }
 
 /// `NYX_DISABLE_RESOLVE_MEMO=1` resolves every call from scratch, to compare

@@ -91,64 +91,31 @@ any of them counts toward the slot being validated.
 
 ## Adaptive summaries
 
-Nyx uses caller arguments to refine the return values of simple functions
-that choose between their parameters. This experimental analysis is on by
-default and works even when inlining is disabled. To compare results, run
-`nyx scan --no-adaptive-summaries` or set `adaptive_summaries = false` under
-`[analysis.engine]`. The CLI flag `--adaptive-summaries` overrides that setting.
-Library consumers without installed engine options can set
-`NYX_ADAPTIVE_SUMMARIES=0`.
-
-Consider a helper that returns one argument or the other.
+When a helper chooses between its arguments, Nyx uses values known at the
+call site to determine which arguments can carry taint to the result.
+This experimental analysis is on by default in all ten supported languages,
+even with inlining disabled.
 
 ```javascript
-function choose(flag, red, grey) {
-    if (flag) return red;
-    return grey;
+function choose(flag, left, right) {
+    if (flag) return left;
+    return right;
 }
 
-const result = choose(false, first, second);
+const result = choose(false, userInput, fallback);
 ```
 
-The ordinary summary can say that either input reaches the result. The
-adaptive pass records which Boolean settings select each input. Here it
-can rule out `first`. It can also recognize a repeated formal in JavaScript
-and TypeScript. In Python two tests of one unknown object can disagree
-through `__bool__`, so only known Boolean values constrain those calls.
+Here, only `fallback` can reach `result`. If the flag is unknown, Nyx
+keeps both possible flows.
 
-Nyx checks the original syntax before using a summary. A selector may
-have two to eight positional parameters and up to three distinct guards.
-Every path must return a bare parameter. Negation and early returns are
-supported. Mutation, calls, repeated tests of a guard on one path, and
-fallthrough without a return disqualify the function.
+**Limitations.** Nyx must resolve a direct call to a single helper with
+two to eight positional parameters. The helper can test up to three
+distinct parameters and must return a parameter directly on every path.
+Calls or mutations inside the helper prevent this refinement.
 
-| Language | Guard and declaration restrictions |
-|---|---|
-| JavaScript, TypeScript | Synchronous top-level functions, including named exports |
-| Python, Ruby, PHP | Top-level functions with explicit returns and simple positional parameters |
-| Rust | Plain functions with Boolean guards |
-| Java | Static methods with primitive Boolean guards called within the declaring class |
-| Go | Boolean guards. Use of a name alone cannot prove a constant because predeclared names can be shadowed. Nyx recognizes constant comparisons such as `0 == 1`. |
-| C, C++ | Simple scalar guards. Nyx recognizes `0` and `1` at the call site. In C, macro names cannot establish a constant. |
-
-Nyx requires a direct call with a unique target and simple arguments.
-If evidence is missing, the ordinary analysis handles the call. The
-result depends on Nyx's static name resolution and local SSA model.
-Runtime rebinding and writes through unmodeled aliases can invalidate
-those assumptions.
-
-Nyx groups the caller's feasible Boolean settings, counts repeated
-questions, and chooses a small family of conservative answers. During
-recursive analysis the family must be closed under intersection. If this
-loses a distinction, Nyx revisits the affected file for diagnostics after
-the batch converges. An unconverged batch keeps the conservative answer.
-The published answer can use a more flexible family and retain exact
-support where a compact answer would still be ambiguous. Only the
-original guard facts persist in the selector field of an indexed summary.
-Changing the option changes the analysis cache key. A separate 8 KiB
-in-memory table reuses yes or no answers for individual return edges
-after checking them against the current selector. It stores no paths,
-source text, or findings.
+To disable it, run `nyx scan --no-adaptive-summaries` or set
+`adaptive_summaries = false` under `[analysis.engine]`. Library callers
+without installed engine options can set `NYX_ADAPTIVE_SUMMARIES=0`.
 
 ---
 

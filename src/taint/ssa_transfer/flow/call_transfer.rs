@@ -842,7 +842,7 @@ pub(super) fn transfer_call(
     let selected = early
         .as_ref()
         .and_then(Option::as_deref)
-        .and_then(|summary| adaptive::positions(transfer, ssa, cfg, inst, callee, summary));
+        .and_then(|summary| adaptive::positions(transfer, ssa, cfg, inst, summary));
 
     // Context-sensitive inline analysis: attempt before summary fallback.
     // Only for intra-file calls when context sensitivity is enabled.

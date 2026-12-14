@@ -504,9 +504,6 @@ pub(super) fn run_topo_batches(
             let mut batch_written: rustc_hash::FxHashSet<crate::symbol::FuncKey> =
                 rustc_hash::FxHashSet::default();
             let mut batch_complete = true;
-            // Only files where a closed projection lost a distinction
-            // need a final read-only pass. Workers append on demand.
-            let publish = std::sync::Mutex::new(HashSet::<PathBuf>::new());
 
             // SCC fixed-point: iterate until summaries converge (snapshot
             // equality) or we hit the safety cap.
@@ -635,22 +632,14 @@ pub(super) fn run_topo_batches(
                     };
                     let (res, trace) = incremental::traced(incr, || {
                         recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
-                            let iteration = crate::summary::adaptive::Iteration::enter();
-                            let result = analyse_file_fused_with_preparation(
+                            analyse_file_fused_with_preparation(
                                 &bytes,
                                 path,
                                 cfg,
                                 Some(global_summaries),
                                 scan_root,
                                 preparation,
-                            );
-                            if iteration.needs_publication() {
-                                publish
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(path.to_path_buf());
-                            }
-                            result
+                            )
                         })
                     });
                     match res {
@@ -736,22 +725,14 @@ pub(super) fn run_topo_batches(
                     };
                     let (res, trace) = incremental::traced(incr, || {
                         recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
-                            let iteration = crate::summary::adaptive::Iteration::enter();
-                            let result = crate::ast::analyse_file_fused_for_recursive_batch(
+                            crate::ast::analyse_file_fused_for_recursive_batch(
                                 &bytes,
                                 path,
                                 cfg,
                                 global_summaries,
                                 scan_root,
                                 preparation,
-                            );
-                            if iteration.needs_publication() {
-                                publish
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(path.to_path_buf());
-                            }
-                            result
+                            )
                         })
                     });
                     match res {
@@ -793,8 +774,8 @@ pub(super) fn run_topo_batches(
                 for (path, analysis_ok, diags, summaries, ssa_summaries, _ssa_bodies, trace) in
                     batch_results
                 {
-                    batch_complete &= analysis_ok;
                     if unit.is_some() {
+                        batch_complete &= analysis_ok;
                         batch_trace.merge(trace);
                     }
                     // Phase-B: replace (not append) this file's diags
@@ -831,8 +812,8 @@ pub(super) fn run_topo_batches(
 
                 #[cfg(not(feature = "dynamic"))]
                 for (path, analysis_ok, diags, summaries, ssa_summaries, trace) in batch_results {
-                    batch_complete &= analysis_ok;
                     if unit.is_some() {
+                        batch_complete &= analysis_ok;
                         batch_trace.merge(trace);
                     }
                     // Phase-B: replace (not append) this file's diags
@@ -995,49 +976,6 @@ pub(super) fn run_topo_batches(
                     );
                     cycle_period = Some(period);
                     break;
-                }
-            }
-            // Recompute only diagnostics, against the converged snapshot.
-            // Unrestricted projections never write summaries or participate
-            // in convergence. On failure retain the conservative diagnostics
-            // and prevent this batch from being cached.
-            let publish = publish.into_inner().unwrap_or_else(|e| e.into_inner());
-            if converged && batch_complete && !publish.is_empty() {
-                let readers: Vec<_> = batch
-                    .files
-                    .iter()
-                    .copied()
-                    .filter(|p| publish.contains(*p))
-                    .collect();
-                let reports = par_map_largest_first(&readers, |path| {
-                    incremental::traced(incr, || {
-                        recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
-                            run_pass2_rules_on_file(
-                                path,
-                                cfg,
-                                global_summaries,
-                                scan_root,
-                                preparation,
-                            )
-                        })
-                    })
-                });
-                for (path, (report, trace)) in readers.into_iter().zip(reports) {
-                    match report {
-                        Ok(diags) => {
-                            if unit.is_some() {
-                                batch_trace.merge(trace);
-                            }
-                            diags_by_file.insert(path.to_path_buf(), diags);
-                        }
-                        Err(e) => {
-                            batch_complete = false;
-                            tracing::warn!(
-                                "adaptive summary publication failed for {}: {e}",
-                                path.display()
-                            );
-                        }
-                    }
                 }
             }
             LAST_SCC_MAX_ITERATIONS.fetch_max(iters_used, Ordering::Relaxed);
