@@ -45,6 +45,7 @@ pub(super) fn make_test_callee_body(
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         },
         opt: crate::ssa::OptimizeResult {
             const_values: crate::ssa::const_prop::ConstValues::default(),

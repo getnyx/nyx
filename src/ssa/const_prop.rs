@@ -563,12 +563,13 @@ fn ordered_sweep<const FIRST: bool>(
         }
         for inst in &block.body {
             if FIRST {
-                let result = eval_inst(inst, values);
+                let result = eval_inst(inst, body, values);
                 stable &= result != Top || !matches!(inst.op, SsaOp::Assign(_));
                 *values.get_mut(inst.value.0 as usize)? = result;
             } else if let SsaOp::Assign(args) = &inst.op
                 && let [src] = args.as_slice()
                 && lookup_ref(values, inst.value) != lookup_ref(values, *src)
+                && !body.call_writebacks.contains_key(&inst.value)
             {
                 values[inst.value.0 as usize] = lookup(values, *src);
                 stable = false;
@@ -635,7 +636,7 @@ fn propagate_worklist(body: &SsaBody) -> ConstPropResult {
 
             // Evaluate body instructions
             for inst in &block.body {
-                let new_val = eval_inst(inst, &values);
+                let new_val = eval_inst(inst, body, &values);
                 if changed_from(&values, inst.value, &new_val) {
                     store(&mut values, inst.value, new_val);
                     ssa_worklist.push_back(inst.value);
@@ -688,7 +689,7 @@ fn propagate_worklist(body: &SsaBody) -> ConstPropResult {
                         (phi, merged)
                     } else {
                         let inst = &block.body[slot - phi_count];
-                        (inst, eval_inst(inst, &values))
+                        (inst, eval_inst(inst, body, &values))
                     };
                     if changed_from(&values, inst.value, &new_val) {
                         store(&mut values, inst.value, new_val);
@@ -833,15 +834,17 @@ fn eval_phi(
 }
 
 /// Evaluate a single instruction.
-fn eval_inst(inst: &SsaInst, values: &[ConstLattice]) -> ConstLattice {
+fn eval_inst(inst: &SsaInst, body: &SsaBody, values: &[ConstLattice]) -> ConstLattice {
     match &inst.op {
         SsaOp::Const(Some(text)) => ConstLattice::parse(text),
         SsaOp::Const(None) => ConstLattice::Varying, // unknown constant
-        SsaOp::Assign(uses) if uses.len() == 1 => {
-            // Copy: propagate the source's value
+        SsaOp::Assign(uses)
+            if uses.len() == 1 && !body.call_writebacks.contains_key(&inst.value) =>
+        {
             lookup(values, uses[0])
         }
-        SsaOp::Assign(_) => ConstLattice::Varying, // expression with multiple uses
+        // Multiple operands or a reference argument the call may have changed.
+        SsaOp::Assign(_) => ConstLattice::Varying,
         SsaOp::Call { .. }
         | SsaOp::Source
         | SsaOp::Param { .. }
@@ -1399,6 +1402,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         }
     }
 
@@ -1471,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_propagation_through_assign() {
+    fn reference_writeback_invalidates_the_old_constant() {
         // v0 = const("true"), v1 = assign(v0)
         let n0 = NodeIndex::new(0);
         let n1 = NodeIndex::new(1);
@@ -1498,7 +1502,7 @@ mod tests {
             preds: SmallVec::new(),
             succs: SmallVec::new(),
         };
-        let body = make_body(
+        let mut body = make_body(
             vec![block],
             vec![
                 ValueDef {
@@ -1522,6 +1526,17 @@ mod tests {
         assert_eq!(
             result.values.get(&SsaValue(1)),
             Some(&ConstLattice::Bool(true))
+        );
+
+        body.call_writebacks.insert(SsaValue(1), 0);
+        let result = const_propagate(&body);
+        assert_eq!(
+            result.values.get(&SsaValue(0)),
+            Some(&ConstLattice::Bool(true))
+        );
+        assert_eq!(
+            result.values.get(&SsaValue(1)),
+            Some(&ConstLattice::Varying)
         );
     }
 
@@ -1728,7 +1743,7 @@ mod tests {
 
                     // Evaluate body instructions
                     for inst in &block.body {
-                        let new_val = eval_inst(inst, &values);
+                        let new_val = eval_inst(inst, body, &values);
                         if changed_from(&values, inst.value, &new_val) {
                             store(&mut values, inst.value, new_val);
                             ssa_worklist.push_back(inst.value);
@@ -1784,7 +1799,7 @@ mod tests {
                         // Re-evaluate body instructions using this value
                         for inst in &block.body {
                             if inst_has_use_ref(inst, val) {
-                                let new_val = eval_inst(inst, &values);
+                                let new_val = eval_inst(inst, body, &values);
                                 if changed_from(&values, inst.value, &new_val) {
                                     store(&mut values, inst.value, new_val);
                                     ssa_worklist.push_back(inst.value);
@@ -2251,6 +2266,38 @@ mod tests {
             assert_eq!(result.values.0[n as usize + 2], ConstLattice::Int(7));
             assert_matches_reference(&body, "loop-carried chain");
         }
+    }
+
+    #[test]
+    fn ordered_repair_does_not_restore_a_constant_after_a_writeback() {
+        // The self edge forces a repair sweep. The call may have changed
+        // v1, so neither it nor its copy may recover the original value.
+        let blocks = vec![
+            blk(
+                0,
+                vec![],
+                vec![konst(0, "7"), copy_of(1, 0), copy_of(2, 1)],
+                Terminator::Goto(BlockId(1)),
+                &[],
+                &[1],
+            ),
+            blk(
+                1,
+                vec![phi_of(3, &[(0, 0), (1, 3)])],
+                vec![],
+                branch(99, 1, 2),
+                &[0, 1],
+                &[1, 2],
+            ),
+            blk(2, vec![], vec![], Terminator::Return(None), &[1], &[]),
+        ];
+        let mut body = make_body(blocks, defs(&[0, 0, 0, 1]));
+        body.call_writebacks.insert(SsaValue(1), 0);
+        let result = try_ordered_propagation(&body).unwrap();
+        assert_eq!(result.values.0[3], ConstLattice::Int(7));
+        assert_eq!(result.values.0[1], ConstLattice::Varying);
+        assert_eq!(result.values.0[2], ConstLattice::Varying);
+        assert_matches_reference(&body, "writeback during ordered repair");
     }
 
     #[test]

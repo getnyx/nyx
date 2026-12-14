@@ -330,6 +330,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             auth_decorators: Vec::new(),
             param_route_capture: Vec::new(),
             declared_names: top_declared_names,
+            out_reference_params: Vec::new(),
         },
         graph: g,
         entry,
@@ -353,6 +354,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             auth_decorators: Vec::new(),
             param_route_capture: Vec::new(),
             declared_names: top_declared_names,
+            out_reference_params: Vec::new(),
             field_accessor: None,
             param_classes: Vec::new(),
         },
@@ -374,6 +376,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
 
     drop_written_file_scope_literals(&mut bodies, lang);
     literals::drop_address_taken_pointer_reads(&mut bodies, lang, tree.root_node(), code);
+    if lang == "cpp" {
+        cpp_references::mark_reference_arguments(&mut bodies, tree.root_node(), code);
+    }
 
     // Leading identifiers of URL-building strings (`API + id`) resolve against
     // the file's module-level string constants, now that every body exists.
@@ -454,6 +459,18 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         // Empty for every language but Python, whose view holds dotted paths.
         python_imports
     };
+
+    if crate::utils::analysis_options::adaptive_summaries()
+        && let Some(lang) = Lang::from_slug(if lang == "tsx" { "typescript" } else { lang })
+    {
+        crate::summary::selector::mark_direct_import_calls(
+            &mut bodies,
+            tree.root_node(),
+            code,
+            lang,
+            &local_imports,
+        );
+    }
 
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
     // Only the operator policy labels environment reads as operator config

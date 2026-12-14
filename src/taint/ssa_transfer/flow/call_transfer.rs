@@ -676,7 +676,8 @@ pub(super) fn transfer_call(
                 // The by-value size after each `%s` buffer of
                 // `scanf_s("%s", buf, n)` receives no input.  The
                 // literals are the node's own call's.
-                let size_args = if node_describes_call(info, callee) {
+                let own_call = node_describes_call(info, callee);
+                let size_args = if own_call {
                     crate::labels::output_param_size_args(
                         transfer.lang.as_str(),
                         callee,
@@ -687,6 +688,20 @@ pub(super) fn transfer_call(
                 };
                 for &pos in positions {
                     if size_args.contains(&pos) {
+                        continue;
+                    }
+                    // A C++ object the call fills through a reference
+                    // (`std::getline(in, line)`) gets the input on its new
+                    // definition; a copy taken before the call keeps its
+                    // value.
+                    let mut redefined = false;
+                    for (wb_pos, def) in ssa.call_writebacks_of(inst.value) {
+                        if own_call && wb_pos == pos {
+                            merge_taint_into(state, def, return_bits, &return_origins);
+                            redefined = true;
+                        }
+                    }
+                    if redefined {
                         continue;
                     }
                     if let Some(arg_group) = args.get(pos) {
@@ -763,48 +778,6 @@ pub(super) fn transfer_call(
             && info.call.cpp_container.is_some()
             && info.call.callee.as_deref() == Some(callee));
 
-    // Context-sensitive inline analysis: attempt before summary fallback.
-    // Only for intra-file calls when context sensitivity is enabled.
-    // Only claims resolution when the inline result produces non-empty
-    // return taint, otherwise falls through to summary for cases like
-    // receiver-only method calls where summary propagation is needed.
-    if !known_container_call && transfer.inline_cache.is_some() && transfer.context_depth < 1 {
-        if let Some(result) =
-            inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
-        {
-            resolved_callee |= result.record_projection == Some(true);
-            if let Some(ref ret) = result.return_taint {
-                resolved_callee |= result.record_projection != Some(false);
-                return_bits |= ret.caps;
-                for orig in &ret.origins {
-                    push_origin_bounded(&mut return_origins, *orig);
-                }
-            }
-            // PathFact propagation from inline analysis: when the
-            // callee's body narrowed its return value's [`PathFact`]
-            // (e.g. a `sanitize(s) -> Option<String>` helper whose
-            // `Some` arm is gated by `s.contains("..")` rejection),
-            // meet that fact into the call-result's abstract state
-            // so downstream FILE_IO sinks see the sanitised axis.
-            //
-            // Uses meet rather than set so any caller-side narrowing
-            // from constant propagation or local transfer wins over
-            // callee-derived Top axes.
-            if !result.return_path_fact.is_top() {
-                if let Some(ref mut abs) = state.abstract_state {
-                    let mut av = abs.get(inst.value);
-                    av.path = <crate::abstract_interp::PathFact as crate::state::lattice::AbstractDomain>::meet(
-                        &av.path,
-                        &result.return_path_fact,
-                    );
-                    if !av.is_top() {
-                        Arc::make_mut(abs).set(inst.value, av);
-                    }
-                }
-            }
-        }
-    }
-
     // Inter-procedural container fields: populated from resolve_callee
     // even when inline analysis already handled return taint, since inline
     // analysis doesn't model cross-parameter container stores.
@@ -816,6 +789,7 @@ pub(super) fn transfer_call(
     // out before the move so application can still read it.
     let mut resolved_points_to: crate::summary::points_to::PointsToSummary =
         crate::summary::points_to::PointsToSummary::empty();
+    let mut resolved_reference_writes = crate::summary::ssa_summary::ReferenceWrites::default();
 
     // Resolve callee summary (used for both taint propagation and container fields)
     // Pass arity (positional-arg count) so same-name/different-arity
@@ -852,28 +826,88 @@ pub(super) fn transfer_call(
     // no call of this node, so its text must not bind to a same-leaf
     // project function (`MailPit.search`); the wrapping call is
     // resolved through `outer_callee` below.
-    let callee_summary = if known_container_call
-        || info.call.callee_nesting == CalleeNesting::Hoisted
-    {
-        None
-    } else {
-        let receiver_type = info.call.go_receiver_type.as_deref().or_else(|| {
-            crate::taint::ssa_transfer::calls::resolve::receiver_type_prefix(transfer, *receiver)
-        });
-        resolve_callee_full(
-            transfer,
-            callee,
-            caller_func,
-            info.call.call_ordinal,
-            arity_hint,
-            receiver_type,
-            #[cfg(not(feature = "dynamic"))]
-            ReceiverDecl {
-                class: info.call.receiver_decl_class.as_deref(),
-                dispatch: false,
-            },
-        )
+    let resolve_summary = || {
+        if known_container_call || info.call.callee_nesting == CalleeNesting::Hoisted {
+            None
+        } else {
+            let receiver_type = info.call.go_receiver_type.as_deref().or_else(|| {
+                crate::taint::ssa_transfer::calls::resolve::receiver_type_prefix(
+                    transfer, *receiver,
+                )
+            });
+            resolve_callee_full(
+                transfer,
+                callee,
+                caller_func,
+                info.call.call_ordinal,
+                arity_hint,
+                receiver_type,
+                #[cfg(not(feature = "dynamic"))]
+                ReceiverDecl {
+                    class: info.call.receiver_decl_class.as_deref(),
+                    dispatch: false,
+                },
+            )
+        }
     };
+
+    // A proved selector already accounts for every possible returned
+    // formal. Do not mix in a k=1 result cached under taint bits alone.
+    // Keeping the regular summary path also preserves non-return effects.
+    let early = (!info.call.arg_bool_literals.is_empty()).then(resolve_summary);
+    let selected = early
+        .as_ref()
+        .and_then(Option::as_deref)
+        .and_then(|summary| adaptive::positions(transfer, ssa, cfg, inst, summary));
+
+    // Context-sensitive inline analysis: attempt before summary fallback.
+    // Only for intra-file calls when context sensitivity is enabled.
+    // Only claims resolution when the inline result produces non-empty
+    // return taint, otherwise falls through to summary for cases like
+    // receiver-only method calls where summary propagation is needed.
+    if selected.is_none()
+        && !known_container_call
+        && transfer.inline_cache.is_some()
+        && transfer.context_depth < 1
+    {
+        if let Some(result) =
+            inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
+        {
+            resolved_callee |= result.record_projection == Some(true);
+            if let Some(ref ret) = result.return_taint {
+                resolved_callee |= result.record_projection != Some(false);
+                return_bits |= ret.caps;
+                for orig in &ret.origins {
+                    push_origin_bounded(&mut return_origins, *orig);
+                }
+            }
+            // PathFact propagation from inline analysis: when the
+            // callee's body narrowed its return value's [`PathFact`]
+            // (e.g. a `sanitize(s) -> Option<String>` helper whose
+            // `Some` arm is gated by `s.contains("..")` rejection),
+            // meet that fact into the call-result's abstract state
+            // so downstream FILE_IO sinks see the sanitised axis.
+            //
+            // Uses meet rather than set so any caller-side narrowing
+            // from constant propagation or local transfer wins over
+            // callee-derived Top axes.
+            if !result.return_path_fact.is_top() {
+                if let Some(ref mut abs) = state.abstract_state {
+                    let mut av = abs.get(inst.value);
+                    av.path = <crate::abstract_interp::PathFact as crate::state::lattice::AbstractDomain>::meet(
+                        &av.path,
+                        &result.return_path_fact,
+                    );
+                    if !av.is_top() {
+                        Arc::make_mut(abs).set(inst.value, av);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the original inline-first lookup order on ordinary calls.
+    let callee_summary = early.unwrap_or_else(resolve_summary);
 
     if transfer.lang == Lang::Python
         && inst.var_name.is_some()
@@ -891,6 +925,7 @@ pub(super) fn transfer_call(
         resolved_container_to_return = resolved.param_container_to_return.clone();
         resolved_container_store = resolved.param_to_container_store.clone();
         resolved_points_to = resolved.points_to.clone();
+        resolved_reference_writes = resolved.reference_writes.clone();
 
         // Cross-call field-points-to application: walk the
         // callee's `field_points_to.param_field_writes`; for
@@ -1185,7 +1220,7 @@ pub(super) fn transfer_call(
             let effective_params = if info.call.arg_uses.is_empty() {
                 &[] as &[usize]
             } else {
-                &resolved.propagating_params
+                selected.as_deref().unwrap_or(&resolved.propagating_params)
             };
 
             if !effective_params.is_empty() {
@@ -1993,6 +2028,21 @@ pub(super) fn transfer_call(
         }
     }
 
+    if !info.call.cpp_indirect_call
+        && !resolved_reference_writes.is_empty()
+        && node_describes_call(info, callee)
+    {
+        apply_reference_writes(
+            &resolved_reference_writes,
+            args,
+            info,
+            inst,
+            ssa,
+            callee,
+            state,
+        );
+    }
+
     // Parameter-granularity points-to summary application.
     //
     // Extends the container-store channel above (which catches
@@ -2441,6 +2491,95 @@ pub(super) fn transfer_call(
     }
 
     ControlFlow::Continue(callee_return_abstract)
+}
+
+/// Writes a C++ callee makes through its reference parameters (see
+/// [`crate::summary::ssa_summary::ReferenceWrites`]), applied to the caller's
+/// arguments, which are the objects written.  Taint is only added: what the
+/// argument held before the call may survive a callee that writes it on
+/// some paths only.  When lowering gave the argument's variable a new
+/// definition after the call ([`SsaBody::call_writebacks`]), the write goes
+/// there, so a copy of the variable taken before the call keeps its value;
+/// the old value is written as well only when the callee wrote through a
+/// pointer into storage that copies of it share.  An argument of more than
+/// one name (`buf[i]`) is not an object the summary can name and is left
+/// alone.
+fn apply_reference_writes(
+    writes: &crate::summary::ssa_summary::ReferenceWrites,
+    args: &[SmallVec<[SsaValue; 2]>],
+    info: &NodeInfo,
+    inst: &SsaInst,
+    ssa: &SsaBody,
+    callee: &str,
+    state: &mut SsaTaintState,
+) {
+    let target = |pos: usize| {
+        info.call
+            .arg_uses
+            .get(pos)
+            .filter(|names| names.len() == 1)
+            .and_then(|_| args.get(pos))
+    };
+    // Argument taint before any write of this call.
+    let mut flows: Vec<(usize, VarTaint)> = Vec::new();
+    for &(from, to, caps) in &writes.params {
+        let mut written = VarTaint {
+            caps: Cap::empty(),
+            origins: SmallVec::new(),
+            uses_summary: false,
+        };
+        for &v in args.get(from).map(|a| a.as_slice()).unwrap_or_default() {
+            if let Some(taint) = state.get(v) {
+                written.caps |= taint.caps & caps;
+                for orig in &taint.origins {
+                    push_origin_bounded(&mut written.origins, *orig);
+                }
+            }
+        }
+        if !written.caps.is_empty() {
+            flows.push((to, written));
+        }
+    }
+    for &(to, caps) in &writes.sources {
+        let origin = TaintOrigin {
+            node: inst.cfg_node,
+            source_kind: crate::labels::infer_source_kind(caps, callee),
+            source_span: None,
+        };
+        flows.push((
+            to,
+            VarTaint {
+                caps,
+                origins: SmallVec::from_elem(origin, 1),
+                uses_summary: false,
+            },
+        ));
+    }
+    for (to, written) in flows {
+        // Several reference arguments can name the same variable. Lowering
+        // emits its new definition at the first such position.
+        let written_arg = info
+            .call
+            .reference_out_args
+            .binary_search(&to)
+            .ok()
+            .and_then(|_| info.call.arg_uses.get(to));
+        let mut redefined = false;
+        for (pos, def) in ssa.call_writebacks_of(inst.value) {
+            if pos == to || written_arg.is_some_and(|arg| info.call.arg_uses.get(pos) == Some(arg))
+            {
+                merge_taint_into(state, def, written.caps, &written.origins);
+                redefined = true;
+            }
+        }
+        if redefined && !writes.shared.contains(&to) {
+            continue;
+        }
+        for &v in target(to).map(|a| a.as_slice()).unwrap_or_default() {
+            merge_taint_into(state, v, written.caps, &written.origins);
+            forget_abstract_value(state, v);
+        }
+    }
 }
 
 /// Taint of the arguments at `positions` restricted to values whose variable

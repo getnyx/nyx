@@ -2671,12 +2671,27 @@ pub(in crate::cfg) fn push_node<'a>(
     // whatever the pointer holds, so it must not resolve to an unrelated
     // function that happens to share the name in this or another file.  It
     // names the function the pointer holds when that function is proven.
-    if labels.is_empty()
+    let mut cpp_indirect_call = false;
+    if let Some(cn) = call_ast
         && matches!(lang, "c" | "cpp")
-        && let Some(cn) = call_ast
     {
-        callee =
-            callee.map(|c| super::super::c_function_pointers::spelled_callee(cn, c, lang, code));
+        if labels.is_empty() {
+            callee = callee.map(|c| {
+                let (target, indirect) =
+                    super::super::c_function_pointers::spelled_callee(cn, c, lang, code);
+                cpp_indirect_call = lang == "cpp" && indirect;
+                target
+            });
+        } else if lang == "cpp" {
+            cpp_indirect_call = cn
+                .child_by_field_name("function")
+                .and_then(|function| function.utf8_text(code).ok())
+                .is_some_and(|spelling| {
+                    super::super::c_function_pointers::proven_labeled_cpp_callback(
+                        cn, spelling, code,
+                    )
+                });
+        }
     }
     // A Go call the label rules know only through an import alias
     // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
@@ -2785,6 +2800,11 @@ pub(in crate::cfg) fn push_node<'a>(
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     } = condition_facts(ast, lang, code);
+    let flag_assignments = null_check
+        .as_ref()
+        .filter(|test| test.direct)
+        .and_then(|test| literals::flag_assignments(ast, &test.var, lang, code))
+        .map(Box::new);
 
     // Detect parameterized SQL queries: arg 0 is a string literal with
     // placeholder patterns ($1, ?, %s, :name) and >= 2 args present.
@@ -2986,6 +3006,15 @@ pub(in crate::cfg) fn push_node<'a>(
         Vec::new()
     };
 
+    let arg_bool_literals = if (2..=8).contains(&arg_uses.len())
+        && crate::utils::analysis_options::adaptive_summaries()
+    {
+        call_ast
+            .map(|c| literals::selector_arguments(c, lang, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let arg_bare_names = call_ast.map(extract_arg_bare_name_mask).unwrap_or(0);
     let (arg_projection_mask, out_param_names) = if matches!(lang, "c" | "cpp") {
         call_ast
@@ -3479,6 +3508,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3494,11 +3524,13 @@ pub(in crate::cfg) fn push_node<'a>(
             kwargs,
             kw_arg_positions,
             arg_string_literals,
+            arg_bool_literals,
             arg_string_prefixes,
             arg_bare_names,
             arg_raw_string_mask,
             arg_projection_mask,
             out_param_names,
+            reference_out_args: Vec::new(),
             unevaluated_names,
             destination_uses,
             gate_filters,
@@ -3540,6 +3572,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         js_record_read: None,
         js_record_operand: false,
+        selector_direct_import: false,
         bson_structure: None,
         bson_decode_destination: None,
         python_value,
@@ -3637,6 +3670,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
@@ -3655,6 +3689,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            cpp_indirect_call,
             c_va_format,
             outer_callee,
             callee_span,
@@ -3670,6 +3705,7 @@ pub(in crate::cfg) fn push_node<'a>(
             kwargs,
             kw_arg_positions,
             arg_string_literals,
+            arg_bool_literals,
             arg_string_prefixes,
             arg_const_names,
             arg_bare_names,
@@ -3677,6 +3713,7 @@ pub(in crate::cfg) fn push_node<'a>(
             php_filter_args,
             arg_projection_mask,
             out_param_names,
+            reference_out_args: Vec::new(),
             unevaluated_names,
             arg_zero_literal_mask,
             destination_uses,
@@ -3720,6 +3757,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         js_record_read: None,
         js_record_operand: false,
+        selector_direct_import: false,
         bson_structure: None,
         bson_decode_destination: None,
         python_value,
@@ -3820,6 +3858,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        flag_assignments,
         if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {

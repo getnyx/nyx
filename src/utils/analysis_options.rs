@@ -141,6 +141,8 @@ pub struct AnalysisOptions {
     pub abstract_interpretation: bool,
     /// k=1 context-sensitive inlining for intra-file callees.
     pub context_sensitive: bool,
+    /// Refine return flows of pure selectors from caller arguments.
+    pub adaptive_summaries: bool,
     /// Symbolic-execution pipeline.
     pub symex: SymexOptions,
     /// Demand-driven backwards taint analysis from sinks.
@@ -188,6 +190,7 @@ impl Default for AnalysisOptions {
             constraint_solving: true,
             abstract_interpretation: true,
             context_sensitive: true,
+            adaptive_summaries: true,
             symex: SymexOptions::default(),
             backwards_analysis: false,
             parse_timeout_ms: DEFAULT_PARSE_TIMEOUT_MS,
@@ -245,7 +248,7 @@ pub fn reinstall(opts: AnalysisOptions) {
 /// (`install` / `reinstall`) update the mirror while holding the write
 /// lock, with `HOT_FLAGS` stored last (Release) so a reader that sees the
 /// installed bit also sees the scalar fields.  Bit 3 = `env_sources` is
-/// [`EnvSourcePolicy::Attacker`].
+/// [`EnvSourcePolicy::Attacker`]. Bit 4 enables adaptive summaries.
 static HOT_FLAGS: AtomicU8 = AtomicU8::new(0);
 static HOT_MAX_ORIGINS: AtomicU32 = AtomicU32::new(0);
 static HOT_MAX_POINTSTO: AtomicU32 = AtomicU32::new(0);
@@ -256,7 +259,8 @@ fn publish_hot(opts: &AnalysisOptions) {
     let flags = 1u8
         | (u8::from(opts.constraint_solving) << 1)
         | (u8::from(opts.abstract_interpretation) << 2)
-        | (u8::from(opts.env_sources == EnvSourcePolicy::Attacker) << 3);
+        | (u8::from(opts.env_sources == EnvSourcePolicy::Attacker) << 3)
+        | (u8::from(opts.adaptive_summaries) << 4);
     HOT_FLAGS.store(flags, Ordering::Release);
 }
 
@@ -278,6 +282,7 @@ pub fn current() -> AnalysisOptions {
     AnalysisOptions {
         constraint_solving: env_bool_default("NYX_CONSTRAINT", true),
         abstract_interpretation: env_bool_default("NYX_ABSTRACT_INTERP", true),
+        adaptive_summaries: env_bool_default("NYX_ADAPTIVE_SUMMARIES", true),
         context_sensitive: env_bool_default("NYX_CONTEXT_SENSITIVE", true),
         symex: SymexOptions {
             enabled: env_bool_default("NYX_SYMEX", true),
@@ -306,6 +311,7 @@ fn env_fallback() -> &'static AnalysisOptions {
     FALLBACK.get_or_init(|| AnalysisOptions {
         constraint_solving: env_bool_default("NYX_CONSTRAINT", true),
         abstract_interpretation: env_bool_default("NYX_ABSTRACT_INTERP", true),
+        adaptive_summaries: env_bool_default("NYX_ADAPTIVE_SUMMARIES", true),
         max_origins: env_u32_default("NYX_MAX_ORIGINS", DEFAULT_MAX_ORIGINS).max(MIN_MAX_ORIGINS),
         max_pointsto: env_u32_default("NYX_MAX_POINTSTO", DEFAULT_MAX_POINTSTO)
             .max(MIN_MAX_POINTSTO),
@@ -317,6 +323,11 @@ fn env_fallback() -> &'static AnalysisOptions {
 /// Same value as `current().constraint_solving`, without the per-call env scan.
 pub fn constraint_solving() -> bool {
     hot_flags().map_or_else(|| env_fallback().constraint_solving, |f| f & 2 != 0)
+}
+
+/// Fast access to the active selector policy.
+pub fn adaptive_summaries() -> bool {
+    hot_flags().map_or_else(|| env_fallback().adaptive_summaries, |f| f & 16 != 0)
 }
 
 /// Same value as `current().abstract_interpretation`, without the per-call env scan.
@@ -424,6 +435,7 @@ mod tests {
         assert!(opts.constraint_solving);
         assert!(opts.abstract_interpretation);
         assert!(opts.context_sensitive);
+        assert!(opts.adaptive_summaries);
         assert!(opts.symex.enabled);
         assert!(opts.symex.cross_file);
         assert!(opts.symex.interprocedural);
@@ -474,6 +486,7 @@ mod tests {
             constraint_solving: false,
             abstract_interpretation: true,
             context_sensitive: false,
+            adaptive_summaries: false,
             symex: SymexOptions {
                 enabled: true,
                 cross_file: false,

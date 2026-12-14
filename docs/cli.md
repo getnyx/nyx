@@ -120,6 +120,7 @@ These flags override `[analysis.engine]` in `nyx.local` for a single scan. With 
 | `--constraint-solving` / `--no-constraint-solving` | `constraint_solving` | Skip path-constraint solving; infeasible paths no longer pruned |
 | `--abstract-interp` / `--no-abstract-interp` | `abstract_interpretation` | Skip interval / string / bit abstract domains |
 | `--context-sensitive` / `--no-context-sensitive` | `context_sensitive` | Treat intra-file callees insensitively (summary-only) |
+| `--adaptive-summaries` / `--no-adaptive-summaries` | `adaptive_summaries` | Skip [return flow refinement](advanced-analysis.md#adaptive-summaries) for simple selectors |
 | `--symex` / `--no-symex` | `symex.enabled` | Skip the symex pipeline; no symbolic verdicts or witnesses |
 | `--cross-file-symex` / `--no-cross-file-symex` | `symex.cross_file` | Skip extracting / consulting cross-file SSA bodies |
 | `--symex-interproc` / `--no-symex-interproc` | `symex.interprocedural` | Cap symex frame stack at the entry function |
@@ -499,6 +500,7 @@ Library consumers that have not installed engine options can use the following e
 | `NYX_CONSTRAINT` | `--constraint-solving` |
 | `NYX_ABSTRACT_INTERP` | `--abstract-interp` |
 | `NYX_CONTEXT_SENSITIVE` | `--context-sensitive` |
+| `NYX_ADAPTIVE_SUMMARIES` | `--adaptive-summaries` |
 | `NYX_SYMEX`, `NYX_CROSS_FILE_SYMEX`, `NYX_SYMEX_INTERPROC` | `--symex` and friends |
 | `NYX_SMT` | `--smt` (requires a solver-enabled build) |
 | `NYX_BACKWARDS` | `--backwards-analysis` |

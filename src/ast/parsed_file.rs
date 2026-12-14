@@ -151,6 +151,16 @@ impl<'a> ParsedFile<'a> {
         {
             defaults.apply(source.path, source.bytes, &mut file_cfg);
         }
+        if source.lang_slug == "cpp"
+            && let Some(headers) = &cfg.cpp_reference_headers
+        {
+            headers.apply(
+                source.path,
+                source.tree.root_node(),
+                source.bytes,
+                &mut file_cfg,
+            );
+        }
 
         // Phase 04: when the scan paths produced a project ModuleGraph,
         // resolve this file's imports against it and stash both on the

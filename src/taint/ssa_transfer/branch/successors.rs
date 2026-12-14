@@ -74,6 +74,21 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                 let mut true_state = exit_state.clone();
                 let mut false_state = exit_state.clone();
 
+                if block.phis.len() > 1
+                    && let Some(constraint::ConditionExpr::BoolTest { var, .. }) =
+                        condition.as_deref()
+                {
+                    super::relations::narrow_siblings(
+                        block,
+                        *var,
+                        cond_info,
+                        cfg,
+                        ssa,
+                        &mut true_state,
+                        &mut false_state,
+                    );
+                }
+
                 // Semantic negation not captured by AST-level
                 // `condition_negated` (Python `not in`, TypeCheck `!==`/`!=`,
                 // negative-polarity validator like `isInvalidUrl(x)`).  The

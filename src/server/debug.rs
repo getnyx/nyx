@@ -1960,12 +1960,14 @@ function consume() {
         global.insert_ssa(
             key,
             crate::summary::ssa_summary::SsaFuncSummary {
+                selector: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: crate::labels::Cap::all(),
                 param_to_sink_param: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 java_constant_return_owner: None,
@@ -1996,12 +1998,14 @@ function consume() {
         global.insert_ssa(
             key,
             crate::summary::ssa_summary::SsaFuncSummary {
+                selector: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: crate::labels::Cap::all(),
                 param_to_sink_param: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
                 java_constant_return_owner: None,
@@ -2185,6 +2189,7 @@ async function recentAuditLogs() {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let facts = analyse_body(&body, BodyId(0));

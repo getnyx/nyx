@@ -143,6 +143,7 @@ mod tests {
             field_writes: Default::default(),
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         for ops in blocks {
             let id = BlockId(body.blocks.len() as u32);
@@ -354,6 +355,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -405,6 +407,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -457,6 +460,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -505,6 +509,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -545,6 +550,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -612,6 +618,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -682,6 +689,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -744,6 +752,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -796,6 +805,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -886,6 +896,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
@@ -965,6 +976,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
