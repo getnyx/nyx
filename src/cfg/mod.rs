@@ -148,10 +148,10 @@ mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_format_input;
-mod rust_native_calls;
 pub(crate) mod rust_html_flow;
 mod rust_ldap;
 mod rust_meta_refresh;
+mod rust_native_calls;
 mod rust_query_sinks;
 mod rust_receivers;
 mod rust_redirect_origin;
