@@ -240,6 +240,88 @@ impl ReturnSideEffects {
 /// Node budget for [`return_reaching_param_values`].
 const RETURN_REACH_BUDGET: u32 = 512;
 
+/// Compute all formal-to-return edges together for straight-line functions.
+/// In this fragment each seed is either absent or preserved in full. An
+/// assignment unions its operands, so the same mask describes both the
+/// derived result and the probe's def-use fallback. There are no events,
+/// validation gates or separate return paths to record.
+fn straight_line_return_mask(
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    param_count: usize,
+    destructured: Option<&[Vec<String>]>,
+    aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+) -> Option<u8> {
+    const { assert!(MAX_PROBE_PARAMS <= u8::BITS as usize) };
+    let [block] = ssa.blocks.as_slice() else {
+        return None;
+    };
+    let Terminator::Return(Some(rv)) = block.terminator else {
+        return None;
+    };
+    if !(2..=MAX_PROBE_PARAMS).contains(&param_count)
+        || !block.phis.is_empty()
+        || !block.succs.is_empty()
+        || !ssa.exception_edges.is_empty()
+        || !ssa.field_writes.is_empty()
+        || !ssa.synthetic_externals.is_empty()
+        || aliases.is_some_and(|a| !a.is_empty())
+        || destructured.is_some_and(|slots| slots.iter().any(|s| !s.is_empty()))
+        // On budget exhaustion the scalar probe may keep unrelated formals.
+        || block.body.len() > RETURN_REACH_BUDGET as usize
+    {
+        return None;
+    }
+
+    let mut names = SmallVec::<[&str; MAX_PROBE_PARAMS]>::new();
+    let mut masks = SmallVec::<[u8; 32]>::new();
+    for inst in &block.body {
+        let info = cfg.node_weight(inst.cfg_node)?;
+        // A non-call instruction may still carry call or label metadata.
+        if inst.value.0 as usize != masks.len()
+            || !info.taint.labels.is_empty()
+            || info.call.callee.is_some()
+            || info.call.outer_callee.is_some()
+            || !matches!(
+                info.python_value,
+                None | Some(PythonValue::Name | PythonValue::Other)
+            )
+            || info.literal_arm_value.is_some()
+            || info.bson_structure.is_some()
+            || info.is_eq_with_const
+            || info.yields_number
+            || info.index_read_key.is_some()
+        {
+            return None;
+        }
+        let mask = match &inst.op {
+            SsaOp::Param { index } if *index == names.len() && *index < param_count => {
+                // Scalar probes seed by name, including dotted projections.
+                let name = inst.var_name.as_deref()?;
+                if name.contains('.')
+                    || names.contains(&name)
+                    || ssa.value_defs.get(masks.len())?.var_name.as_deref() != Some(name)
+                {
+                    return None;
+                }
+                names.push(name);
+                1u8 << *index
+            }
+            SsaOp::Assign(uses) => {
+                let mut union = 0;
+                for value in uses {
+                    union |= *masks.get(value.0 as usize)?;
+                }
+                union
+            }
+            SsaOp::Const(_) | SsaOp::Nop => 0,
+            _ => return None,
+        };
+        masks.push(mask);
+    }
+    (names.len() == param_count).then_some(*masks.get(rv.0 as usize)?)
+}
+
 /// Parameter values that can influence the returned value `rv`.
 ///
 /// The per-parameter summary probe runs with one parameter seeded.  When `rv`
@@ -1413,10 +1495,9 @@ fn detect_open_redirect_guarded_passthrough(
 
 /// Extract a precise per-parameter `SsaFuncSummary` from an already-lowered SSA body.
 ///
-/// For each parameter (up to `MAX_PROBE_PARAMS`), runs a taint probe by seeding
-/// that parameter with `Cap::all()` via `global_seed` and observing what caps
-/// survive to return positions and which sinks fire.  A final probe with no params
-/// tainted detects intrinsic source caps.
+/// A baseline probe detects intrinsic source caps. Ordinary probes seed each
+/// parameter (up to `MAX_PROBE_PARAMS`) with `Cap::all()` via `global_seed`.
+/// Simple straight-line bodies evaluate those seeds in one bitset pass.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_ssa_func_summary(
     ssa: &SsaBody,
@@ -1572,12 +1653,24 @@ pub fn extract_ssa_func_summary_full(
     let all_param_values: std::collections::HashSet<SsaValue> =
         param_info.iter().map(|(_, _, v)| *v).collect();
 
+    let return_mask = straight_line_return_mask(
+        ssa,
+        cfg,
+        param_count,
+        formal_destructured_fields,
+        base_aliases,
+    );
+
     // For each return block whose returned value is not itself a parameter:
     // the parameters that value depends on (see
     // [`return_reaching_param_values`]), first stopping at sanitizer calls and
     // then crossing them.  Independent of the probe seed, so computed once.
     // `None` for a walk means it ran out of budget.
-    let reach_by_block: HashMap<usize, ReturnReach> = {
+    let reach_by_block: HashMap<usize, ReturnReach> = if return_mask.is_some() {
+        // Only the unseeded baseline runs, so there are no parameter caps
+        // to collect from its def-use closure.
+        HashMap::new()
+    } else {
         let mut side_effects = ReturnSideEffects::default();
         for block in &ssa.blocks {
             for inst in &block.body {
@@ -2327,8 +2420,19 @@ pub fn extract_ssa_func_summary_full(
     // var_name.  Empty when no parameter is validated.
     let mut validated_params_to_return: SmallVec<[usize; 2]> = SmallVec::new();
 
+    let scalar_params = if let Some(mask) = return_mask {
+        for &(idx, _, _) in &param_info {
+            if mask & (1 << idx) != 0 {
+                param_to_return.push((idx, TaintTransform::Identity));
+            }
+        }
+        &[][..]
+    } else {
+        param_info.as_slice()
+    };
+
     #[cfg(feature = "dynamic")]
-    for &(idx, ref var_name, param_val) in &param_info {
+    for &(idx, ref var_name, param_val) in scalar_params {
         let mut seed = HashMap::new();
         let origin = TaintOrigin {
             node: NodeIndex::new(0), // synthetic origin for probing
@@ -2646,7 +2750,7 @@ pub fn extract_ssa_func_summary_full(
     }
 
     #[cfg(not(feature = "dynamic"))]
-    for &(idx, ref var_name, param_val) in &param_info {
+    for &(idx, ref var_name, param_val) in scalar_params {
         let mut seed = HashMap::new();
         let origin = TaintOrigin {
             node: NodeIndex::new(0), // synthetic origin for probing
@@ -3963,6 +4067,118 @@ mod tests {
     use super::*;
     use crate::state::symbol::SymbolId;
     use crate::taint::domain::PredicateSummary;
+
+    fn lower_summary_example(file: &str, code: &str) -> (Lang, SsaBody, crate::cfg::BodyCfg) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        std::fs::write(&path, code).unwrap();
+        let (file, lang) = crate::ast::build_cfg_for_file(&path, &Default::default())
+            .unwrap()
+            .unwrap();
+        let body = file
+            .bodies
+            .into_iter()
+            .find(|b| !b.meta.params.is_empty())
+            .unwrap();
+        let ssa = crate::ssa::lower_to_ssa_with_params(
+            &body.graph,
+            body.entry,
+            body.meta.name.as_deref(),
+            false,
+            &body.meta.params,
+        )
+        .unwrap();
+        (lang, ssa, body)
+    }
+
+    #[test]
+    fn straight_line_masks_match_scalar_summaries() {
+        for (file, code, expected) in [
+            ("sample.c", "int pick(int a, int b){ return b; }", 2),
+            ("sample.cpp", "int pick(int a, int b){ return b; }", 2),
+            (
+                "sample.go",
+                "package colors\nfunc pick(a, b int) int { return b }",
+                2,
+            ),
+            (
+                "Sample.java",
+                "class Sample { static int pick(int a, int b){return b;} }",
+                2,
+            ),
+            ("sample.php", "<?php function pick($a,$b){return $b;}", 2),
+            ("sample.py", "def pick(a,b):\n    return b\n", 2),
+            ("sample.rb", "def pick(a,b)\n    return b\nend\n", 2),
+            ("sample.rs", "fn pick(a:i32,b:i32)->i32 {return b;}", 2),
+            ("sample.ts", "function pick(a,b){return b;}", 2),
+            ("sample.js", "function first(a,b){return a;}", 1),
+            (
+                "sample.js",
+                "function copy(a,b,c){const tmp = b; return tmp;}",
+                2,
+            ),
+            ("sample.js", "function pair(a,b,c){return [a,c];}", 5),
+            (
+                "sample.js",
+                "function last(a,b,c,d,e,f,g,h){return h;}",
+                128,
+            ),
+            ("sample.js", "function fixed(a,b){return 'same';}", 0),
+            ("sample.js", "function rebind(a,b){a = b; return a;}", 2),
+            (
+                "sample.js",
+                "function saved(a,b){const t = a; a = b; return t;}",
+                1,
+            ),
+            ("sample.js", "function reset(a,b){a = 'same'; return a;}", 0),
+        ] {
+            let (lang, ssa, body) = lower_summary_example(file, code);
+            let params = &body.meta.params;
+            let mask =
+                |fields| straight_line_return_mask(&ssa, &body.graph, params.len(), fields, None);
+            let extract = |fields| {
+                extract_ssa_func_summary(
+                    &ssa,
+                    &body.graph,
+                    &FuncSummaries::default(),
+                    None,
+                    lang,
+                    file,
+                    &crate::state::symbol::SymbolInterner::new(),
+                    params.len(),
+                    None,
+                    None,
+                    Some(params),
+                    fields,
+                    None,
+                )
+            };
+            // An unused sibling forces scalar probing without seeding any
+            // additional SSA value. Compare every field of the summaries.
+            let mut siblings = vec![Vec::new(); params.len()];
+            siblings[0].push("unusedSibling".to_owned());
+            assert_eq!(mask(None), Some(expected), "{code}");
+            assert_eq!(mask(Some(&siblings)), None, "{code}");
+            assert_eq!(extract(None), extract(Some(&siblings)), "{code}");
+        }
+    }
+
+    #[test]
+    fn straight_line_masks_defer_to_probes_for_complex_bodies() {
+        for code in [
+            "function choose(a,b,c){if(a) return b; return c;}",
+            "function combine(a,b){return pair(a,b);}",
+            "function read(a,b){return a.name;}",
+            "function update(a,b){a.name = b; return a;}",
+        ] {
+            let (_, ssa, body) = lower_summary_example("sample.js", code);
+            assert_eq!(
+                straight_line_return_mask(&ssa, &body.graph, body.meta.params.len(), None, None),
+                None,
+                "{code}"
+            );
+        }
+    }
 
     /// The path-safety-validator name grammar recognises the real path
     /// validator idioms and rejects non-path validators (CVE-2026-53956).
