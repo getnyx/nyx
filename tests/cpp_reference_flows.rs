@@ -460,6 +460,31 @@ int run() {
 }
 
 #[test]
+fn reference_call_writes_the_shadowing_binding() {
+    let caller = r#"#include <iostream>
+#include <string>
+#include <stdlib.h>
+static void read_line(std::string &output) {
+    std::getline(std::cin, output);
+}
+int run() {
+    std::string line = "pwd";
+    std::string &outer = line;
+    {
+        std::string line = "date";
+        std::string saved = line;
+        read_line(line);
+        if (outer.empty()) return 1;
+        return system(SINK_ARG.c_str());
+    }
+}
+"#;
+    assert!(!one(&caller.replace("SINK_ARG", "saved")));
+    assert!(!one(&caller.replace("SINK_ARG", "outer")));
+    assert!(one(&caller.replace("SINK_ARG", "line")));
+}
+
+#[test]
 fn second_reference_argument_writes_the_same_variable() {
     let caller = r#"#include <iostream>
 #include <string>

@@ -734,12 +734,25 @@ fn plain_argument(info: &NodeInfo, pos: usize) -> Option<&str> {
     if pos >= 64 || info.call.arg_bare_names & (1 << pos) == 0 {
         return None;
     }
-    match info.call.arg_uses.get(pos).map(Vec::as_slice) {
-        Some([name]) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
-            Some(name.as_str())
+    let [name] = info.call.arg_uses.get(pos)?.as_slice() else {
+        return None;
+    };
+    // The bare-name bit comes from the argument AST. The alias pass can
+    // scope that name to the declaration's byte offset.
+    let ident = match name.split_once('@') {
+        Some((ident, offset))
+            if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            ident
         }
-        _ => None,
-    }
+        Some(_) => return None,
+        None => name,
+    };
+    (!ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(name.as_str())
 }
 
 /// Arguments of standard library calls that bind a reference to a class
