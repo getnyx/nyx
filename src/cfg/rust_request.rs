@@ -644,7 +644,7 @@ pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
 /// Resolve a client constructor's owner in the enclosing module. Block
 /// imports of its root and glob imports can shadow the module binding.
 pub(super) fn reqwest_client_type(at: Node, name: &str, code: &[u8]) -> bool {
-    reqwest_type(
+    external_path(
         at,
         name,
         code,
@@ -653,7 +653,7 @@ pub(super) fn reqwest_client_type(at: Node, name: &str, code: &[u8]) -> bool {
 }
 
 pub(super) fn reqwest_request_type(at: Node, name: &str, code: &[u8]) -> bool {
-    reqwest_type(
+    external_path(
         at,
         name,
         code,
@@ -661,7 +661,13 @@ pub(super) fn reqwest_request_type(at: Node, name: &str, code: &[u8]) -> bool {
     )
 }
 
-fn reqwest_type(at: Node, name: &str, code: &[u8], types: &[&str]) -> bool {
+pub(super) fn html_text_encoder(at: Node, name: &str, code: &[u8]) -> bool {
+    // A qualified path lives in the module namespace. A bare import can
+    // instead be shadowed by a function, closure or function pointer.
+    name.contains("::") && external_path(at, name, code, &["html_escape::encode_text"])
+}
+
+fn external_path(at: Node, name: &str, code: &[u8], known: &[&str]) -> bool {
     let name = name.strip_prefix("::").unwrap_or(name);
     let root = name.split("::").next().unwrap_or(name);
     let mut enclosing = at.parent();
@@ -690,7 +696,7 @@ fn reqwest_type(at: Node, name: &str, code: &[u8], types: &[&str]) -> bool {
     }
     FILE_SCOPE.with_borrow(|scope| {
         !scope.conditional_uses.contains(root)
-            && resolves_to(scope, scope.handler_uses(at), name, types)
+            && resolves_to(scope, scope.handler_uses(at), name, known)
     })
 }
 

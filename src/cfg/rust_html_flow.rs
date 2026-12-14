@@ -53,12 +53,18 @@ pub enum HoleOperand {
     /// function call (`escape(&x)`).
     Value {
         root: String,
-        wrapper: Option<String>,
+        wrapper: Option<HoleWrapper>,
     },
     /// A positional argument of a local function that returns the template.
     Argument(usize),
     /// Anything else.
     Opaque,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoleWrapper {
+    Call(String),
+    HtmlTextEncoder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +137,15 @@ fn bits(s: &str) -> u128 {
 
 fn bit(c: char) -> u128 {
     if c.is_ascii() { 1u128 << (c as u32) } else { 0 }
+}
+
+fn html_text_escape() -> Hop {
+    Hop::Map {
+        mapped: bits("&<>"),
+        written: bits("&amp;ltg"),
+        passed: 0,
+        default_pass: true,
+    }
 }
 
 /// What is known about the characters of a string value.
@@ -225,6 +240,10 @@ impl EscapeFact {
             }
         }
         self
+    }
+
+    pub fn html_text() -> Self {
+        Self::RAW.apply(&html_text_escape())
     }
 
     pub fn has_no(self, chars: &str) -> bool {
@@ -361,7 +380,9 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                     .map(Box::new);
             }
             let template = callee == "format";
-            let chain = callee.contains("replace") || callee.contains("collect");
+            let chain = callee.contains("replace")
+                || callee.contains("collect")
+                || callee.contains("encode_text");
             let ctor = callee.contains("::")
                 && !info
                     .taint
@@ -673,7 +694,8 @@ fn unshadowed_wrappers(
     };
     for hole in &mut template.holes {
         if let HoleOperand::Value {
-            wrapper: Some(w), ..
+            wrapper: Some(HoleWrapper::Call(w)),
+            ..
         } = &mut hole.operand
             && is_shadowed(shadows, w, at)
         {
@@ -1140,6 +1162,17 @@ fn escape_chain(value: Node, code: &[u8], typed_input: bool) -> Option<EscapeCha
             "call_expression" => {
                 let func = node.child_by_field_name("function")?;
                 let args = node.child_by_field_name("arguments")?;
+                if args.named_child_count() == 1
+                    && super::helpers::node_str(func, code)
+                        .filter(|path| path.ends_with("::encode_text"))
+                        .is_some_and(|path| {
+                            super::rust_request::html_text_encoder(node, path, code)
+                        })
+                {
+                    hops.push(html_text_escape());
+                    node = args.named_child(0)?;
+                    continue;
+                }
                 let method = match func.kind() {
                     "field_expression" => {
                         super::helpers::node_str(func.child_by_field_name("field")?, code)?
@@ -1574,8 +1607,20 @@ fn parse_html_template(
                             wrapper: None,
                         } => {
                             let wrapper = first_field(tokens, code)
-                                .and_then(|field| field_wrapper(mac, &root, field, code));
+                                .and_then(|field| field_wrapper(mac, &root, field, code))
+                                .map(HoleWrapper::Call);
                             HoleOperand::Value { root, wrapper }
+                        }
+                        HoleOperand::Value {
+                            root,
+                            wrapper: Some(HoleWrapper::Call(path)),
+                        } if path.ends_with("::encode_text")
+                            && super::rust_request::html_text_encoder(mac, &path, code) =>
+                        {
+                            HoleOperand::Value {
+                                root,
+                                wrapper: Some(HoleWrapper::HtmlTextEncoder),
+                            }
                         }
                         operand => operand,
                     },
@@ -1844,7 +1889,7 @@ fn path_operand(tokens: &[Node], code: &[u8]) -> Option<HoleOperand> {
                 wrapper: None,
             } => Some(HoleOperand::Value {
                 root,
-                wrapper: Some(path),
+                wrapper: Some(HoleWrapper::Call(path)),
             }),
             _ => None,
         };
@@ -2094,6 +2139,58 @@ mod tests {
             .filter(|node| node.call.callee.as_deref() != Some("format"))
             .filter_map(|node| node.rust_html_template.as_deref().cloned())
             .collect()
+    }
+
+    #[test]
+    fn html_text_encoder_records_context_specific_facts() {
+        let fact = EscapeFact::html_text();
+        assert!(fact.meets(Need::Lt));
+        assert!(fact.meets(Need::Gt));
+        assert!(!fact.meets(Need::Quote(b'\'')));
+        assert!(!fact.meets(Need::Url(b'"')));
+        assert!(!fact.meets(Need::ScriptString(b'"')));
+
+        let src = r#"
+            use html_escape as html;
+            fn page(detail: &str) -> String {
+                let escaped = html::encode_text(detail).to_string();
+                let text = format!("<p>{}</p>", html::encode_text(detail));
+                let other = format!("<p>{}</p>", project::encode_text(detail));
+                format!("{}{}{}", escaped, text, other)
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "encoding.rs", None);
+        let mut named = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter_map(|info| info.taint.defines.as_deref().map(|name| (name, info)))
+            .collect::<HashMap<_, _>>();
+        let chain = named
+            .remove("escaped")
+            .unwrap()
+            .rust_escape_chain
+            .as_deref()
+            .unwrap();
+        assert_eq!(chain.hops, [html_text_escape()]);
+        let wrapper = |name| {
+            let info: &crate::cfg::NodeInfo = named[name];
+            let hole = &info.rust_html_template.as_deref().unwrap().holes[0];
+            match &hole.operand {
+                HoleOperand::Value { wrapper, .. } => wrapper.clone(),
+                _ => panic!("expected a wrapped value"),
+            }
+        };
+        assert_eq!(wrapper("text"), Some(HoleWrapper::HtmlTextEncoder));
+        assert_eq!(
+            wrapper("other"),
+            Some(HoleWrapper::Call("project::encode_text".into()))
+        );
     }
 
     #[test]
