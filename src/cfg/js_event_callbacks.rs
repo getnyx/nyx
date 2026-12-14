@@ -1,4 +1,7 @@
 //! Synchronous callback edges for closed, local Node EventEmitter schedules.
+//!
+//! Assumes the standard Node built-in behavior. Locally visible loader aliases,
+//! reflective constructor access, and dynamic code invalidate the proof.
 
 use super::{BodyCfg, EdgeKind, FuncSummaries, NodeInfo, StmtKind};
 use petgraph::Direction::Outgoing;
@@ -108,6 +111,17 @@ fn arguments(node: Node<'_>) -> Option<Vec<Node<'_>>> {
 
 fn optional(node: Node<'_>) -> bool {
     children(node).any(|child| child.kind() == "optional_chain")
+}
+
+fn is_module_exports(reference: Node<'_>, code: &[u8]) -> bool {
+    reference.parent().is_some_and(|member| {
+        member.kind() == "member_expression"
+            && member.child_by_field_name("object") == Some(reference)
+            && member
+                .child_by_field_name("property")
+                .and_then(|property| text(property, code))
+                == Some("exports")
+    })
 }
 
 fn direct_member_call<'a>(reference: Node<'a>, scope: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
@@ -311,23 +325,64 @@ pub(super) fn lower(
     }
     let imports = crate::resolve::walk_js_runtime_imports(root, code);
     let event_imports = |source: &str| matches!(source, "node:events" | "events");
-    if imports
-        .iter()
-        .filter(|raw| event_imports(&raw.source_spec))
-        .count()
-        != 1
-        || !imports.iter().any(|raw| raw.source_spec == "node:events")
-    {
+    // A second module can supply a loader or change the shared prototype.
+    // Limit this proof to a single runtime module binding.
+    if imports.len() != 1 || imports[0].source_spec != "node:events" {
         return;
     }
 
     let mut names: HashMap<&str, Vec<Node<'_>>> = HashMap::new();
     let mut declarators = Vec::new();
+    let mut events_specifiers = 0;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "with_statement" => return,
+            "with_statement" | "import" | "import_require_clause" | "meta_property" => return,
+            "property_identifier" | "string"
+                if text(node, code).is_some_and(|spelling| {
+                    matches!(
+                        spelling.trim_matches(['\'', '"']),
+                        "constructor" | "__proto__" | "getPrototypeOf" | "setPrototypeOf"
+                    )
+                }) =>
+            {
+                return;
+            }
+            "export_statement" if node.child_by_field_name("source").is_some() => return,
+            "import_statement" | "export_statement"
+                if node.child_by_field_name("source").is_some_and(|source| {
+                    text(source, code).is_none_or(|value| value.contains('\\'))
+                }) =>
+            {
+                return;
+            }
+            "string" if simple_string(node, code).is_some_and(event_imports) => {
+                events_specifiers += 1;
+                if events_specifiers > 1 {
+                    return;
+                }
+            }
             "variable_declarator" => declarators.push(node),
+            "type_identifier"
+                if node.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "class"
+                            | "class_declaration"
+                            | "abstract_class_declaration"
+                            | "enum_declaration"
+                            | "internal_module"
+                    ) && parent.child_by_field_name("name") == Some(node)
+                }) =>
+            {
+                let Some(name) = text(node, code) else {
+                    return;
+                };
+                if name.contains('\\') {
+                    return;
+                }
+                names.entry(name).or_default().push(node);
+            }
             "identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern" => {
@@ -336,7 +391,13 @@ pub(super) fn lower(
                 };
                 // Escapes can refer to the same binding under a different
                 // spelling or disguise a direct eval in this scope.
-                if name == "eval" || name.contains('\\') {
+                if name.contains('\\')
+                    || matches!(
+                        name,
+                        "eval" | "Function" | "arguments" | "process" | "global" | "globalThis"
+                    )
+                    || (name == "module" && !is_module_exports(node, code))
+                {
                     return;
                 }
                 names.entry(name).or_default().push(node);
@@ -385,19 +446,21 @@ pub(super) fn lower(
             constructors.insert(text(decl, code).expect("indexed identifier"), decl);
         }
     }
-    if names.get("require").is_some_and(|sites| {
-        sites.iter().all(|&node| {
-            node.parent().is_some_and(|call| {
-                call.kind() == "call_expression"
-                    && call.child_by_field_name("function") == Some(node)
-            })
-        })
-    }) {
-        for node in declarators.iter().copied() {
-            if let Some(alias) = constructor_binding(node, root, code) {
-                constructors.insert(text(alias, code).expect("parsed identifier"), alias);
-            }
+    if let Some(requires) = names.get("require") {
+        // The sole CommonJS load must be the proven constructor binding.
+        // Other loads can obtain a second reference to the shared prototype,
+        // including through a computed module name or an inner scope.
+        if requires.len() != 1 || !constructors.is_empty() {
+            return;
         }
+        let Some(alias) = declarators
+            .iter()
+            .copied()
+            .find_map(|node| constructor_binding(node, root, code))
+        else {
+            return;
+        };
+        constructors.insert(text(alias, code).expect("parsed identifier"), alias);
     }
     constructors.retain(|name, binding| {
         let references = &names[*name];
@@ -523,14 +586,19 @@ mod tests {
     const MODULE_JS: &str = "import { EventEmitter as Emitter } from 'node:events';\n";
 
     fn proof_count(source: &str) -> usize {
+        proof_count_for(
+            source,
+            "javascript",
+            tree_sitter_javascript::LANGUAGE.into(),
+        )
+    }
+
+    fn proof_count_for(source: &str, slug: &str, language: tree_sitter::Language) -> usize {
         let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter::Language::from(
-                tree_sitter_javascript::LANGUAGE,
-            ))
-            .unwrap();
+        parser.set_language(&language).unwrap();
         let tree = parser.parse(source, None).unwrap();
-        let cfg = crate::cfg::build_cfg(&tree, source.as_bytes(), "javascript", "test.js", None);
+        assert!(!tree.root_node().has_error(), "test input did not parse");
+        let cfg = crate::cfg::build_cfg(&tree, source.as_bytes(), slug, "test", None);
         cfg.bodies
             .iter()
             .filter(|body| body.meta.local_event_callback)
@@ -543,6 +611,8 @@ mod tests {
         assert_eq!(proof_count(&format!("{COMMON_JS}{closed}")), 1);
         for suffix in [
             "registerElsewhere(bus);",
+            "const generated = Function('return 1'); generated();",
+            "const generated = (() => null).constructor('return 1'); generated();",
             "if (ready) bus.emit('item', value);",
             "bus.emit(topic, value);",
             "bus.emit('item', ...values);",
@@ -554,6 +624,12 @@ mod tests {
             "bus.on('item', x => observe(x)); bus.emit('item', value);",
             "patchPrototype(new EventEmitter());",
             "const extra = require('node:events');",
+            "require('node:events').EventEmitter.prototype.on = registerElsewhere;",
+            "function alternate() { return require('events'); }",
+            "require('node:' + 'events').EventEmitter.prototype.on = registerElsewhere;",
+            "import('node:' + 'events').then(patch);",
+            "module.require('node:events').EventEmitter.prototype.on = registerElsewhere;",
+            "process.getBuiltinModule('node:' + 'events').EventEmitter.prototype.on = registerElsewhere;",
         ] {
             assert_eq!(
                 proof_count(&format!("{COMMON_JS}{closed}{suffix}")),
@@ -568,6 +644,35 @@ mod tests {
             "import { EventEmitter } from './unrelated'; const bus = new EventEmitter(); bus.on('item', v => observe(v));".into(),
         ] {
             assert_eq!(proof_count(&source), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn node_event_callbacks_reject_typescript_runtime_shadows_and_loader_aliases() {
+        let closed = "const bus = new Emitter(); bus.on('item', v => observe(v));";
+        let count = |source: &str| {
+            proof_count_for(
+                source,
+                "typescript",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            )
+        };
+        assert_eq!(count(&format!("{MODULE_JS}{closed}")), 1);
+        assert_eq!(count(&format!("{MODULE_JS}function run() {{
+            class Emitter {{ on(event: string, callback: (v: string) => void) {{ callback(paint()); }} }}
+            {closed}
+        }}")), 0);
+        for suffix in [
+            r"import alternate = require('node:events');",
+            r"import * as alternate from 'node:events';",
+            r"export * from 'node:events';",
+            "import { createRequire as load } from 'node:module'; const alternate = load(import.meta.url)('node:' + 'events');",
+        ] {
+            assert_eq!(
+                count(&format!("{MODULE_JS}{closed}{suffix}")),
+                0,
+                "{suffix}"
+            );
         }
     }
 
