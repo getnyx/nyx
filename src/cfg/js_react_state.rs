@@ -12,6 +12,10 @@ use tree_sitter::{Node, Tree};
 
 type Declarations<'a> = HashMap<std::borrow::Cow<'a, str>, Vec<(Node<'a>, Node<'a>)>>;
 
+fn is_value_identifier(node: Node) -> bool {
+    matches!(node.kind(), "identifier" | "undefined")
+}
+
 struct Hooks<'a, 'r> {
     code: &'a [u8],
     lang: &'r str,
@@ -56,7 +60,7 @@ impl<'a> Hooks<'a, '_> {
         } else {
             (callee, false)
         };
-        if local.kind() != "identifier" {
+        if !is_value_identifier(local) {
             return false;
         }
         let Some(binding) = self.binding(local) else {
@@ -109,7 +113,7 @@ impl<'a> Hooks<'a, '_> {
         let ([_, state, _, setter, _] | [_, state, _, setter, _, _]) = parts.as_slice() else {
             return None;
         };
-        if state.kind() != "identifier" || setter.kind() != "identifier" {
+        if !is_value_identifier(state) || !is_value_identifier(setter) {
             return None;
         }
         Some((*state, *setter))
@@ -122,7 +126,7 @@ impl<'a> Hooks<'a, '_> {
             return None;
         }
         let value = unwrap_ts_expression_wrappers(*arguments(call)?.first()?);
-        let callback = if value.kind() == "identifier" {
+        let callback = if is_value_identifier(value) {
             if let Some(decl) = self.declared_function(value) {
                 return Some(decl);
             }
@@ -154,7 +158,7 @@ impl<'a> Hooks<'a, '_> {
         let decl = binding.parent()?;
         (decl.kind() == "function_declaration"
             && !descendants(decl.parent()?).any(|n| {
-                n.kind() == "identifier"
+                is_value_identifier(n)
                     && self.binding(n) == Some(binding)
                     && super::js_http_route_proof::h3::write_target(n)
             }))
@@ -176,7 +180,7 @@ impl<'a> Hooks<'a, '_> {
             }
             receiver
         };
-        global.kind() == "identifier" && self.binding(global).is_none()
+        is_value_identifier(global) && self.binding(global).is_none()
     }
 
     fn initializer(&self, read: Node<'a>) -> Option<Node<'a>> {
@@ -190,16 +194,24 @@ impl<'a> Hooks<'a, '_> {
         .flatten()
     }
 
+    fn unbound_undefined(&self, node: Node<'a>) -> bool {
+        node_str(node, self.code)
+            .and_then(super::js_package_calls::js_spelling)
+            .as_deref()
+            == Some("undefined")
+            && self.binding(node).is_none()
+    }
+
     fn setter_argument(&self, mut arg: Node<'a>) -> Option<Node<'a>> {
         for _ in 0..16 {
             arg = unwrap_ts_expression_wrappers(arg);
-            if arg.kind() != "identifier" {
+            if !is_value_identifier(arg) {
                 return Some(arg);
             }
             if let Some(function) = self.declared_function(arg) {
                 return Some(function);
             }
-            if node_str(arg, self.code) == Some("undefined") && self.binding(arg).is_none() {
+            if self.unbound_undefined(arg) {
                 return Some(arg);
             }
             arg = self.initializer(arg)?;
@@ -230,10 +242,9 @@ impl<'a> Hooks<'a, '_> {
         let field = |name| value.child_by_field_name(name);
         let independent = |node| self.independent_result(node, depth);
         match value.kind() {
-            "string" | "number" | "true" | "false" | "null" | "undefined" => true,
-            "identifier" => {
-                node_str(value, self.code) == Some("undefined") && self.binding(value).is_none()
-                    || self.initializer(value).is_some_and(independent)
+            "string" | "number" | "true" | "false" | "null" => true,
+            "identifier" | "undefined" => {
+                self.unbound_undefined(value) || self.initializer(value).is_some_and(independent)
             }
             "member_expression" | "subscript_expression" => self.location(value),
             "template_string" => value
@@ -293,7 +304,7 @@ impl<'a> Hooks<'a, '_> {
         let read = unwrap_ts_expression_wrappers(value);
         let field = |name| read.child_by_field_name(name);
         match read.kind() {
-            "identifier" => {
+            "identifier" | "undefined" => {
                 let Some(init) = self.initializer(read) else {
                     return;
                 };
@@ -426,7 +437,10 @@ pub(super) fn mark<'a>(
     for n in descendants(root) {
         if matches!(
             n.kind(),
-            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern"
+            "identifier"
+                | "undefined"
+                | "type_identifier"
+                | "shorthand_property_identifier_pattern"
         ) && let Some(scope) = value_binding_region(n, code)
             && let Some(name) = node_str(n, code).and_then(super::js_package_calls::js_spelling)
         {
@@ -563,7 +577,7 @@ pub(super) fn mark<'a>(
                         continue;
                     };
                     let mut references = descendants(ast)
-                        .filter(|n| n.kind() == "identifier" && node_str(*n, code) == Some(name));
+                        .filter(|n| is_value_identifier(*n) && node_str(*n, code) == Some(name));
                     if references
                         .next()
                         .is_some_and(|n| hooks.binding(n) == Some(cell.read))
@@ -622,14 +636,14 @@ fn schedule(call: Node, hooks: &Hooks) -> Schedule {
         if matches!(dep.kind(), "string" | "number" | "null" | "true" | "false") {
             continue;
         }
-        let Some(binding) = hooks.binding(dep).filter(|_| dep.kind() == "identifier") else {
+        let Some(binding) = hooks.binding(dep).filter(|_| is_value_identifier(dep)) else {
             return Schedule::Unknown;
         };
         let Some(scope) = value_binding_region(binding, hooks.code) else {
             return Schedule::Unknown;
         };
         if descendants(scope).any(|n| {
-            n.kind() == "identifier"
+            is_value_identifier(n)
                 && hooks.binding(n) == Some(binding)
                 && super::js_http_route_proof::h3::write_target(n)
         }) {
@@ -710,7 +724,7 @@ fn last_writes<'a, 'b>(
         }
         let Some(setter) = call
             .child_by_field_name("function")
-            .filter(|n| n.kind() == "identifier")
+            .filter(|n| is_value_identifier(*n))
             .and_then(|n| hooks.binding(n))
         else {
             continue;
@@ -825,8 +839,8 @@ fn carriers<'a>(mut value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) ->
         let Some(depth) = depth.checked_sub(1) else {
             return false;
         };
-        if node.kind() != "identifier" {
-            for read in descendants(node).filter(|n| n.kind() == "identifier") {
+        if !is_value_identifier(node) {
+            for read in descendants(node).filter(|n| is_value_identifier(*n)) {
                 exact_aliases(read, origin, hooks, depth, seen, found);
             }
             return false;
@@ -856,7 +870,7 @@ fn carriers<'a>(mut value: Node<'a>, origin: Node<'a>, hooks: &Hooks<'a, '_>) ->
     // when the initializer is more than an alias of the origin.
     for _ in 0..16 {
         value = unwrap_ts_expression_wrappers(value);
-        if value.kind() != "identifier" {
+        if !is_value_identifier(value) {
             break;
         }
         let Some((binding, init)) = hooks.binding(value).zip(hooks.initializer(value)) else {
@@ -932,7 +946,7 @@ fn accepting_edge(test: Node, hooks: &Hooks, value: &HashSet<usize>) -> Option<s
     let mut subject = unwrap_ts_expression_wrappers(*arguments(inner)?.first()?);
     let checked = loop {
         subject = match subject.kind() {
-            "identifier" => {
+            "identifier" | "undefined" => {
                 break hooks
                     .binding(subject)
                     .is_some_and(|b| value.contains(&b.start_byte()));
@@ -1253,6 +1267,25 @@ mod tests {
             "write(window.location.hash); write(previous => DOMPurify.sanitize(previous));",
             &["window.location.hash"],
         );
+    }
+
+    #[test]
+    fn only_unbound_undefined_resets_the_previous_value() {
+        assert_exports(
+            "write(window.location.hash); write(undefined => undefined);",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "write(window.location.hash);
+             write(previous => { const undefined = previous; return undefined; });",
+            &["window.location.hash"],
+        );
+        assert_exports(
+            "const undefined = window.location.search; write(undefined);",
+            &["window.location.search"],
+        );
+        assert_exports("write(window.location.hash); write(undefined);", &[]);
+        assert_exports("write(window.location.hash); write(() => undefined);", &[]);
     }
 
     #[test]
