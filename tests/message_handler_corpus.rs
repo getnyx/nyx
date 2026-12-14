@@ -1156,6 +1156,12 @@ mod e2e_phase_20 {
         for (name, value) in stub_harness.endpoints() {
             extra_env.push((name.to_owned(), value));
         }
+        if fixture_dir == "pubsub_python" {
+            // Give the test input and its control separate in-process queues.
+            // The gRPC emulator has dedicated publish, delivery, and ack tests.
+            extra_env.push(("NYX_PUBSUB_ENDPOINT".into(), "loopback://pubsub".into()));
+            extra_env.push(("PUBSUB_EMULATOR_HOST".into(), String::new()));
+        }
         let opts = SandboxOptions {
             backend: nyx_scanner::dynamic::sandbox::SandboxBackend::Process,
             extra_env,
