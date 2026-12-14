@@ -673,3 +673,35 @@ int run() {
         assert!(!one(&caller.replace("SINK_ARG", "unrelated")), "{body}");
     }
 }
+
+#[test]
+fn header_reference_overload_does_not_split_a_pointer_copy() {
+    let caller = r#"#include <stdio.h>
+#include <stdlib.h>
+#include "inspect.hpp"
+BY_VALUE_OVERLOAD
+int run() {
+    char line[64] = "uptime";
+    char *cur = line;
+    char *saved = cur;
+    inspect(cur);
+    fgets(cur, 64, stdin);
+    return system(saved);
+}
+"#;
+    let reference = "#pragma once\nstruct Marker {};\nvoid inspect(Marker &);\n";
+    let by_value = "inline void inspect(char *value) { (void) value; }\n";
+    // The same overload is visible from the caller file or a second header.
+    assert!(command_flow(&[
+        ("main.cpp", &caller.replace("BY_VALUE_OVERLOAD", by_value)),
+        ("inspect.hpp", reference),
+    ]));
+    assert!(command_flow(&[
+        (
+            "main.cpp",
+            &caller.replace("BY_VALUE_OVERLOAD", "#include \"value.hpp\""),
+        ),
+        ("inspect.hpp", reference),
+        ("value.hpp", by_value),
+    ]));
+}

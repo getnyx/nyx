@@ -753,9 +753,13 @@ fn declared_function_name<'a>(declarator: Node<'_>, code: &'a [u8]) -> Option<&'
     None
 }
 
-/// Every function declarator of the file (definitions, prototypes and member
-/// declarations) that takes a reference to a modifiable object, by name.
-fn reference_signatures(root: Node<'_>, code: &[u8]) -> BTreeMap<String, Vec<Signature>> {
+/// Local reference signatures, or all signatures of selected header names
+/// when checking for competing overloads in the caller's file.
+fn reference_signatures(
+    root: Node<'_>,
+    code: &[u8],
+    header_names: Option<&BTreeSet<&str>>,
+) -> BTreeMap<String, Vec<Signature>> {
     let mut out: BTreeMap<String, Vec<Signature>> = BTreeMap::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
@@ -770,8 +774,11 @@ fn reference_signatures(root: Node<'_>, code: &[u8]) -> BTreeMap<String, Vec<Sig
         ) else {
             continue;
         };
-        let sig = Signature::from_parameters(list, code, true);
-        if !sig.references.is_empty() {
+        if header_names.is_some_and(|names| !names.contains(name)) {
+            continue;
+        }
+        let sig = Signature::from_parameters(list, code, header_names.is_none());
+        if header_names.is_some() || !sig.references.is_empty() {
             out.entry(name.to_owned()).or_default().push(sig);
         }
     }
@@ -987,9 +994,6 @@ impl CppReferenceHeaders {
             let Ok(code) = std::fs::read(path) else {
                 continue;
             };
-            if !code.contains(&b'&') {
-                continue;
-            }
             let Some(tree) = parser.parse(&code, None) else {
                 continue;
             };
@@ -1008,14 +1012,22 @@ impl CppReferenceHeaders {
                         .push(Signature::from_parameters(params, &code, false));
                 }
             }
-            if by_name
-                .values()
-                .flatten()
-                .any(|sig| !sig.references.is_empty())
-            {
+            if !by_name.is_empty() {
                 headers.insert(path.clone(), by_name);
             }
         }
+        // A header with only by-value parameters can still declare an
+        // overload of a reference signature in another included header.
+        let reference_names: BTreeSet<_> = headers
+            .values()
+            .flat_map(|by_name| by_name.iter())
+            .filter(|(_, signatures)| signatures.iter().any(|sig| !sig.references.is_empty()))
+            .map(|(name, _)| name.clone())
+            .collect();
+        headers.retain(|_, by_name| {
+            by_name.retain(|name, _| reference_names.contains(name));
+            !by_name.is_empty()
+        });
         (!headers.is_empty()).then_some(Self(headers))
     }
 
@@ -1049,6 +1061,8 @@ impl CppReferenceHeaders {
         if visible.is_empty() {
             return;
         }
+        let header_names = visible.keys().copied().collect();
+        let local_signatures = reference_signatures(root, code, Some(&header_names));
         for body in &mut cfg.bodies {
             if !body.meta.func_key.as_ref().is_some_and(|key| {
                 key.kind == crate::symbol::FuncKind::Function && key.container.is_empty()
@@ -1059,19 +1073,16 @@ impl CppReferenceHeaders {
                 if info.call.outer_callee.is_some() || info.call.receiver.is_some() {
                     continue;
                 }
-                let Some(signatures) = info
-                    .call
-                    .callee
-                    .as_deref()
-                    .and_then(|name| visible.get(name))
-                else {
+                let Some(name) = info.call.callee.as_deref() else {
                     continue;
                 };
+                let Some(signatures) = visible.get(name) else {
+                    continue;
+                };
+                let arity = info.call.arg_uses.len();
                 let mut accepted = signatures
                     .iter()
-                    .filter(|(after, s)| {
-                        *after <= info.ast.span.0 && s.accepts(info.call.arg_uses.len())
-                    })
+                    .filter(|(after, s)| *after <= info.ast.span.0 && s.accepts(arity))
                     .map(|(_, s)| s);
                 let Some(first) = accepted.next() else {
                     continue;
@@ -1082,9 +1093,19 @@ impl CppReferenceHeaders {
                     .copied()
                     .filter(|&pos| plain_argument(info, pos).is_some())
                     .collect();
-                // The gathered declarations of this arity must agree about the slot.
-                for sig in accepted {
+                // Only add positions shared by the visible headers and the
+                // matching declarations in the caller's file.
+                for sig in accepted.chain(
+                    local_signatures
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|sig| sig.accepts(arity)),
+                ) {
                     positions.retain(|pos| sig.references.contains(pos));
+                }
+                if positions.is_empty() {
+                    continue;
                 }
                 positions.append(&mut info.call.reference_out_args);
                 positions.sort_unstable();
@@ -1140,7 +1161,7 @@ fn library_reference_args(callee: &str, args: usize) -> &'static [usize] {
 /// file declares more than once takes the union.
 pub(super) fn mark_reference_arguments(bodies: &mut [super::BodyCfg], root: Node<'_>, code: &[u8]) {
     let signatures = if code.contains(&b'&') {
-        reference_signatures(root, code)
+        reference_signatures(root, code, None)
     } else {
         BTreeMap::new()
     };
