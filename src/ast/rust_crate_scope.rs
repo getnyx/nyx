@@ -666,14 +666,14 @@ struct AuthCargoManifest {
 impl AuthCargoManifest {
     fn new(manifest: &toml::Table) -> Self {
         let mut auth_overrides = cargo_auth_overrides(manifest);
-        auth_overrides.retain(|name| modeled_auth_package(name));
+        auth_overrides.retain(|name| modeled_package(name));
         let mut deps = BTreeMap::new();
         let mut relevant = BTreeSet::new();
         for (name, spec) in cargo_dependency_tables(manifest).flatten() {
             let alias = name.replace('-', "_");
             let package = dependency_package(name, spec);
             let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-            if inherited || modeled_auth_package(&alias) || modeled_auth_package(package) {
+            if inherited || modeled_package(&alias) || modeled_package(package) {
                 relevant.insert(alias.clone());
             }
             let source = default_registry_source(spec).then(|| {
@@ -718,10 +718,18 @@ impl AuthCargoManifest {
     }
 }
 
-fn modeled_auth_package(name: &str) -> bool {
+fn modeled_package(name: &str) -> bool {
     matches!(
         name,
-        "std" | "bcrypt" | "argon2" | "pwhash" | "libpasta" | "tracing" | "log"
+        "std"
+            | "bcrypt"
+            | "argon2"
+            | "pwhash"
+            | "libpasta"
+            | "tracing"
+            | "log"
+            | "libc"
+            | "rusqlite"
     )
 }
 

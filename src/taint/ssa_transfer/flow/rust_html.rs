@@ -5,7 +5,9 @@
 //! rewrite chains between its source and the template. Without such a chain
 //! the `HTML_ESCAPE` capability decides, which proves safety only where
 //! entity escaping does.
-use crate::cfg::rust_html_flow::{EscapeFact, HoleOperand, HtmlTemplate, Need, RendererMacroScope};
+use crate::cfg::rust_html_flow::{
+    EscapeFact, HoleOperand, HoleWrapper, HtmlTemplate, Need, RendererMacroScope,
+};
 use crate::cfg::rust_returned_text::ProjectRead;
 use crate::taint::ssa_transfer::calls::resolve::resolve_callee;
 use crate::taint::ssa_transfer::sinks::labels::defining_inst;
@@ -282,7 +284,7 @@ pub(in crate::taint::ssa_transfer) fn template_verdict(
                                 .is_some_and(|rest| rest.starts_with('.'))
                     })
                 });
-                (value, wrapper.as_deref())
+                (value, wrapper.as_ref())
             }
             HoleOperand::Argument(index) => {
                 let value = match &inst.op {
@@ -307,18 +309,20 @@ pub(in crate::taint::ssa_transfer) fn template_verdict(
             }
             continue;
         };
-        let (fact, html_bit) = match wrapper.map(|w| wrapper_escapes(w, caller, transfer)) {
-            // A local closure or function pointer: the value it returns is
-            // judged as any call the engine cannot resolve, by its taint.
-            _ if wrapper.is_some_and(|w| w.starts_with("(*")) => {
-                (Fact::Unknown, caps.contains(Cap::HTML_ESCAPE))
-            }
-            Some(None) => {
-                verdict = Verdict::Opaque;
-                continue;
-            }
-            Some(Some(true)) => (Fact::Unknown, false),
-            _ => (walk.value(v), caps.contains(Cap::HTML_ESCAPE)),
+        let html_bit = caps.contains(Cap::HTML_ESCAPE);
+        let (fact, html_bit) = match wrapper {
+            Some(HoleWrapper::HtmlTextEncoder) => (Fact::Known(EscapeFact::html_text()), html_bit),
+            // Local closures and function pointers carry taint as unresolved calls.
+            Some(HoleWrapper::Call(w)) if w.starts_with("(*") => (Fact::Unknown, html_bit),
+            Some(HoleWrapper::Call(w)) => match wrapper_escapes(w, caller, transfer) {
+                Some(true) => (Fact::Unknown, false),
+                Some(false) => (walk.value(v), html_bit),
+                None => {
+                    verdict = Verdict::Opaque;
+                    continue;
+                }
+            },
+            None => (walk.value(v), html_bit),
         };
         let hole_verdict = match fact {
             Fact::Known(f) if f.meets(hole.need) => Verdict::Safe,

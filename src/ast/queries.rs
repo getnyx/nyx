@@ -258,6 +258,20 @@ impl ParsedSource<'_> {
         if severity > cfg.scanner.min_severity {
             return None;
         }
+        if meta.id == crate::patterns::rust::crypto::WEAK_RANDOM.id
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::rust::crypto::uses_weak_random(call, self.bytes)
+            })
+        {
+            return None;
+        }
+        if meta.id == crate::patterns::rust::crypto::WEAK_CIPHER.id
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::rust::crypto::uses_weak_cipher(call, self.bytes)
+            })
+        {
+            return None;
+        }
         // Go JWT rules: the query finds the call shape only; the jwt package is
         // resolved through the imports and the call judged in `go_jwt`.
         if crate::patterns::go_jwt::is_rule(meta.id)
@@ -326,6 +340,12 @@ impl ParsedSource<'_> {
         if crate::patterns::go_cookie::is_rule(meta.id)
             && !vuln_node
                 .is_some_and(|n| crate::patterns::go_cookie::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
+        if meta.id == crate::patterns::rust_cookie::RULE_ID
+            && !vuln_node
+                .is_some_and(|n| crate::patterns::rust_cookie::has_insecure_cookie(n, self.bytes))
         {
             return None;
         }

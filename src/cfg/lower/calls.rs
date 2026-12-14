@@ -94,7 +94,16 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
             sinks
         }
 
-        "rust" => rust_fs::nested_sinks(ast, code),
+        "rust" => {
+            let mut sinks = rust_native_calls::nested_sinks(ast, code);
+            let next = rust_query_sinks::nested_sinks(ast, code);
+            if !next.is_empty() {
+                sinks.extend(next);
+                sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));
+                sinks.dedup();
+            }
+            sinks
+        }
         "java" => java_xpath::nested_sinks(ast, code),
         "go" => {
             let mut sinks = language::go::mixed_go_template_sinks(
@@ -115,7 +124,7 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
     let mut last = None;
     for call in nested_sinks {
         if lang == "rust"
-            && let Some(read) = rust_fs::inline_path_read(call, code)
+            && let Some(read) = rust_native_calls::inline_path_read(call, code)
         {
             let node = push_node(
                 g,

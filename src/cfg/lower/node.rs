@@ -80,15 +80,19 @@ pub(in crate::cfg) fn push_node<'a>(
         php_test_in_output,
     } = initial_node_text(ast, header, lang, code);
 
-    // The path call owns the sink span. Its inline request accessor gets a
-    // separate source node, so it must not take over the filesystem callee.
-    let rust_path_call = if lang == "rust" {
-        scope.and_then(|s| rust_fs::statement_sink(s, code))
+    // The native call owns the sink span even when an argument is a second call.
+    let rust_native_sink = if lang == "rust" {
+        scope.and_then(|s| rust_native_calls::statement_sink(s, code))
+    } else {
+        None
+    };
+    let rust_sql_header = if lang == "rust" {
+        scope.and_then(|s| rust_receivers::sqlite_query_condition(s, code))
     } else {
         None
     };
     if let Some((callee, span)) =
-        rust_path_call.and_then(|c| call_node_ident_with_span(c, lang, code))
+        rust_native_sink.and_then(|(call, _)| call_node_ident_with_span(call, lang, code))
     {
         text = callee;
         inner_text_span = Some(span);
@@ -105,8 +109,8 @@ pub(in crate::cfg) fn push_node<'a>(
     if h3_query.is_some() {
         labels.push(DataLabel::Source(Cap::all()));
     }
-    if rust_path_call.is_some() {
-        labels.push(DataLabel::Sink(Cap::FILE_IO));
+    if let Some((_, cap)) = rust_native_sink {
+        labels.push(DataLabel::Sink(cap));
     }
     let express_end_html_sink = matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "res.end"
@@ -210,7 +214,16 @@ pub(in crate::cfg) fn push_node<'a>(
             labels.push(DataLabel::Sink(Cap::XPATH_INJECTION));
         }
     }
-
+    let rust_query_sink = (lang == "rust")
+        .then(|| scope.and_then(|root| rust_query_sinks::statement_sink(root, code)))
+        .flatten();
+    if let Some((call, cap, _)) = rust_query_sink
+        && let Some((callee, span)) = call_node_ident_with_span(call, lang, code)
+    {
+        text = callee;
+        inner_text_span = Some(span);
+        labels.push(DataLabel::Sink(cap));
+    }
     // `let v: Box<dyn Plugin> = toml::from_str(&s)?;` picks the concrete type
     // from the document exactly like the turbofish form, but the dyn target
     // sits on the declaration, not in the callee text.
@@ -927,7 +940,11 @@ pub(in crate::cfg) fn push_node<'a>(
     }
 
     // Hoist call-node lookup: reused for gated sinks and arg_uses.
-    let mut call_ast = java_xpath_call.or_else(|| scope.and_then(|s| find_call_node(s, lang)));
+    let mut call_ast = java_xpath_call
+        .or(rust_native_sink.map(|(call, _)| call))
+        .or(rust_sql_header)
+        .or(rust_query_sink.map(|(call, _, _)| call))
+        .or_else(|| scope.and_then(|s| find_call_node(s, lang)));
     if lang == "python"
         && let Some((start, end)) = inner_callee_span
         && let Some(inner) = ast.descendant_for_byte_range(start, end)
@@ -1152,6 +1169,33 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sink(Cap::DESERIALIZE));
     }
 
+    // The reaching-use filter applies to this whole node. A sink hoisted
+    // from another tuple element must keep reading its own operands.
+    let axum_html_body = if lang == "rust"
+        && kind == StmtKind::Call
+        && !labels.iter().any(|label| {
+            matches!(label, DataLabel::Sink(caps) if !caps.difference(Cap::HTML_ESCAPE).is_empty())
+        })
+    {
+        call_ast.and_then(|call| rust_html_flow::axum_html_tuple_body(call, code))
+    } else {
+        None
+    };
+    if let Some(body) = axum_html_body {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        collect_idents_with_paths(body, code, &mut names, &mut paths);
+        paths.extend(names);
+        sink_reaching_uses = Some(paths);
+        if !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+            labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+        }
+    }
+
+    let reqwest_execute_destination = (lang == "rust")
+        .then(|| call_ast.and_then(|call| rust_reqwest::execute_destination(call, code)))
+        .flatten();
+
     // Gated sinks: argument-sensitive classification (e.g., setAttribute).
     // Runs for any node containing a classifiable call, regardless of StmtKind.
     //
@@ -1182,6 +1226,7 @@ pub(in crate::cfg) fn push_node<'a>(
     }
     let mut sink_payload_args = go_log_positions
         .or(java_response_format_payload)
+        .or_else(|| rust_query_sink.map(|(_, _, slot)| vec![slot]))
         .or_else(|| {
             (java_batch_sink
                 || java_xpath_call.is_some()
@@ -1288,9 +1333,18 @@ pub(in crate::cfg) fn push_node<'a>(
             {
                 matches.push(compiler);
             }
-            if rust_path_call == Some(cn) {
+            if let Some((call, cap)) = rust_native_sink
+                && call == cn
+            {
                 matches.push(crate::labels::GateMatch {
-                    label: DataLabel::Sink(Cap::FILE_IO),
+                    label: DataLabel::Sink(cap),
+                    payload_args: &[0],
+                    object_destination_fields: &[],
+                });
+            }
+            if rust_sql_header == Some(cn) {
+                matches.push(crate::labels::GateMatch {
+                    label: DataLabel::Sink(Cap::SQL_QUERY),
                     payload_args: &[0],
                     object_destination_fields: &[],
                 });
@@ -2044,6 +2098,7 @@ pub(in crate::cfg) fn push_node<'a>(
     }
 
     let rust_shell_sink = lang == "rust"
+        && !rust_native_sink.is_some_and(|(_, cap)| cap == Cap::SHELL_ESCAPE)
         && labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
@@ -2779,9 +2834,12 @@ pub(in crate::cfg) fn push_node<'a>(
         || sqlite_prepare_sink.is_some()
         || django_html_write_payload.is_some()
         || java_xpath_call.is_some()
+        || rust_query_sink.is_some()
         || xpath_gate_labelled
         || pathlib_operand.is_some()
-        || go_template_inputs.is_some())
+        || go_template_inputs.is_some()
+        || axum_html_body.is_some()
+        || reqwest_execute_destination.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
@@ -2793,6 +2851,20 @@ pub(in crate::cfg) fn push_node<'a>(
         && let Some(tree) = nested_calls.as_mut()
     {
         tree.sink_inputs = spans.to_vec();
+    }
+    if let Some(body) = axum_html_body
+        && let Some(tree) = nested_calls.as_mut()
+    {
+        tree.sink_inputs.push((body.start_byte(), body.end_byte()));
+    }
+
+    if let (Some(destination), Some(call), Some(tree)) =
+        (reqwest_execute_destination, call_ast, nested_calls.as_mut())
+        && call.start_byte() <= destination.start_byte()
+        && destination.end_byte() <= call.end_byte()
+    {
+        tree.sink_inputs
+            .push((destination.start_byte(), destination.end_byte()));
     }
 
     let ConditionFacts {
@@ -2922,6 +2994,18 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    if let Some((call, _, slot)) = rust_query_sink
+        && let Some(payload) = arg_uses.get_mut(slot)
+        && let Some(arg) = call.child_by_field_name("arguments").and_then(|args| {
+            args.named_children(&mut args.walk())
+                .filter(|arg| !arg.is_extra())
+                .nth(slot)
+        })
+    {
+        payload.extend(literals::extract_rust_format_macro_named_idents_in(
+            arg, code,
+        ));
+    }
     #[cfg(not(feature = "dynamic"))]
     let python_value = if let Some(predicate) = python_predicate {
         arg_uses = predicate.arg_uses;
@@ -2971,17 +3055,28 @@ pub(in crate::cfg) fn push_node<'a>(
         arg_uses.push(paths);
     }
     if lang == "rust"
-        && let Some(call) = call_ast.filter(|c| rust_fs::is_path_sink(*c))
+        && let Some(call) = call_ast.filter(|c| rust_native_calls::is_path_sink(*c))
         && let Some(path_uses) = arg_uses.first_mut()
     {
-        if let Some(values) = rust_fs::path_value_uses(call, code) {
+        if let Some(values) = rust_native_calls::path_value_uses(call, code) {
             *path_uses = values;
         }
-        if let Some(read) = rust_fs::inline_path_read(call, code) {
+        if let Some(read) = rust_native_calls::inline_path_read(call, code) {
             let binding = format!("__nyx_fs_path_{}", read.start_byte());
             path_uses.push(binding.clone());
             uses.push(binding);
         }
+    }
+    if let Some(destination) = reqwest_execute_destination {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        collect_idents_with_paths(destination, code, &mut names, &mut paths);
+        paths.extend(names);
+        // The call's request is still argument zero. Only its URL feeds the
+        // separate SSRF payload position, even if a header/body is pre-emitted.
+        uses.extend(paths.iter().cloned());
+        arg_uses.resize_with(2, Vec::new);
+        arg_uses[1] = paths;
     }
     // String-literal values at each positional argument, parallel to
     // `arg_uses`.  Populated whenever there is a call AST so downstream
@@ -3129,6 +3224,8 @@ pub(in crate::cfg) fn push_node<'a>(
         && !rust_call_rebound
         && pathlib_operand.is_none()
         && go_template_inputs.is_none()
+        && axum_html_body.is_none()
+        && reqwest_execute_destination.is_none()
     {
         call_ast
             .map(|cn| has_only_literal_args(cn, code))

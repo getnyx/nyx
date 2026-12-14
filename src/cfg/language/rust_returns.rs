@@ -479,6 +479,7 @@ pub(in crate::cfg) fn collect_standard_names(root: Node, code: &[u8]) {
                         | "to_string"
                         | "to_owned"
                         | "into"
+                        | "matches"
                 ))
             && (in_binding
                 || n.parent().is_some_and(|p| {
