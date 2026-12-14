@@ -324,6 +324,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             param_types: Vec::new(),
             param_destructured_fields: Vec::new(),
             param_count: 0,
+            local_event_callback: false,
             span: (0, code.len()),
             parent_body_id: None,
             func_key: None,
@@ -348,6 +349,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             param_types: Vec::new(),
             param_destructured_fields: Vec::new(),
             param_count: 0,
+            local_event_callback: false,
             span: (0, code.len()),
             parent_body_id: None,
             func_key: None,
@@ -367,6 +369,9 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     // Nested functions are pushed before their parents during build_sub,
     // so the Vec may be out of order before this sort.
     bodies.sort_by_key(|b| b.meta.id);
+    if is_js_ts_lang(lang) {
+        js_event_callbacks::lower(&mut bodies, &mut summaries, tree.root_node(), code, lang);
+    }
     if lang == "python" {
         python_returned_closure::resolve_calls(&mut bodies, tree.root_node(), code);
     }
