@@ -1,7 +1,7 @@
 use clap::Parser;
 use console::style;
 use directories::ProjectDirs;
-use nyx_scanner::cli::Cli;
+use nyx_scanner::cli::{Cli, Commands};
 use nyx_scanner::commands;
 use nyx_scanner::errors::NyxResult;
 use nyx_scanner::fmt;
@@ -47,7 +47,10 @@ fn run() -> NyxResult<()> {
         return Ok(());
     }
 
-    let cli = Cli::parse();
+    let command = match Cli::parse().command {
+        Commands::SeverityAssess(args) => return commands::severity_assess::execute(args),
+        command => command,
+    };
 
     let proj_dirs =
         ProjectDirs::from("", "", "nyx").ok_or("Unable to determine project directories")?;
@@ -67,7 +70,7 @@ fn run() -> NyxResult<()> {
 
     let (mut config, config_note) = Config::load(config_dir)?;
 
-    let explicit_quiet = config.output.quiet || cli.command.quiet_requested();
+    let explicit_quiet = config.output.quiet || command.quiet_requested();
     init_tracing(explicit_quiet);
     tracing::debug!("CLI starting up");
 
@@ -76,16 +79,16 @@ fn run() -> NyxResult<()> {
         .build_global()
         .expect("set rayon stack size");
 
-    let is_serve = cli.command.is_serve();
-    let is_info = cli.command.is_informational();
-    let quiet = explicit_quiet || cli.command.is_structured_output(&config);
+    let is_serve = command.is_serve();
+    let is_info = command.is_informational();
+    let quiet = explicit_quiet || command.is_structured_output(&config);
 
     // Report custom configuration for commands that print status messages.
     if let Some(note) = config_note.filter(|_| !quiet && !is_info) {
         eprint!("{note}");
     }
 
-    commands::handle_command(cli.command, database_dir, config_dir, &mut config)?;
+    commands::handle_command(command, database_dir, config_dir, &mut config)?;
 
     // "Finished in" is useful for long scans but pure noise on fast paths
     // (small repos, `index status`, `clean` etc.).  Suppress it under a

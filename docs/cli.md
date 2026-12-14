@@ -10,6 +10,19 @@ nyx --help
 
 ---
 
+## `nyx severity-assess`
+
+Apply a local model to a saved JSON scan and its reviewed evidence.
+
+```sh
+nyx severity-assess --input scan.json --evidence evidence.json --model model.json
+```
+
+See [neural severity assessment](severity-assessment.md) for the evidence
+format, decision thresholds, and model training.
+
+---
+
 ## `nyx scan`
 
 Scan a directory or a single source file.
