@@ -1174,7 +1174,14 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sink(Cap::DESERIALIZE));
     }
 
-    let axum_html_body = if lang == "rust" && kind == StmtKind::Call {
+    // The reaching-use filter applies to this whole node. A sink hoisted
+    // from another tuple element must keep reading its own operands.
+    let axum_html_body = if lang == "rust"
+        && kind == StmtKind::Call
+        && !labels.iter().any(|label| {
+            matches!(label, DataLabel::Sink(caps) if !caps.difference(Cap::HTML_ESCAPE).is_empty())
+        })
+    {
         call_ast.and_then(|call| rust_html_flow::axum_html_tuple_body(call, code))
     } else {
         None

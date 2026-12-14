@@ -2235,6 +2235,78 @@ mod tests {
     }
 
     #[test]
+    fn axum_tuple_preserves_the_sink_in_a_header_expression() {
+        let src = r#"
+            use axum::response::IntoResponse;
+            fn status(result: std::io::Result<()>) -> &'static str {
+                if result.is_ok() { "saved" } else { "unavailable" }
+            }
+            fn html(path: &str) -> impl IntoResponse {
+                return ([ ("content-type", "text/html"),
+                          ("x-status", status(std::fs::write(path, b""))) ], "done").into_response();
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "response.rs", None);
+        assert!(
+            cfg.bodies
+                .iter()
+                .flat_map(|body| body.graph.node_weights())
+                .any(|info| {
+                    info.kind == crate::cfg::StmtKind::Call
+                        && info.taint.labels.contains(&DataLabel::Sink(Cap::FILE_IO))
+                        && info
+                            .call
+                            .sink_reaching_uses
+                            .as_ref()
+                            .is_some_and(|uses| uses.iter().any(|name| name == "path"))
+                })
+        );
+    }
+
+    #[test]
+    fn qualified_html_encoder_requires_an_external_type_namespace() {
+        let src = r#"
+            fn page(detail: &str) -> String {
+                union html_escape { unused: u8 }
+                impl html_escape {
+                    fn encode_text(text: &str) -> String { text.to_owned() }
+                }
+                format!("<p>{}</p>", html_escape::encode_text(detail))
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "encoding.rs", None);
+        let templates: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter_map(|info| info.rust_html_template.as_deref())
+            .collect();
+        assert!(!templates.is_empty());
+        for template in templates {
+            let [hole] = template.holes.as_slice() else {
+                panic!("expected one template substitution");
+            };
+            assert_eq!(
+                hole.operand,
+                HoleOperand::Value {
+                    root: "detail".to_owned(),
+                    wrapper: Some(HoleWrapper::Call("html_escape::encode_text".to_owned())),
+                }
+            );
+        }
+    }
+
+    #[test]
     fn local_renderer_maps_context_to_argument_position() {
         let templates = renderer_templates(
             r#"

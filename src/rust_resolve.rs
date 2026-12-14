@@ -374,7 +374,17 @@ pub(crate) fn external_api_path(
     src: &[u8],
     crates: &[&str],
 ) -> Option<String> {
-    let mut path: String = path.utf8_text(src).ok()?.split_whitespace().collect();
+    external_api_name(site, path.utf8_text(src).ok()?, src, crates)
+}
+
+/// Resolve a path assembled from syntax tokens, such as inside a macro.
+pub(crate) fn external_api_name(
+    site: Node,
+    path: &str,
+    src: &[u8],
+    crates: &[&str],
+) -> Option<String> {
+    let mut path: String = path.split_whitespace().collect();
     let mut scope = site;
     let mut expansions = 0;
     loop {

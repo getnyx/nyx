@@ -647,63 +647,27 @@ pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
     })
 }
 
-/// Resolve a client constructor's owner in the enclosing module. Block
-/// imports of its root and glob imports can shadow the module binding.
+/// Resolve a client constructor's owner in the enclosing lexical scope.
 pub(super) fn reqwest_client_type(at: Node, name: &str, code: &[u8]) -> bool {
-    external_path(
-        at,
-        name,
-        code,
-        &["reqwest::Client", "reqwest::blocking::Client"],
+    matches!(
+        crate::rust_resolve::external_api_name(at, name, code, &["reqwest"]).as_deref(),
+        Some("reqwest::Client" | "reqwest::blocking::Client")
     )
 }
 
 pub(super) fn reqwest_request_type(at: Node, name: &str, code: &[u8]) -> bool {
-    external_path(
-        at,
-        name,
-        code,
-        &["reqwest::Request", "reqwest::blocking::Request"],
+    matches!(
+        crate::rust_resolve::external_api_name(at, name, code, &["reqwest"]).as_deref(),
+        Some("reqwest::Request" | "reqwest::blocking::Request")
     )
 }
 
 pub(super) fn html_text_encoder(at: Node, name: &str, code: &[u8]) -> bool {
     // A qualified path lives in the module namespace. A bare import can
     // instead be shadowed by a function, closure or function pointer.
-    name.contains("::") && external_path(at, name, code, &["html_escape::encode_text"])
-}
-
-fn external_path(at: Node, name: &str, code: &[u8], known: &[&str]) -> bool {
-    let name = name.strip_prefix("::").unwrap_or(name);
-    let root = name.split("::").next().unwrap_or(name);
-    let mut enclosing = at.parent();
-    while let Some(node) = enclosing {
-        if node.kind() == "block" {
-            let imports = crate::rust_resolve::parse_scope_uses(code, node);
-            if imports.aliases.contains_key(root)
-                || !imports.wildcards.is_empty()
-                || node.named_children(&mut node.walk()).any(|item| {
-                    matches!(
-                        item.kind(),
-                        "mod_item" | "struct_item" | "type_item" | "enum_item"
-                    ) && item
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(code).ok())
-                        == Some(root)
-                })
-            {
-                return false;
-            }
-        }
-        if node.kind() == "function_item" && type_parameter_shadows(node, name, code) {
-            return false;
-        }
-        enclosing = node.parent();
-    }
-    FILE_SCOPE.with_borrow(|scope| {
-        !scope.conditional_uses.contains(root)
-            && resolves_to(scope, scope.handler_uses(at), name, known)
-    })
+    name.contains("::")
+        && crate::rust_resolve::external_api_name(at, name, code, &["html_escape"]).as_deref()
+            == Some("html_escape::encode_text")
 }
 
 /// A tuple has no inherent `into_response` method. Axum supplies it through
