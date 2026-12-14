@@ -73,6 +73,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+pub(super) use summary_extract::extract_ssa_func_summary_with_constants;
 pub(crate) use summary_extract::{MAX_PROBE_PARAMS, detect_path_confined_return};
 pub use summary_extract::{extract_ssa_func_summary, extract_ssa_func_summary_full};
 

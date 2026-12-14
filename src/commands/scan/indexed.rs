@@ -826,7 +826,7 @@ pub fn scan_with_index_parallel_observer(
     // `GlobalSummaries::install_hierarchy` and
     // `GlobalSummaries::resolve_callee_widened`.
     global_summaries.install_hierarchy();
-    let (call_graph, cg_analysis) = build_and_analyse_call_graph(&global_summaries);
+    let (call_graph, cg_analysis) = build_and_analyse_call_graph(&global_summaries, cfg)?;
     global_summaries.install_called_keys(&call_graph);
     log_unresolved_callees(&call_graph);
     if let Some(p) = progress {

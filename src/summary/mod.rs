@@ -1884,6 +1884,40 @@ impl GlobalSummaries {
         keys
     }
 
+    /// Record the answer rather than every unrelated constructor and its body.
+    pub(crate) fn has_constructor(&self, lang: Lang, class: &str) -> bool {
+        let found = self
+            .by_lang_name
+            .get(lang, "__init__")
+            .iter()
+            .any(|key| key.container.rsplit("::").next() == Some(class));
+        deps::note_named(
+            || NamedRead::HasConstructor(lang, class.to_owned()),
+            || deps::fp_bool(found),
+        );
+        found
+    }
+
+    /// For callers that already require an exact arity. Overload resolution
+    /// that also considers variadic candidates must use the full index.
+    pub(crate) fn keys_with_arity(
+        &self,
+        lang: Lang,
+        name: &str,
+        arity: usize,
+    ) -> impl Iterator<Item = &FuncKey> {
+        let keys = self
+            .by_lang_name
+            .get(lang, name)
+            .iter()
+            .filter(move |key| key.arity == Some(arity));
+        deps::note_named(
+            || NamedRead::LangNameArity(lang, name.to_owned(), arity),
+            || deps::fp_keys(keys.clone()),
+        );
+        keys
+    }
+
     /// Rust-only lookup by `(module_path, name)`.
     ///
     /// Returns every candidate that was inserted with a matching module
@@ -3733,6 +3767,12 @@ impl deps::DepOracle for GlobalSummaries {
     fn named_fp(&self, read: &NamedRead) -> Fp {
         match read {
             NamedRead::LangName(lang, name) => deps::fp_keys(self.by_lang_name.get(*lang, name)),
+            NamedRead::HasConstructor(lang, class) => {
+                deps::fp_bool(self.has_constructor(*lang, class))
+            }
+            NamedRead::LangNameArity(lang, name, arity) => {
+                deps::fp_keys(self.keys_with_arity(*lang, name, *arity))
+            }
             NamedRead::Qualified(lang, q) => deps::fp_keys(self.by_lang_qualified.get(*lang, q)),
             NamedRead::RustModule(module_path, name) => deps::fp_keys(
                 self.by_rust_module

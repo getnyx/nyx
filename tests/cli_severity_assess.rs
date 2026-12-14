@@ -82,6 +82,7 @@ fn automatically_adjusts_standalones_and_rolls_up_exact_confirmed_critical_group
         assessment["critical_groups"][0]["effective_severity"],
         "Critical"
     );
+    assert_eq!(assessment["critical_groups"][0]["model_corroborated"], true);
     assert_eq!(fs::read(&scan).unwrap(), before);
 }
 
@@ -204,11 +205,11 @@ fn a_biased_model_needs_evidence_and_abstentions_preserve_critical_adjudication(
     };
     assert_eq!(tier("stable-ab54a98ceb1f0ad2"), "Low");
     assert_eq!(tier("lower"), "Medium");
-    assert_eq!(assessment["critical_groups"], json!([]));
-    assert_eq!(
-        assessment["confirmed_critical_groups_not_applied"][0]["reviewed_severity"],
-        "Critical"
-    );
+    let groups = assessment["critical_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["finding_ids"], json!(["lower", "raise"]));
+    assert_eq!(groups[0]["effective_severity"], "Critical");
+    assert_eq!(groups[0]["model_corroborated"], false);
     assert_eq!(
         assessment["model_blake3"],
         blake3::hash(&fs::read(&model).unwrap())

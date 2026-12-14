@@ -1,148 +1,112 @@
-use std::collections::HashMap;
+use smallvec::SmallVec;
 
+use super::const_prop::inst_uses_each;
 use super::ir::*;
 use crate::cfg::Cfg;
 use crate::labels::DataLabel;
 
-/// Eliminate dead definitions from an SSA body.
+/// Remove unused definitions and return the number removed.
 ///
-/// A definition is dead if its SsaValue has zero uses across the entire body,
-/// except for instructions that must be preserved:
-/// - `Source` (taint origin, must survive for correctness)
-/// - `Call` (may have side effects)
-/// - `CatchParam` (exception binding)
-/// - Instructions whose CFG node has Sink labels (sink detection relies on them)
-///
-/// Returns the number of instructions removed.
+/// Count each operand occurrence once, then follow zero-use definitions back
+/// to their operands. This preserves the fixed point of repeated deletion,
+/// including cycles whose only remaining uses are internal to the cycle.
 pub fn eliminate_dead_defs(body: &mut SsaBody, cfg: &Cfg) -> usize {
-    let mut total_removed = 0;
-
-    // Iterate until no more removals (removing a def may make its operands dead)
-    loop {
-        let use_counts = build_use_counts(body);
-        let mut removed_this_pass = 0;
-
-        for block in &mut body.blocks {
-            // Remove dead body instructions
-            let before = block.body.len();
-            block.body.retain(|inst| !is_dead(inst, &use_counts, cfg));
-            removed_this_pass += before - block.body.len();
-
-            // Remove dead phi instructions
-            let before_phis = block.phis.len();
-            block.phis.retain(|inst| !is_dead(inst, &use_counts, cfg));
-            removed_this_pass += before_phis - block.phis.len();
+    let mut uses = vec![0usize; body.num_values()];
+    let mut defs = vec![None; body.num_values()];
+    let mut count_use = |v: SsaValue| {
+        if let Some(count) = uses.get_mut(v.0 as usize) {
+            *count += 1;
         }
-
-        total_removed += removed_this_pass;
-        if removed_this_pass == 0 {
-            break;
-        }
-    }
-
-    total_removed
-}
-
-/// Build a map of SsaValue → number of uses across all instructions and
-/// block terminators.
-///
-/// Terminator uses must be counted: `Terminator::Return(rv)` references the
-/// returned value and `Terminator::Branch { condition, .. }` references the
-/// condition variable.  Without counting these, a value used solely by a
-/// terminator (the canonical case for short helpers like
-/// `def f(s): return s`) is judged dead, and DCE strips every instruction
-/// in the body, leaving empty blocks whose terminators reference
-/// nonexistent SsaValues, breaking downstream analyses (per-return-path
-/// PathFact narrowing, inline-summary extraction, etc.).
-fn build_use_counts(body: &SsaBody) -> HashMap<SsaValue, usize> {
-    let mut counts: HashMap<SsaValue, usize> = HashMap::new();
+    };
 
     for block in &body.blocks {
-        for inst in block.phis.iter().chain(block.body.iter()) {
-            for v in inst_used_values(inst) {
-                *counts.entry(v).or_insert(0) += 1;
-            }
+        for inst in block.phis.iter().chain(&block.body) {
+            defs[inst.value.0 as usize] = Some(inst);
+            inst_uses_each(inst, |v, _| count_use(v));
         }
-        for v in terminator_used_values(&block.terminator) {
-            *counts.entry(v).or_insert(0) += 1;
+        // A terminator can be the only reader of a return value or condition.
+        terminator_uses_each(&block.terminator, &mut count_use);
+    }
+
+    // Value IDs stay stable across optimizations. A previous pass may have
+    // removed an instruction without removing its slot in value_defs.
+    let mut pending = SmallVec::<[SsaValue; 16]>::new();
+    for (id, &count) in uses.iter().enumerate() {
+        if count == 0 && defs[id].is_some() {
+            pending.push(SsaValue(id as u32));
         }
     }
 
-    counts
+    let mut removed = 0;
+    while let Some(value) = pending.pop() {
+        let id = value.0 as usize;
+        let Some(inst) = defs[id] else { continue };
+        if must_preserve(inst, cfg) {
+            // Treat protection as a permanent use. Its operands stay counted.
+            uses[id] = 1;
+            continue;
+        }
+
+        removed += 1;
+        inst_uses_each(inst, |v, _| {
+            if let Some(count) = uses.get_mut(v.0 as usize) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.push(v);
+                }
+            }
+        });
+    }
+
+    if removed != 0 {
+        let keep = |inst: &SsaInst| uses[inst.value.0 as usize] != 0;
+        for block in &mut body.blocks {
+            block.body.retain(keep);
+            block.phis.retain(keep);
+        }
+    }
+    removed
 }
 
-#[cfg(feature = "dynamic")]
-/// Get all SSA values used by a block terminator.
-fn terminator_used_values(term: &Terminator) -> Vec<SsaValue> {
+fn terminator_uses_each(term: &Terminator, mut visit: impl FnMut(SsaValue)) {
     use crate::constraint::lower::{ConditionExpr, Operand};
     match term {
-        Terminator::Return(Some(rv)) => vec![*rv],
-        Terminator::Return(None) => Vec::new(),
+        Terminator::Return(Some(rv)) => visit(*rv),
         Terminator::Branch { condition, .. } => match condition.as_deref() {
-            Some(ConditionExpr::BoolTest { var, .. }) => vec![*var],
-            Some(ConditionExpr::NullCheck { var, .. }) => vec![*var],
-            Some(ConditionExpr::TypeCheck { var, .. }) => vec![*var],
+            Some(ConditionExpr::BoolTest { var, .. })
+            | Some(ConditionExpr::NullCheck { var, .. })
+            | Some(ConditionExpr::TypeCheck { var, .. }) => visit(*var),
             Some(ConditionExpr::Comparison { lhs, rhs, .. }) => {
-                let mut out = Vec::new();
-                if let Operand::Value(v) = lhs {
-                    out.push(*v);
+                for operand in [lhs, rhs] {
+                    if let Operand::Value(v) = operand {
+                        visit(*v);
+                    }
                 }
-                if let Operand::Value(v) = rhs {
-                    out.push(*v);
-                }
-                out
             }
-            Some(ConditionExpr::Unknown) | None => Vec::new(),
+            Some(ConditionExpr::Unknown) | None => {}
         },
-        Terminator::Switch { scrutinee, .. } => vec![*scrutinee],
-        Terminator::Goto(_) | Terminator::Unreachable => Vec::new(),
+        Terminator::Switch { scrutinee, .. } => visit(*scrutinee),
+        Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
     }
 }
+
 #[cfg(not(feature = "dynamic"))]
-/// Get all SSA values used by a block terminator.
 pub(crate) fn terminator_used_values(term: &Terminator) -> Vec<SsaValue> {
-    use crate::constraint::lower::{ConditionExpr, Operand};
-    match term {
-        Terminator::Return(Some(rv)) => vec![*rv],
-        Terminator::Return(None) => Vec::new(),
-        Terminator::Branch { condition, .. } => match condition.as_deref() {
-            Some(ConditionExpr::BoolTest { var, .. }) => vec![*var],
-            Some(ConditionExpr::NullCheck { var, .. }) => vec![*var],
-            Some(ConditionExpr::TypeCheck { var, .. }) => vec![*var],
-            Some(ConditionExpr::Comparison { lhs, rhs, .. }) => {
-                let mut out = Vec::new();
-                if let Operand::Value(v) = lhs {
-                    out.push(*v);
-                }
-                if let Operand::Value(v) = rhs {
-                    out.push(*v);
-                }
-                out
-            }
-            Some(ConditionExpr::Unknown) | None => Vec::new(),
-        },
-        Terminator::Switch { scrutinee, .. } => vec![*scrutinee],
-        Terminator::Goto(_) | Terminator::Unreachable => Vec::new(),
-    }
+    let mut values = Vec::new();
+    terminator_uses_each(term, |v| values.push(v));
+    values
 }
 
-/// Check if an instruction is dead and safe to remove.
-fn is_dead(inst: &SsaInst, use_counts: &HashMap<SsaValue, usize>, cfg: &Cfg) -> bool {
-    let uses = use_counts.get(&inst.value).copied().unwrap_or(0);
-    if uses > 0 {
-        return false;
+/// Preserve side effects, exception bindings and definitions needed by analysis.
+fn must_preserve(inst: &SsaInst, cfg: &Cfg) -> bool {
+    if matches!(
+        inst.op,
+        SsaOp::Source | SsaOp::Call { .. } | SsaOp::CatchParam
+    ) {
+        return true;
     }
 
-    // Never remove side-effectful or semantically required instructions
-    match &inst.op {
-        SsaOp::Source => return false,
-        SsaOp::Call { .. } => return false,
-        SsaOp::CatchParam => return false,
-        _ => {}
-    }
-
-    // Never remove instructions whose CFG node has Sink, Source, or Sanitizer labels
-    !cfg.node_weight(inst.cfg_node).is_some_and(|info| {
+    cfg.node_weight(inst.cfg_node).is_some_and(|info| {
         (info.js_record_operand && inst.var_name == info.taint.defines)
             || info.taint.labels.iter().any(|l| {
                 matches!(
@@ -153,44 +117,190 @@ fn is_dead(inst: &SsaInst, use_counts: &HashMap<SsaValue, usize>, cfg: &Cfg) -> 
     })
 }
 
-/// Get all SSA values used by an instruction.
-fn inst_used_values(inst: &SsaInst) -> Vec<SsaValue> {
-    match &inst.op {
-        SsaOp::Phi(operands) => operands.iter().map(|(_, v)| *v).collect(),
-        SsaOp::Assign(uses) => uses.to_vec(),
-        SsaOp::Call { args, receiver, .. } => {
-            let mut vals = Vec::new();
-            if let Some(rv) = receiver {
-                vals.push(*rv);
-            }
-            for arg in args {
-                vals.extend(arg.iter());
-            }
-            vals
-        }
-        SsaOp::FieldProj { receiver, .. } => vec![*receiver],
-        SsaOp::Source
-        | SsaOp::Const(_)
-        | SsaOp::Param { .. }
-        | SsaOp::SelfParam
-        | SsaOp::CatchParam
-        | SsaOp::Nop
-        | SsaOp::Undef => Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cfg::{NodeInfo, StmtKind};
     use petgraph::Graph;
-    use smallvec::SmallVec;
+    use smallvec::smallvec;
 
     fn make_cfg_node(kind: StmtKind) -> NodeInfo {
         NodeInfo {
             kind,
             ..Default::default()
         }
+    }
+
+    fn make_body(blocks: impl IntoIterator<Item = Vec<SsaOp>>) -> (Cfg, SsaBody) {
+        let mut cfg = Cfg::new();
+        let mut body = SsaBody {
+            blocks: vec![],
+            entry: BlockId(0),
+            value_defs: vec![],
+            cfg_node_map: Default::default(),
+            exception_edges: vec![],
+            field_interner: Default::default(),
+            field_writes: Default::default(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
+        };
+        for ops in blocks {
+            let id = BlockId(body.blocks.len() as u32);
+            let mut block = SsaBlock {
+                id,
+                phis: vec![],
+                body: vec![],
+                terminator: Terminator::Return(None),
+                preds: SmallVec::new(),
+                succs: SmallVec::new(),
+            };
+            for op in ops {
+                let value = SsaValue(body.num_values() as u32);
+                let cfg_node = cfg.add_node(make_cfg_node(StmtKind::Seq));
+                body.cfg_node_map.insert(cfg_node, value);
+                body.value_defs.push(ValueDef {
+                    var_name: None,
+                    cfg_node,
+                    block: id,
+                });
+                let inst = SsaInst {
+                    value,
+                    op,
+                    cfg_node,
+                    var_name: None,
+                    span: (0, 0),
+                };
+                if matches!(inst.op, SsaOp::Phi(_)) {
+                    block.phis.push(inst);
+                } else {
+                    block.body.push(inst);
+                }
+            }
+            body.blocks.push(block);
+        }
+        (cfg, body)
+    }
+
+    fn ids(insts: &[SsaInst]) -> Vec<u32> {
+        insts.iter().map(|inst| inst.value.0).collect()
+    }
+
+    #[test]
+    fn repeated_reads_release_only_the_last_use() {
+        let (cfg, mut body) = make_body([vec![
+            SsaOp::Const(None),
+            SsaOp::Const(None),
+            SsaOp::Const(None),
+            SsaOp::Const(None),
+            SsaOp::Assign(smallvec![
+                SsaValue(1),
+                SsaValue(0),
+                SsaValue(1),
+                SsaValue(2)
+            ]),
+            SsaOp::Call {
+                callee: "f".into(),
+                callee_text: None,
+                args: vec![smallvec![SsaValue(2), SsaValue(3)]],
+                receiver: Some(SsaValue(0)),
+            },
+            SsaOp::Assign(smallvec![SsaValue(4), SsaValue(4), SsaValue(5)]),
+        ]]);
+
+        // The call loses its last reader but still needs its receiver and arguments.
+        assert_eq!(eliminate_dead_defs(&mut body, &cfg), 3);
+        assert_eq!(ids(&body.blocks[0].body), [0, 2, 3, 5]);
+        assert_eq!(body.num_values(), 7);
+        assert_eq!(eliminate_dead_defs(&mut body, &cfg), 0);
+    }
+
+    #[test]
+    fn phi_cycle_survives_removal_of_its_last_external_reader() {
+        let (cfg, mut body) = make_body([
+            vec![SsaOp::Const(None)],
+            vec![
+                SsaOp::Phi(smallvec![
+                    (BlockId(0), SsaValue(0)),
+                    (BlockId(1), SsaValue(2))
+                ]),
+                SsaOp::Assign(smallvec![SsaValue(1)]),
+                SsaOp::Assign(smallvec![SsaValue(1), SsaValue(2)]),
+            ],
+        ]);
+        body.blocks[0].terminator = Terminator::Goto(BlockId(1));
+        body.blocks[0].succs = smallvec![BlockId(1)];
+        body.blocks[1].preds = smallvec![BlockId(0), BlockId(1)];
+        body.blocks[1].terminator = Terminator::Goto(BlockId(1));
+        body.blocks[1].succs = smallvec![BlockId(1)];
+
+        assert_eq!(eliminate_dead_defs(&mut body, &cfg), 1);
+        assert_eq!(ids(&body.blocks[0].body), [0]);
+        assert_eq!(ids(&body.blocks[1].phis), [1]);
+        assert_eq!(ids(&body.blocks[1].body), [2]);
+    }
+
+    #[test]
+    fn comparison_and_switch_operands_survive_without_other_readers() {
+        use crate::constraint::lower::{CompOp, ConditionExpr, Operand};
+        let (cfg, mut body) = make_body([
+            vec![
+                SsaOp::Const(None),
+                SsaOp::Const(None),
+                SsaOp::Const(None),
+                SsaOp::Nop,
+            ],
+            vec![],
+            vec![],
+            vec![],
+        ]);
+        body.blocks[0].terminator = Terminator::Branch {
+            cond: body.blocks[0].body[3].cfg_node,
+            true_blk: BlockId(1),
+            false_blk: BlockId(2),
+            condition: Some(Box::new(ConditionExpr::Comparison {
+                lhs: Operand::Value(SsaValue(0)),
+                op: CompOp::Eq,
+                rhs: Operand::Value(SsaValue(1)),
+            })),
+        };
+        body.blocks[0].succs = smallvec![BlockId(1), BlockId(2)];
+        body.blocks[1].preds = smallvec![BlockId(0)];
+        body.blocks[1].terminator = Terminator::Switch {
+            scrutinee: SsaValue(2),
+            targets: smallvec![BlockId(2)],
+            default: BlockId(3),
+            case_values: SmallVec::new(),
+        };
+        body.blocks[1].succs = smallvec![BlockId(2), BlockId(3)];
+        body.blocks[2].preds = smallvec![BlockId(0), BlockId(1)];
+        body.blocks[3].preds = smallvec![BlockId(1)];
+
+        assert_eq!(eliminate_dead_defs(&mut body, &cfg), 1);
+        assert_eq!(ids(&body.blocks[0].body), [0, 1, 2]);
+    }
+
+    #[test]
+    fn catch_entry_keeps_binding_and_only_matching_record_operand() {
+        let (mut cfg, mut body) = make_body([
+            vec![],
+            vec![
+                SsaOp::CatchParam,
+                SsaOp::Const(None),
+                SsaOp::Assign(smallvec![SsaValue(1)]),
+                SsaOp::Assign(smallvec![SsaValue(1)]),
+            ],
+        ]);
+        body.exception_edges.push((BlockId(0), BlockId(1)));
+        for inst in &mut body.blocks[1].body[2..] {
+            cfg[inst.cfg_node].js_record_operand = true;
+            cfg[inst.cfg_node].taint.defines = Some("record".into());
+        }
+        body.blocks[1].body[2].var_name = Some("record".into());
+        body.value_defs[2].var_name = Some("record".into());
+
+        assert_eq!(eliminate_dead_defs(&mut body, &cfg), 1);
+        assert_eq!(ids(&body.blocks[1].body), [0, 1, 2]);
     }
 
     #[test]
@@ -583,8 +693,7 @@ mod tests {
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
-        // First pass removes the FieldProj (no uses), second removes the Const
-        // (no uses after FieldProj is gone).
+        // Removing the FieldProj releases the only use of the Const.
         assert_eq!(
             removed, 2,
             "dead FieldProj and its dead receiver const must be removed"
@@ -594,7 +703,7 @@ mod tests {
 
     #[test]
     fn used_def_preserved() {
-        // v0 = const("42"), v1 = assign(v0), v0 is used, both survive
+        // v0 = const("42"), v1 = assign(v0), neither has a surviving reader.
         let mut cfg: Cfg = Graph::new();
         let n0 = cfg.add_node(make_cfg_node(StmtKind::Seq));
         let n1 = cfg.add_node(make_cfg_node(StmtKind::Seq));
@@ -647,8 +756,7 @@ mod tests {
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
-        // v1 is dead (unused), but v0 is used by v1 so on first pass only v1 removed,
-        // then v0 becomes dead on second pass
+        // Removing v1 makes v0 dead.
         assert_eq!(removed, 2);
         assert_eq!(body.blocks[0].body.len(), 0);
     }
@@ -656,7 +764,7 @@ mod tests {
     /// DCE must NEVER remove a Call instruction even when its result has
     /// zero uses, calls have side effects (I/O, throws, mutations) that
     /// cannot be modeled as SSA-value uses. This is the conservative
-    /// invariant `is_dead()` enforces; regressing it would silently drop
+    /// invariant `must_preserve()` enforces; regressing it would silently drop
     /// real-world code from analysis (sinks, sanitizers expressed as
     /// expression-statements, etc.).
     #[test]
@@ -792,8 +900,7 @@ mod tests {
         };
 
         let removed = eliminate_dead_defs(&mut body, &cfg);
-        // Pass 1: the phi (no uses) goes; that drops the use-counts on v0/v1.
-        // Pass 2: v0 and v1 (now unused) go.
+        // Removing the phi releases both operands.
         assert_eq!(removed, 3, "dead phi + two operands should be removed");
         assert!(
             body.blocks[1].phis.is_empty(),
@@ -802,7 +909,7 @@ mod tests {
         assert!(body.blocks[0].body.is_empty());
     }
 
-    /// DCE iteration: removing v1 should make v0 dead on the next pass.
+    /// Removing v2 makes v1 dead, which in turn makes v0 dead.
     /// Mirrors `used_def_preserved` but explicit about the chain.
     #[test]
     fn dce_iterates_until_fixpoint() {

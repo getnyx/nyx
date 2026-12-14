@@ -1,9 +1,11 @@
 # Neural severity assessment
 
 `nyx severity-assess` applies a local model to a frozen Nyx JSON scan and a
-reviewed evidence file. Its JSON report includes the stock severity and effective
-severity for each active finding, plus confirmed Critical group rollups. Use the
-effective severity when sending the assessment report to a triage workflow.
+reviewed evidence file. The assessment report includes the stock severity and
+model-assisted severity for each active finding, plus independently confirmed
+Critical rollups. Treat the model-assisted tiers as suggestions for review.
+Evaluate the fit on held-out real repository families before using them in
+an automated triage workflow.
 
 ```sh
 nyx scan --format json --all --index off . > scan.json
@@ -57,10 +59,10 @@ shared context fields. The supported fields are component, trust boundary,
 affected data, and category. The model reads compact numeric summaries and
 shared context. A Critical rollup requires the exact set's existing
 adjudication to confirm Critical combined impact above every member's stock
-and reviewed severity. Group decisions are emitted separately from standalone
-severities. Confirmed groups that do not clear the model threshold appear in
-`confirmed_critical_groups_not_applied`. The assessment records the input,
-evidence, and model digests with the threshold.
+and reviewed severity. Every eligible reviewed Critical group appears in
+`critical_groups`. Its `model_corroborated` field records whether the model
+supports the adjudication at the selected threshold. The report also includes
+the input, evidence, and model digests.
 
 ## Fit a local model from reviewed scans
 

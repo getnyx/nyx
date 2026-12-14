@@ -156,7 +156,7 @@ pub(crate) fn run_pass2_rules_on_file(
     preparation: Preparation<'_>,
 ) -> NyxResult<Vec<Diag>> {
     let bytes = std::fs::read(path)?;
-    if let Some(parsed) = preparation.load(&bytes, path, scan_root) {
+    if let Some(parsed) = preparation.load(&bytes, path, cfg, scan_root) {
         let _span = tracing::debug_span!("run_rules", file = %path.display()).entered();
         maybe_inject_test_panic(path);
         return Ok(run_parsed_cfg_rules(
@@ -570,7 +570,7 @@ fn analyse_file_fused_impl(
     let cross_package_imports_for_this_file =
         parsed.cross_package_imports(scan_root, cfg.module_graph.as_deref());
 
-    preparation.record(&parsed);
+    preparation.record(&parsed, cfg);
     Ok(FusedResult {
         summaries,
         diags: out,

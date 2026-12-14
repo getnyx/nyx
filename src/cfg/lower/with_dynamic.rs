@@ -1487,6 +1487,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     param_types,
                     param_destructured_fields,
                     param_count,
+                    local_event_callback: false,
                     span: (ast.start_byte(), ast.end_byte()),
                     parent_body_id: Some(current_body_id),
                     func_key: Some(body_func_key),

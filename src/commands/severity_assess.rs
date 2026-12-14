@@ -245,14 +245,7 @@ struct GroupAssessment {
     finding_ids: Vec<String>,
     shared_context: Context,
     effective_severity: Tier,
-    supporting_references: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct UnappliedGroup {
-    finding_ids: Vec<String>,
-    shared_context: Context,
-    reviewed_severity: Tier,
+    model_corroborated: bool,
     supporting_references: Vec<String>,
 }
 
@@ -265,7 +258,6 @@ struct Assessments {
     score_threshold: f64,
     findings: Vec<Assessment>,
     critical_groups: Vec<GroupAssessment>,
-    confirmed_critical_groups_not_applied: Vec<UnappliedGroup>,
 }
 
 #[derive(Serialize)]
@@ -621,30 +613,21 @@ fn run(
                 }
             })
             .collect();
-        let mut critical_groups = Vec::new();
-        let mut confirmed_critical_groups_not_applied = Vec::new();
-        for row in groups.into_iter().filter(|row| row.label() == 2) {
-            let accepted = model
-                .group(&row.features, &row.affinity, &row.summary)
-                .is_some_and(|scores| {
-                    scores[2] >= threshold && scores[2] > scores[0] && scores[2] > scores[1]
-                });
-            if accepted {
-                critical_groups.push(GroupAssessment {
-                    finding_ids: row.finding_ids,
-                    shared_context: row.context,
-                    effective_severity: Tier::Critical,
-                    supporting_references: row.references,
-                });
-            } else {
-                confirmed_critical_groups_not_applied.push(UnappliedGroup {
-                    finding_ids: row.finding_ids,
-                    shared_context: row.context,
-                    reviewed_severity: Tier::Critical,
-                    supporting_references: row.references,
-                });
-            }
-        }
+        let critical_groups = groups
+            .into_iter()
+            .filter(|row| row.label() == 2)
+            .map(|row| GroupAssessment {
+                model_corroborated: model
+                    .group(&row.features, &row.affinity, &row.summary)
+                    .is_some_and(|scores| {
+                        scores[2] >= threshold && scores[2] > scores[0] && scores[2] > scores[1]
+                    }),
+                finding_ids: row.finding_ids,
+                shared_context: row.context,
+                effective_severity: Tier::Critical,
+                supporting_references: row.references,
+            })
+            .collect();
         serde_json::to_writer_pretty(
             &mut output,
             &Assessments {
@@ -655,7 +638,6 @@ fn run(
                 score_threshold: threshold,
                 findings,
                 critical_groups,
-                confirmed_critical_groups_not_applied,
             },
         )
     };

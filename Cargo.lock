@@ -1211,6 +1211,7 @@ dependencies = [
  "rmp-serde",
  "rusqlite",
  "rustc-hash",
+ "same-file",
  "serde",
  "serde_json",
  "smallvec",

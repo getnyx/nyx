@@ -919,16 +919,30 @@ pub fn handle(
 
     // ── Baseline write (§M6.5): persist current findings as stripped baseline
     if let Some(bw_path) = baseline_write {
-        if let Err(e) = crate::baseline::write_baseline(bw_path, &diags) {
-            tracing::warn!(path = %bw_path.display(), error = %e, "baseline-write failed");
-            if !suppress_status {
-                eprintln!(
-                    "{}  ·  {e}",
-                    style("Baseline write failed").yellow().bold().for_stderr()
-                );
+        use crate::baseline::{BaselineWrite, write_baseline_guarded};
+        let report = config
+            .output
+            .model_gaps
+            .as_ref()
+            .and_then(|report| report.written.get());
+        match write_baseline_guarded(bw_path, &diags, report) {
+            Ok(BaselineWrite::OutputConflict) => {
+                return Err(super::MODEL_GAPS_BASELINE_CONFLICT.into());
             }
-        } else if !suppress_status {
-            eprintln!("Saved baseline {}", bw_path.display());
+            Ok(BaselineWrite::Written) => {
+                if !suppress_status {
+                    eprintln!("Saved baseline {}", bw_path.display());
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %bw_path.display(), error = %e, "baseline-write failed");
+                if !suppress_status {
+                    eprintln!(
+                        "{}  ·  {e}",
+                        style("Baseline write failed").yellow().bold().for_stderr()
+                    );
+                }
+            }
         }
     }
 

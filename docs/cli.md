@@ -59,7 +59,9 @@ nyx scan [OPTIONS] [PATH]
 | `off` | Skip indexing, scan filesystem directly |
 | `rebuild` | Force rebuild index before scanning |
 
-With the index, a rescan only re-analyses what changed. Pass 1 skips files whose bytes are unchanged, and pass 2 reuses a file's result when its bytes and every cross-file summary it looked up are unchanged. An edit that leaves a function's summary as it was re-analyses only the edited file. Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any difference from the cached result; it costs a full pass 2 and is meant for debugging. `NYX_INCREMENTAL_EXPLAIN=1` logs, for every file pass 2 analyses again, the lookups whose answers changed.
+With the same settings, pass 1 skips unchanged files. Pass 2 reuses a result when the file and the answers to its cross-file lookups are unchanged. For example, adding an unrelated Python constructor leaves a check for `Color.__init__` valid. Removing `Color.__init__` causes Nyx to repeat that check.
+
+Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any difference from the cached result; it costs a full pass 2 and is meant for debugging. `NYX_INCREMENTAL_EXPLAIN=1` logs, for every file pass 2 analyses again, the lookups whose answers changed.
 
 **Deprecated aliases**: `--no-index` (use `--index off`), `--rebuild-index` (use `--index rebuild`).
 
@@ -68,9 +70,16 @@ With the index, a rescan only re-analyses what changed. Pass 1 skips files whose
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-f, --format <FMT>` | `console` | Output format: `console`, `json`, or `sarif` |
+| `--model-gaps <PATH>` | off | Write a separate JSON list of potential missing function models to a new file |
 | `--quiet` | off | Suppress status messages (stderr), including the Preview-tier banner for C/C++ scans |
 | `--no-rank` | off | Disable attack-surface ranking |
 | `--no-state` | off | Disable state-model analysis (resource lifecycle + auth state). Overrides `scanner.enable_state_analysis` |
+
+### Missing function models
+
+`nyx scan . --model-gaps models.json` groups unresolved names by language and ranks them by distinct calling functions, then by distinct files. A name called ten times by one function counts as one caller. Each row contains `language`, `callee`, `callers` and `files`.
+
+The report omits ambiguous calls and models Nyx can recognize by name. Some models depend on imports or argument values and may still appear. The report requires a new output path and a mode that builds the call graph (`full`, `cfg` or `taint`).
 
 ### Profiles
 

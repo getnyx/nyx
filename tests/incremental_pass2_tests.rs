@@ -1873,3 +1873,38 @@ fn flask_apispec_view_keeps_responses_built_by_other_callables() {
     );
     assert!(reported("card = Card(name)\n    return card"));
 }
+
+#[test]
+fn constructor_lookup_tracks_the_requested_class_only() {
+    let _g = lock();
+    let p = Project::empty();
+    let target = "class Cond:\n    def __init__(self): pass\n    def eval(self, color): return 1\n";
+    p.write("shapes.py", target);
+    p.write(
+        "widget.py",
+        "class Widget:\n    def __init__(self, x): self.x = x\n",
+    );
+    for i in 0..3 {
+        p.write(&format!("view{i}.py"), &format!(
+            "from shapes import Cond\ndef render_{i}(color):\n    c = Cond()\n    c.eval(color)\n"
+        ));
+    }
+    assert_eq!(p.step("cold").units_analysed, 5);
+    p.write(
+        "widget.py",
+        "class Widget:\n    def __init__(self, x): self.x = str(x)\n",
+    );
+    assert_eq!(p.step("other constructor body").units_analysed, 1);
+    p.write(
+        "widget.py",
+        "class Button:\n    def __init__(self, x): self.x = x\n",
+    );
+    assert_eq!(p.step("other class renamed").units_analysed, 1);
+    p.write(
+        "shapes.py",
+        "class Cond:\n    def eval(self, color): return 1\n",
+    );
+    assert_eq!(p.step("constructor removed").units_analysed, 4);
+    p.write("shapes.py", target);
+    assert_eq!(p.step("constructor restored").units_analysed, 4);
+}

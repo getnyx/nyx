@@ -536,10 +536,7 @@ pub(super) fn fanout_field_flow(
     let mut flows: SmallVec<[&FieldFlowSummary; 4]> = SmallVec::new();
     if let Some(gs) = transfer.global_summaries {
         // The project-wide table already holds this file's functions.
-        for key in gs.keys_same_lang(transfer.lang, leaf) {
-            if key.arity != Some(arity) {
-                continue;
-            }
+        for key in gs.keys_with_arity(transfer.lang, leaf, arity) {
             flows.push(&gs.get_ssa(key)?.field_flow);
             if flows.len() > MAX_FANOUT_CANDIDATES {
                 return None;
