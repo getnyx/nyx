@@ -62,6 +62,7 @@ fn flow_config(lang: &str) -> Config {
         .rules = [
         ("flow_sample", RuleKind::Source),
         ("flow_observe", RuleKind::Sink),
+        ("flow_observe_pointer", RuleKind::Sink),
     ]
     .into_iter()
     .map(|(matcher, kind)| ConfigLabelRule {
@@ -322,6 +323,15 @@ void variable_offset(int index) {
     tail[index] = flow_sample();
     flow_observe(items[1]);      // read after unknown offset
 }
+
+void flow_observe_pointer(const void *);
+
+void pointer_cells(void) {
+    const void *items[2];
+    const void **slot = &items[1];
+    *slot = flow_sample();
+    flow_observe_pointer(items[1]); // read from a void pointer cell
+}
 "#;
     let expected = [
         line_of(source, "read through offset"),
@@ -331,6 +341,7 @@ void variable_offset(int index) {
         line_of(source, "read direct after alias write"),
         line_of(source, "read from scalar alias"),
         line_of(source, "read after unknown offset"),
+        line_of(source, "read from a void pointer cell"),
     ];
     for lang in ["c", "cpp"] {
         let dir = tempfile::tempdir().unwrap();

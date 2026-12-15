@@ -232,6 +232,26 @@ pub(super) fn declarator(mut node: Node<'_>) -> Option<(Node<'_>, &'static str)>
     None
 }
 
+fn pointer_layers(mut node: Node<'_>) -> usize {
+    let mut layers = 0;
+    for _ in 0..MAX_DEPTH {
+        if node.fkind() == "pointer_declarator" {
+            layers += 1;
+        }
+        let inner = match node.fkind() {
+            "init_declarator"
+            | "pointer_declarator"
+            | "array_declarator"
+            | "attributed_declarator" => node.child_by_field_name("declarator"),
+            "parenthesized_declarator" | "reference_declarator" => named(node).next(),
+            _ => return layers,
+        };
+        let Some(inner) = inner else { break };
+        node = inner;
+    }
+    layers
+}
+
 struct Binding {
     scope: Range<usize>,
     cpp_native_address: bool,
@@ -359,7 +379,7 @@ impl Locals {
                             .and_then(|tag| text_of(tag, code)),
                         exact_layout: ty.is_some_and(|ty| {
                             let written = ty.utf8_text(code).unwrap_or_default();
-                            (builtin_type(ty) && written != "void")
+                            (builtin_type(ty) && (written != "void" || pointer_layers(decl) >= 2))
                                 || matches!(ty.fkind(), "struct_specifier" | "enum_specifier")
                                 || (cpp && written == "auto")
                         }),
@@ -995,6 +1015,7 @@ fn invalidate_call(call: Node<'_>, resolver: &Resolver<'_>, state: &mut State) {
         let mut places = Places::new();
         passed_addresses(call, resolver, 0, &mut places);
         state.defer(places);
+        invalidate_escaped(state);
         return;
     }
     if let Some(args) = call.child_by_field_name("arguments") {
@@ -1170,6 +1191,11 @@ fn transfer(info: &NodeInfo, node: Node<'_>, locals: &Locals, input: &State, cod
         // Injected or wrapped definitions without a syntax-level assignment
         // do not establish a local address.
         result.invalidate_write(name);
+    }
+    if locals.cpp {
+        // A reachable slot can be rebound by an implicit C++ call.
+        // Its pointees can still have valid independent address aliases.
+        invalidate_escaped(&mut result);
     }
     if result.addresses.len() > MAX_FACTS {
         result.addresses.clear();

@@ -364,8 +364,8 @@ fn reads_in_an_effectful_expression_do_not_use_incoming_pointer_facts() {
                 observe((rebind(&current), *current));
                 current = &initial;
                 observe(((initial = replacement), *current));
-                current = &initial;
-                observe(*current);
+                char **stable = &initial;
+                observe(*stable);
             }"#,
             lang,
         );
@@ -644,4 +644,69 @@ fn cpp_heap_object_can_retain_an_address_from_its_constructor() {
         "cpp",
     );
     assert_eq!(observation_args(&graph), [vec!["current"]]);
+}
+
+#[test]
+fn a_captured_cpp_pointer_slot_cannot_regain_an_exact_alias() {
+    let graph = graph(
+        r#"struct Setter { Setter(); };
+        void inspect() {
+            char *value = 0;
+            char **pointer = &value;
+            retain(&pointer);
+            pointer = &value;
+            new Setter();
+            observe(*pointer);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["pointer"]]);
+}
+
+#[test]
+fn a_cpp_pointer_slot_saved_by_a_member_cannot_regain_an_exact_alias() {
+    let graph = graph(
+        r#"struct Setter { char ***slot; ~Setter(); };
+        void inspect() {
+            char *value = 0;
+            char **pointer = &value;
+            {
+                Setter setter;
+                setter.slot = &pointer;
+                pointer = &value;
+            }
+            observe(*pointer);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["pointer"]]);
+}
+
+#[test]
+fn pointers_to_void_pointer_slots_retain_exact_array_locations() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void *sample(void);
+            void inspect(void) {
+                void *values[2];
+                void **pointer = &values[1];
+                *pointer = sample();
+                observe(values[1]);
+            }"#,
+            lang,
+        );
+        assert!(
+            graph.node_weights().any(|info| {
+                info.call.callee.as_deref() == Some("__index_set__")
+                    && info.call.receiver.as_deref() == Some("values")
+                    && info
+                        .call
+                        .arg_string_literals
+                        .first()
+                        .and_then(Option::as_deref)
+                        == Some("1")
+            }),
+            "{lang}"
+        );
+    }
 }
