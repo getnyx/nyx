@@ -720,6 +720,29 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
         None
     };
 
+    let resolve_slot = |container, index_arg, arg_offset| {
+        // An unnormalized pointer can address the interior of an array.
+        // Its SSA index alone cannot identify the allocation-relative cell.
+        if info.c_array_operation.is_none()
+            && matches!(callee, "__index_get__" | "__index_set__")
+            && transfer
+                .points_to
+                .is_some_and(|pts| pts.may_point_to_c_array(container))
+        {
+            HeapSlot::Elements
+        } else {
+            resolve_op_slot(
+                inst.value,
+                index_arg,
+                arg_offset,
+                args,
+                &info.call.arg_string_literals,
+                ssa,
+                transfer,
+            )
+        }
+    };
+
     // `path.join` / `os.path.join` concatenate their arguments; the module
     // is not a container, so the default call propagation applies.
     if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Python)
@@ -749,15 +772,7 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
             };
 
             // Resolve index argument to HeapSlot (Index(n) or Elements).
-            let slot = resolve_op_slot(
-                inst.value,
-                index_arg,
-                arg_offset,
-                args,
-                &info.call.arg_string_literals,
-                ssa,
-                transfer,
-            );
+            let slot = resolve_slot(container_val, index_arg, arg_offset);
 
             // Collect taint from value argument(s).  A builder append is one
             // node for the whole chain, so each value is narrowed by the
@@ -874,6 +889,20 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 merge_taint_into(state, container_val, caps, origins);
             }
 
+            if info.c_array_operation == Some(crate::cfg::CArrayOperation::Write { replaces: true })
+                && matches!(slot, HeapSlot::Index(_))
+                && transfer
+                    .points_to
+                    .is_some_and(|pts| pts.is_c_array_object(container_val))
+            {
+                state.heap.overwrite_index(
+                    HeapObjectId(container_val),
+                    slot,
+                    val_caps,
+                    &val_origins,
+                );
+                return true;
+            }
             if val_caps.is_empty() {
                 return true; // Container op handled, but no taint to propagate
             }
@@ -950,15 +979,7 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
             } else {
                 0
             };
-            let slot = resolve_op_slot(
-                inst.value,
-                index_arg,
-                arg_offset,
-                args,
-                &info.call.arg_string_literals,
-                ssa,
-                transfer,
-            );
+            let slot = resolve_slot(container_val, index_arg, arg_offset);
 
             // When points-to info available, load from heap objects
             if let Some(pts) = lookup_pts(transfer, container_val) {
@@ -971,6 +992,11 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                             uses_summary: false,
                         },
                     );
+                }
+                if info.c_array_operation == Some(crate::cfg::CArrayOperation::Read)
+                    && let Some(taint) = state.get(container_val).cloned()
+                {
+                    merge_taint_into(state, inst.value, taint.caps, &taint.origins);
                 }
                 // Rust: a collection not proven by `ssa::rust_collections`
                 // can be written where the heap does not record it (a helper

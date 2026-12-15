@@ -28,6 +28,14 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                         continue;
                     }
                     let info = &cfg[inst.cfg_node];
+                    if info
+                        .c_array_operation
+                        .is_some_and(crate::cfg::CArrayOperation::is_declaration)
+                        && inst.var_name == info.taint.defines
+                    {
+                        // An initializer copies values into fresh storage.
+                        continue;
+                    }
                     if info.cross_body_operand != crate::cfg::CrossBodyOperand::None
                         && inst.var_name == info.taint.defines
                     {

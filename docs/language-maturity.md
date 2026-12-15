@@ -129,9 +129,9 @@ a helper. Their Preview classification reflects the prevalence of indirect
 calls and pointer aliasing in systems code. Those constructs can hide a
 flow even when Nyx recognizes both the input and the eventual operation.
 
-Field-sensitive analysis can follow a direct field access. Writes through
-arbitrary pointer aliases and updates to individual array elements can still
-lose the connection between an input and its use.
+Nyx tracks reads and writes through proven local pointer aliases and
+updates to literal-index elements of local raw arrays. Escaping aliases,
+complex pointer arithmetic, and unresolved dispatch can still interrupt a trace.
 [Pointer-analysis limits](advanced-analysis.md)
 
 #### C
@@ -139,8 +139,9 @@ lose the connection between an input and its use.
 Nyx models argument roles in calls such as `fprintf`, where the format
 string and its arguments serve different purposes. A control-flow regression
 test checks that Nyx distinguishes a call through a local function pointer
-from a direct call to a function of the same name. The pointer’s target can
-still be unresolved. [Control-flow tests](https://github.com/getnyx/nyx/blob/master/src/cfg/cfg_tests.rs)
+from a direct call to a function of the same name. Nyx follows local callback
+copies and assignments when it can prove a single target.
+[Control-flow tests](https://github.com/getnyx/nyx/blob/master/src/cfg/cfg_tests/call_labels.rs)
 
 #### C++
 
@@ -184,10 +185,10 @@ when the benchmark score is high.
 meaningful corpus but falls short of at least one Stable criterion.
 
 **Preview** means documented structural blind spots for constructs pervasive in
-typical codebases for that language: for C and C++, deep pointer aliasing,
-function pointers, and array-element taint (STL container flow and builder
-chains have moved off that list). Synthetic-corpus F1 is not a reliable signal
-at this tier, since a clean report can coexist with structural gaps.
+typical codebases for that language. For C and C++, these include escaped
+pointers, unresolved indirect calls, and complex array and container
+operations. A clean report can coexist with these structural gaps, so
+synthetic-corpus F1 alone gives an incomplete view of coverage.
 
 No language currently sits in the **Experimental** tier; it is reserved for
 future additions whose corpus has not yet stabilised.

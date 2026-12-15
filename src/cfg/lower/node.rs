@@ -3728,6 +3728,9 @@ pub(in crate::cfg) fn push_node<'a>(
             RhsShape::Whole
         },
         pointer_reads,
+        c_data_pointer_accesses: None,
+        c_record_field_definitions: false,
+        c_array_operation: None,
         aliased_def: false,
         value_arm: false,
         // A key outside the program's literals still picks one of them.
@@ -3916,6 +3919,9 @@ pub(in crate::cfg) fn push_node<'a>(
             RhsShape::Whole
         },
         pointer_reads,
+        c_data_pointer_accesses: None,
+        c_record_field_definitions: false,
+        c_array_operation: None,
         aliased_def: false,
         value_arm: false,
         // A key outside the program's literals still picks one of them.

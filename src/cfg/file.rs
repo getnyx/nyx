@@ -392,6 +392,11 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         sessions.insert_sinks(&mut bodies);
     }
 
+    if matches!(lang, "c" | "cpp") && crate::pointer::is_enabled() {
+        for body in &mut bodies {
+            c_array_elements::lower(body, tree.root_node(), code, lang);
+        }
+    }
     drop_written_file_scope_literals(&mut bodies, lang);
     literals::drop_address_taken_pointer_reads(&mut bodies, lang, tree.root_node(), code);
     if lang == "cpp" {

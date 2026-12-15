@@ -133,7 +133,7 @@ These tiers describe static analysis coverage.
 | Stable | Python, JavaScript, TypeScript, Go, Java, PHP, Ruby, Rust |
 | Preview | C, C++ |
 
-Nyx follows calls within a supported language. Paths that cross a language boundary, depend on runtime reflection or involve deep pointer aliasing can be incomplete. The corpus pairs vulnerable code from published advisories with its fix. These cases check that the rule flags the relevant operation in the vulnerable version and stays quiet at that site in the patched version. [Language coverage and limitations](docs/language-maturity.md) · [Benchmark results](tests/benchmark/RESULTS.md) · [CVE fixtures](tests/benchmark/cve_corpus/)
+Nyx follows calls within a supported language. Paths that cross a language boundary, depend on runtime reflection or involve escaped pointers can be incomplete. The corpus pairs vulnerable code from published advisories with its fix. These cases check that the rule flags the relevant operation in the vulnerable version and stays quiet at that site in the patched version. [Language coverage and limitations](docs/language-maturity.md) · [Benchmark results](tests/benchmark/RESULTS.md) · [CVE fixtures](tests/benchmark/cve_corpus/)
 
 ## Project
 

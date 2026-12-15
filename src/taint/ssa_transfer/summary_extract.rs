@@ -374,6 +374,15 @@ fn return_reaching_param_values(
             reached.insert(v);
         }
         let op = op_for_value(ssa, v);
+        if matches!(op, Some(SsaOp::Call { .. }))
+            && cfg[ssa.def_of(v).cfg_node].c_array_operation
+                == Some(crate::cfg::CArrayOperation::Read)
+        {
+            // The probe follows reaching heap writes to the selected cell.
+            // A walk through the receiver sees writes to unrelated cells
+            // and writes overwritten before the return.
+            continue;
+        }
         // A phi sits on whichever CFG node starts its block, so only the
         // value-producing ops can be the sanitizing call.
         let killed_by_sanitizer = matches!(op, Some(SsaOp::Call { .. } | SsaOp::Assign(_)))

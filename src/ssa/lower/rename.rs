@@ -315,6 +315,11 @@ pub(super) fn rename_variables(
                     args,
                     receiver,
                 }
+            } else if info.c_array_operation
+                == Some(crate::cfg::CArrayOperation::InitializedDeclaration)
+            {
+                // The synthetic stores carry each positional initializer.
+                SsaOp::Const(None)
             } else if info.taint.defines.is_some()
                 && info.taint.uses.is_empty()
                 && !info
@@ -827,6 +832,10 @@ pub(super) fn rename_variables(
                 || bare_array_ops.is_some()
             {
                 None
+            } else if info.c_record_field_definitions {
+                // Fields of the replacement share the primary value's taint
+                // without replaying the RHS operation or its side effects.
+                Some(SsaOp::Assign(SmallVec::from_elem(v, 1)))
             } else {
                 Some(op.clone())
             };

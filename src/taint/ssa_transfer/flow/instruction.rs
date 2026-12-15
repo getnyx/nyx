@@ -716,6 +716,15 @@ fn transfer_inst_value(
         SsaOp::Const(_) | SsaOp::Nop => {
             // No taint, this is the kill mechanism for `x = "literal"` after
             // `x = source()`.  The fresh SsaValue carries zero caps.
+            if info.c_array_operation == Some(crate::cfg::CArrayOperation::InitializedDeclaration)
+                && inst.var_name == info.taint.defines
+            {
+                // The initializer runs again if a backedge reenters the
+                // declaration. Its following stores fill the selected cells.
+                state
+                    .heap
+                    .clear_object(crate::ssa::heap::HeapObjectId(inst.value));
+            }
         }
 
         SsaOp::Param { .. } | SsaOp::SelfParam => {

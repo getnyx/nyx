@@ -21,7 +21,7 @@ Generic flows use `taint-unsanitised-flow (source L:C)`. Dedicated classes inclu
 ## What it can't detect
 
 - Opaque libraries. Nyx can propagate argument taint to the result of an unresolved call, but operations and side effects inside an unavailable body may be missed.
-- Deep pointer aliasing. One level works (`let y = &x; sink(*y)`), but arbitrary chains of pointer arithmetic and aliased writes (`*p`, `p->field` in C/C++) are not tracked end-to-end. Function pointers and indirect calls resolve to no callee.
+- C/C++ pointers. Taint follows proven local alias chains, calls through local function pointers with a single known target, and individual raw-array element assignments at literal indices. Escaped pointers, ambiguous call targets, and complex pointer arithmetic can interrupt a trace. [Pointer analysis](../advanced-analysis.md)
 - Implicit flows. Taint follows explicit data, not branching signal: `if (secret) x = 1 else x = 0` does not taint `x`.
 - Arbitrary shared state across functions. Nyx models some top-level bindings and object-field flows, but indirect writes can break the trace.
 

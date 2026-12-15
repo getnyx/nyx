@@ -3682,11 +3682,11 @@ pub(crate) fn php_output_value_uses(operand: Node, code: &[u8], out: &mut Vec<St
 /// byte range, and a hash of the body's first and last bytes, so a later
 /// file whose buffer reuses the same address cannot hit a stale entry.
 type CFunctionKey = (usize, usize, usize, usize, u64);
+type CLocalBindings = rustc_hash::FxHashMap<String, Vec<std::ops::Range<usize>>>;
 
 thread_local! {
-    /// Declared (non-function) names of the C / C++ function last asked
-    /// about, keyed by [`CFunctionKey`].
-    static C_DECLARED_NAMES: std::cell::RefCell<Option<(CFunctionKey, std::collections::HashSet<String>)>> =
+    /// Local value bindings of the last C / C++ function, with their scopes.
+    static C_DECLARED_NAMES: std::cell::RefCell<Option<(CFunctionKey, CLocalBindings)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -3702,23 +3702,32 @@ pub(super) fn c_callee_local_pointer<'a, 't>(
     if call.fkind() != "call_expression" {
         return None;
     }
-    let f = call.child_by_field_name("function")?;
-    let name = match f.fkind() {
-        "identifier" => callee,
-        "parenthesized_expression" if f.utf8_text(code).ok()? == callee => {
-            let deref = f.named_child(0)?;
-            let arg = deref.child_by_field_name("argument")?;
-            if deref.fkind() != "pointer_expression"
-                || !deref
-                    .child_by_field_name("operator")
-                    .is_some_and(|o| o.kind() == "*")
-                || arg.fkind() != "identifier"
-            {
-                return None;
-            }
-            arg.utf8_text(code).ok()?
+    let mut function = call.child_by_field_name("function")?;
+    let name = if function.fkind() == "identifier" {
+        callee
+    } else {
+        if function.utf8_text(code).ok()? != callee {
+            return None;
         }
-        _ => return None,
+        loop {
+            match function.fkind() {
+                "identifier" => break function.utf8_text(code).ok()?,
+                "parenthesized_expression" => {
+                    let mut cursor = function.walk();
+                    function = function
+                        .named_children(&mut cursor)
+                        .find(|n| !n.is_extra())?;
+                }
+                "pointer_expression"
+                    if function
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| op.fkind() == "*") =>
+                {
+                    function = function.child_by_field_name("argument")?;
+                }
+                _ => return None,
+            }
+        }
     };
     let func = c_local_pointer_function(call, name, code)?;
     Some((name, func))
@@ -3751,26 +3760,178 @@ fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Opti
     C_DECLARED_NAMES.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|(k, _)| *k != key) {
-            let mut names = std::collections::HashSet::new();
-            let mut stack = vec![(func, "")];
-            while let Some((n, parent_kind)) = stack.pop() {
-                if n.fkind() == "identifier"
-                    && parent_kind.ends_with("declarator")
-                    && parent_kind != "function_declarator"
-                    && let Ok(t) = n.utf8_text(code)
-                {
-                    names.insert(t.to_string());
-                }
-                let mut cursor = n.walk();
-                let kind = n.fkind();
-                stack.extend(n.children(&mut cursor).map(|ch| (ch, kind)));
-            }
-            *slot = Some((key, names));
+            *slot = Some((key, c_local_bindings(func, code)));
         }
         slot.as_ref()
-            .is_some_and(|(_, names)| names.contains(name))
+            .and_then(|(_, names)| names.get(name))
+            .is_some_and(|scopes| {
+                scopes
+                    .iter()
+                    .any(|scope| scope.contains(&call.start_byte()))
+            })
             .then_some(func)
     })
+}
+
+/// Local variables use their declarator's point of declaration and the
+/// enclosing scope. Only a definition's own parameters enter its body.
+fn c_local_bindings(func: Node<'_>, code: &[u8]) -> CLocalBindings {
+    let mut bindings = CLocalBindings::default();
+    if let Some(declarator) = super::params::c_function_declarator(func) {
+        c_record_parameters(declarator, func.end_byte(), code, &mut bindings);
+    }
+    let Some(body) = func.child_by_field_name("body") else {
+        return bindings;
+    };
+    let mut pending = vec![(body, body.end_byte())];
+    while let Some((node, scope_end)) = pending.pop() {
+        let kind = node.fkind();
+        match kind {
+            "function_definition" => continue,
+            "declaration" => {
+                c_record_value_declarations(node, scope_end, false, code, &mut bindings)
+            }
+            "for_range_loop" => {
+                c_record_value_declarations(node, node.end_byte(), false, code, &mut bindings);
+            }
+            "lambda_expression" => {
+                if let Some(declarator) = node.child_by_field_name("declarator") {
+                    c_record_parameters(declarator, node.end_byte(), code, &mut bindings);
+                }
+            }
+            "catch_clause" => c_record_parameters(node, node.end_byte(), code, &mut bindings),
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        if !cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            let child = cursor.node();
+            let boundary = match (kind, cursor.field_name()) {
+                // An unbraced controlled statement has its own scope.
+                ("if_statement", Some("consequence" | "alternative"))
+                | (
+                    "for_statement" | "for_range_loop" | "while_statement" | "do_statement"
+                    | "switch_statement",
+                    Some("body"),
+                )
+                | ("else_clause", _) => child.end_byte(),
+                (
+                    "compound_statement" | "if_statement" | "for_statement" | "for_range_loop"
+                    | "while_statement" | "switch_statement",
+                    _,
+                ) => node.end_byte(),
+                _ => scope_end,
+            };
+            if child.is_named() && !child.is_extra() {
+                pending.push((child, boundary));
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    bindings
+}
+
+fn c_record_parameters(
+    declarator: Node<'_>,
+    scope_end: usize,
+    code: &[u8],
+    bindings: &mut CLocalBindings,
+) {
+    if let Some(params) = declarator.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            match param.fkind() {
+                // C's old-style function definitions list the names before
+                // their declarations.
+                "identifier" => {
+                    c_insert_binding(param, code, param.end_byte()..scope_end, bindings);
+                }
+                "parameter_declaration"
+                | "optional_parameter_declaration"
+                | "variadic_parameter_declaration" => {
+                    c_record_value_declarations(param, scope_end, true, code, bindings);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn c_insert_binding(
+    name: Node<'_>,
+    code: &[u8],
+    scope: std::ops::Range<usize>,
+    bindings: &mut CLocalBindings,
+) {
+    if let Ok(name) = name.utf8_text(code) {
+        bindings.entry(name.to_owned()).or_default().push(scope);
+    }
+}
+
+fn c_record_value_declarations(
+    declaration: Node<'_>,
+    scope_end: usize,
+    parameter: bool,
+    code: &[u8],
+    bindings: &mut CLocalBindings,
+) {
+    let mut cursor = declaration.walk();
+    for mut declarator in declaration.children_by_field_name("declarator", &mut cursor) {
+        if declarator.fkind() == "init_declarator" {
+            let Some(inner) = declarator.child_by_field_name("declarator") else {
+                continue;
+            };
+            declarator = inner;
+        }
+        let start = if declaration.fkind() == "for_range_loop" {
+            declaration
+                .child_by_field_name("body")
+                .map_or(declarator.end_byte(), |body| body.start_byte())
+        } else {
+            declarator.end_byte()
+        };
+        let mut record = |name| c_insert_binding(name, code, start..scope_end, bindings);
+        let mut function = false;
+        loop {
+            match declarator.fkind() {
+                "identifier" => {
+                    if !function || parameter {
+                        record(declarator);
+                    }
+                    break;
+                }
+                "structured_binding_declarator" => {
+                    let mut cursor = declarator.walk();
+                    for name in declarator
+                        .named_children(&mut cursor)
+                        .filter(|n| n.fkind() == "identifier")
+                    {
+                        record(name);
+                    }
+                    break;
+                }
+                "function_declarator" => function = true,
+                "array_declarator" | "pointer_declarator" | "reference_declarator" => {
+                    function = false;
+                }
+                "parenthesized_declarator" | "attributed_declarator" | "variadic_declarator" => {}
+                _ => break,
+            }
+            let Some(inner) = declarator.child_by_field_name("declarator").or_else(|| {
+                let mut cursor = declarator.walk();
+                declarator
+                    .named_children(&mut cursor)
+                    .find(|n| n.fkind() == "identifier" || n.fkind().ends_with("_declarator"))
+            }) else {
+                break;
+            };
+            declarator = inner;
+        }
+    }
 }
 
 /// Media types a browser does not render as a document or run script in.

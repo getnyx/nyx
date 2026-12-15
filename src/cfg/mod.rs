@@ -37,6 +37,8 @@ mod blocks;
 #[cfg(not(feature = "dynamic"))]
 mod c_labels;
 
+mod c_array_elements;
+mod c_data_pointers;
 mod c_function_pointers;
 pub use c_function_pointers::CallbackMacroHeaders;
 mod c_identifier_macros;
@@ -305,6 +307,7 @@ pub use model::file::{
     BodyCfg, BodyId, BodyKind, BodyMeta, Cfg, FileCfg, FuncSummaries, ImportBinding,
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases, ReferenceParam,
 };
+pub use model::node::CArrayOperation;
 pub use model::node::{
     AggregateSlot, AstMeta, CharsetBinding, EdgeKind, GoHostAllowlist, GoMacVerified,
     LiteralArmValue, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer,

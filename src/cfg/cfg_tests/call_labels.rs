@@ -1195,6 +1195,259 @@ fn c_call_through_a_local_function_pointer_has_no_function_callee() {
     assert!(global.iter().any(|c| c == "cmp"), "{global:?}");
 }
 
+fn c_family_test_calls(file: &FileCfg, function: &str) -> Vec<String> {
+    let body = file
+        .function_bodies()
+        .iter()
+        .find(|body| body.meta.name.as_deref() == Some(function))
+        .expect("fixture function");
+    let mut calls: Vec<_> = body
+        .graph
+        .node_weights()
+        .filter_map(|node| Some((node.ast.span, node.call.callee.clone()?)))
+        .collect();
+    calls.sort_by_key(|(span, _)| *span);
+    calls.into_iter().map(|(_, callee)| callee).collect()
+}
+
+#[test]
+fn c_family_local_callback_values_follow_copies_and_branch_joins() {
+    let src = br"
+        static int plus_one(int x) { return x + 1; }
+        static int plus_two(int x) { return x + 2; }
+        int exercise(int x, int pick) {
+            int (*current)(int) = plus_one;
+            int (*saved)(int) = (current);
+            int direct = plus_one(x);
+            int before = current(x);
+            current = &plus_two;
+            int after = current(x);
+            int (*assigned)(int);
+            assigned = saved;
+            int snapshot = assigned(x);
+            if (pick) {
+                current = plus_one;
+            } else {
+                current = &plus_one;
+            }
+            int joined = current(x);
+            if (pick) {
+                current = plus_two;
+            }
+            int mixed = current(x);
+            return direct + before + after + snapshot + joined + mixed;
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        assert_eq!(
+            c_family_test_calls(&file, "exercise"),
+            [
+                "plus_one",
+                "plus_one",
+                "plus_two",
+                "plus_one",
+                "plus_one",
+                "(*current)"
+            ],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_callback_reassignment_requires_structured_flow() {
+    let src = br"
+        static int plus_one(int x) { return x + 1; }
+        static int plus_two(int x) { return x + 2; }
+        int loop_dispatch(int x, int pick) {
+            int (*maybe)(int) = plus_one;
+            while (pick--) {
+                maybe = plus_two;
+            }
+            return maybe(x);
+        }
+        int goto_dispatch(int x, int pick) {
+            int (*jumped)(int) = plus_one;
+            if (pick) goto done;
+            jumped = plus_two;
+        done:
+            return jumped(x);
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        assert_eq!(
+            c_family_test_calls(&file, "loop_dispatch"),
+            ["(*maybe)"],
+            "{lang}"
+        );
+        assert_eq!(
+            c_family_test_calls(&file, "goto_dispatch"),
+            ["(*jumped)"],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_callee_uses_only_lexically_visible_bindings() {
+    let src = br"
+        static int bump(int x) { return x + 1; }
+        int after_block(int x) {
+            { int bump = x; (void)bump; }
+            return bump(x);
+        }
+        int after_prototype(int x) {
+            int (*unused)(int bump);
+            return bump(x);
+        }
+        int after_for(int x) {
+            for (int bump = 0; bump < x; ++bump) {}
+            return bump(x);
+        }
+        int before_declaration(int x, int (*callback)(int)) {
+            int before = bump(x);
+            int (*bump)(int) = callback;
+            return bump(before);
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        for function in ["after_block", "after_prototype", "after_for"] {
+            assert_eq!(
+                c_family_test_calls(&file, function),
+                ["bump"],
+                "{lang} {function}"
+            );
+        }
+        assert_eq!(
+            c_family_test_calls(&file, "before_declaration"),
+            ["bump", "(*bump)"],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_old_style_and_pack_parameters_shadow_free_functions() {
+    let old_style: &[u8] = br"
+        static int bump(int value) { return value + 1; }
+        static int exercise(bump, x)
+            int (*bump)(int);
+            int x;
+        {
+            return bump(x);
+        }
+    ";
+    let pack: &[u8] = br"
+        static int bump(int value) { return value + 1; }
+        template <typename... Callbacks>
+        int exercise(Callbacks... bump) {
+            return (bump(3) + ...);
+        }
+    ";
+    for (lang, grammar, src) in [
+        ("c", tree_sitter_c::LANGUAGE, old_style),
+        ("cpp", tree_sitter_cpp::LANGUAGE, pack),
+    ] {
+        let tree = parse_tree(src, grammar.into());
+        assert!(!tree.root_node().has_error(), "{lang}");
+        let offset = src.windows(5).rposition(|bytes| bytes == b"bump(").unwrap();
+        let name = tree
+            .root_node()
+            .descendant_for_byte_range(offset, offset + 4)
+            .unwrap();
+        let call = name.parent().unwrap();
+        assert_eq!(
+            super::super::c_function_pointers::spelled_callee(call, "bump".to_owned(), lang, src),
+            ("(*bump)".to_owned(), true),
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_callback_flow_accounts_for_macro_control_and_early_returns() {
+    let src = br"
+        #define OPEN if (pick) { int
+        #define CLOSE } int
+        static int plus_one(int x) { return x + 1; }
+        static int plus_two(int x) { return x + 2; }
+        int macro_branch(int x, int pick) {
+            int (*fp)(int) = plus_one;
+            OPEN dummy;
+            fp = plus_two;
+            CLOSE ignored;
+            return fp(x);
+        }
+        int early_return(int x, int pick) {
+            int (*fp)(int) = plus_one;
+            if (pick) {
+                fp = plus_two;
+                return fp(x);
+            }
+            return fp(x);
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        assert_eq!(
+            c_family_test_calls(&file, "macro_branch")
+                .last()
+                .map(String::as_str),
+            Some("(*fp)"),
+            "{lang}"
+        );
+        assert_eq!(
+            c_family_test_calls(&file, "early_return"),
+            ["plus_two", "plus_one"],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_memory_flow_requires_visible_control_and_writes() {
+    let cases: [(&[u8], bool); 4] = [
+        (b"#include <stdint.h>\nvoid inspect(void) {}", true),
+        (
+            b"%:define REBIND pointer = &next\nint spare;\nvoid inspect(void) { REBIND; }",
+            false,
+        ),
+        (b"void inspect(void) {\n#include <body.inc>\n}", false),
+        (b"void inspect(void *env) { __builtin_setjmp(env); }", false),
+    ];
+    for (src, expected) in cases {
+        let tree = parse_tree(src, tree_sitter_c::LANGUAGE.into());
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let function = root
+            .named_children(&mut cursor)
+            .find(|node| node.fkind() == "function_definition")
+            .unwrap();
+        assert!(!function.has_error());
+        assert_eq!(
+            super::super::c_function_pointers::has_structured_local_flow(function, "c", src),
+            expected,
+            "{}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
 #[test]
 fn c_call_through_a_proven_local_function_pointer_names_its_target() {
     // A local pointer whose every definition is one function designator of a

@@ -1278,6 +1278,9 @@ pub(in crate::cfg) fn build_sub<'a>(
                     connect_all(&mut fn_graph, &[idx], fn_exit, EdgeKind::Seq);
                 }
             }
+            if matches!(lang, "c" | "cpp") {
+                c_data_pointers::resolve(&mut fn_graph, fn_entry, ast, lang, code);
+            }
             if lang == "cpp" {
                 cpp_references::resolve_local_aliases(&mut fn_graph, ast, code);
             }
