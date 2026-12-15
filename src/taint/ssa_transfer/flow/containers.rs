@@ -874,6 +874,22 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 merge_taint_into(state, container_val, caps, origins);
             }
 
+            if matches!(lang, Lang::C | Lang::Cpp)
+                && callee == "__index_set__"
+                && !info.rmw_assign
+                && matches!(slot, HeapSlot::Index(_))
+                && transfer
+                    .points_to
+                    .is_some_and(|pts| pts.is_c_array_object(container_val))
+            {
+                state.heap.overwrite_index(
+                    HeapObjectId(container_val),
+                    slot,
+                    val_caps,
+                    &val_origins,
+                );
+                return true;
+            }
             if val_caps.is_empty() {
                 return true; // Container op handled, but no taint to propagate
             }
@@ -971,6 +987,12 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                             uses_summary: false,
                         },
                     );
+                }
+                if matches!(lang, Lang::C | Lang::Cpp)
+                    && callee == "__index_get__"
+                    && let Some(taint) = state.get(container_val).cloned()
+                {
+                    merge_taint_into(state, inst.value, taint.caps, &taint.origins);
                 }
                 // Rust: a collection not proven by `ssa::rust_collections`
                 // can be written where the heap does not record it (a helper

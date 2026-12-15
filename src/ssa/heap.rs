@@ -410,6 +410,24 @@ impl HeapState {
         }
     }
 
+    /// Replace an exact index while preserving taint from unknown indices.
+    pub(crate) fn overwrite_index(
+        &mut self,
+        id: HeapObjectId,
+        slot: HeapSlot,
+        caps: Cap,
+        origins: &[TaintOrigin],
+    ) {
+        debug_assert!(matches!(slot, HeapSlot::Index(_)));
+        if let Ok(index) = self
+            .entries
+            .binary_search_by_key(&(id, slot), |(key, _)| *key)
+        {
+            self.entries.remove(index);
+        }
+        self.store(id, slot, caps, origins);
+    }
+
     /// Store taint into all heap objects in a points-to set.
     pub fn store_set(
         &mut self,
@@ -568,6 +586,8 @@ pub struct PointsToResult {
     /// heap alone, because every use of them is a modelled call.
     #[serde(skip)]
     rust_proven: BTreeSet<HeapObjectId>,
+    #[serde(default)]
+    c_array_objects: BTreeSet<SsaValue>,
 }
 
 impl PointsToResult {
@@ -576,6 +596,7 @@ impl PointsToResult {
             pts: HashMap::new(),
             rust_slots: BTreeMap::new(),
             rust_proven: BTreeSet::new(),
+            c_array_objects: BTreeSet::new(),
         }
     }
 
@@ -598,6 +619,10 @@ impl PointsToResult {
 
     pub fn is_empty(&self) -> bool {
         self.pts.is_empty()
+    }
+
+    pub(crate) fn is_c_array_object(&self, receiver: SsaValue) -> bool {
+        self.c_array_objects.contains(&receiver)
     }
 
     /// Whether every allocation for this receiver is a modeled local JDK map.
@@ -740,10 +765,19 @@ pub fn is_container_constructor(callee: &str, lang: Lang) -> bool {
 pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> PointsToResult {
     let mut pts: HashMap<SsaValue, PointsToSet> = HashMap::new();
     let mut java_generic_maps = HashSet::new();
+    let mut c_array_objects = BTreeSet::new();
 
     // Pass 1: identify allocation sites and seed points-to sets
     for block in &body.blocks {
         for inst in block.phis.iter().chain(block.body.iter()) {
+            if matches!(lang, Some(Lang::C | Lang::Cpp))
+                && cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| info.c_local_array && inst.var_name == info.taint.defines)
+            {
+                pts.insert(inst.value, PointsToSet::singleton(HeapObjectId(inst.value)));
+                c_array_objects.insert(inst.value);
+            }
             match &inst.op {
                 SsaOp::Const(Some(text)) if is_container_literal(text) => {
                     pts.insert(inst.value, PointsToSet::singleton(HeapObjectId(inst.value)));
@@ -898,6 +932,7 @@ pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> Point
         pts,
         rust_slots: proven.slots,
         rust_proven: proven.objects,
+        c_array_objects,
     }
 }
 

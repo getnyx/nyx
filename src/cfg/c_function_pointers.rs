@@ -1,25 +1,18 @@
-//! Calls through a C / C++ local function pointer whose target is proven.
+//! Calls through a C or C++ local function pointer whose target is proven.
 //!
-//! `fp(x)` where `fp` is a local variable is lowered as a call to `(*fp)`,
-//! which resolves to nothing.  When every value the variable can hold is the
-//! same function designator (`f` or `&f`) of a function this file defines or
-//! declares with the call's arity, the call is a call to that function and is
-//! named after it, so summaries, taint and the resource state engine treat it
-//! like the direct call `f(x)`.
+//! When a call through `fp` has one proven function target of the right
+//! arity, summaries, taint and resource analysis receive the target's name.
+//! Unresolved calls keep the indirect spelling `(*fp)`.
 //!
-//! The proof is flow insensitive.  It reads every occurrence of the name in
-//! the enclosing function and refuses when any occurrence could change the
-//! variable other than a plain `fp = <designator>` assignment: the address is
-//! taken, it is passed or copied anywhere (a C++ reference parameter or
-//! binding could write it), it is updated, assigned a cast, a call result, a
-//! conditional or another variable, or a source or project header macro can substitute or write it.  It also
-//! refuses parameters, `extern` locals, uninitialised `static` locals, arrays,
-//! names declared more than once in the function, uses before the
-//! declaration or outside its block, functions with inline assembly, a target
-//! whose name the function declares again (a parameter, local or nested
-//! function), and two or more distinct targets. C++ additionally requires
-//! an unambiguous free-function binding and built-in pointer tests. The
-//! macro scan requires ordinary identifiers and does not join physical lines.
+//! A pointer must be local and never escape. Its writes must use function
+//! designators or copy another tracked local pointer by value. A whole-function
+//! proof handles one target regardless of control flow. A second proof follows
+//! single assignments through compound statements and if/else joins, retaining
+//! a target only where the incoming paths agree.
+//!
+//! Calls through parameters, aliased writes, casts, call results, and macros
+//! that may change the binding remain unresolved. C++ additionally requires an
+//! unambiguous free-function binding and built-in pointer tests.
 use super::c_identifier_macros;
 use super::fast_kind::FastKind;
 pub use callback_headers::CallbackMacroHeaders;
@@ -28,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod callback_headers;
+mod flow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
@@ -82,14 +76,11 @@ enum Storage {
     Static,
 }
 
-/// Proven target of each local pointer of one function, by pointer name, with
-/// the byte span from the pointer's declaration to the end of its block.
-type FunctionTargets = BTreeMap<String, FunctionTarget>;
+/// Proven target of each indirect call, keyed by its source span.
+type FunctionTargets = BTreeMap<(usize, usize), FunctionTarget>;
 
 struct FunctionTarget {
     name: String,
-    start: usize,
-    end: usize,
     compound_scope: bool,
 }
 
@@ -222,11 +213,9 @@ fn proven_target(
         let targets = functions
             .entry((func.start_byte(), func.end_byte()))
             .or_insert_with(|| function_targets(func, lang, code, file));
-        let target = targets.get(name)?;
+        let target = targets.get(&(call.start_byte(), call.end_byte()))?;
         let functions = file.functions.get(&target.name)?;
-        (call.start_byte() >= target.start
-            && call.end_byte() <= target.end
-            && (!require_compound_scope || target.compound_scope)
+        ((!require_compound_scope || target.compound_scope)
             && functions.iter().all(|f| f.params.accepts(arity)))
         .then(|| target.name.clone())
     })
@@ -525,9 +514,9 @@ fn record_macro(
     }
 }
 
-/// The function named by the designator `value` (`f`, `&f`, `(f)`).
-fn designator<'a>(value: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
-    let mut v = value;
+/// The identifier named by a function designator or local pointer value.
+fn designator<'t>(mut v: Node<'t>, code: &[u8]) -> Option<(Node<'t>, bool)> {
+    let mut address_of = false;
     loop {
         match v.fkind() {
             "parenthesized_expression" => v = named(v).next()?,
@@ -535,9 +524,13 @@ fn designator<'a>(value: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
                 if v.child_by_field_name("operator")
                     .is_some_and(|o| text(o, code) == "&") =>
             {
+                if address_of {
+                    return None;
+                }
+                address_of = true;
                 v = v.child_by_field_name("argument")?;
             }
-            "identifier" => return Some(text(v, code)),
+            "identifier" => return Some((v, address_of)),
             _ => return None,
         }
     }
@@ -594,19 +587,17 @@ fn is_test_read<'t>(id: Node<'t>, lang: &str, code: &[u8], parents: &Parents<'t>
     }
 }
 
-/// Whether `id` is the function position of a call, directly (`fp(x)`) or
-/// through a dereference (`(*fp)(x)`).
-fn is_call_position<'t>(id: Node<'t>, code: &[u8], parents: &Parents<'t>) -> bool {
+/// The call using `id` in function position, directly or through a dereference.
+fn call_using<'t>(id: Node<'t>, code: &[u8], parents: &Parents<'t>) -> Option<Node<'t>> {
     let mut n = id;
     loop {
-        let Some(p) = parents.of(n) else {
-            return false;
-        };
+        let p = parents.of(n)?;
         match p.fkind() {
             "call_expression" => {
                 return p
                     .child_by_field_name("function")
-                    .is_some_and(|f| f.id() == n.id());
+                    .filter(|f| f.id() == n.id())
+                    .map(|_| p);
             }
             "parenthesized_expression" => n = p,
             "pointer_expression"
@@ -615,7 +606,7 @@ fn is_call_position<'t>(id: Node<'t>, code: &[u8], parents: &Parents<'t>) -> boo
             {
                 n = p;
             }
-            _ => return false,
+            _ => return None,
         }
     }
 }
@@ -666,6 +657,7 @@ fn declares_function_pointer<'t>(
     decl: Node<'t>,
     id: Node<'t>,
     lang: &str,
+    code: &[u8],
     parents: &Parents<'t>,
 ) -> bool {
     let mut pointers = 0;
@@ -686,7 +678,7 @@ fn declares_function_pointer<'t>(
         && (lang == "c"
             || decl
                 .child_by_field_name("type")
-                .is_some_and(|t| matches!(t.fkind(), "placeholder_type_specifier" | "auto")))
+                .is_some_and(|t| text(t, code) == "auto"))
 }
 
 fn storage(decl: Node<'_>, code: &[u8]) -> Storage {
@@ -695,7 +687,7 @@ fn storage(decl: Node<'_>, code: &[u8]) -> Storage {
         .filter(|c| c.fkind() == "storage_class_specifier")
         .find_map(|c| match text(c, code) {
             "extern" => Some(Storage::External),
-            "static" => Some(Storage::Static),
+            "static" | "thread_local" | "_Thread_local" | "__thread" => Some(Storage::Static),
             _ => None,
         })
         .unwrap_or_default()
@@ -713,6 +705,7 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
     let mut parents = Parents::default();
     // Local bindings that do not come from ordinary declaration nodes.
     let mut declared = BTreeSet::new();
+    let mut structured_flow = !func.has_error();
     let declarator_field = func.language().field_id_for_name("declarator");
     let mut stack = vec![(func, false)];
     while let Some((n, in_macro)) = stack.pop() {
@@ -739,8 +732,23 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             "gnu_asm_expression" | "asm_statement" | "preproc_include" => {
                 return FunctionTargets::new();
             }
-            "identifier" => by_name.entry(text(n, code)).or_default().push(n),
+            "identifier" => {
+                let name = text(n, code);
+                // A macro can introduce a jump or skip a statement without
+                // spelling the pointer. A non-local jump can revisit a call
+                // after a later write to a volatile automatic.
+                if file.macro_names.contains(name)
+                    || matches!(
+                        name,
+                        "setjmp" | "_setjmp" | "sigsetjmp" | "__builtin_setjmp"
+                    )
+                {
+                    structured_flow = false;
+                }
+                by_name.entry(name).or_default().push(n);
+            }
             "function_definition" if n.id() != func.id() => {
+                structured_flow = false;
                 if let Some(leaf) = n
                     .child_by_field_name("declarator")
                     .and_then(|d| function_declarator(d, code))
@@ -748,6 +756,9 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
                 {
                     declared.insert(text(leaf, code));
                 }
+            }
+            "goto_statement" | "labeled_statement" | "lambda_expression" => {
+                structured_flow = false;
             }
             "declaration" => {
                 parents.storage.insert(n.id(), storage(n, code));
@@ -789,94 +800,234 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             .any(|u| declaration_of(*u, &parents).is_some())
             .then_some(*name)
     }));
-    by_name
+    let name_is_unambiguous = |name: &str| {
+        !file.macro_names.contains(name)
+            && !file.macro_words.contains(name)
+            && (lang != "cpp" || !file.cpp_ambiguous.contains(name))
+    };
+    let function_is_visible = |name: &str| {
+        !declared.contains(name)
+            && plain_identifier(name)
+            && name_is_unambiguous(name)
+            && file.functions.get(name).is_some_and(|functions| {
+                lang != "cpp"
+                    || matches!(functions.as_slice(), [f]
+                        if f.start <= func.start_byte() && func.end_byte() <= f.scope_end)
+            })
+    };
+    let pointers: BTreeMap<_, _> = by_name
         .iter()
-        .filter_map(|(name, uses)| {
-            let target = pointer_target(name, uses, lang, code, &parents)?;
-            let functions = file.functions.get(&target.name)?;
-            if file.macro_names.contains(&target.name)
-                || file.macro_words.contains(&target.name)
-                || declared.contains(target.name.as_str())
-                || (lang == "cpp"
-                    && (file.cpp_ambiguous.contains(&target.name)
-                        || !matches!(functions.as_slice(), [f]
-                            if f.start <= func.start_byte() && func.end_byte() <= f.scope_end)))
-            {
+        .filter_map(|(&name, uses)| {
+            if !plain_identifier(name) || !name_is_unambiguous(name) {
                 return None;
             }
-            Some((name.to_string(), target))
+            Some((name, local_pointer(uses, lang, code, &parents)?))
         })
-        .collect()
+        .collect();
+    let initializer_proves_pointer_type = |pointer: &LocalPointer<'_>| {
+        pointer
+            .initializer
+            .and_then(|n| n.child_by_field_name("value"))
+            .and_then(|value| designator(value, code))
+            .is_some_and(|(id, _)| function_is_visible(text(id, code)))
+    };
+    let builtin_assignment = |pointer: &LocalPointer<'_>| {
+        lang == "c"
+            || pointer
+                .declaration
+                .child_by_field_name("type")
+                .is_none_or(|t| text(t, code) != "auto")
+            || initializer_proves_pointer_type(pointer)
+    };
+
+    // Pointer initializers and built-in assignments read by value. Keep
+    // other reads opaque, including C++ reference bindings and operators
+    // that can write back through an operand.
+    let mut copy_reads = BTreeSet::new();
+    for (&name, pointer) in &pointers {
+        let mut record_copy = |value: Option<Node<'_>>| {
+            if let Some((id, false)) = value.and_then(|n| designator(n, code)) {
+                copy_reads.insert(id.id());
+            }
+        };
+        record_copy(
+            pointer
+                .initializer
+                .and_then(|n| n.child_by_field_name("value")),
+        );
+        if builtin_assignment(pointer) {
+            for &id in &by_name[name] {
+                if let Some(write) = plain_assignment(id, code, &parents) {
+                    record_copy(write.child_by_field_name("right"));
+                }
+            }
+        }
+    }
+
+    let mut targets = FunctionTargets::new();
+    let mut flow = flow::Flow::default();
+    for (&name, pointer) in &pointers {
+        let input = |value| {
+            let (id, address_of) = designator(value, code)?;
+            let target = text(id, code);
+            if function_is_visible(target) {
+                Some(flow::Input::Function(target))
+            } else if !address_of && target != name && pointers.contains_key(target) {
+                Some(flow::Input::Pointer(target))
+            } else {
+                None
+            }
+        };
+        let Some(uses) = pointer_uses(
+            &by_name[name],
+            pointer,
+            code,
+            lang,
+            &parents,
+            &copy_reads,
+            input,
+        ) else {
+            continue;
+        };
+        if uses.calls.is_empty() && !structured_flow {
+            continue;
+        }
+        if let Some(target) = uses.fixed_target() {
+            for call in &uses.calls {
+                flow::record_target(&mut targets, *call, target, pointer.compound_scope());
+            }
+        }
+        if structured_flow
+            && pointer.storage == Storage::Automatic
+            && pointer.compound_scope()
+            && (uses.writes.len() <= 1 || builtin_assignment(pointer))
+        {
+            flow.add(name, &uses);
+        }
+    }
+    if let Some(body) = func.child_by_field_name("body") {
+        flow.resolve(body, &mut targets);
+    }
+    targets
 }
 
-/// The one function every definition of the pointer `name`, whose
-/// occurrences in the function are `uses`, assigns, when the proof in the
-/// module comment holds, with the byte span from the declaration to the end
-/// of its block (only calls inside it read this pointer).
-fn pointer_target<'t>(
-    name: &str,
+#[derive(Clone, Copy)]
+struct LocalPointer<'t> {
+    declaration: Node<'t>,
+    identifier: Node<'t>,
+    block: Node<'t>,
+    storage: Storage,
+    initializer: Option<Node<'t>>,
+}
+
+impl LocalPointer<'_> {
+    fn compound_scope(&self) -> bool {
+        self.block.fkind() == "compound_statement"
+    }
+}
+
+fn local_pointer<'t>(
     uses: &[Node<'t>],
     lang: &str,
     code: &[u8],
     parents: &Parents<'t>,
-) -> Option<FunctionTarget> {
-    let mut declaration = None;
-    let mut targets = BTreeSet::new();
-    for id in uses {
-        if let Some(decl) = declaration_of(*id, parents) {
-            let storage = parents.storage.get(&decl.id()).copied()?;
-            if declaration.is_some()
-                || storage == Storage::External
-                || !declares_function_pointer(decl, *id, lang, parents)
-            {
-                return None;
-            }
-            let init = std::iter::successors(parents.of(*id), |p| parents.of(*p))
-                .take_while(|p| p.id() != decl.id())
-                .find(|p| p.fkind() == "init_declarator")
-                .and_then(|i| i.child_by_field_name("value"));
-            match init {
-                Some(v) => {
-                    targets.insert(designator(v, code)?);
-                }
-                None if storage == Storage::Static => return None,
-                None => {}
-            }
-            declaration = Some(decl);
-        } else if !is_call_position(*id, code, parents) && !is_test_read(*id, lang, code, parents) {
-            let p = parents.of(*id)?;
-            let plain_write = p.fkind() == "assignment_expression"
-                && p.child_by_field_name("left")
-                    .is_some_and(|l| l.id() == id.id())
-                && p.child_by_field_name("operator")
-                    .is_some_and(|o| text(o, code) == "=");
-            if !plain_write {
-                return None;
-            }
-            targets.insert(designator(p.child_by_field_name("right")?, code)?);
+) -> Option<LocalPointer<'t>> {
+    let mut declarations = uses
+        .iter()
+        .filter_map(|&id| Some((id, declaration_of(id, parents)?)));
+    let (identifier, declaration) = declarations.next()?;
+    let storage = parents.storage.get(&declaration.id()).copied()?;
+    if declarations.next().is_some()
+        || storage == Storage::External
+        || !declares_function_pointer(declaration, identifier, lang, code, parents)
+    {
+        return None;
+    }
+    let block = parents.of(declaration)?;
+    if !uses
+        .iter()
+        .all(|u| u.start_byte() >= declaration.start_byte() && u.end_byte() <= block.end_byte())
+    {
+        return None;
+    }
+    let initializer = std::iter::successors(parents.of(identifier), |p| parents.of(*p))
+        .take_while(|p| p.id() != declaration.id())
+        .find(|p| p.fkind() == "init_declarator");
+    if storage == Storage::Static && initializer.is_none() {
+        return None;
+    }
+    Some(LocalPointer {
+        declaration,
+        identifier,
+        block,
+        storage,
+        initializer,
+    })
+}
+
+#[derive(Default)]
+struct PointerUses<'a, 't> {
+    writes: Vec<flow::Write<'a, 't>>,
+    calls: Vec<Node<'t>>,
+}
+
+impl<'a> PointerUses<'a, '_> {
+    fn fixed_target(&self) -> Option<&'a str> {
+        let flow::Input::Function(first) = self.writes.first()?.input else {
+            return None;
+        };
+        self.writes
+            .iter()
+            .all(|write| write.input == flow::Input::Function(first))
+            .then_some(first)
+    }
+}
+
+fn plain_assignment<'t>(
+    identifier: Node<'t>,
+    code: &[u8],
+    parents: &Parents<'t>,
+) -> Option<Node<'t>> {
+    let node = parents.of(identifier)?;
+    (node.fkind() == "assignment_expression"
+        && node
+            .child_by_field_name("left")
+            .is_some_and(|left| left.id() == identifier.id())
+        && node
+            .child_by_field_name("operator")
+            .is_some_and(|op| text(op, code) == "="))
+    .then_some(node)
+}
+
+fn pointer_uses<'a, 't>(
+    uses: &[Node<'t>],
+    pointer: &LocalPointer<'t>,
+    code: &[u8],
+    lang: &str,
+    parents: &Parents<'t>,
+    copy_reads: &BTreeSet<usize>,
+    input: impl Fn(Node<'t>) -> Option<flow::Input<'a>>,
+) -> Option<PointerUses<'a, 't>> {
+    let mut found = PointerUses::default();
+    if let Some(node) = pointer.initializer {
+        found.writes.push(flow::Write {
+            node,
+            input: input(node.child_by_field_name("value")?)?,
+        });
+    }
+    for &id in uses {
+        if let Some(call) = call_using(id, code, parents) {
+            found.calls.push(call);
+        } else if id.id() != pointer.identifier.id()
+            && !copy_reads.contains(&id.id())
+            && !is_test_read(id, lang, code, parents)
+        {
+            let node = plain_assignment(id, code, parents)?;
+            found.writes.push(flow::Write {
+                node,
+                input: input(node.child_by_field_name("right")?)?,
+            });
         }
     }
-    // Every use must sit inside the block that declares the pointer and
-    // after the declaration, so no occurrence names a different entity (an
-    // outer variable of the same name read before the declaration) and the
-    // call reads this one.
-    let declaration = declaration?;
-    let block = parents.of(declaration)?;
-    let inside = |n: Node<'_>| {
-        n.start_byte() >= declaration.start_byte() && n.end_byte() <= block.end_byte()
-    };
-    if !uses.iter().all(|u| inside(*u)) {
-        return None;
-    }
-    let mut targets = targets.into_iter();
-    let target = targets.next()?;
-    if targets.next().is_some() || target == name || !plain_identifier(target) {
-        return None;
-    }
-    Some(FunctionTarget {
-        name: target.to_string(),
-        start: declaration.start_byte(),
-        end: block.end_byte(),
-        compound_scope: block.fkind() == "compound_statement",
-    })
+    Some(found)
 }

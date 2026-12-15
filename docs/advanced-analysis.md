@@ -177,12 +177,19 @@ identity independent of the parent value.
 The pass is **on by default**. The env-var override exists so you can
 compare against the pre-pointer baseline.
 
-**Limitations.** This is not a general escape analysis. Function pointers
-and arbitrary indirect calls still resolve to no callee, and deep alias
-chains through `*p` / `p->field` in C/C++ are not tracked beyond the
-direct field case. The points-to set per value is capped at
-`--max-pointsto` (default 32); when truncation happens, an engine note
-records the precision loss.
+In C and C++, the taint analysis follows chains of local pointers through
+loads and stores such as `**out = value` and `p->field`, including proven
+constant offsets into local raw arrays. A local function
+pointer resolves to a callee when its reaching assignments and copies
+agree on one known function. A direct assignment to a literal index of
+a local raw array replaces that element's taint. Other elements keep their
+own taint, and unknown-index writes can reach any element of the array.
+
+**Limits.** Escaped pointers, paths with different alias or callback
+targets, and complex pointer arithmetic can leave flows unresolved. Array
+accesses outside the tracked index range use the same coarse model as
+unknown indices. The points-to set per value is capped at `--max-pointsto`
+(default 32). The engine records a note if that cap truncates the set.
 
 **Source**: [`src/pointer/`](https://github.com/getnyx/nyx/tree/master/src/pointer/).
 

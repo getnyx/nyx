@@ -3702,23 +3702,32 @@ pub(super) fn c_callee_local_pointer<'a, 't>(
     if call.fkind() != "call_expression" {
         return None;
     }
-    let f = call.child_by_field_name("function")?;
-    let name = match f.fkind() {
-        "identifier" => callee,
-        "parenthesized_expression" if f.utf8_text(code).ok()? == callee => {
-            let deref = f.named_child(0)?;
-            let arg = deref.child_by_field_name("argument")?;
-            if deref.fkind() != "pointer_expression"
-                || !deref
-                    .child_by_field_name("operator")
-                    .is_some_and(|o| o.kind() == "*")
-                || arg.fkind() != "identifier"
-            {
-                return None;
-            }
-            arg.utf8_text(code).ok()?
+    let mut function = call.child_by_field_name("function")?;
+    let name = if function.fkind() == "identifier" {
+        callee
+    } else {
+        if function.utf8_text(code).ok()? != callee {
+            return None;
         }
-        _ => return None,
+        loop {
+            match function.fkind() {
+                "identifier" => break function.utf8_text(code).ok()?,
+                "parenthesized_expression" => {
+                    let mut cursor = function.walk();
+                    function = function
+                        .named_children(&mut cursor)
+                        .find(|n| !n.is_extra())?;
+                }
+                "pointer_expression"
+                    if function
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| op.fkind() == "*") =>
+                {
+                    function = function.child_by_field_name("argument")?;
+                }
+                _ => return None,
+            }
+        }
     };
     let func = c_local_pointer_function(call, name, code)?;
     Some((name, func))
@@ -3752,18 +3761,41 @@ fn c_local_pointer_function<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Opti
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut names = std::collections::HashSet::new();
-            let mut stack = vec![(func, "")];
-            while let Some((n, parent_kind)) = stack.pop() {
-                if n.fkind() == "identifier"
-                    && parent_kind.ends_with("declarator")
-                    && parent_kind != "function_declarator"
-                    && let Ok(t) = n.utf8_text(code)
+            let declarator = func.language().field_id_for_name("declarator");
+            let mut stack = vec![(func, false, false)];
+            while let Some((n, is_value_name, in_parameter_declarator)) = stack.pop() {
+                if is_value_name
+                    && n.fkind() == "identifier"
+                    && let Ok(name) = n.utf8_text(code)
                 {
-                    names.insert(t.to_string());
+                    names.insert(name.to_owned());
                 }
                 let mut cursor = n.walk();
-                let kind = n.fkind();
-                stack.extend(n.children(&mut cursor).map(|ch| (ch, kind)));
+                if !cursor.goto_first_child() {
+                    continue;
+                }
+                loop {
+                    let kind = n.fkind();
+                    let is_declarator = cursor.field_id() == declarator;
+                    let parameter = is_declarator
+                        && (in_parameter_declarator
+                            || matches!(
+                                kind,
+                                "parameter_declaration" | "optional_parameter_declaration"
+                            ));
+                    let is_value_name = (is_declarator
+                        && (kind != "function_declarator" || parameter))
+                        || matches!(
+                            kind,
+                            "parenthesized_declarator"
+                                | "reference_declarator"
+                                | "structured_binding_declarator"
+                        );
+                    stack.push((cursor.node(), is_value_name, parameter));
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
             }
             *slot = Some((key, names));
         }

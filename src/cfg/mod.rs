@@ -37,6 +37,9 @@ mod blocks;
 #[cfg(not(feature = "dynamic"))]
 mod c_labels;
 
+mod c_array_elements;
+pub(crate) use c_array_elements::C_ARRAY_READ_PREFIX;
+mod c_data_pointers;
 mod c_function_pointers;
 pub use c_function_pointers::CallbackMacroHeaders;
 mod c_identifier_macros;

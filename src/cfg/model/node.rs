@@ -294,6 +294,13 @@ pub struct NodeInfo {
     /// returns; see [`PointerReads`].  `None` when it has none.
     #[serde(default)]
     pub pointer_reads: Option<Box<PointerReads>>,
+    /// Proven local pointer locations before C / C++ array accesses are lowered.
+    #[serde(skip)]
+    pub(crate) c_data_pointer_accesses: Option<Box<crate::cfg::c_data_pointers::AliasAccesses>>,
+
+    /// A directly declared automatic C or C++ array.
+    #[serde(default)]
+    pub c_local_array: bool,
     /// Go: the variable this node defines (or declares with `var` and no
     /// value) has its address taken (`&p`) or is assigned inside a nested
     /// function literal, so it can change without an assignment the SSA form

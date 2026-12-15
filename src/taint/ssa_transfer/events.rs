@@ -228,12 +228,39 @@ pub(super) fn reconstruct_flow_path(
                     None => break,
                 }
             }
-            SsaOp::Call { args, receiver, .. } => {
+            SsaOp::Call {
+                callee,
+                args,
+                receiver,
+                ..
+            } => {
                 steps.push(FlowStepRaw {
                     cfg_node: inst.cfg_node,
                     var_name: inst.var_name.clone(),
                     op_kind: FlowStepKind::Call,
                 });
+                // The load has no SSA operand for the reaching store. Its
+                // heap taint already records the source.
+                if callee == "__index_get__"
+                    && inst
+                        .var_name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with(crate::cfg::C_ARRAY_READ_PREFIX))
+                    && origin.source_span.is_none()
+                    && let Some(source) = cfg.node_weight(origin.node)
+                    && source
+                        .taint
+                        .labels
+                        .iter()
+                        .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
+                {
+                    steps.push(FlowStepRaw {
+                        cfg_node: origin.node,
+                        var_name: source.taint.defines.clone(),
+                        op_kind: FlowStepKind::Source,
+                    });
+                    break;
+                }
                 // A call without operands (a source call such as
                 // `env::var("X")`) is where the taint starts.
                 match pick_tainted_operand_call(args, receiver, origin, ssa) {

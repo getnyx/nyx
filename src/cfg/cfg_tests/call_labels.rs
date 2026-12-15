@@ -1195,6 +1195,107 @@ fn c_call_through_a_local_function_pointer_has_no_function_callee() {
     assert!(global.iter().any(|c| c == "cmp"), "{global:?}");
 }
 
+fn c_family_test_calls(file: &FileCfg, function: &str) -> Vec<String> {
+    let body = file
+        .function_bodies()
+        .iter()
+        .find(|body| body.meta.name.as_deref() == Some(function))
+        .expect("fixture function");
+    let mut calls: Vec<_> = body
+        .graph
+        .node_weights()
+        .filter_map(|node| Some((node.ast.span, node.call.callee.clone()?)))
+        .collect();
+    calls.sort_by_key(|(span, _)| *span);
+    calls.into_iter().map(|(_, callee)| callee).collect()
+}
+
+#[test]
+fn c_family_local_callback_values_follow_copies_and_branch_joins() {
+    let src = br"
+        static int plus_one(int x) { return x + 1; }
+        static int plus_two(int x) { return x + 2; }
+        int exercise(int x, int pick) {
+            int (*current)(int) = plus_one;
+            int (*saved)(int) = (current);
+            int direct = plus_one(x);
+            int before = current(x);
+            current = &plus_two;
+            int after = current(x);
+            int (*assigned)(int);
+            assigned = saved;
+            int snapshot = assigned(x);
+            if (pick) {
+                current = plus_one;
+            } else {
+                current = &plus_one;
+            }
+            int joined = current(x);
+            if (pick) {
+                current = plus_two;
+            }
+            int mixed = current(x);
+            return direct + before + after + snapshot + joined + mixed;
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        assert_eq!(
+            c_family_test_calls(&file, "exercise"),
+            [
+                "plus_one",
+                "plus_one",
+                "plus_two",
+                "plus_one",
+                "plus_one",
+                "(*current)"
+            ],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_callback_reassignment_requires_structured_flow() {
+    let src = br"
+        static int plus_one(int x) { return x + 1; }
+        static int plus_two(int x) { return x + 2; }
+        int loop_dispatch(int x, int pick) {
+            int (*maybe)(int) = plus_one;
+            while (pick--) {
+                maybe = plus_two;
+            }
+            return maybe(x);
+        }
+        int goto_dispatch(int x, int pick) {
+            int (*jumped)(int) = plus_one;
+            if (pick) goto done;
+            jumped = plus_two;
+        done:
+            return jumped(x);
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        assert_eq!(
+            c_family_test_calls(&file, "loop_dispatch"),
+            ["(*maybe)"],
+            "{lang}"
+        );
+        assert_eq!(
+            c_family_test_calls(&file, "goto_dispatch"),
+            ["(*jumped)"],
+            "{lang}"
+        );
+    }
+}
+
 #[test]
 fn c_call_through_a_proven_local_function_pointer_names_its_target() {
     // A local pointer whose every definition is one function designator of a

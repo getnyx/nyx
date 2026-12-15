@@ -869,7 +869,7 @@ pub fn handle(
     // stdout and stderr clean of conversational text.
     if !suppress_status && preview_tier_seen.load(Ordering::Relaxed) {
         eprintln!(
-            "{}  ·  Coverage gaps include pointer aliasing, function pointers, array-element taint, and STL flows.",
+            "{}  ·  Coverage gaps include unresolved dispatch, escaped pointers, and complex container operations.",
             style("Preview for C/C++").yellow().bold().for_stderr()
         );
     }

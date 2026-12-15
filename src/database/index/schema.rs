@@ -386,8 +386,10 @@ pub(super) const SCHEMA: &str = r#"
 ///   function pointer after the one function it can hold.
 /// * `30` (`18` in dynamic builds), record taint C++ functions leave on
 ///   their reference parameters.
+/// * `31` (`19` in dynamic builds), lower C/C++ local pointer chains,
+///   indirect callbacks, and raw-array element accesses.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "18"
+    "19"
 } else {
-    "30"
+    "31"
 };

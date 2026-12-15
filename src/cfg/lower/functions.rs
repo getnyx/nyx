@@ -291,6 +291,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     if matches!(lang, "c" | "cpp") {
         c_labels::connect_detached_labels(body_ast, code, &mut fn_graph, fn_entry);
     }
+    if matches!(lang, "c" | "cpp") {
+        c_data_pointers::resolve(&mut fn_graph, fn_entry, ast, lang, code);
+    }
     if lang == "cpp" {
         cpp_references::resolve_local_aliases(&mut fn_graph, ast, code);
     }
