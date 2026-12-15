@@ -179,8 +179,8 @@ compare against the pre-pointer baseline.
 
 In C and C++, the taint analysis follows chains of proven local pointers
 through loads and stores such as `**out = value` and constant offsets
-into raw arrays. In C, these chains can also resolve record fields such as
-`p->field`. A local function
+into raw arrays. In C, these chains can also resolve fields of a visible
+record with a proven disjoint layout. A local function
 pointer resolves to a callee when its reaching assignments and copies
 agree on one known function. Literal-index assignments to a raw array
 declared individually in the outer block of a function replace the

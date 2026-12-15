@@ -119,18 +119,11 @@ impl State {
     }
 
     fn set_address(&mut self, name: String, exact: Option<String>, possible: Places) {
-        self.invalidate_write(&name);
+        // These are proven locations. An exact first-level struct field
+        // does not overlap its siblings.
+        self.addresses.retain(|old, _| !in_storage(old, &name));
         self.possible.retain(|old, _| !in_storage(old, &name));
-        if let Some((aggregate, _)) = name.split_once('.') {
-            for (old, candidates) in &mut self.possible {
-                if in_storage(old, aggregate) {
-                    candidates.extend(possible.iter().cloned());
-                }
-            }
-        }
-        if !possible.is_empty() {
-            self.possible.insert(name.clone(), possible);
-        }
+        self.remember_possible(name.clone(), possible);
         if let Some(exact) = exact
             && self
                 .deferred
@@ -139,6 +132,16 @@ impl State {
         {
             self.addresses.insert(name, exact);
         }
+    }
+
+    fn remember_possible(&mut self, name: String, targets: Places) {
+        if targets.is_empty() {
+            return;
+        }
+        if self.deferred.iter().any(|place| in_storage(&name, place)) {
+            self.defer(targets.iter().cloned());
+        }
+        self.possible.entry(name).or_default().extend(targets);
     }
 
     fn reachable(&self, places: impl IntoIterator<Item = String>) -> Places {
@@ -210,7 +213,7 @@ pub(super) fn declarator(mut node: Node<'_>) -> Option<(Node<'_>, &'static str)>
     let mut shape = "";
     for _ in 0..MAX_DEPTH {
         match node.fkind() {
-            "identifier" => return Some((node, shape)),
+            "identifier" | "field_identifier" => return Some((node, shape)),
             "init_declarator" | "attributed_declarator" => {
                 node = node.child_by_field_name("declarator")?;
             }
@@ -235,6 +238,7 @@ struct Binding {
     cpp_pointer_slot: bool,
     cpp_deduced: bool,
     exact_layout: bool,
+    struct_tag: Option<String>,
 }
 
 #[derive(Default)]
@@ -242,6 +246,8 @@ struct Locals {
     names: BTreeMap<String, Option<Binding>>,
     arrays: BTreeSet<String>,
     references: BTreeSet<String>,
+    shadowed_tags: BTreeSet<String>,
+    fields: BTreeMap<String, Places>,
     cpp: bool,
 }
 
@@ -294,6 +300,17 @@ impl Locals {
             {
                 continue;
             }
+            if matches!(node.fkind(), "struct_specifier" | "union_specifier")
+                && (node.child_by_field_name("body").is_some()
+                    || node
+                        .parent()
+                        .is_some_and(|parent| parent.fkind() == "compound_statement"))
+                && let Some(tag) = node
+                    .child_by_field_name("name")
+                    .and_then(|tag| text_of(tag, code))
+            {
+                locals.shadowed_tags.insert(tag);
+            }
             if matches!(
                 node.fkind(),
                 "declaration"
@@ -336,6 +353,10 @@ impl Locals {
                             || ty.is_some_and(builtin_type),
                         cpp_pointer_slot: native_pointer || native_array,
                         cpp_deduced: ty.is_some_and(|ty| ty.utf8_text(code) == Ok("auto")),
+                        struct_tag: ty
+                            .filter(|ty| shape.is_empty() && ty.fkind() == "struct_specifier")
+                            .and_then(|ty| ty.child_by_field_name("name"))
+                            .and_then(|tag| text_of(tag, code)),
                         exact_layout: ty.is_some_and(|ty| {
                             let written = ty.utf8_text(code).unwrap_or_default();
                             (builtin_type(ty) && written != "void")
@@ -356,6 +377,64 @@ impl Locals {
             locals.names.remove(&name);
         }
         locals
+    }
+
+    fn collect_struct_fields(&mut self, function: Node<'_>, code: &[u8]) {
+        let tags: BTreeSet<_> = self
+            .names
+            .values()
+            .filter_map(Option::as_ref)
+            .filter_map(|binding| binding.struct_tag.as_deref())
+            .collect();
+        if tags.is_empty() {
+            return;
+        }
+        // Prove fields only for visible file-scope C structs with an
+        // explicit member list. Bound the backwards scan.
+        let mut previous = function.prev_named_sibling();
+        let mut known = BTreeMap::new();
+        for _ in 0..128 {
+            let Some(node) = previous else { break };
+            previous = node.prev_named_sibling();
+            let specifier = if matches!(node.fkind(), "struct_specifier" | "union_specifier") {
+                Some(node)
+            } else if matches!(node.fkind(), "declaration" | "type_definition") {
+                node.child_by_field_name("type")
+            } else {
+                None
+            };
+            if let Some(specifier) = specifier
+                && matches!(specifier.fkind(), "struct_specifier" | "union_specifier")
+                && let Some(body) = specifier.child_by_field_name("body")
+                && let Some(tag) = specifier
+                    .child_by_field_name("name")
+                    .and_then(|tag| text_of(tag, code))
+                && tags.contains(tag.as_str())
+                && !self.shadowed_tags.contains(&tag)
+            {
+                let members = (specifier.fkind() == "struct_specifier")
+                    .then(|| declared_fields(body, code))
+                    .flatten();
+                known
+                    .entry(tag)
+                    .and_modify(|old| *old = None)
+                    .or_insert(members);
+            }
+        }
+        // A left-uninspected definition could compete with a candidate.
+        if previous.is_none() {
+            self.fields = known
+                .into_iter()
+                .filter_map(|(tag, fields)| fields.map(|fields| (tag, fields)))
+                .collect();
+        }
+    }
+
+    fn exact_fields(&self, owner: &str) -> Option<&Places> {
+        if owner.contains(['.', '[']) {
+            return None;
+        }
+        self.fields.get(self.binding(owner)?.struct_tag.as_ref()?)
     }
 
     fn binding(&self, name: &str) -> Option<&Binding> {
@@ -415,6 +494,29 @@ pub(super) fn automatic_array_names(
         .collect()
 }
 
+fn declared_fields(body: Node<'_>, code: &[u8]) -> Option<Places> {
+    let mut members = Places::new();
+    for field in named(body) {
+        if field.fkind() != "field_declaration"
+            || named(field).any(|node| node.fkind() == "bitfield_clause")
+        {
+            return None;
+        }
+        let mut cursor = field.walk();
+        let mut declarations = field
+            .children_by_field_name("declarator", &mut cursor)
+            .peekable();
+        declarations.peek()?;
+        for declaration in declarations {
+            let (name, _) = declarator(declaration)?;
+            if !members.insert(text_of(name, code)?) || members.len() > MAX_FACTS {
+                return None;
+            }
+        }
+    }
+    Some(members)
+}
+
 fn builtin_type(ty: Node<'_>) -> bool {
     matches!(ty.fkind(), "primitive_type" | "sized_type_specifier")
 }
@@ -461,7 +563,10 @@ impl Resolver<'_> {
                     self.storage(operand(node)?, depth)?
                 };
                 let field = text_of(node.child_by_field_name("field")?, self.code)?;
-                Some(format!("{base}.{field}"))
+                self.locals
+                    .exact_fields(&base)?
+                    .contains(&field)
+                    .then(|| format!("{base}.{field}"))
             }
             "subscript_expression" => {
                 let index = subscript_index(node)?;
@@ -530,6 +635,12 @@ impl Resolver<'_> {
             "pointer_expression" if operator(node) == Some("&") => {
                 operand(node).map_or_else(Places::new, |place| self.possible_storage(place, depth))
             }
+            "update_expression" => {
+                operand(node).map_or_else(Places::new, |value| self.possible_address(value, depth))
+            }
+            "assignment_expression" => node
+                .child_by_field_name("right")
+                .map_or_else(Places::new, |value| self.possible_address(value, depth)),
             "cast_expression" => node
                 .child_by_field_name("value")
                 .map_or_else(Places::new, |value| self.possible_address(value, depth)),
@@ -837,7 +948,8 @@ fn passed_addresses(node: Node<'_>, resolver: &Resolver<'_>, depth: usize, place
         | "comma_expression"
         | "initializer_list"
         | "argument_list"
-        | "compound_literal_expression" => {
+        | "compound_literal_expression"
+        | "new_expression" => {
             for child in named(node) {
                 passed_addresses(child, resolver, depth + 1, places);
             }
@@ -857,7 +969,7 @@ fn passed_addresses(node: Node<'_>, resolver: &Resolver<'_>, depth: usize, place
                     );
                 }
                 for capture in named(captures) {
-                    let value = capture.child_by_field_name("value").unwrap_or(capture);
+                    let value = capture.child_by_field_name("right").unwrap_or(capture);
                     passed_addresses(value, resolver, depth + 1, places);
                 }
             }
@@ -879,6 +991,12 @@ fn invalidate_escaped(state: &mut State) {
 }
 
 fn invalidate_call(call: Node<'_>, resolver: &Resolver<'_>, state: &mut State) {
+    if call.fkind() == "new_expression" {
+        let mut places = Places::new();
+        passed_addresses(call, resolver, 0, &mut places);
+        state.defer(places);
+        return;
+    }
     if let Some(args) = call.child_by_field_name("arguments") {
         for arg in named(args) {
             pass_addresses(arg, resolver, state);
@@ -1004,7 +1122,8 @@ fn transfer(info: &NodeInfo, node: Node<'_>, locals: &Locals, input: &State, cod
             let certified = native && locals.certified_layout(&target);
             let defer = assign.value.is_some_and(|value| {
                 locals.cpp && unwrap_parens(value).fkind() == "lambda_expression"
-            }) || locals.may_own_cpp_effects(&target);
+            }) || (locals.may_own_cpp_effects(&target)
+                && (!native || address.is_none()));
             let mut escaped = Places::new();
             if let Some(value) = assign.value {
                 let may_copy_fields = resolver.possible_storage(value, 0).iter().any(|source| {
@@ -1043,13 +1162,7 @@ fn transfer(info: &NodeInfo, node: Node<'_>, locals: &Locals, input: &State, cod
                 scope.invalidate(&mut result);
             }
             for destination in destinations {
-                if !written.is_empty() {
-                    result
-                        .possible
-                        .entry(destination)
-                        .or_default()
-                        .extend(written.iter().cloned());
-                }
+                result.remember_possible(destination, written.clone());
             }
             result.escape(escaped);
         }
@@ -1080,11 +1193,19 @@ fn nested_effects<'tree>(
     let mut pending = vec![node];
     std::iter::from_fn(move || {
         while let Some(node) = pending.pop() {
-            if node.fkind() == "lambda_expression"
-                || (node.fkind() == "compound_statement"
-                    && node
-                        .parent()
-                        .is_none_or(|parent| parent.fkind() != "parenthesized_expression"))
+            if node.fkind() == "lambda_expression" {
+                // Init-capture expressions run when the lambda is created.
+                if let Some(captures) = node.child_by_field_name("captures") {
+                    pending.extend(
+                        named(captures).filter_map(|capture| capture.child_by_field_name("right")),
+                    );
+                }
+                continue;
+            }
+            if (node.fkind() == "compound_statement"
+                && node
+                    .parent()
+                    .is_none_or(|parent| parent.fkind() != "parenthesized_expression"))
                 || is_c_unevaluated_operand(node, code)
             {
                 continue;
@@ -1103,7 +1224,7 @@ fn nested_effects<'tree>(
             }
             pending.extend(named(node));
             let (target, value) = match node.fkind() {
-                "call_expression" => return Some(NestedEffect::Call(node)),
+                "call_expression" | "new_expression" => return Some(NestedEffect::Call(node)),
                 "assignment_expression" => (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
@@ -1357,6 +1478,52 @@ fn rewrite(info: &mut NodeInfo, node: Node<'_>, resolver: &Resolver<'_>, state: 
     }
 }
 
+fn mark_whole_record_writes(
+    graph: &mut Cfg,
+    nodes: &[Option<Node<'_>>],
+    locals: &Locals,
+    code: &[u8],
+) {
+    if locals.fields.is_empty() {
+        return;
+    }
+    let mut used_fields: BTreeMap<String, Places> = BTreeMap::new();
+    for info in graph.node_weights() {
+        for name in info
+            .taint
+            .uses
+            .iter()
+            .chain(info.taint.defines.iter())
+            .chain(info.call.arg_uses.iter().flatten())
+        {
+            if let Some((owner, field)) = name.split_once('.')
+                && locals
+                    .exact_fields(owner)
+                    .is_some_and(|fields| fields.contains(field))
+            {
+                used_fields
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+    }
+    for index in graph.node_indices().collect::<Vec<_>>() {
+        let info = &mut graph[index];
+        if let Some(name) = info.taint.defines.as_deref()
+            && let Some(fields) = used_fields.get(name)
+            && let Some(node) = nodes[index.index()]
+            && let Some(assign) = assignment(node, Some(name), code)
+            && assign.op == "="
+            && assign.value.is_some()
+            && info.taint.extra_defines.is_empty()
+        {
+            info.taint.extra_defines.extend(fields.iter().cloned());
+            info.c_record_field_definitions = true;
+        }
+    }
+}
+
 pub(super) fn resolve(
     graph: &mut Cfg,
     entry: NodeIndex,
@@ -1375,7 +1542,10 @@ pub(super) fn resolve(
     {
         return;
     }
-    let locals = Locals::collect(function, code, lang == "cpp");
+    let mut locals = Locals::collect(function, code, lang == "cpp");
+    if lang == "c" && (text.contains(&b'.') || text.windows(2).any(|pair| pair == b"->")) {
+        locals.collect_struct_fields(function, code);
+    }
     let nodes: Vec<_> = graph
         .node_weights()
         .map(|info| exact_node(body, info.ast.span))
@@ -1434,4 +1604,5 @@ pub(super) fn resolve(
             );
         }
     }
+    mark_whole_record_writes(graph, &nodes, &locals, code);
 }

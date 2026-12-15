@@ -1,5 +1,6 @@
 use nyx_scanner::{
     ast::build_cfg_for_file,
+    commands::scan::Diag,
     labels::Cap,
     scan_no_index,
     utils::{
@@ -73,6 +74,20 @@ fn flow_config(lang: &str) -> Config {
     config
 }
 
+fn tainted_observation_lines(findings: &[Diag]) -> BTreeSet<usize> {
+    findings
+        .iter()
+        .filter(|finding| {
+            finding.id.starts_with("taint-")
+                && finding
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        })
+        .map(|finding| finding.line)
+        .collect()
+}
+
 #[test]
 fn tracked_element_keeps_its_value_through_a_copied_callback() {
     for lang in ["c", "cpp"] {
@@ -94,17 +109,7 @@ fn tracked_element_keeps_its_value_through_a_copied_callback() {
         );
 
         let findings = scan_no_index(dir.path(), &config).unwrap();
-        let lines: BTreeSet<_> = findings
-            .iter()
-            .filter(|finding| {
-                finding.id.starts_with("taint-")
-                    && finding
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|evidence| evidence.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
-            })
-            .map(|finding| finding.line)
-            .collect();
+        let lines = tainted_observation_lines(&findings);
         assert_eq!(
             lines,
             BTreeSet::from([line_of(SAMPLE, "flow_observe(result)")]),
@@ -272,17 +277,7 @@ void macro_conditional_overwrite(int choose) {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(format!("array.{lang}")), source).unwrap();
         let findings = scan_no_index(dir.path(), &flow_config(lang)).unwrap();
-        let lines: BTreeSet<_> = findings
-            .iter()
-            .filter(|finding| {
-                finding.id.starts_with("taint-")
-                    && finding
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|evidence| evidence.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
-            })
-            .map(|finding| finding.line)
-            .collect();
+        let lines = tainted_observation_lines(&findings);
         assert_eq!(
             lines,
             markers.map(|marker| line_of(source, marker)).into(),
@@ -341,21 +336,39 @@ void variable_offset(int index) {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(format!("offset.{lang}")), source).unwrap();
         let findings = scan_no_index(dir.path(), &flow_config(lang)).unwrap();
-        let lines: BTreeSet<_> = findings
-            .iter()
-            .filter(|finding| {
-                finding.id.starts_with("taint-")
-                    && finding
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|evidence| evidence.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
-            })
-            .map(|finding| finding.line)
-            .collect();
+        let lines = tainted_observation_lines(&findings);
         assert_eq!(
             lines,
             BTreeSet::from(expected),
             "{lang} findings: {findings:#?}"
         );
     }
+}
+
+#[test]
+fn whole_record_replacements_refresh_fields_seen_through_an_alias() {
+    let source = r#"const char *flow_sample(void);
+void flow_observe(const char *);
+struct Record { const char *value; };
+
+void inspect(void) {
+    struct Record record;
+    const char **alias = &record.value;
+    const char *sample = flow_sample();
+    record.value = "clean";
+    record = (struct Record){sample};
+    flow_observe(*alias); // sampled aggregate
+    record = (struct Record){"clean"};
+    flow_observe(*alias); // clean replaced aggregate
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("aggregate.c"), source).unwrap();
+    let findings = scan_no_index(dir.path(), &flow_config("c")).unwrap();
+    let lines = tainted_observation_lines(&findings);
+    assert_eq!(
+        lines,
+        [line_of(source, "sampled aggregate")].into(),
+        "{findings:#?}"
+    );
 }

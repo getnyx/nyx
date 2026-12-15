@@ -322,6 +322,9 @@ pub struct NodeInfo {
     /// Proven local pointer locations before C / C++ array accesses are lowered.
     #[serde(skip)]
     pub(crate) c_data_pointer_accesses: Option<Box<crate::cfg::c_data_pointers::AliasAccesses>>,
+    /// The extra definitions are field projections of a whole-value C record write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) c_record_field_definitions: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c_array_operation: Option<CArrayOperation>,

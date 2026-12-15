@@ -832,6 +832,10 @@ pub(super) fn rename_variables(
                 || bare_array_ops.is_some()
             {
                 None
+            } else if info.c_record_field_definitions {
+                // Fields of the replacement share the primary value's taint
+                // without replaying the RHS operation or its side effects.
+                Some(SsaOp::Assign(SmallVec::from_elem(v, 1)))
             } else {
                 Some(op.clone())
             };

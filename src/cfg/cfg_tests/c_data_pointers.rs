@@ -456,18 +456,20 @@ fn definite_rebinding_replaces_obsolete_possible_targets() {
 
 #[test]
 fn value_capture_can_keep_a_pointee_reachable() {
-    let graph = graph(
-        r#"void inspect() {
-            char *initial = 0;
-            char **current = &initial;
-            char ***slot = &current;
-            auto update = [slot]() { *slot = 0; };
-            update();
-            observe(*current);
-        }"#,
-        "cpp",
-    );
-    assert_eq!(observation_args(&graph), [vec!["current"]]);
+    for (capture, arg) in [("slot", "slot"), ("copied = slot", "copied")] {
+        let source = format!(
+            r#"void inspect() {{
+                char *initial = 0;
+                char **current = &initial;
+                char ***slot = &current;
+                auto update = [{capture}]() {{ *{arg} = 0; }};
+                update();
+                observe(*current);
+            }}"#
+        );
+        let graph = graph(&source, "cpp");
+        assert_eq!(observation_args(&graph), [vec!["current"]], "{capture}");
+    }
 }
 
 #[test]
@@ -502,10 +504,7 @@ fn overlapping_field_writes_invalidate_an_alias_to_a_different_member() {
         }"#,
         "c",
     );
-    assert_eq!(
-        observation_args(&graph),
-        [vec!["value.left"], vec!["pointer"]]
-    );
+    assert_eq!(observation_args(&graph), [vec!["pointer"], vec!["pointer"]]);
 }
 
 #[test]
@@ -528,4 +527,121 @@ fn an_implicit_void_pointer_round_trip_cannot_normalize_a_byte_store() {
         1
     );
     assert_eq!(observation_args(&graph), [vec!["value"]]);
+}
+
+#[test]
+fn cpp_deduced_native_pointer_keeps_an_exact_pointee() {
+    let graph = graph(
+        r#"void inspect() {
+            char *initial = 0;
+            auto pointer = &initial;
+            observe(*pointer);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["initial"]]);
+}
+
+#[test]
+fn rebinding_storage_held_by_a_cpp_object_exposes_new_pointees() {
+    let graph = graph(
+        r#"struct Setter { char ****slot; ~Setter(); };
+        void inspect() {
+            char *initial = 0;
+            char *replacement = 0;
+            char **left = &initial;
+            char **right = &replacement;
+            char ***current = &left;
+            {
+                Setter setter{&current};
+                current = &right;
+                right = &replacement;
+            }
+            observe(*right);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["right"]]);
+}
+
+#[test]
+fn a_late_alias_does_not_prove_a_typedef_union_field() {
+    let graph = graph(
+        r#"typedef union { int left; int right; } Value;
+        void inspect(void) {
+            Value value;
+            value.left = 1;
+            value.right = 2;
+            int *pointer = &value.left;
+            observe(*pointer);
+        }"#,
+        "c",
+    );
+    assert_eq!(observation_args(&graph), [vec!["pointer"]]);
+}
+
+#[test]
+fn an_alias_to_a_struct_does_not_prove_nested_union_fields() {
+    let graph = graph(
+        r#"struct Record { union { int left; int right; } payload; };
+        void inspect(void) {
+            struct Record record;
+            struct Record *pointer = &record;
+            pointer->payload.left = 1;
+            pointer->payload.right = 2;
+            observe(pointer->payload.left);
+        }"#,
+        "c",
+    );
+    let args = observation_args(&graph);
+    assert!(args[0].iter().all(|name| name != "record.payload.left"));
+}
+
+#[test]
+fn distinct_members_of_a_proven_struct_keep_their_aliases() {
+    let graph = graph(
+        r#"struct Record { int left; int right; };
+        void inspect(void) {
+            struct Record record;
+            int *pointer = &record.left;
+            record.right = 2;
+            observe(*pointer);
+        }"#,
+        "c",
+    );
+    assert_eq!(observation_args(&graph), [vec!["record.left"]]);
+}
+
+#[test]
+fn postincrement_passes_the_old_pointer_to_an_opaque_callee() {
+    let graph = graph(
+        r#"void inspect(void) {
+            char *initial = 0;
+            char **current = &initial;
+            char ***slot = &current;
+            retain(slot++);
+            current = &initial;
+            rewrite_retained();
+            observe(*current);
+        }"#,
+        "c",
+    );
+    assert_eq!(observation_args(&graph), [vec!["current"]]);
+}
+
+#[test]
+fn cpp_heap_object_can_retain_an_address_from_its_constructor() {
+    let graph = graph(
+        r#"struct Setter { Setter(char ***); ~Setter(); };
+        void inspect() {
+            char *initial = 0;
+            char **current = &initial;
+            Setter *setter = new Setter(&current);
+            current = &initial;
+            delete setter;
+            observe(*current);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["current"]]);
 }
