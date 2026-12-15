@@ -59,20 +59,14 @@ pub(super) fn lang_for_path(path: &Path) -> Option<(Language, &'static str)> {
     // information needed to pick the JSX-aware TSX grammar.  The slug returned
     // here stays `"typescript"` for both so all downstream KINDS / RULES /
     // PARAM_CONFIG entries apply uniformly.
-    let raw_ext = path
+    if path
         .extension()
         .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if matches!(raw_ext.as_deref(), Some("tsx")) {
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx"))
+    {
         return Some((
             Language::from(tree_sitter_typescript::LANGUAGE_TSX),
             "typescript",
-        ));
-    }
-    if matches!(raw_ext.as_deref(), Some("jsx")) {
-        return Some((
-            Language::from(tree_sitter_javascript::LANGUAGE),
-            "javascript",
         ));
     }
     match lowercase_ext(path) {
@@ -106,13 +100,13 @@ pub(super) fn lang_for_path(path: &Path) -> Option<(Language, &'static str)> {
 
 /// All language slugs the scanner can parse, paired with the file extensions
 /// that map to them. Single source of truth shared with [`lang_for_path`]; the
-/// `supported_extensions_resolve_to_their_slug` test asserts they stay in sync.
+/// `supported_extensions_resolve_to_their_grammar` test asserts they stay in sync.
 pub(crate) const SUPPORTED_LANGUAGE_EXTENSIONS: &[(&str, &[&str])] = &[
     ("rust", &["rs"]),
     ("c", &["c"]),
     (
         "cpp",
-        &["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh", "h++"],
+        &["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh", "h++", "C"],
     ),
     ("java", &["java"]),
     ("go", &["go"]),

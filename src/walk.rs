@@ -61,10 +61,16 @@ fn build_overrides(root: &Path, cfg: &Config) -> ignore::overrides::Override {
     let mut ob = OverrideBuilder::new(root);
 
     for ext in &cfg.scanner.excluded_extensions {
-        if let Err(e) = ob.add(&format!("!*.{ext}")) {
+        // Match the parser's case handling while keeping C and C++ distinct.
+        if let Err(e) = ob
+            .case_insensitive(!matches!(ext.as_str(), "c" | "C"))
+            .and_then(|builder| builder.add(&format!("!*.{ext}")))
+        {
             tracing::warn!("invalid exclude‐extension pattern ‘{ext}’: {e}");
         }
     }
+    ob.case_insensitive(false)
+        .expect("resetting case sensitivity is infallible");
     for dir in &cfg.scanner.excluded_directories {
         if let Err(e) = ob.add(&format!("!**/{dir}/**")) {
             tracing::warn!("invalid exclude‐dir pattern ‘{dir}’: {e}");
@@ -178,10 +184,18 @@ pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHan
 fn walker_respects_excluded_extensions() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("keep.rs"), "fn main(){}").unwrap(); // nyx:ignore cfg-unguarded-sink
-    std::fs::write(tmp.path().join("skip.txt"), "ignored").unwrap(); // nyx:ignore cfg-unguarded-sink
+    for path in [
+        "skip.txt",
+        "skip-upper.TXT",
+        "skip-mixed.tXt",
+        "skip.c",
+        "keep.C",
+    ] {
+        std::fs::write(tmp.path().join(path), "test file").unwrap(); // nyx:ignore cfg-unguarded-sink
+    }
 
     let mut cfg = Config::default();
-    cfg.scanner.excluded_extensions = vec!["txt".into()];
+    cfg.scanner.excluded_extensions = vec!["txt".into(), "c".into()];
     cfg.performance.worker_threads = Some(1);
     cfg.performance.channel_multiplier = 1;
     cfg.performance.batch_size = 2;
@@ -191,10 +205,13 @@ fn walker_respects_excluded_extensions() {
         tracing::error!("walker thread panicked: {:#?}", err);
     }
 
-    let all: Vec<_> = rx.into_iter().flatten().collect();
-
-    assert!(all.iter().any(|p| p.ends_with("keep.rs")));
-    assert!(all.iter().all(|p| !p.ends_with("skip.txt")));
+    let mut filenames: Vec<_> = rx
+        .into_iter()
+        .flatten()
+        .map(|path| path.file_name().unwrap().to_owned())
+        .collect();
+    filenames.sort_unstable();
+    assert_eq!(filenames, ["keep.C", "keep.rs"]);
 }
 
 #[test]
