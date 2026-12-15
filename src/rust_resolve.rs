@@ -365,6 +365,126 @@ pub(crate) fn lexical_scope_uses(
     scope_uses(src, root, Some(conditional), true).0
 }
 
+/// Resolve a written path to one of the external crates a model recognizes.
+/// Keep local namespace items and conditional or ambiguous imports out of
+/// external API models. Rust module scopes do not inherit their parent's uses.
+pub(crate) fn external_api_path(
+    site: Node,
+    path: Node,
+    src: &[u8],
+    crates: &[&str],
+) -> Option<String> {
+    external_api_name(site, path.utf8_text(src).ok()?, src, crates)
+}
+
+/// Resolve a path assembled from syntax tokens, such as inside a macro.
+pub(crate) fn external_api_name(
+    site: Node,
+    path: &str,
+    src: &[u8],
+    crates: &[&str],
+) -> Option<String> {
+    let mut path: String = path.split_whitespace().collect();
+    let mut scope = site;
+    let mut expansions = 0;
+    loop {
+        let absolute = path.starts_with("::");
+        let relative = path.trim_start_matches("::");
+        let (head, tail) = relative.split_once("::").unwrap_or((relative, ""));
+        let head = head.trim_start_matches("r#");
+        let external = || {
+            (crates.contains(&head) && !tail.is_empty()).then(|| {
+                relative
+                    .split("::")
+                    .map(|segment| segment.trim_start_matches("r#"))
+                    .collect::<Vec<_>>()
+                    .join("::")
+            })
+        };
+        if absolute {
+            return external();
+        }
+        if matches!(head, "self" | "super" | "crate") {
+            return None;
+        }
+        if scope
+            .child_by_field_name("type_parameters")
+            .is_some_and(|parameters| {
+                parameters
+                    .named_children(&mut parameters.walk())
+                    .any(|parameter| {
+                        parameter.kind() == "type_parameter"
+                            && parameter
+                                .child_by_field_name("name")
+                                .and_then(|name| name.utf8_text(src).ok())
+                                .is_some_and(|name| name.trim_start_matches("r#") == head)
+                    })
+            })
+        {
+            return None;
+        }
+        if matches!(scope.kind(), "source_file" | "declaration_list" | "block") {
+            if scope.named_children(&mut scope.walk()).any(|item| {
+                (matches!(
+                    item.kind(),
+                    "mod_item"
+                        | "struct_item"
+                        | "enum_item"
+                        | "union_item"
+                        | "type_item"
+                        | "trait_item"
+                        | "extern_crate_declaration"
+                ) || (tail.is_empty()
+                    && matches!(item.kind(), "function_item" | "const_item" | "static_item")))
+                    && item
+                        .child_by_field_name("alias")
+                        .or_else(|| item.child_by_field_name("name"))
+                        .and_then(|name| name.utf8_text(src).ok())
+                        .is_some_and(|name| name.trim_start_matches("r#") == head)
+            }) {
+                return None;
+            }
+            let mut conditional = std::collections::BTreeSet::new();
+            let imports = lexical_scope_uses(src, scope, &mut conditional);
+            if conditional
+                .iter()
+                .any(|name| name.trim_start_matches("r#") == head)
+            {
+                return None;
+            }
+            if let Some((_, origin)) = imports
+                .aliases
+                .iter()
+                .find(|(name, _)| name.trim_start_matches("r#") == head)
+            {
+                expansions += 1;
+                if expansions > 8 {
+                    return None;
+                }
+                if origin == head {
+                    return external();
+                }
+                path = if tail.is_empty() {
+                    origin.clone()
+                } else {
+                    format!("{origin}::{tail}")
+                };
+                continue;
+            }
+            if !imports.wildcards.is_empty() {
+                return None;
+            }
+            if scope.kind() == "source_file"
+                || (scope.kind() == "declaration_list"
+                    && scope.parent().is_some_and(|node| node.kind() == "mod_item"))
+            {
+                return external();
+            }
+        }
+        scope = scope.parent()?;
+    }
+}
+
 /// Method lookup must retain every anonymous trait import. Rust permits many
 /// `use Trait as _` items in one scope, including inside the same use group.
 pub(crate) fn lexical_method_imports(
@@ -721,6 +841,37 @@ mod tests {
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
         parser.parse(src, None).unwrap()
+    }
+
+    #[test]
+    fn external_api_paths_respect_generic_type_parameters() {
+        let src = r#"
+            use sxd_xpath::Factory as Builder;
+            fn plain() { Builder::new(); }
+            fn shadow<Builder: LocalFactory>() { Builder::new(); }
+            impl<r#Builder: LocalFactory> Local<Builder> {
+                fn shadow(&self) { Builder::new(); }
+            }
+        "#;
+        let tree = parse(src);
+        let mut pending = vec![tree.root_node()];
+        let mut resolved = Vec::new();
+        while let Some(node) = pending.pop() {
+            if node.kind() == "call_expression"
+                && let Some(callee) = node.child_by_field_name("function")
+            {
+                resolved.push((
+                    callee.start_byte(),
+                    external_api_path(callee, callee, src.as_bytes(), &["sxd_xpath"]),
+                ));
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        resolved.sort_unstable_by_key(|(position, _)| *position);
+        assert_eq!(
+            resolved.into_iter().map(|(_, api)| api).collect::<Vec<_>>(),
+            [Some("sxd_xpath::Factory::new".to_owned()), None, None]
+        );
     }
 
     // ── derive_module_path ─────────────────────────────────────────────

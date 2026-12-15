@@ -53,12 +53,18 @@ pub enum HoleOperand {
     /// function call (`escape(&x)`).
     Value {
         root: String,
-        wrapper: Option<String>,
+        wrapper: Option<HoleWrapper>,
     },
     /// A positional argument of a local function that returns the template.
     Argument(usize),
     /// Anything else.
     Opaque,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoleWrapper {
+    Call(String),
+    HtmlTextEncoder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +137,15 @@ fn bits(s: &str) -> u128 {
 
 fn bit(c: char) -> u128 {
     if c.is_ascii() { 1u128 << (c as u32) } else { 0 }
+}
+
+fn html_text_escape() -> Hop {
+    Hop::Map {
+        mapped: bits("&<>"),
+        written: bits("&amp;ltg"),
+        passed: 0,
+        default_pass: true,
+    }
 }
 
 /// What is known about the characters of a string value.
@@ -225,6 +240,10 @@ impl EscapeFact {
             }
         }
         self
+    }
+
+    pub fn html_text() -> Self {
+        Self::RAW.apply(&html_text_escape())
     }
 
     pub fn has_no(self, chars: &str) -> bool {
@@ -361,7 +380,9 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                     .map(Box::new);
             }
             let template = callee == "format";
-            let chain = callee.contains("replace") || callee.contains("collect");
+            let chain = callee.contains("replace")
+                || callee.contains("collect")
+                || callee.contains("encode_text");
             let ctor = callee.contains("::")
                 && !info
                     .taint
@@ -410,7 +431,12 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 body_sink
             };
             // A template written inline as the body is judged at the sink.
-            if sink && let Some(mac) = inline_template(value, &callee, code) {
+            if sink
+                && let Some(mac) = axum_html_tuple_body(value, code)
+                    .and_then(statement_value)
+                    .filter(|body| body.kind() == "macro_invocation")
+                    .or_else(|| inline_template(value, &callee, code))
+            {
                 let static_macros =
                     *static_macros.get_or_insert_with(|| only_static_macros(root, code));
                 info.rust_html_template = html_template(mac, code, static_macros)
@@ -668,7 +694,8 @@ fn unshadowed_wrappers(
     };
     for hole in &mut template.holes {
         if let HoleOperand::Value {
-            wrapper: Some(w), ..
+            wrapper: Some(HoleWrapper::Call(w)),
+            ..
         } = &mut hole.operand
             && is_shadowed(shadows, w, at)
         {
@@ -935,6 +962,71 @@ fn mutated_locals(func: Node, code: &[u8]) -> HashSet<String> {
     names
 }
 
+/// A headers array and body returned through Axum's `IntoResponse`. The
+/// array overrides the body's content type, and only the body is rendered.
+pub(in crate::cfg) fn axum_html_tuple_body<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let method = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "field_expression")?;
+    let args = call.child_by_field_name("arguments")?;
+    if super::helpers::node_str(method.child_by_field_name("field")?, code) != Some("into_response")
+        || args
+            .named_children(&mut args.walk())
+            .any(|arg| !arg.is_extra())
+    {
+        return None;
+    }
+    let tuple = method.child_by_field_name("value")?;
+    if tuple.kind() != "tuple_expression" {
+        return None;
+    }
+    let function = returned_from(call)?;
+    if !super::rust_request::axum_into_response_in_scope(function) {
+        return None;
+    }
+    let mut cursor = tuple.walk();
+    let mut parts = tuple.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let headers = parts.next().filter(|n| n.kind() == "array_expression")?;
+    let body = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut content_type = None;
+    for pair in headers
+        .named_children(&mut headers.walk())
+        .filter(|n| !n.is_extra())
+    {
+        if pair.kind() != "tuple_expression" {
+            return None;
+        }
+        let mut cursor = pair.walk();
+        let mut fields = pair.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let name = fields.next()?;
+        let value = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let is_content_type = if let Some(name) = literal_text(name, code) {
+            name.eq_ignore_ascii_case("content-type")
+        } else if let Some(name) = super::helpers::node_str(name, code)
+            && super::rust_request::content_type_header(function, name)
+        {
+            true
+        } else {
+            // An unknown header name can override a prior Content-Type.
+            return None;
+        };
+        if is_content_type {
+            content_type = literal_text(value, code);
+        }
+    }
+    let media = content_type?;
+    let essence = media.split(';').next()?.trim();
+    (essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml"))
+    .then_some(body)
+}
+
 /// The `format!` that is the single argument of the sink call `call`, whose
 /// method or function is the last segment of `callee`.
 fn inline_template<'t>(call: Node<'t>, callee: &str, code: &[u8]) -> Option<Node<'t>> {
@@ -1070,6 +1162,17 @@ fn escape_chain(value: Node, code: &[u8], typed_input: bool) -> Option<EscapeCha
             "call_expression" => {
                 let func = node.child_by_field_name("function")?;
                 let args = node.child_by_field_name("arguments")?;
+                if args.named_child_count() == 1
+                    && super::helpers::node_str(func, code)
+                        .filter(|path| path.ends_with("::encode_text"))
+                        .is_some_and(|path| {
+                            super::rust_request::html_text_encoder(node, path, code)
+                        })
+                {
+                    hops.push(html_text_escape());
+                    node = args.named_child(0)?;
+                    continue;
+                }
                 let method = match func.kind() {
                     "field_expression" => {
                         super::helpers::node_str(func.child_by_field_name("field")?, code)?
@@ -1504,8 +1607,20 @@ fn parse_html_template(
                             wrapper: None,
                         } => {
                             let wrapper = first_field(tokens, code)
-                                .and_then(|field| field_wrapper(mac, &root, field, code));
+                                .and_then(|field| field_wrapper(mac, &root, field, code))
+                                .map(HoleWrapper::Call);
                             HoleOperand::Value { root, wrapper }
+                        }
+                        HoleOperand::Value {
+                            root,
+                            wrapper: Some(HoleWrapper::Call(path)),
+                        } if path.ends_with("::encode_text")
+                            && super::rust_request::html_text_encoder(mac, &path, code) =>
+                        {
+                            HoleOperand::Value {
+                                root,
+                                wrapper: Some(HoleWrapper::HtmlTextEncoder),
+                            }
                         }
                         operand => operand,
                     },
@@ -1774,7 +1889,7 @@ fn path_operand(tokens: &[Node], code: &[u8]) -> Option<HoleOperand> {
                 wrapper: None,
             } => Some(HoleOperand::Value {
                 root,
-                wrapper: Some(path),
+                wrapper: Some(HoleWrapper::Call(path)),
             }),
             _ => None,
         };
@@ -2024,6 +2139,171 @@ mod tests {
             .filter(|node| node.call.callee.as_deref() != Some("format"))
             .filter_map(|node| node.rust_html_template.as_deref().cloned())
             .collect()
+    }
+
+    #[test]
+    fn html_text_encoder_records_context_specific_facts() {
+        let fact = EscapeFact::html_text();
+        assert!(fact.meets(Need::Lt));
+        assert!(fact.meets(Need::Gt));
+        assert!(!fact.meets(Need::Quote(b'\'')));
+        assert!(!fact.meets(Need::Url(b'"')));
+        assert!(!fact.meets(Need::ScriptString(b'"')));
+
+        let src = r#"
+            use html_escape as html;
+            fn page(detail: &str) -> String {
+                let escaped = html::encode_text(detail).to_string();
+                let text = format!("<p>{}</p>", html::encode_text(detail));
+                let other = format!("<p>{}</p>", project::encode_text(detail));
+                format!("{}{}{}", escaped, text, other)
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "encoding.rs", None);
+        let mut named = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter_map(|info| info.taint.defines.as_deref().map(|name| (name, info)))
+            .collect::<HashMap<_, _>>();
+        let chain = named
+            .remove("escaped")
+            .unwrap()
+            .rust_escape_chain
+            .as_deref()
+            .unwrap();
+        assert_eq!(chain.hops, [html_text_escape()]);
+        let wrapper = |name| {
+            let info: &crate::cfg::NodeInfo = named[name];
+            let hole = &info.rust_html_template.as_deref().unwrap().holes[0];
+            match &hole.operand {
+                HoleOperand::Value { wrapper, .. } => wrapper.clone(),
+                _ => panic!("expected a wrapped value"),
+            }
+        };
+        assert_eq!(wrapper("text"), Some(HoleWrapper::HtmlTextEncoder));
+        assert_eq!(
+            wrapper("other"),
+            Some(HoleWrapper::Call("project::encode_text".into()))
+        );
+    }
+
+    #[test]
+    fn axum_tuple_sink_checks_only_the_html_body() {
+        let src = r#"
+            use axum::response::IntoResponse;
+            fn html(title: &str, detail: &str) -> impl IntoResponse {
+                return ([ ("x-title", title), ("Content-Type", "text/html; charset=utf-8") ],
+                        format!("<p>{}</p>", detail)).into_response();
+            }
+            fn plain(detail: &str) -> impl IntoResponse {
+                ([ ("content-type", "text/html"), ("content-type", "text/plain") ],
+                    detail.to_owned()).into_response()
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_rust::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "response.rs", None);
+        let sinks: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|info| {
+                info.taint
+                    .labels
+                    .contains(&DataLabel::Sink(Cap::HTML_ESCAPE))
+            })
+            .collect();
+        let [sink] = sinks.as_slice() else {
+            panic!(
+                "expected just the HTML response body sink, got {}",
+                sinks.len()
+            );
+        };
+        let operands = sink.call.sink_reaching_uses.as_ref().unwrap();
+        assert!(operands.iter().any(|name| name == "detail"));
+        assert!(!operands.iter().any(|name| name == "title"));
+        assert!(sink.rust_html_template.is_some());
+    }
+
+    #[test]
+    fn axum_tuple_preserves_the_sink_in_a_header_expression() {
+        let src = r#"
+            use axum::response::IntoResponse;
+            fn status(result: std::io::Result<()>) -> &'static str {
+                if result.is_ok() { "saved" } else { "unavailable" }
+            }
+            fn html(path: &str) -> impl IntoResponse {
+                return ([ ("content-type", "text/html"),
+                          ("x-status", status(std::fs::write(path, b""))) ], "done").into_response();
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "response.rs", None);
+        assert!(
+            cfg.bodies
+                .iter()
+                .flat_map(|body| body.graph.node_weights())
+                .any(|info| {
+                    info.kind == crate::cfg::StmtKind::Call
+                        && info.taint.labels.contains(&DataLabel::Sink(Cap::FILE_IO))
+                        && info
+                            .call
+                            .sink_reaching_uses
+                            .as_ref()
+                            .is_some_and(|uses| uses.iter().any(|name| name == "path"))
+                })
+        );
+    }
+
+    #[test]
+    fn qualified_html_encoder_requires_an_external_type_namespace() {
+        let src = r#"
+            fn page(detail: &str) -> String {
+                union html_escape { unused: u8 }
+                impl html_escape {
+                    fn encode_text(text: &str) -> String { text.to_owned() }
+                }
+                format!("<p>{}</p>", html_escape::encode_text(detail))
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let cfg = crate::cfg::file::build_cfg(&tree, src.as_bytes(), "rust", "encoding.rs", None);
+        let templates: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter_map(|info| info.rust_html_template.as_deref())
+            .collect();
+        assert!(!templates.is_empty());
+        for template in templates {
+            let [hole] = template.holes.as_slice() else {
+                panic!("expected one template substitution");
+            };
+            assert_eq!(
+                hole.operand,
+                HoleOperand::Value {
+                    root: "detail".to_owned(),
+                    wrapper: Some(HoleWrapper::Call("html_escape::encode_text".to_owned())),
+                }
+            );
+        }
     }
 
     #[test]

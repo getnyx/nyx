@@ -238,7 +238,7 @@ fn denotes_package(node: Node, code: &[u8], package: &str) -> bool {
 }
 
 /// Compare cooked identifier and module names. The common unescaped case borrows the source.
-fn js_spelling(raw: &str) -> Option<Cow<'_, str>> {
+pub(super) fn js_spelling(raw: &str) -> Option<Cow<'_, str>> {
     if !raw.contains('\\') {
         return Some(Cow::Borrowed(raw));
     }

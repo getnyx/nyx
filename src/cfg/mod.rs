@@ -102,6 +102,8 @@ mod js_http_route_proof;
 pub(crate) use js_http_route_proof::h3::SOURCE as H3_QUERY_SOURCE;
 mod js_object_projection;
 mod js_package_calls;
+#[cfg(not(feature = "dynamic"))]
+mod js_react_state;
 mod js_returned_records;
 mod js_template_compilers;
 #[doc(hidden)]
@@ -149,19 +151,25 @@ mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod rust_format_input;
-mod rust_fs;
 pub(crate) mod rust_html_flow;
+mod rust_ldap;
 mod rust_meta_refresh;
+mod rust_native_calls;
+mod rust_query_sinks;
 mod rust_receivers;
 mod rust_redirect_origin;
 mod rust_request;
+mod rust_reqwest;
 mod rust_response_sinks;
 pub(crate) mod rust_returned_text;
 mod rust_shell_words;
+pub(crate) use rust_shell_words::immutable_local as rust_immutable_local;
 pub(crate) mod rust_spawn;
 mod rust_std_names;
 mod rust_string_mutation;
 pub(crate) mod rust_unverified_auth;
+mod rust_xpath;
+mod rust_xpath_literals;
 pub mod safe_fields;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) mod ts_repository;
@@ -305,7 +313,7 @@ pub use model::node::{
     LiteralArmValue, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer,
     PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
-pub(crate) use model::node::{JsRecordInput, JsRecordRead};
+pub(crate) use model::node::{CrossBodyOperand, JsRecordInput, JsRecordRead};
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
 

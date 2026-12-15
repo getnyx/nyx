@@ -70,6 +70,7 @@ mod ruby;
 pub mod rust;
 pub(crate) mod rust_bounds;
 pub mod rust_cast;
+pub(crate) mod rust_cookie;
 mod secret_values;
 pub mod typescript;
 

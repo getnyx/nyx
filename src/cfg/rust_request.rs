@@ -286,6 +286,12 @@ pub(super) fn known_match_import(path: &str) -> bool {
                         | "alloc::string::String"
                         | "std::format"
                         | "alloc::format"
+                        | "actix_web::HttpResponse"
+                        | "axum::http::HeaderMap"
+                        | "axum::response::IntoResponse"
+                        | "axum::response::Json"
+                        | "sxd_xpath::Factory"
+                        | "sxd_xpath::evaluate_xpath"
                 ))
     })
 }
@@ -641,6 +647,55 @@ pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
     })
 }
 
+/// Resolve a client constructor's owner in the enclosing lexical scope.
+pub(super) fn reqwest_client_type(at: Node, name: &str, code: &[u8]) -> bool {
+    matches!(
+        crate::rust_resolve::external_api_name(at, name, code, &["reqwest"]).as_deref(),
+        Some("reqwest::Client" | "reqwest::blocking::Client")
+    )
+}
+
+pub(super) fn reqwest_request_type(at: Node, name: &str, code: &[u8]) -> bool {
+    matches!(
+        crate::rust_resolve::external_api_name(at, name, code, &["reqwest"]).as_deref(),
+        Some("reqwest::Request" | "reqwest::blocking::Request")
+    )
+}
+
+pub(super) fn html_text_encoder(at: Node, name: &str, code: &[u8]) -> bool {
+    // A qualified path lives in the module namespace. A bare import can
+    // instead be shadowed by a function, closure or function pointer.
+    name.contains("::")
+        && crate::rust_resolve::external_api_name(at, name, code, &["html_escape"]).as_deref()
+            == Some("html_escape::encode_text")
+}
+
+/// A tuple has no inherent `into_response` method. Axum supplies it through
+/// a trait that must be in the function's module scope.
+pub(super) fn axum_into_response_in_scope(function: Node) -> bool {
+    FILE_SCOPE.with_borrow(|scope| {
+        let uses = scope.handler_uses(function);
+        !scope.own_items.contains("axum")
+            && (uses.aliases.iter().any(|(alias, path)| {
+                path == "axum::response::IntoResponse" && !scope.conditional_uses.contains(alias)
+            }) || uses.wildcards.iter().any(|path| path == "axum::response"))
+    })
+}
+
+pub(super) fn content_type_header(function: Node, name: &str) -> bool {
+    FILE_SCOPE.with_borrow(|scope| {
+        resolves_to(
+            scope,
+            scope.handler_uses(function),
+            name,
+            &[
+                "axum::http::header::CONTENT_TYPE",
+                "http::header::CONTENT_TYPE",
+            ],
+        )
+    })
+}
+
 pub(super) fn is_handler_response_type(function: Node, text: &str) -> bool {
     has_http_type_name(
         function,
@@ -651,6 +706,60 @@ pub(super) fn is_handler_response_type(function: Node, text: &str) -> bool {
 
 pub(super) fn is_handler_request_type(function: Node, text: &str) -> bool {
     has_http_type_name(function, text, |leaf| leaf.ends_with("Request"))
+}
+
+/// Axum implements request extraction for shared HTTP types that can also
+/// hold response data. Require an asynchronous function with an Axum response
+/// type before treating one of these owned formals as a request source.
+pub(super) fn axum_shared_extractor_caps(
+    function: Node,
+    type_text: &str,
+    code: &[u8],
+) -> Option<Cap> {
+    const HEADERS: &[&str] = &[
+        "axum::http::HeaderMap",
+        "axum::http::header::HeaderMap",
+        "http::HeaderMap",
+        "http::header::HeaderMap",
+    ];
+    const BODY: &[&str] = &["axum::body::Bytes", "bytes::Bytes"];
+    const RESPONSES: &[&str] = &[
+        "axum::response::IntoResponse",
+        "axum::response::Response",
+        "axum::response::Html",
+        "axum::response::Json",
+        "axum::Json",
+    ];
+    let head = type_text.trim().trim_start_matches("::");
+    let response = function.child_by_field_name("return_type")?;
+    let response = response.utf8_text(code).ok()?;
+    let response = type_head(response.strip_prefix("impl ").unwrap_or(response));
+    if type_parameter_shadows(function, head, code)
+        || type_parameter_shadows(function, response, code)
+        || !function
+            .named_children(&mut function.walk())
+            .any(|modifier| {
+                modifier.kind() == "function_modifiers"
+                    && modifier
+                        .children(&mut modifier.walk())
+                        .any(|token| token.kind() == "async")
+            })
+    {
+        return None;
+    }
+    FILE_SCOPE.with_borrow(|scope| {
+        let uses = scope.handler_uses(function);
+        if !resolves_to(scope, uses, response, RESPONSES) {
+            return None;
+        }
+        if resolves_to(scope, uses, head, HEADERS) {
+            Some(Cap::all())
+        } else if resolves_to(scope, uses, head, BODY) {
+            Some(Cap::all().difference(Cap::DATA_EXFIL))
+        } else {
+            None
+        }
+    })
 }
 
 /// Source capabilities of a formal of declared type `type_text` when it is a
@@ -815,6 +924,42 @@ mod tests {
             .is_none()
         );
         assert!(with_file("", &[], || request_extractor_caps("Json<T>")).is_none());
+    }
+
+    #[test]
+    fn shared_axum_extractor_types_require_axum_handler_evidence() {
+        let src = r#"
+            use axum::{body::Bytes as BodyBytes, response::IntoResponse as Reply};
+            use http::HeaderMap as Headers;
+
+            async fn handler(headers: Headers, body: BodyBytes) -> impl Reply { () }
+            async fn helper(headers: Headers, body: BodyBytes) -> String { String::new() }
+            fn sync_helper(headers: Headers) -> impl Reply { () }
+            async fn generic<Headers>(headers: Headers) -> impl Reply { () }
+            async fn borrowed(headers: &Headers) -> impl Reply { () }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_rust::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let code = src.as_bytes();
+        populate(&tree, code, None);
+        let root = tree.root_node();
+        let sources: Vec<_> = root
+            .named_children(&mut root.walk())
+            .filter(|node| node.kind() == "function_item")
+            .map(|function| {
+                super::super::params::rust_framework_param_sources(function, code, None)
+            })
+            .collect();
+        clear();
+
+        assert_eq!(sources[0][0].0, "headers");
+        assert_eq!(sources[0][0].1, Cap::all());
+        assert_eq!(sources[0][1].0, "body");
+        assert_eq!(sources[0][1].1, Cap::all().difference(Cap::DATA_EXFIL));
+        assert!(sources[1..].iter().all(Vec::is_empty));
     }
 
     #[test]

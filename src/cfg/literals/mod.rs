@@ -74,8 +74,8 @@ pub(super) use replace_sanitizers::{
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
 pub(super) use rust_macros::{
-    extract_rust_format_macro_named_idents, is_rust_format_style_macro, rust_binding_composes_uses,
-    rust_reshapes_scalars,
+    extract_rust_format_macro_named_idents, extract_rust_format_macro_named_idents_in,
+    is_rust_format_style_macro, rust_binding_composes_uses, rust_reshapes_scalars,
 };
 pub(super) use rust_paths::mark_rust_path_shapes;
 pub(super) use shell_args::{extract_shell_array_payload_idents, js_shell_option_argv_positions};

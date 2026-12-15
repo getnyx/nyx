@@ -81,7 +81,10 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
     let _h3 = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::h3::FileScope::enter(tree.root_node(), code));
-    let _rust_fs = (lang == "rust").then(|| rust_fs::Scope::enter(tree.root_node(), code));
+    let _rust_native_calls = (lang == "rust").then(|| {
+        rust_native_calls::Scope::enter(tree.root_node(), code, project.rust_auth_packages)
+    });
+    let _rust_query_sinks = (lang == "rust").then(|| rust_query_sinks::Scope::enter(code));
     let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
@@ -458,6 +461,10 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             {
                 js_command_output::label_captured_reads(&mut bodies, tree, code);
             }
+        }
+        #[cfg(not(feature = "dynamic"))]
+        if local_imports.values().any(|module| module == "react") {
+            js_react_state::mark(&mut bodies, tree, code, lang, extra);
         }
         if local_imports
             .values()
