@@ -1297,6 +1297,89 @@ fn c_family_callback_reassignment_requires_structured_flow() {
 }
 
 #[test]
+fn c_family_callee_uses_only_lexically_visible_bindings() {
+    let src = br"
+        static int bump(int x) { return x + 1; }
+        int after_block(int x) {
+            { int bump = x; (void)bump; }
+            return bump(x);
+        }
+        int after_prototype(int x) {
+            int (*unused)(int bump);
+            return bump(x);
+        }
+        int after_for(int x) {
+            for (int bump = 0; bump < x; ++bump) {}
+            return bump(x);
+        }
+        int before_declaration(int x, int (*callback)(int)) {
+            int before = bump(x);
+            int (*bump)(int) = callback;
+            return bump(before);
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        for function in ["after_block", "after_prototype", "after_for"] {
+            assert_eq!(
+                c_family_test_calls(&file, function),
+                ["bump"],
+                "{lang} {function}"
+            );
+        }
+        assert_eq!(
+            c_family_test_calls(&file, "before_declaration"),
+            ["bump", "(*bump)"],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
+fn c_family_callback_flow_accounts_for_macro_control_and_early_returns() {
+    let src = br"
+        #define OPEN if (pick) { int
+        #define CLOSE } int
+        static int plus_one(int x) { return x + 1; }
+        static int plus_two(int x) { return x + 2; }
+        int macro_branch(int x, int pick) {
+            int (*fp)(int) = plus_one;
+            OPEN dummy;
+            fp = plus_two;
+            CLOSE ignored;
+            return fp(x);
+        }
+        int early_return(int x, int pick) {
+            int (*fp)(int) = plus_one;
+            if (pick) {
+                fp = plus_two;
+                return fp(x);
+            }
+            return fp(x);
+        }
+    ";
+    for (lang, grammar) in [
+        ("c", tree_sitter_c::LANGUAGE),
+        ("cpp", tree_sitter_cpp::LANGUAGE),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        assert_eq!(
+            c_family_test_calls(&file, "macro_branch"),
+            ["(*fp)"],
+            "{lang}"
+        );
+        assert_eq!(
+            c_family_test_calls(&file, "early_return"),
+            ["plus_two", "plus_one"],
+            "{lang}"
+        );
+    }
+}
+
+#[test]
 fn c_call_through_a_proven_local_function_pointer_names_its_target() {
     // A local pointer whose every definition is one function designator of a
     // function in the file, with the call's arity, calls that function.  Any

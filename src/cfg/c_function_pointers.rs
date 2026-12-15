@@ -705,7 +705,11 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
     let mut parents = Parents::default();
     // Local bindings that do not come from ordinary declaration nodes.
     let mut declared = BTreeSet::new();
-    let mut structured_flow = !func.has_error();
+    // Macros can supply control-flow tokens even when Tree-sitter parses
+    // their names as types or other non-expression nodes.
+    let mut structured_flow = !func.has_error()
+        && (file.macro_names.is_empty()
+            || !macro_tokens(text(func, code)).any(|name| file.macro_names.contains(name)));
     let declarator_field = func.language().field_id_for_name("declarator");
     let mut stack = vec![(func, false)];
     while let Some((n, in_macro)) = stack.pop() {
@@ -734,15 +738,11 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
             }
             "identifier" => {
                 let name = text(n, code);
-                // A macro can introduce a jump or skip a statement without
-                // spelling the pointer. A non-local jump can revisit a call
-                // after a later write to a volatile automatic.
-                if file.macro_names.contains(name)
-                    || matches!(
-                        name,
-                        "setjmp" | "_setjmp" | "sigsetjmp" | "__builtin_setjmp"
-                    )
-                {
+                // A non-local jump can revisit a call after a later write.
+                if matches!(
+                    name,
+                    "setjmp" | "_setjmp" | "sigsetjmp" | "__builtin_setjmp"
+                ) {
                     structured_flow = false;
                 }
                 by_name.entry(name).or_default().push(n);

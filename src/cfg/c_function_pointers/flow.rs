@@ -58,7 +58,9 @@ impl<'a, 't> Flow<'a, 't> {
     }
 
     pub(super) fn resolve(&self, body: Node<'t>, targets: &mut FunctionTargets) {
-        self.statement(body, &mut State::new(), targets, 0);
+        if !self.events.is_empty() {
+            self.statement(body, &mut State::new(), targets, 0);
+        }
     }
 
     fn events(&self, node: Node<'t>) -> impl Iterator<Item = (&'a str, Event<'a, 't>)> + '_ {
@@ -75,25 +77,25 @@ impl<'a, 't> Flow<'a, 't> {
         }
     }
 
+    /// Returns whether this statement can fall through to its successor.
     fn statement(
         &self,
         node: Node<'t>,
         state: &mut State<'a>,
         targets: &mut FunctionTargets,
         depth: usize,
-    ) {
-        if self.events(node).next().is_none() {
-            return;
-        }
+    ) -> bool {
         if depth >= 64 {
             self.forget_writes(node, state);
-            return;
+            return true;
         }
         match node.fkind() {
             "compound_statement" | "else_clause" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor).filter(|c| !c.is_extra()) {
-                    self.statement(child, state, targets, depth + 1);
+                    if !self.statement(child, state, targets, depth + 1) {
+                        return false;
+                    }
                 }
             }
             "if_statement" => {
@@ -101,22 +103,34 @@ impl<'a, 't> Flow<'a, 't> {
                     self.expression(condition, state, targets);
                 }
                 let mut alternate = state.clone();
-                if let Some(consequence) = node.child_by_field_name("consequence") {
-                    self.statement(consequence, state, targets, depth + 1);
+                let consequent_reaches = node
+                    .child_by_field_name("consequence")
+                    .is_none_or(|branch| self.statement(branch, state, targets, depth + 1));
+                let alternate_reaches =
+                    node.child_by_field_name("alternative")
+                        .is_none_or(|branch| {
+                            self.statement(branch, &mut alternate, targets, depth + 1)
+                        });
+                match (consequent_reaches, alternate_reaches) {
+                    (true, true) => {
+                        state.retain(|pointer, target| alternate.get(pointer) == Some(target));
+                    }
+                    (true, false) => {}
+                    (false, true) => *state = alternate,
+                    (false, false) => return false,
                 }
-                if let Some(alternative) = node.child_by_field_name("alternative") {
-                    self.statement(alternative, &mut alternate, targets, depth + 1);
-                }
-                state.retain(|pointer, target| alternate.get(pointer) == Some(target));
             }
-            "declaration" | "expression_statement" | "return_statement" => {
+            "declaration" | "expression_statement" => self.expression(node, state, targets),
+            "return_statement" => {
                 self.expression(node, state, targets);
+                return false;
             }
             // A loop may execute a write zero or many times. Switches,
             // handlers and preprocessor branches likewise need their own
             // control-flow proof before we can apply a write within them.
             _ => self.forget_writes(node, state),
         }
+        true
     }
 
     fn expression(&self, node: Node<'t>, state: &mut State<'a>, targets: &mut FunctionTargets) {
