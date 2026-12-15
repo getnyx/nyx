@@ -229,6 +229,9 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
 
             let mut props = serde_json::Map::new();
             props.insert("category".into(), json!(d.category.to_string()));
+            if super::is_xss_finding(d) {
+                props.insert("cwes".into(), json!([79]));
+            }
             if let Some(conf) = d.confidence {
                 props.insert("confidence".into(), json!(conf.to_string()));
             }

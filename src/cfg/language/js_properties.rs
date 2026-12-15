@@ -1,6 +1,91 @@
 pub(in crate::cfg) mod selected_record;
 use crate::cfg::*;
 
+/// A bracket write is an HTML assignment only for a literal property on a
+/// known browser element. Arbitrary records can have keys with these names.
+pub(in crate::cfg) fn literal_dom_html_property(
+    lhs: Node,
+    lang: &str,
+    code: &[u8],
+) -> Option<&'static str> {
+    if !matches!(lang, "javascript" | "typescript" | "tsx") || lhs.fkind() != "subscript_expression"
+    {
+        return None;
+    }
+    let index = unwrap_parens(lhs.child_by_field_name("index")?);
+    if index.fkind() != "string" {
+        return None;
+    }
+    let key = match node_str(index, code)? {
+        "'innerHTML'" | "\"innerHTML\"" => "innerHTML",
+        "'outerHTML'" | "\"outerHTML\"" => "outerHTML",
+        _ => return None,
+    };
+
+    let receiver = unwrap_parens(lhs.child_by_field_name("object")?);
+    let value = if receiver.fkind() == "identifier" {
+        let (_, value, destructured) = literals::js_const_binding(receiver, code)?;
+        if destructured {
+            return None;
+        }
+        unwrap_parens(value)
+    } else {
+        receiver
+    };
+    let member = if value.fkind() == "call_expression" {
+        value.child_by_field_name("function")?
+    } else {
+        value
+    };
+    if member.fkind() != "member_expression" {
+        return None;
+    }
+    let document = member.child_by_field_name("object")?;
+    if document.fkind() != "identifier" || node_str(document, code)? != "document" {
+        return None;
+    }
+    let property = node_str(member.child_by_field_name("property")?, code)?;
+    let known_element = match value.fkind() {
+        "call_expression" => matches!(property, "createElement" | "getElementById" | "querySelector"),
+        "member_expression" => matches!(property, "body" | "documentElement"),
+        _ => false,
+    };
+    (known_element && browser_document_is_unbound(document, lang, code)).then_some(key)
+}
+
+fn browser_document_is_unbound(document: Node, lang: &str, code: &[u8]) -> bool {
+    let mut declared = Vec::new();
+    for scope in std::iter::successors(document.parent(), |node| node.parent()) {
+        if scope.fkind() == "with_statement" {
+            return false;
+        }
+        if lookup_node(lang, scope) == Kind::Function {
+            if scope
+                .child_by_field_name("name")
+                .and_then(|name| node_str(name, code))
+                == Some("document")
+                || params::extract_param_meta(scope, lang, code)
+                    .into_iter()
+                    .any(|(name, _, fields)| {
+                        name == "document" || fields.iter().any(|field| field == "document")
+                    })
+            {
+                return false;
+            }
+            collect_js_declared_names(scope, code, true, &mut declared);
+        } else if scope.fkind() == "program" {
+            collect_js_declared_names(scope, code, false, &mut declared);
+            if crate::resolve::walk_js_root_imports(scope, code)
+                .iter()
+                .any(|import| import.local == "document")
+            {
+                return false;
+            }
+        }
+    }
+    !declared.iter().any(|name| name == "document")
+}
+
 ///
 /// Returns `true` when the assignment is provably safe and the
 /// `Cap::PROTOTYPE_POLLUTION` sink label should be elided.  The three

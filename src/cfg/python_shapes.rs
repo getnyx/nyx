@@ -1140,6 +1140,94 @@ pub(crate) fn response_content_type_is_non_html(raw: &str) -> bool {
         .is_some_and(super::helpers::non_html_media_type)
 }
 
+/// Return the explicit Content-Type, or prove its absence from a literal mapping.
+fn starlette_header_content_type<'t>(headers: Node<'t>, code: &[u8]) -> Option<Option<Node<'t>>> {
+    if headers.fkind() != "dictionary" {
+        return None;
+    }
+    let mut content_type = None;
+    for entry in super::python_flask_html::named(headers) {
+        if entry.fkind() != "pair" {
+            return None;
+        }
+        let key = unparen(entry.child_by_field_name("key")?);
+        let key_text = key.utf8_text(code).ok()?;
+        if key.fkind() != "string" || !key_text.starts_with(['\'', '"']) || key_text.contains('\\')
+        {
+            return None;
+        }
+        if key_text
+            .trim_matches(['\'', '"'])
+            .eq_ignore_ascii_case("content-type")
+        {
+            if content_type.is_some() {
+                return None;
+            }
+            content_type = Some(entry.child_by_field_name("value")?);
+        }
+    }
+    Some(content_type)
+}
+
+/// The directly returned FastAPI/Starlette HTML response reads only `content`.
+pub(super) fn starlette_html_response_payload<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let mut parent = call.parent()?;
+    while parent.fkind() == "parenthesized_expression" {
+        parent = parent.parent()?;
+    }
+    if parent.fkind() != "return_statement" {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    if args.has_error() {
+        return None;
+    }
+    BINDINGS.with_borrow(|active| {
+        let bindings = active.as_ref()?;
+        let constructor = call.child_by_field_name("function")?;
+        if !matches!(
+            bindings
+                .qualify_imported_alias(constructor, code)
+                .as_deref(),
+            Some("fastapi.responses.HTMLResponse" | "starlette.responses.HTMLResponse")
+        ) || bindings.attributes_may_be_written(&["responses", "HTMLResponse"])
+        {
+            return None;
+        }
+        let positional = positional_args(call)?;
+        let body = match (
+            positional.first().copied(),
+            keyword_arg_value(call, "content", code),
+        ) {
+            (Some(body), None) | (None, Some(body)) => body,
+            _ => return None,
+        };
+        let argument = |name, position: usize| {
+            keyword_arg_value(call, name, code).or_else(|| positional.get(position).copied())
+        };
+        // An explicit header takes precedence over media_type. Unknown headers
+        // cannot establish that a browser will treat the response as plain text.
+        let header_media = match argument("headers", 2).map(unparen) {
+            None => Some(None),
+            Some(headers) if headers.fkind() == "none" => Some(None),
+            Some(headers) => starlette_header_content_type(headers, code),
+        };
+        let non_html = header_media
+            .and_then(|header| header.or_else(|| argument("media_type", 3)))
+            .map(unparen)
+            .filter(|media| {
+                media.fkind() == "string"
+                    && !super::python_flask_html::named(*media)
+                        .any(|part| part.fkind() == "interpolation")
+            })
+            .and_then(|media| media.utf8_text(code).ok())
+            .is_some_and(response_content_type_is_non_html);
+        let escaped = !bindings.attributes_may_be_written(&["escape", "clean"])
+            && super::python_flask_html::safe_fragment(body, code, bindings, 8);
+        (!non_html && !escaped).then_some(body)
+    })
+}
+
 /// True when the body argument of a `make_response` / `HttpResponse` call
 /// cannot carry markup: it is a `jsonify(..)` result or the output of an
 /// HTML-escaping call (`render_template`, `render_to_string`,

@@ -1,7 +1,7 @@
 use crate::cfg::expressions::go_collections::go_map_stores;
 use crate::cfg::language::js_properties::{
     LOCATION_ORIGIN_PARTS, is_koa_json_body_assignment, is_location_origin_plus_pathname,
-    pp_should_suppress_index_set,
+    literal_dom_html_property, pp_should_suppress_index_set,
 };
 use crate::cfg::lower::calls::apply_arg_source_bindings;
 use crate::cfg::*;
@@ -217,6 +217,10 @@ pub(in crate::cfg) fn try_lower_subscript_write(
     }
     let subscript_node = subscript_lhs_node(lhs, lang)?;
     let (arr_text, idx_text) = subscript_components(subscript_node, code)?;
+    if literal_dom_html_property(subscript_node, lang, code).is_some() {
+        // The ordinary assignment path tracks the RHS as the HTML payload.
+        return None;
+    }
     let rhs = assign_ast.child_by_field_name("right")?;
 
     let mut rhs_uses: Vec<String> = Vec::new();
@@ -320,6 +324,9 @@ pub(in crate::cfg) fn classify_assignment_lhs(
         && let Some(l) = classify(lang, &prop_text, extra)
     {
         return Some(l);
+    }
+    if let Some(key) = literal_dom_html_property(lhs, lang, code) {
+        return classify(lang, key, extra);
     }
     if matches!(
         lhs.fkind(),

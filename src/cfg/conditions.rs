@@ -1395,6 +1395,14 @@ pub(super) fn classify_ternary_lhs(
         labels.push(l);
     }
 
+    if labels.is_empty()
+        && let Some(key) =
+            crate::cfg::language::js_properties::literal_dom_html_property(lhs_ast, lang, code)
+        && let Some(label) = classify(lang, key, extra)
+    {
+        labels.push(label);
+    }
+
     (lhs_text, labels)
 }
 

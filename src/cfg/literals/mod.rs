@@ -38,8 +38,8 @@ pub(crate) use constant_values::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
 };
 pub(super) use constant_values::{
-    extract_literal_rhs, flag_assignments, has_only_literal_args, is_syntactic_literal,
-    literal_scalar_collection_rhs, returns_literal_choice,
+    c_string_token_text, extract_literal_rhs, flag_assignments, has_only_literal_args,
+    is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
@@ -53,7 +53,8 @@ pub(super) use javascript_args::{
     js_arg_is_structured_condition,
 };
 pub(in crate::cfg) use js_string_values::{
-    is_unshadowed_string, js_binding_reads_match, js_has_single_read, js_known_string_receiver,
+    const_binding as js_const_binding, is_unshadowed_string, js_binding_reads_match,
+    js_has_single_read, js_known_string_receiver,
 };
 pub(super) use named_args::{
     extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,

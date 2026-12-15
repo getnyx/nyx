@@ -352,7 +352,7 @@ fn format_specifier_chunks(node: Node) -> impl Iterator<Item = Node> {
 
 /// Evaluate just the output fragments so a single escaped interpolation
 /// cannot discharge an unescaped sibling.
-fn safe_fragment(node: Node, code: &[u8], bindings: &PythonBindings, depth: u8) -> bool {
+pub(super) fn safe_fragment(node: Node, code: &[u8], bindings: &PythonBindings, depth: u8) -> bool {
     if depth == 0 {
         return false;
     }

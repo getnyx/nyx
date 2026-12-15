@@ -27,6 +27,7 @@ use java::{java_invoke_target_named_by_literal, java_readobject_receiver_is_form
 use javascript::{
     is_js_allowlisted_origin_header, is_js_assignment_of_constant, is_js_cookie_options_pair,
     is_js_error_shorthand_a_message, is_nextjs_production_source_maps_setting,
+    js_insert_adjacent_html_has_no_dynamic_html,
 };
 use literals::{find_enclosing_call, is_call_all_args_literal};
 use php::{
@@ -211,6 +212,12 @@ impl ParsedSource<'_> {
             // Pointer writes and vector length changes depend on the receiver's storage.
             && !matches!(meta.id, "rs.memory.int_to_ptr" | "rs.memory.uninit")
             && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug)
+        {
+            return None;
+        }
+        if matches!(meta.id, "js.xss.insert_adjacent_html" | "ts.xss.insert_adjacent_html")
+            && find_enclosing_call(layer_a_node)
+                .is_some_and(js_insert_adjacent_html_has_no_dynamic_html)
         {
             return None;
         }

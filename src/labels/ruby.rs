@@ -234,11 +234,6 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::CODE_EXEC),
         case_sensitive: false,
     },
-    LabelRule {
-        matchers: &["puts", "print"],
-        label: DataLabel::Sink(Cap::HTML_ESCAPE),
-        case_sensitive: false,
-    },
     // URI.open is the network-capable Kernel#open wrapper, more specific than
     // plain `open` (excluded to avoid file I/O false positives).
     // OpenURI.open_uri is the canonical low-level URI fetcher that URI.open

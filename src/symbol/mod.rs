@@ -74,7 +74,8 @@ impl Lang {
     ///
     /// Mirrors the extension→language mapping in `ast::lang_for_path()` so that
     /// callers outside `ast` can obtain a `Lang` from a path without needing a
-    /// `FuncSummary`. Match is case-insensitive (ASCII).
+    /// `FuncSummary`. Match is case-insensitive (ASCII), with `.C` interpreted
+    /// as C++.
     ///
     /// Extension coverage is intentionally broader than the tree-sitter loader
     /// in `ast::lang_for_path` because this function is consumed by the
@@ -84,24 +85,21 @@ impl Lang {
     /// to [`Lang::Java`] because the spec/toolchain layer is JVM-aware even
     /// where the tree-sitter grammar is not.
     pub fn from_extension(ext: &str) -> Option<Lang> {
-        let lower = ext.to_ascii_lowercase();
-        match lower.as_str() {
-            "rs" => Some(Lang::Rust),
-            "c" => Some(Lang::C),
-            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx" | "hh" | "h++" => Some(Lang::Cpp),
-            // Java family. `.kt` / `.kts` are Kotlin (JVM); the dynamic spec
-            // layer treats them as Java for toolchain selection purposes.
-            "java" | "kt" | "kts" => Some(Lang::Java),
-            "go" => Some(Lang::Go),
-            "php" => Some(Lang::Php),
-            // `.pyi` are Python stub files; spec derivation accepts them so
-            // typed-stub-only entry points still register a language.
-            "py" | "pyi" => Some(Lang::Python),
-            // `.mts` / `.cts` are TypeScript module-form (ES module / CommonJS).
-            "ts" | "tsx" | "mts" | "cts" => Some(Lang::TypeScript),
-            // `.mjs` / `.cjs` are JavaScript module-form. `.jsx` is React JSX.
-            "js" | "jsx" | "mjs" | "cjs" => Some(Lang::JavaScript),
-            "rb" => Some(Lang::Ruby),
+        match crate::utils::ext::normalize_extension(ext) {
+            Some("rs") => Some(Lang::Rust),
+            Some("c") => Some(Lang::C),
+            Some("cpp") => Some(Lang::Cpp),
+            Some("java") => Some(Lang::Java),
+            Some("go") => Some(Lang::Go),
+            Some("php") => Some(Lang::Php),
+            Some("py") => Some(Lang::Python),
+            Some("ts") => Some(Lang::TypeScript),
+            Some("js") => Some(Lang::JavaScript),
+            Some("rb") => Some(Lang::Ruby),
+            _ if ext.eq_ignore_ascii_case("kt") || ext.eq_ignore_ascii_case("kts") => {
+                Some(Lang::Java)
+            }
+            _ if ext.eq_ignore_ascii_case("pyi") => Some(Lang::Python),
             _ => None,
         }
     }

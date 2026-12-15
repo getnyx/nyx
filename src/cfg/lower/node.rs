@@ -45,6 +45,69 @@ use crate::cfg::lower::sink_labels::{
 use crate::cfg::lower::stores::assignment_target_is_indirect;
 use crate::cfg::*;
 
+/// Recognize a Mongoose reply with a literal HTML content type and a single
+/// string body. Connection, status, and headers are separate arguments.
+fn mongoose_sends_html_string(call: Node<'_>, code: &[u8]) -> bool {
+    let Some(function) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if function.utf8_text(code) != Ok("mg_http_reply") {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut values = args
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let Some(header_literal) = values.nth(2) else {
+        return false;
+    };
+    let Some(headers) = header_literal
+        .utf8_text(code)
+        .ok()
+        .and_then(literals::c_string_token_text)
+    else {
+        return false;
+    };
+    let Some(headers) = headers.strip_suffix("\r\n") else {
+        return false;
+    };
+    if !values
+        .next()
+        .is_some_and(|format| format.utf8_text(code) == Ok(r#""%s""#))
+        || values.next().is_none()
+    {
+        return false;
+    }
+
+    let mut media_types = headers
+        .split("\r\n")
+        .filter_map(|header| header.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
+        .map(|(_, value)| value.split(';').next().unwrap_or("").trim());
+    if !media_types
+        .next()
+        .is_some_and(|media| media.eq_ignore_ascii_case("text/html"))
+        || media_types.next().is_some()
+    {
+        return false;
+    }
+
+    let root = std::iter::successors(Some(call), Node::parent)
+        .last()
+        .expect("call is in a syntax tree");
+    root.named_children(&mut root.walk()).any(|node| {
+        node.kind() == "preproc_include"
+            && node.child_by_field_name("path").is_some_and(|path| {
+                path.utf8_text(code).is_ok_and(|text| {
+                    text.trim_matches(['"', '<', '>']).rsplit('/').next() == Some("mongoose.h")
+                })
+            })
+    })
+}
+
 /// Create a node in one short borrow and optionally attach a taint label.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cfg) fn push_node<'a>(
@@ -162,20 +225,30 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sanitizer(Cap::FILE_IO));
     }
 
-    let django_html_write_payload = if lang == "python"
+    let (python_html_payload, starlette_html_payload) = if lang == "python"
         && !labels
             .iter()
             .any(|label| matches!(label, DataLabel::Sink(_)))
     {
-        scope
-            .and_then(|node| find_call_node(node, lang))
-            .and_then(|call| python_shapes::django_html_write_payload(call, code))
+        let call = scope.and_then(|node| find_call_node(node, lang));
+        let django_payload =
+            call.and_then(|call| python_shapes::django_html_write_payload(call, code));
+        let starlette_payload = call
+            .filter(|_| kind == StmtKind::Call)
+            .and_then(|call| python_shapes::starlette_html_response_payload(call, code));
+        (django_payload.or(starlette_payload), starlette_payload)
     } else {
-        None
+        (None, None)
     };
-    if django_html_write_payload.is_some() {
+    if python_html_payload.is_some() {
         labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
     }
+    let starlette_html_keyword = starlette_html_payload
+        .filter(|body| {
+            body.parent()
+                .is_some_and(|arg| arg.fkind() == "keyword_argument")
+        })
+        .map(|body| (body, 0));
 
     // Resolve Java sinks that depend on receiver and overload before looking
     // for nested labels, so an inline source or sanitizer keeps its own call.
@@ -1224,7 +1297,13 @@ pub(in crate::cfg) fn push_node<'a>(
     if go_log_positions.is_some() {
         labels.push(DataLabel::Sink(Cap::LOG_INJECTION));
     }
+    let native_html_body = matches!(lang, "c" | "cpp")
+        && call_ast.is_some_and(|call| mongoose_sends_html_string(call, code));
+    if native_html_body {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
     let mut sink_payload_args = go_log_positions
+        .or_else(|| native_html_body.then(|| vec![4]))
         .or(java_response_format_payload)
         .or_else(|| rust_query_sink.map(|(_, _, slot)| vec![slot]))
         .or_else(|| {
@@ -2250,7 +2329,7 @@ pub(in crate::cfg) fn push_node<'a>(
     if flask_html_body_uses.is_some() && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
         labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
     }
-    if django_html_write_payload.is_some() {
+    if python_html_payload.is_some() {
         sink_payload_args = Some(vec![0]);
     }
     if lang == "python"
@@ -2801,7 +2880,8 @@ pub(in crate::cfg) fn push_node<'a>(
             anchor,
             xpath_keyword_arg
                 .or(pathlib_operand)
-                .or(ldap_keyword_operand),
+                .or(ldap_keyword_operand)
+                .or(starlette_html_keyword),
             extra,
         )
     } else {
@@ -2832,7 +2912,7 @@ pub(in crate::cfg) fn push_node<'a>(
         || java_response_format_sink
         || java_batch_sink
         || sqlite_prepare_sink.is_some()
-        || django_html_write_payload.is_some()
+        || python_html_payload.is_some()
         || java_xpath_call.is_some()
         || rust_query_sink.is_some()
         || xpath_gate_labelled
@@ -2853,6 +2933,11 @@ pub(in crate::cfg) fn push_node<'a>(
         tree.sink_inputs = spans.to_vec();
     }
     if let Some(body) = axum_html_body
+        && let Some(tree) = nested_calls.as_mut()
+    {
+        tree.sink_inputs.push((body.start_byte(), body.end_byte()));
+    }
+    if let Some(body) = starlette_html_payload
         && let Some(tree) = nested_calls.as_mut()
     {
         tree.sink_inputs.push((body.start_byte(), body.end_byte()));
@@ -3034,7 +3119,7 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
     if arg_uses.is_empty()
-        && let Some(value) = django_html_write_payload
+        && let Some(value) = python_html_payload
     {
         let mut idents = Vec::new();
         let mut paths = Vec::new();
@@ -3225,6 +3310,7 @@ pub(in crate::cfg) fn push_node<'a>(
         && pathlib_operand.is_none()
         && go_template_inputs.is_none()
         && axum_html_body.is_none()
+        && starlette_html_payload.is_none()
         && reqwest_execute_destination.is_none()
     {
         call_ast

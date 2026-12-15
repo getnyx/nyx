@@ -149,6 +149,19 @@ pub(in crate::cfg) fn classify_gates_at_call(
         },
         |idx| call_has_arg_at(call, idx),
     );
+    // A spread hides which operand supplies the HTML. Keep the existing
+    // flat sink label so the unknown argument layout is handled conservatively.
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && callee
+            .rsplit(['.', ':'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("insertAdjacentHTML"))
+        && super::js_positional_arity(call).is_none()
+    {
+        matches.retain(|gate| {
+            gate.label != crate::labels::DataLabel::Sink(crate::labels::Cap::HTML_ESCAPE)
+        });
+    }
     if lang == "go" {
         matches.extend(crate::cfg::imports::go_websocket_gate(call));
     } else if lang == "rust" {

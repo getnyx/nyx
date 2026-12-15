@@ -118,7 +118,10 @@ fn containing_block(node: Node) -> Option<Node> {
     containing_statement(node)?.parent()
 }
 
-pub(super) fn const_binding<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>, bool)> {
+pub(in crate::cfg) fn const_binding<'t>(
+    node: Node<'t>,
+    code: &[u8],
+) -> Option<(Node<'t>, Node<'t>, bool)> {
     let name = node.utf8_text(code).ok()?;
     let statement = containing_statement(node)?;
     for earlier in std::iter::successors(statement.prev_named_sibling(), |node| {

@@ -1,6 +1,32 @@
-use super::super::source::{extensions_for_lang, lang_for_path};
+use super::super::source::{SUPPORTED_LANGUAGE_EXTENSIONS, extensions_for_lang, lang_for_path};
 use super::*;
 use crate::patterns::Severity;
+use crate::symbol::Lang;
+
+#[test]
+fn insert_adjacent_html_pattern_checks_the_html_argument() {
+    let source = br#"function update(element) {
+  const value = location.hash;
+  element.insertAdjacentHTML(value, "fixed");
+  element.insertAdjacentHTML("beforeend", value);
+  element.insertAdjacentHTML(value);
+  element.insertAdjacentHTML(...value, "fixed");
+}
+"#;
+    for path in ["dom.js", "dom.ts"] {
+        let parsed = ParsedSource::try_new(source, Path::new(path), None)
+            .expect("parse DOM calls")
+            .expect("JavaScript or TypeScript source");
+        let mut lines: Vec<_> = parsed
+            .run_ast_queries(&Config::default(), None, None)
+            .into_iter()
+            .filter(|finding| finding.id.ends_with(".xss.insert_adjacent_html"))
+            .map(|finding| finding.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [4, 6], "{path}");
+    }
+}
 
 #[test]
 fn nextjs_production_source_maps_require_enabled_exported_config() {
@@ -134,6 +160,34 @@ fn unknown_extension_returns_empty() {
         .expect("function should never error on plain text");
 
     assert!(diags.is_empty());
+}
+
+#[test]
+fn supported_extensions_resolve_to_their_grammar() {
+    for &(slug, extensions) in SUPPORTED_LANGUAGE_EXTENSIONS {
+        for &ext in extensions {
+            let lowercase_path = format!("source.{ext}");
+            let (language, parsed_slug) = lang_for_path(Path::new(&lowercase_path)).unwrap();
+            assert_eq!(parsed_slug, slug, "{lowercase_path}");
+            assert_eq!(Lang::from_extension(ext), Lang::from_slug(slug));
+
+            if ext != "c" {
+                let uppercase_path = format!("source.{}", ext.to_ascii_uppercase());
+                assert_eq!(
+                    lang_for_path(Path::new(&uppercase_path)),
+                    Some((language, slug)),
+                    "{uppercase_path}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(lang_for_path(Path::new("source.C")).unwrap().1, "cpp");
+    assert_eq!(Lang::from_extension("C"), Some(Lang::Cpp));
+    assert_eq!(
+        lang_for_path(Path::new("source.TsX")).unwrap().0,
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    );
 }
 
 #[test]

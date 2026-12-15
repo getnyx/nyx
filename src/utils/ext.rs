@@ -1,6 +1,22 @@
 pub fn lowercase_ext(path: &std::path::Path) -> Option<&'static str> {
-    path.extension().and_then(|s| match s.to_str()? {
-        "rs" | "RS" => Some("rs"),
+    normalize_extension(path.extension()?.to_str()?)
+}
+
+pub(crate) fn normalize_extension(ext: &str) -> Option<&'static str> {
+    // On case-sensitive filesystems, a capital .C is a C++ source suffix.
+    if ext == "C" {
+        return Some("cpp");
+    }
+    let normalized;
+    let ext = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        normalized = ext.to_ascii_lowercase();
+        normalized.as_str()
+    } else {
+        ext
+    };
+
+    match ext {
+        "rs" => Some("rs"),
         "c" => Some("c"),
         // Real-world C++ codebases overwhelmingly use `.cc` / `.cxx` /
         // `.hpp` / `.hh` / `.h++` rather than the `.cpp` synthetic-fixture
@@ -11,15 +27,15 @@ pub fn lowercase_ext(path: &std::path::Path) -> Option<&'static str> {
         "java" => Some("java"),
         "go" => Some("go"),
         "php" => Some("php"),
-        "py" | "PY" => Some("py"),
+        "py" => Some("py"),
         // `.mts` / `.cts` and `.mjs` / `.cjs` are the ES-module and CommonJS
         // forms of TypeScript and JavaScript; the grammars are the same.
-        "ts" | "TSX" | "tsx" | "mts" | "cts" => Some("ts"),
+        "ts" | "tsx" | "mts" | "cts" => Some("ts"),
         "js" | "jsx" | "mjs" | "cjs" => Some("js"),
-        "rb" | "RB" => Some("rb"),
-        "ejs" | "EJS" => Some("ejs"),
+        "rb" => Some("rb"),
+        "ejs" => Some("ejs"),
         _ => None,
-    })
+    }
 }
 
 #[test]
@@ -29,6 +45,7 @@ fn lowercase_ext_recognises_known_extensions() {
         ("FILE.RS", Some("rs")),
         ("main.cpp", Some("cpp")),
         ("script.PY", Some("py")),
+        ("Module.pY", Some("py")),
         ("index.tsx", Some("ts")),
         ("style.css", None), // unsupported
     ];
@@ -75,11 +92,7 @@ fn lowercase_ext_all_supported_extensions() {
         ("app.RB", "rb"),
     ];
     for (file, expected) in cases {
-        assert_eq!(
-            lowercase_ext(Path::new(file)),
-            Some(*expected),
-            "file: {file}"
-        );
+        assert_eq!(lowercase_ext(Path::new(file)), Some(*expected), "{file}");
     }
 }
 

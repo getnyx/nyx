@@ -136,7 +136,7 @@ excluded_extensions = ["foo"]
 | `mode` | `"full"` \| `"ast"` \| `"cfg"` \| `"taint"` | `"full"` | Analysis mode |
 | `min_severity` | `"Low"` \| `"Medium"` \| `"High"` | `"Low"` | Minimum severity to report |
 | `max_file_size_mb` | optional int | 16 | Maximum file size in MiB. Set to `0` for unlimited size |
-| `excluded_extensions` | [string] | `["jpg", "png", "gif", "mp4", ...]` | File extensions to skip |
+| `excluded_extensions` | [string] | `["jpg", "png", "gif", "mp4", ...]` | File extensions to skip, matched case-insensitively. A capital `.C` selects C++ and remains distinct from `.c`. |
 | `excluded_directories` | [string] | `["node_modules", ".git", "target", ...]` | Directories to skip |
 | `excluded_files` | [string] | `[]` | Specific files to skip |
 | `read_global_ignore` | bool | `false` | Honor global ignore file (RESERVED) |

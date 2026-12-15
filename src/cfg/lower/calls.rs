@@ -357,8 +357,9 @@ fn emit_call_arg_sources(
     } else {
         None
     };
-    let django_content = if lang == "python"
+    let html_content = if lang == "python"
         && let Some(body) = python_shapes::django_html_write_payload(call_ast, code)
+            .or_else(|| python_shapes::starlette_html_response_payload(call_ast, code))
         && body
             .parent()
             .is_some_and(|arg| arg.fkind() == "keyword_argument")
@@ -370,7 +371,7 @@ fn emit_call_arg_sources(
     let synthetic_arg = xpath_keyword_value
         .or(pathlib_receiver)
         .or(ldap_filter)
-        .or(django_content);
+        .or(html_content);
 
     // Synthetic operands retain their slots even when a splat hides positional arguments.
     let positional_splat = children.iter().any(|child| {
