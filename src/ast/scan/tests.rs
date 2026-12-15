@@ -4,6 +4,31 @@ use crate::patterns::Severity;
 use crate::symbol::Lang;
 
 #[test]
+fn insert_adjacent_html_pattern_checks_the_html_argument() {
+    let source = br#"function update(element) {
+  const value = location.hash;
+  element.insertAdjacentHTML(value, "fixed");
+  element.insertAdjacentHTML("beforeend", value);
+  element.insertAdjacentHTML(value);
+  element.insertAdjacentHTML(...value, "fixed");
+}
+"#;
+    for path in ["dom.js", "dom.ts"] {
+        let parsed = ParsedSource::try_new(source, Path::new(path), None)
+            .expect("parse DOM calls")
+            .expect("JavaScript or TypeScript source");
+        let mut lines: Vec<_> = parsed
+            .run_ast_queries(&Config::default(), None, None)
+            .into_iter()
+            .filter(|finding| finding.id.ends_with(".xss.insert_adjacent_html"))
+            .map(|finding| finding.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [4, 6], "{path}");
+    }
+}
+
+#[test]
 fn nextjs_production_source_maps_require_enabled_exported_config() {
     for (file, source, expected) in [
         (

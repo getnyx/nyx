@@ -137,6 +137,7 @@ Selected fields from the same static scan:
 | `labels` | array | no | Array of `[label, value]` pairs for console display |
 | `confidence` | string | no | Confidence level: `"Low"`, `"Medium"`, or `"High"` |
 | `evidence` | object | no | Structured evidence (source/sink spans, state, notes) |
+| `cwes` | array of integers | no | Weakness identifiers when known. HTML injection findings carry `[79]` in JSON and SARIF result properties. |
 | `rank_score` | float | no | Attack-surface score (omitted when ranking disabled) |
 | `rank_reason` | array | no | Score breakdown (omitted when ranking disabled) |
 | `rollup` | object | no | Rollup data when findings are grouped (see below) |

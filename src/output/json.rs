@@ -82,6 +82,9 @@ fn diag_to_value(d: &Diag, chain_member_of: &HashMap<u64, u64>) -> Value {
     // Round-trip through serde to preserve every `Diag` field, then
     // splice `chain_member_of` into the JSON object when applicable.
     let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
+    if super::is_xss_finding(d) {
+        v["cwes"] = json!([79]);
+    }
     if d.stable_hash != 0
         && let Some(chain_hash) = chain_member_of.get(&d.stable_hash)
         && let Value::Object(ref mut map) = v

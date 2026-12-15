@@ -708,6 +708,86 @@ function fetchPage(target, res) {
 }
 
 #[test]
+fn js_literal_dom_html_bracket_writes_use_the_assignment_payload() {
+    let src = br#"function update(key) {
+  const element = document.createElement("div");
+  element["innerHTML"] = location.hash;
+  element['outerHTML'] = location.search;
+  document.querySelector("main")["innerHTML"] = location.hash;
+  element[key] = location.hash;
+  element["textContent"] = location.hash;
+  const record = {};
+  record["innerHTML"] = location.hash;
+  element["INNERHTML"] = location.hash;
+}
+function shadowed(document) {
+  const element = document.createElement("div");
+  element["innerHTML"] = location.hash;
+}
+"#;
+
+    for pointer in [Some("0"), Some("1")] {
+        with_pointer_env(pointer, || {
+            for (lang, grammar) in [
+                ("javascript", tree_sitter_javascript::LANGUAGE),
+                ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+            ] {
+                let file = parse_to_file_cfg(src, lang, grammar.into());
+                let nodes = file_cfg_nodes(&file);
+                let mut lines: Vec<_> = nodes
+                    .iter()
+                    .filter(|node| has_sink(node, Cap::HTML_ESCAPE))
+                    .map(|node| {
+                        assert!(
+                            node.taint.uses.iter().any(|name| name.starts_with("__nyx_src_")),
+                            "{node:?}"
+                        );
+                        src[..node.ast.span.0]
+                            .iter()
+                            .filter(|&&byte| byte == b'\n')
+                            .count()
+                            + 1
+                    })
+                    .collect();
+                lines.sort_unstable();
+                lines.dedup();
+                assert_eq!(lines, [3, 4, 5], "{lang}, pointer: {pointer:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn js_insert_adjacent_html_narrows_calls_to_the_html_argument() {
+    let src = br#"function update(element, position, html, extra, spread) {
+  element.insertAdjacentHTML(position, html, extra);
+  element.insertAdjacentHTML(position);
+  element.insertAdjacentHTML(...spread);
+  element.insertAdjacentText(position, html);
+}"#;
+
+    for (lang, grammar) in [
+        ("javascript", tree_sitter_javascript::LANGUAGE),
+        ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+    ] {
+        let file = parse_to_file_cfg(src, lang, grammar.into());
+        let mut nodes = js_call_nodes(&file, "element.insertAdjacentHTML");
+        nodes.sort_by_key(|node| node.ast.span);
+        assert_eq!(nodes.len(), 3, "{lang}");
+        assert!(has_sink(nodes[0], Cap::HTML_ESCAPE));
+        assert_eq!(nodes[0].call.sink_payload_args.as_deref(), Some(&[1][..]));
+        assert!(!has_sink(nodes[1], Cap::HTML_ESCAPE));
+        assert!(has_sink(nodes[2], Cap::HTML_ESCAPE));
+        assert!(nodes[2].call.sink_payload_args.is_none());
+        assert!(
+            js_call_nodes(&file, "element.insertAdjacentText")
+                .iter()
+                .all(|node| !has_sink(node, Cap::HTML_ESCAPE))
+        );
+    }
+}
+
+#[test]
 fn js_sink_assignment_member_source_is_pre_emitted() {
     let src = b"function f() {\n\
                   const el = document.getElementById('a');\n\

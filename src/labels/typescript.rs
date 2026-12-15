@@ -683,6 +683,12 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
 ];
 
 pub static GATED_SINKS: &[SinkGate] = &[
+    SinkGate::payload_positions(
+        "insertAdjacentHTML",
+        DataLabel::Sink(Cap::HTML_ESCAPE),
+        false,
+        &[1],
+    ),
     SinkGate {
         callee_matcher: "=HonoContext.html",
         arg_index: 0,

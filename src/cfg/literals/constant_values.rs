@@ -897,6 +897,20 @@ fn c_literal_parts(text: &str, quote: char) -> Option<(bool, &str)> {
     Some((wide, body))
 }
 
+/// Decode an ordinary C string token with no embedded NUL or wide characters.
+pub(in crate::cfg) fn c_string_token_text(text: &str) -> Option<String> {
+    let body = text.strip_prefix('"')?.strip_suffix('"')?;
+    let bytes = c_literal_elements(body)?
+        .into_iter()
+        .map(u8::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// One C string literal token, such as `"abc"`, `L"x\0y"` or the value of
 /// an object-like `#define`.
 pub(crate) fn c_string_literal_token(text: &str) -> Option<CStringLiteral> {

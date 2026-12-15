@@ -70,6 +70,23 @@ fn is_js_constant_expr(node: tree_sitter::Node) -> bool {
     }
 }
 
+/// A known constant or missing HTML argument cannot carry input from the
+/// position argument, the receiver, or trailing operands.
+pub(super) fn js_insert_adjacent_html_has_no_dynamic_html(call: tree_sitter::Node) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut operands = args.named_children(&mut cursor).filter(|arg| !arg.is_extra());
+    if operands
+        .next()
+        .is_some_and(|position| position.kind() == "spread_element")
+    {
+        return false;
+    }
+    operands.next().is_none_or(is_js_constant_expr)
+}
+
 /// Layer L recogniser: the captured assignment stores a constant.
 pub(super) fn is_js_assignment_of_constant(cap_node: tree_sitter::Node) -> bool {
     js_ancestor_of_kind(cap_node, "assignment_expression")
