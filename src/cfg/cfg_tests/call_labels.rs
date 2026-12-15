@@ -1420,6 +1420,35 @@ fn c_family_callback_flow_accounts_for_macro_control_and_early_returns() {
 }
 
 #[test]
+fn c_family_memory_flow_requires_visible_control_and_writes() {
+    let cases: [(&[u8], bool); 4] = [
+        (b"#include <stdint.h>\nvoid inspect(void) {}", true),
+        (
+            b"%:define REBIND pointer = &next\nint spare;\nvoid inspect(void) { REBIND; }",
+            false,
+        ),
+        (b"void inspect(void) {\n#include <body.inc>\n}", false),
+        (b"void inspect(void *env) { __builtin_setjmp(env); }", false),
+    ];
+    for (src, expected) in cases {
+        let tree = parse_tree(src, tree_sitter_c::LANGUAGE.into());
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let function = root
+            .named_children(&mut cursor)
+            .find(|node| node.fkind() == "function_definition")
+            .unwrap();
+        assert!(!function.has_error());
+        assert_eq!(
+            super::super::c_function_pointers::has_structured_local_flow(function, "c", src),
+            expected,
+            "{}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+#[test]
 fn c_call_through_a_proven_local_function_pointer_names_its_target() {
     // A local pointer whose every definition is one function designator of a
     // function in the file, with the call's arity, calls that function.  Any

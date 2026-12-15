@@ -94,6 +94,7 @@ struct FileFunction {
 /// names whose binding a declaration or macro can change.
 #[derive(Default)]
 struct FileFacts {
+    /// Local control flow can only be trusted after a complete directive scan.
     complete: bool,
     functions: BTreeMap<String, Vec<FileFunction>>,
     variables: BTreeSet<String>,
@@ -151,16 +152,16 @@ pub(super) fn has_structured_local_flow(func: Node<'_>, lang: &str, code: &[u8])
                     | "setjmp"
                     | "_setjmp"
                     | "sigsetjmp"
+                    | "__builtin_setjmp"
                     | "longjmp"
                     | "_longjmp"
                     | "siglongjmp"
+                    | "__builtin_longjmp"
             )
         })
+        || contains_body_include(func, code)
     {
         return false;
-    }
-    if !code.contains(&b'#') {
-        return true;
     }
     CURRENT.with_borrow_mut(|cell| {
         let mut local = Cache::default();
@@ -176,6 +177,24 @@ pub(super) fn has_structured_local_flow(func: Node<'_>, lang: &str, code: &[u8])
         });
         file.complete && !uses_macro(func, code, file)
     })
+}
+
+fn contains_body_include(func: Node<'_>, code: &[u8]) -> bool {
+    if !macro_tokens(text(func, code))
+        .any(|word| matches!(word, "include" | "include_next" | "import"))
+    {
+        return false;
+    }
+    let mut pending = vec![func];
+    while let Some(node) = pending.pop() {
+        if node.fkind() == "preproc_include"
+            || (node.fkind() == "preproc_call" && callback_headers::unmodeled_include(node, code))
+        {
+            return true;
+        }
+        pending.extend(named(node));
+    }
+    false
 }
 
 fn function_file_facts(
