@@ -1339,6 +1339,44 @@ fn c_family_callee_uses_only_lexically_visible_bindings() {
 }
 
 #[test]
+fn c_family_old_style_and_pack_parameters_shadow_free_functions() {
+    let old_style: &[u8] = br"
+        static int bump(int value) { return value + 1; }
+        static int exercise(bump, x)
+            int (*bump)(int);
+            int x;
+        {
+            return bump(x);
+        }
+    ";
+    let pack: &[u8] = br"
+        static int bump(int value) { return value + 1; }
+        template <typename... Callbacks>
+        int exercise(Callbacks... bump) {
+            return (bump(3) + ...);
+        }
+    ";
+    for (lang, grammar, src) in [
+        ("c", tree_sitter_c::LANGUAGE, old_style),
+        ("cpp", tree_sitter_cpp::LANGUAGE, pack),
+    ] {
+        let tree = parse_tree(src, grammar.into());
+        assert!(!tree.root_node().has_error(), "{lang}");
+        let offset = src.windows(5).rposition(|bytes| bytes == b"bump(").unwrap();
+        let name = tree
+            .root_node()
+            .descendant_for_byte_range(offset, offset + 4)
+            .unwrap();
+        let call = name.parent().unwrap();
+        assert_eq!(
+            super::super::c_function_pointers::spelled_callee(call, "bump".to_owned(), lang, src),
+            ("(*bump)".to_owned(), true),
+            "{lang}"
+        );
+    }
+}
+
+#[test]
 fn c_family_callback_flow_accounts_for_macro_control_and_early_returns() {
     let src = br"
         #define OPEN if (pick) { int

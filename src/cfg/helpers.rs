@@ -3843,14 +3843,32 @@ fn c_record_parameters(
 ) {
     if let Some(params) = declarator.child_by_field_name("parameters") {
         let mut cursor = params.walk();
-        for param in params.named_children(&mut cursor).filter(|param| {
-            matches!(
-                param.fkind(),
-                "parameter_declaration" | "optional_parameter_declaration"
-            )
-        }) {
-            c_record_value_declarations(param, scope_end, true, code, bindings);
+        for param in params.named_children(&mut cursor) {
+            match param.fkind() {
+                // C's old-style function definitions list the names before
+                // their declarations.
+                "identifier" => {
+                    c_insert_binding(param, code, param.end_byte()..scope_end, bindings);
+                }
+                "parameter_declaration"
+                | "optional_parameter_declaration"
+                | "variadic_parameter_declaration" => {
+                    c_record_value_declarations(param, scope_end, true, code, bindings);
+                }
+                _ => {}
+            }
         }
+    }
+}
+
+fn c_insert_binding(
+    name: Node<'_>,
+    code: &[u8],
+    scope: std::ops::Range<usize>,
+    bindings: &mut CLocalBindings,
+) {
+    if let Ok(name) = name.utf8_text(code) {
+        bindings.entry(name.to_owned()).or_default().push(scope);
     }
 }
 
@@ -3876,20 +3894,13 @@ fn c_record_value_declarations(
         } else {
             declarator.end_byte()
         };
-        let mut names = |name: Node<'_>| {
-            if let Ok(name) = name.utf8_text(code) {
-                bindings
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(start..scope_end);
-            }
-        };
+        let mut record = |name| c_insert_binding(name, code, start..scope_end, bindings);
         let mut function = false;
         loop {
             match declarator.fkind() {
                 "identifier" => {
                     if !function || parameter {
-                        names(declarator);
+                        record(declarator);
                     }
                     break;
                 }
@@ -3899,7 +3910,7 @@ fn c_record_value_declarations(
                         .named_children(&mut cursor)
                         .filter(|n| n.fkind() == "identifier")
                     {
-                        names(name);
+                        record(name);
                     }
                     break;
                 }
@@ -3907,7 +3918,7 @@ fn c_record_value_declarations(
                 "array_declarator" | "pointer_declarator" | "reference_declarator" => {
                     function = false;
                 }
-                "parenthesized_declarator" | "attributed_declarator" => {}
+                "parenthesized_declarator" | "attributed_declarator" | "variadic_declarator" => {}
                 _ => break,
             }
             let Some(inner) = declarator.child_by_field_name("declarator").or_else(|| {
