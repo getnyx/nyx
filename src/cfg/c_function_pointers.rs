@@ -94,6 +94,7 @@ struct FileFunction {
 /// names whose binding a declaration or macro can change.
 #[derive(Default)]
 struct FileFacts {
+    complete: bool,
     functions: BTreeMap<String, Vec<FileFunction>>,
     variables: BTreeSet<String>,
     macro_names: BTreeSet<String>,
@@ -135,6 +136,64 @@ impl Drop for FileScope {
     fn drop(&mut self) {
         CURRENT.with_borrow_mut(|cell| *cell = self.0.take());
     }
+}
+
+/// The source CFG can support strong local-memory updates only when macro
+/// expansion cannot supply additional statements or control-flow edges.
+pub(super) fn has_structured_local_flow(func: Node<'_>, lang: &str, code: &[u8]) -> bool {
+    if func.has_error()
+        || macro_tokens(text(func, code)).any(|word| {
+            matches!(
+                word,
+                "asm"
+                    | "__asm"
+                    | "__asm__"
+                    | "setjmp"
+                    | "_setjmp"
+                    | "sigsetjmp"
+                    | "longjmp"
+                    | "_longjmp"
+                    | "siglongjmp"
+            )
+        })
+    {
+        return false;
+    }
+    if !code.contains(&b'#') {
+        return true;
+    }
+    CURRENT.with_borrow_mut(|cell| {
+        let mut local = Cache::default();
+        let cache = cell.as_mut().unwrap_or(&mut local);
+        let file = cache.file.get_or_insert_with(|| {
+            function_file_facts(
+                func,
+                lang,
+                code,
+                cache.header_macros.as_deref(),
+                &cache.path,
+            )
+        });
+        file.complete && !uses_macro(func, code, file)
+    })
+}
+
+fn function_file_facts(
+    mut root: Node<'_>,
+    lang: &str,
+    code: &[u8],
+    headers: Option<&CallbackMacroHeaders>,
+    path: &Path,
+) -> FileFacts {
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    file_facts(root, lang, code, headers, path)
+}
+
+fn uses_macro(func: Node<'_>, code: &[u8], file: &FileFacts) -> bool {
+    !file.macro_names.is_empty()
+        && macro_tokens(text(func, code)).any(|name| file.macro_names.contains(name))
 }
 
 /// The callee of the C / C++ call `call`, spelled `callee` from its syntax,
@@ -195,11 +254,7 @@ fn proven_target(
             path,
         } = cell.as_mut().unwrap_or(&mut local);
         let file = file.get_or_insert_with(|| {
-            let mut root = func;
-            while let Some(p) = root.parent() {
-                root = p;
-            }
-            file_facts(root, lang, code, header_macros.as_deref(), path)
+            function_file_facts(func, lang, code, header_macros.as_deref(), path)
         });
         if file.macro_names.contains(name)
             || file.macro_words.contains(name)
@@ -491,6 +546,7 @@ fn file_facts(
     // A name declared both ways is not a plain function designator.
     let variables = &facts.variables;
     facts.functions.retain(|name, _| !variables.contains(name));
+    facts.complete = true;
     facts
 }
 
@@ -707,9 +763,7 @@ fn function_targets(func: Node<'_>, lang: &str, code: &[u8], file: &FileFacts) -
     let mut declared = BTreeSet::new();
     // Macros can supply control-flow tokens even when Tree-sitter parses
     // their names as types or other non-expression nodes.
-    let mut structured_flow = !func.has_error()
-        && (file.macro_names.is_empty()
-            || !macro_tokens(text(func, code)).any(|name| file.macro_names.contains(name)));
+    let mut structured_flow = !func.has_error() && !uses_macro(func, code, file);
     let declarator_field = func.language().field_id_for_name("declarator");
     let mut stack = vec![(func, false)];
     while let Some((n, in_macro)) = stack.pop() {

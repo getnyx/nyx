@@ -9,6 +9,7 @@ use super::helpers::{collect_idents, collect_idents_with_paths, text_of};
 use super::{Cfg, NodeInfo, StmtKind, is_c_unevaluated_operand, unwrap_parens};
 use petgraph::graph::NodeIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 use tree_sitter::Node;
 
 const MAX_DEPTH: usize = 24;
@@ -16,25 +17,48 @@ const MAX_FACTS: usize = 64;
 
 type Addresses = BTreeMap<String, String>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AliasPlace {
+    Local(String),
+    Array {
+        receiver: String,
+        index: Option<u64>,
+    },
+}
+
+impl AliasPlace {
+    fn from_storage(storage: &str) -> Self {
+        if let Some((receiver, index)) = storage.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+            && let Ok(index) = index.parse()
+        {
+            return Self::Array {
+                receiver: receiver.to_owned(),
+                index: Some(index),
+            };
+        }
+        Self::Local(storage.to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AliasAccesses {
-    loads: Vec<(std::ops::Range<usize>, String)>,
-    store: Option<(std::ops::Range<usize>, String)>,
+    loads: Vec<(Range<usize>, AliasPlace)>,
+    store: Option<(Range<usize>, AliasPlace)>,
 }
 
 impl AliasAccesses {
-    pub(super) fn load(&self, expr: Node<'_>) -> Option<&str> {
+    pub(super) fn load(&self, expr: Node<'_>) -> Option<&AliasPlace> {
         self.loads
             .iter()
             .find(|(span, _)| *span == unwrap_parens(expr).byte_range())
-            .map(|(_, name)| name.as_str())
+            .map(|(_, place)| place)
     }
 
-    pub(super) fn store(&self, expr: Node<'_>) -> Option<&str> {
+    pub(super) fn store(&self, expr: Node<'_>) -> Option<&AliasPlace> {
         self.store
             .as_ref()
             .filter(|(span, _)| *span == unwrap_parens(expr).byte_range())
-            .map(|(_, name)| name.as_str())
+            .map(|(_, place)| place)
     }
 }
 
@@ -53,14 +77,17 @@ impl State {
         previous != (self.addresses.len(), self.escaped.len())
     }
 
-    fn invalidate(&mut self, places: &BTreeSet<String>) {
-        self.addresses
-            .retain(|name, _| !places.iter().any(|place| in_storage(name, place)));
+    fn invalidate_write(&mut self, place: &str) {
+        // Without a layout proof, two fields can overlap in a union.
+        let storage = place.split_once('.').map_or(place, |(base, _)| base);
+        self.addresses.retain(|name, _| !in_storage(name, storage));
     }
 
     fn escape(&mut self, places: impl IntoIterator<Item = String>) {
         let mut pending: Vec<_> = places.into_iter().collect();
         while let Some(place) = pending.pop() {
+            // A callee handed one element can move the pointer to a sibling.
+            let place = array_storage(&place).unwrap_or(&place).to_owned();
             if !self.escaped.insert(place.clone()) {
                 continue;
             }
@@ -98,6 +125,10 @@ fn in_storage(name: &str, storage: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with(['.', '[']))
 }
 
+fn array_storage(place: &str) -> Option<&str> {
+    place.split_once('[').map(|(array, _)| array)
+}
+
 pub(super) fn declarator(mut node: Node<'_>) -> Option<(Node<'_>, &'static str)> {
     let mut shape = "";
     for _ in 0..MAX_DEPTH {
@@ -121,16 +152,51 @@ pub(super) fn declarator(mut node: Node<'_>) -> Option<(Node<'_>, &'static str)>
     None
 }
 
+struct Binding {
+    scope: Range<usize>,
+    cpp_native_address: bool,
+    cpp_pointer_slot: bool,
+    cpp_deduced: bool,
+}
+
 #[derive(Default)]
 struct Locals {
-    names: BTreeMap<String, bool>,
+    names: BTreeMap<String, Option<Binding>>,
     arrays: BTreeSet<String>,
+    references: BTreeSet<String>,
+    cpp: bool,
+}
+
+fn lexical_scope(decl: Node<'_>, function: Node<'_>, start: usize) -> Range<usize> {
+    let mut current = Some(decl);
+    while let Some(node) = current {
+        if node == function
+            || matches!(
+                node.fkind(),
+                "compound_statement"
+                    | "for_statement"
+                    | "for_range_loop"
+                    | "if_statement"
+                    | "switch_statement"
+                    | "while_statement"
+                    | "catch_clause"
+            )
+        {
+            return start..node.end_byte();
+        }
+        current = node.parent();
+    }
+    start..function.end_byte()
 }
 
 impl Locals {
     fn collect(function: Node<'_>, code: &[u8], cpp: bool) -> Self {
-        let mut locals = Self::default();
-        let mut reference_referents = Vec::new();
+        let mut locals = Self {
+            cpp,
+            ..Self::default()
+        };
+        let outer_block = function.child_by_field_name("body");
+        let mut reference_captures = Vec::new();
         let mut stack = vec![function];
         while let Some(node) = stack.pop() {
             if node != function && node.fkind() == "lambda_expression" {
@@ -138,7 +204,7 @@ impl Locals {
                     && text_of(captures, code).is_some_and(|text| text.contains('&'))
                 {
                     // A captured lvalue can be written by a later call.
-                    collect_idents(node, code, &mut reference_referents);
+                    collect_idents(node, code, &mut reference_captures);
                 }
                 continue;
             }
@@ -159,44 +225,80 @@ impl Locals {
             ) {
                 let local = !named(node).any(|c| c.fkind() == "storage_class_specifier");
                 let mut cursor = node.walk();
+                let outer_array = outer_block.is_some()
+                    && node.parent() == outer_block
+                    && node
+                        .children_by_field_name("declarator", &mut cursor)
+                        .count()
+                        == 1;
                 for decl in node.children_by_field_name("declarator", &mut cursor) {
-                    let Some((name, shape)) = declarator(decl) else {
+                    let Some((ident, shape)) = declarator(decl) else {
                         continue;
                     };
-                    let Some(name) = text_of(name, code) else {
+                    let Some(name) = text_of(ident, code) else {
                         continue;
                     };
-                    if shape == "reference_declarator"
-                        && let Some(value) = decl.child_by_field_name("value")
-                    {
-                        collect_idents(value, code, &mut reference_referents);
+                    let ty = node.child_by_field_name("type");
+                    if shape == "reference_declarator" {
+                        locals.references.insert(name.clone());
                     }
-                    let local =
-                        local && !matches!(shape, "function_declarator" | "reference_declarator");
-                    if local
-                        && node.fkind() == "declaration"
-                        && shape == "array_declarator"
-                        && (!cpp || builtin_array_element(node, decl))
-                    {
+                    let native_pointer = shape == "pointer_declarator";
+                    let native_array =
+                        shape == "array_declarator" && (!cpp || builtin_array_element(node, decl));
+                    let local = local
+                        && !matches!(shape, "function_declarator" | "reference_declarator")
+                        && ty.is_none_or(|ty| ty.fkind() != "union_specifier");
+                    if local && outer_array && node.fkind() == "declaration" && native_array {
                         locals.arrays.insert(name.clone());
                     }
+                    let binding = local.then(|| Binding {
+                        scope: lexical_scope(node, function, ident.start_byte()),
+                        cpp_native_address: native_pointer
+                            || native_array
+                            || ty.is_some_and(builtin_type),
+                        cpp_pointer_slot: native_pointer || native_array,
+                        cpp_deduced: ty.is_some_and(|ty| ty.utf8_text(code) == Ok("auto")),
+                    });
                     locals
                         .names
                         .entry(name)
-                        .and_modify(|found| *found = false)
-                        .or_insert(local);
+                        .and_modify(|found| *found = None)
+                        .or_insert(binding);
                 }
             }
             stack.extend(named(node));
         }
-        for name in reference_referents {
+        for name in reference_captures {
             locals.names.remove(&name);
         }
         locals
     }
 
-    fn contains(&self, name: &str) -> bool {
-        self.names.get(root(name)) == Some(&true)
+    fn binding(&self, name: &str) -> Option<&Binding> {
+        self.names.get(root(name))?.as_ref()
+    }
+
+    fn live(&self, name: &str, point: usize) -> bool {
+        self.binding(name)
+            .is_some_and(|binding| binding.scope.contains(&point))
+    }
+
+    fn native_address(&self, place: &str) -> bool {
+        !self.cpp
+            || (!place.contains('.')
+                && self
+                    .binding(place)
+                    .is_some_and(|binding| binding.cpp_native_address))
+    }
+
+    fn stores_native_pointer(&self, place: &str, point: usize, addresses: &Addresses) -> bool {
+        !self.cpp
+            || (!place.contains('.')
+                && self.binding(place).is_some_and(|binding| {
+                    binding.cpp_pointer_slot
+                        || (binding.cpp_deduced
+                            && (binding.scope.start == point || addresses.contains_key(place)))
+                }))
     }
 }
 
@@ -209,9 +311,13 @@ pub(super) fn automatic_array_names(
     locals
         .arrays
         .iter()
-        .filter(|name| locals.contains(name))
+        .filter(|name| locals.binding(name).is_some())
         .cloned()
         .collect()
+}
+
+fn builtin_type(ty: Node<'_>) -> bool {
+    matches!(ty.fkind(), "primitive_type" | "sized_type_specifier")
 }
 
 fn builtin_array_element(declaration: Node<'_>, declarator: Node<'_>) -> bool {
@@ -225,7 +331,7 @@ fn builtin_array_element(declaration: Node<'_>, declarator: Node<'_>) -> bool {
     declarator.fkind() == "pointer_declarator"
         || declaration
             .child_by_field_name("type")
-            .is_some_and(|ty| matches!(ty.fkind(), "primitive_type" | "sized_type_specifier"))
+            .is_some_and(builtin_type)
 }
 
 struct Resolver<'a> {
@@ -242,7 +348,9 @@ impl Resolver<'_> {
         let node = unwrap_parens(node);
         let depth = depth + 1;
         match node.fkind() {
-            "identifier" => text_of(node, self.code).filter(|name| self.locals.contains(name)),
+            "identifier" => {
+                text_of(node, self.code).filter(|name| self.locals.live(name, node.start_byte()))
+            }
             "pointer_expression" if operator(node) == Some("*") => {
                 self.address(operand(node)?, depth)
             }
@@ -269,6 +377,43 @@ impl Resolver<'_> {
         }
     }
 
+    fn alias_access(&self, node: Node<'_>, depth: usize) -> bool {
+        if depth == MAX_DEPTH {
+            return false;
+        }
+        let node = unwrap_parens(node);
+        match node.fkind() {
+            "pointer_expression" => operator(node) == Some("*"),
+            "field_expression" => {
+                operator(node) == Some("->")
+                    || operand(node).is_some_and(|base| self.alias_access(base, depth + 1))
+            }
+            "subscript_expression" => operand(node).is_some_and(|base| {
+                let base = unwrap_parens(base);
+                base.fkind() != "identifier"
+                    || !text_of(base, self.code)
+                        .is_some_and(|name| self.locals.arrays.contains(&name))
+            }),
+            _ => false,
+        }
+    }
+
+    fn coarse_subscript(&self, node: Node<'_>) -> Option<AliasPlace> {
+        let node = unwrap_parens(node);
+        if node.fkind() != "subscript_expression" || !self.alias_access(node, 0) {
+            return None;
+        }
+        let place = self.address(operand(node)?, 0)?;
+        let array = array_storage(&place)?;
+        self.locals
+            .arrays
+            .contains(array)
+            .then(|| AliasPlace::Array {
+                receiver: array.to_owned(),
+                index: None,
+            })
+    }
+
     fn address(&self, node: Node<'_>, depth: usize) -> Option<String> {
         if depth == MAX_DEPTH {
             return None;
@@ -276,9 +421,9 @@ impl Resolver<'_> {
         let node = unwrap_parens(node);
         let depth = depth + 1;
         match node.fkind() {
-            "pointer_expression" if operator(node) == Some("&") => {
-                self.storage(operand(node)?, depth)
-            }
+            "pointer_expression" if operator(node) == Some("&") => self
+                .storage(operand(node)?, depth)
+                .filter(|place| self.locals.native_address(place)),
             "cast_expression" => {
                 // Representation-changing casts can change element offsets.
                 // A cast that changes pointee type is outside the local model.
@@ -310,7 +455,10 @@ impl Resolver<'_> {
                 if self.locals.arrays.contains(&name) {
                     Some(format!("{name}[0]"))
                 } else {
-                    self.addresses.get(&name).cloned()
+                    self.addresses
+                        .get(&name)
+                        .filter(|place| self.locals.live(place, node.start_byte()))
+                        .cloned()
                 }
             }
         }
@@ -347,20 +495,18 @@ fn offset_address(address: String, offset: i64) -> Option<String> {
     (index >= 0).then(|| format!("{base}[{index}]"))
 }
 
-fn is_indirect(node: Node<'_>, depth: usize) -> bool {
+fn may_write_through(node: Node<'_>, depth: usize) -> bool {
     if depth == MAX_DEPTH {
-        return false;
+        return true;
     }
     let node = unwrap_parens(node);
     match node.fkind() {
-        "pointer_expression" => operator(node) == Some("*"),
+        "pointer_expression" if operator(node) == Some("*") => true,
+        "subscript_expression" => true,
         "field_expression" => {
             operator(node) == Some("->")
-                || operand(node).is_some_and(|base| is_indirect(base, depth + 1))
+                || operand(node).is_some_and(|base| may_write_through(base, depth + 1))
         }
-        // Direct subscripts keep their existing array lowering. The
-        // storage resolver still reads them in address expressions.
-        "subscript_expression" => false,
         _ => false,
     }
 }
@@ -369,6 +515,7 @@ struct Assignment<'a> {
     target: Node<'a>,
     value: Option<Node<'a>>,
     op: &'static str,
+    reference_binding: bool,
 }
 
 fn assignment<'a>(mut node: Node<'a>, define: Option<&str>, code: &[u8]) -> Option<Assignment<'a>> {
@@ -393,16 +540,19 @@ fn assignment<'a>(mut node: Node<'a>, define: Option<&str>, code: &[u8]) -> Opti
             target: declarator(node)?.0,
             value: node.child_by_field_name("value"),
             op: "=",
+            reference_binding: declarator(node)?.1 == "reference_declarator",
         }),
         "assignment_expression" => Some(Assignment {
             target: node.child_by_field_name("left")?,
             value: node.child_by_field_name("right"),
             op: operator(node)?,
+            reference_binding: false,
         }),
         "update_expression" => Some(Assignment {
             target: operand(node)?,
             value: None,
             op: operator(node)?,
+            reference_binding: false,
         }),
         _ => None,
     }
@@ -435,45 +585,150 @@ fn call_node<'a>(node: Node<'a>, info: &NodeInfo) -> Option<Node<'a>> {
     (node.fkind() == "call_expression").then_some(node)
 }
 
-fn call_arguments<'a>(node: Node<'a>, info: &NodeInfo) -> Option<Node<'a>> {
-    call_node(node, info)?.child_by_field_name("arguments")
+fn pass_addresses(node: Node<'_>, resolver: &Resolver<'_>, state: &mut State, depth: usize) {
+    if depth == MAX_DEPTH || is_c_unevaluated_operand(node, resolver.code) {
+        return;
+    }
+    let node = unwrap_parens(node);
+    let address = resolver.address(node, 0);
+    if let Some(place) = &address {
+        state.escape([place.clone()]);
+    }
+    if let Some(value) = resolver.storage(node, 0) {
+        // A C aggregate is passed by value, but its pointer fields still
+        // give the callee access to the pointees.
+        let fields = resolver
+            .addresses
+            .iter()
+            .filter(|(name, _)| in_storage(name, &value));
+        state.escape(fields.map(|(_, place)| place.clone()));
+    }
+    match node.fkind() {
+        "cast_expression" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                pass_addresses(value, resolver, state, depth + 1);
+            }
+        }
+        "conditional_expression"
+        | "binary_expression"
+        | "comma_expression"
+        | "initializer_list"
+        | "compound_literal_expression" => {
+            for child in named(node) {
+                pass_addresses(child, resolver, state, depth + 1);
+            }
+        }
+        "pointer_expression" if operator(node) == Some("&") && address.is_none() => {
+            if let Some(value) = operand(node) {
+                // This can be an overloaded C++ operator or an unbounded
+                // subscript. Neither supplies a must-alias.
+                state.escape(resolver.storage(value, 0));
+                if value.fkind() == "subscript_expression"
+                    && let Some(base) = operand(value)
+                {
+                    pass_addresses(base, resolver, state, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
-fn invalidate_call(args: Node<'_>, resolver: &Resolver<'_>, state: &mut State, cpp: bool) {
-    state.escape(named(args).filter_map(|arg| resolver.address(arg, 0)));
-    if cpp {
-        // An unresolved call may take an lvalue argument by mutable reference.
-        state.escape(named(args).filter_map(|arg| resolver.storage(arg, 0)));
-    }
+fn invalidate_escaped(state: &mut State) {
     state
         .addresses
         .retain(|name, _| !state.escaped.iter().any(|place| in_storage(name, place)));
 }
 
-fn transfer(
-    info: &NodeInfo,
-    node: Node<'_>,
-    locals: &Locals,
-    input: &State,
-    code: &[u8],
-    cpp: bool,
-) -> State {
+fn invalidate_call(call: Node<'_>, resolver: &Resolver<'_>, state: &mut State) {
+    if let Some(args) = call.child_by_field_name("arguments") {
+        for arg in named(args) {
+            pass_addresses(arg, resolver, state, 0);
+            if resolver.locals.cpp {
+                // An unresolved call may take a native lvalue by mutable reference.
+                state.escape(resolver.storage(arg, 0));
+            }
+        }
+    }
+    if resolver.locals.cpp
+        && let Some(member) = call.child_by_field_name("function").map(unwrap_parens)
+        && member.fkind() == "field_expression"
+        && let Some(receiver) = operand(member)
+    {
+        if operator(member) == Some("->") {
+            pass_addresses(receiver, resolver, state, 0);
+        } else {
+            state.escape(resolver.storage(receiver, 0));
+        }
+    }
+    invalidate_escaped(state);
+}
+
+enum WriteScope {
+    Storage(String),
+    Unknown,
+}
+
+impl WriteScope {
+    fn invalidate(self, state: &mut State) {
+        match self {
+            Self::Storage(place) => state.invalidate_write(&place),
+            // A cast or an unknown pointer can reach storage beyond the
+            // currently modeled points-to set.
+            Self::Unknown => state.addresses.clear(),
+        }
+    }
+}
+
+fn write_scope(target: Node<'_>, resolver: &Resolver<'_>) -> Option<WriteScope> {
+    let target = unwrap_parens(target);
+    if let Some(place) = resolver.storage(target, 0) {
+        return Some(WriteScope::Storage(place));
+    }
+    if target.fkind() == "subscript_expression"
+        && let Some(base) = operand(target).and_then(|base| resolver.address(base, 0))
+        && let Some(array) = array_storage(&base)
+    {
+        return Some(WriteScope::Storage(array.to_owned()));
+    }
+    if may_write_through(target, 0)
+        || (target.fkind() == "identifier"
+            && text_of(target, resolver.code)
+                .is_some_and(|name| resolver.locals.references.contains(&name)))
+    {
+        return Some(WriteScope::Unknown);
+    }
+    None
+}
+
+fn transfer(info: &NodeInfo, node: Node<'_>, locals: &Locals, input: &State, code: &[u8]) -> State {
     let resolver = Resolver {
         code,
         locals,
         addresses: &input.addresses,
     };
     let mut result = input.clone();
-    if let Some(args) = call_arguments(node, info) {
-        invalidate_call(args, &resolver, &mut result, cpp);
-    }
     let assign = assignment(node, info.taint.defines.as_deref(), code);
+    // Evaluate nested effects before establishing the new pointer fact.
+    invalidate_nested_writes(
+        node,
+        assign.as_ref().map(|assign| assign.target),
+        &resolver,
+        &mut result,
+    );
     if let Some(assign) = &assign {
         let resolver = Resolver {
             addresses: &result.addresses,
             ..resolver
         };
-        if let Some(target) = resolver.storage(assign.target, 0) {
+        if assign.reference_binding {
+            if let Some(place) = assign.value.and_then(|value| resolver.storage(value, 0)) {
+                result.escape([place]);
+                invalidate_escaped(&mut result);
+            } else {
+                result.addresses.clear();
+            }
+        } else if let Some(target) = resolver.storage(assign.target, 0) {
             let address = match (assign.op, assign.value) {
                 ("=", Some(value)) => resolver.address(value, 0),
                 ("+=" | "-=", Some(value)) => resolver.address(assign.target, 0).and_then(|base| {
@@ -490,37 +745,49 @@ fn transfer(
                     .and_then(|base| offset_address(base, if assign.op == "++" { 1 } else { -1 })),
                 _ => None,
             };
-            result
-                .addresses
-                .retain(|name, _| !in_storage(name, &target));
-            if let Some(address) = address {
-                if result
-                    .escaped
-                    .iter()
-                    .any(|place| in_storage(&target, place))
+            let native = locals.stores_native_pointer(
+                &target,
+                assign.target.start_byte(),
+                &result.addresses,
+            );
+            let mut escaped_value = State::default();
+            if let Some(value) = assign.value {
+                let may_copy_fields = resolver.storage(value, 0).is_some_and(|source| {
+                    resolver
+                        .addresses
+                        .keys()
+                        .any(|name| name != &source && in_storage(name, &source))
+                });
+                if !native
+                    || result
+                        .escaped
+                        .iter()
+                        .any(|place| in_storage(&target, place))
+                    || (assign.op == "=" && (address.is_none() || may_copy_fields))
                 {
-                    result.escape([address.clone()]);
+                    pass_addresses(value, &resolver, &mut escaped_value, 0);
                 }
+            }
+            result.escape(escaped_value.escaped);
+            result.invalidate_write(&target);
+            if native && let Some(address) = address {
                 result.addresses.insert(target, address);
             }
         } else {
-            let address = assign.value.and_then(|value| resolver.address(value, 0));
-            // This storage may outlive the function or be observed by an opaque call.
-            result.escape(address);
-            if is_indirect(assign.target, 0) {
-                let mut addressed = result.escaped.clone();
-                addressed.extend(result.addresses.values().cloned());
-                result.invalidate(&addressed);
+            let scope = write_scope(assign.target, &resolver);
+            let mut escaped_value = State::default();
+            if let Some(value) = assign.value {
+                pass_addresses(value, &resolver, &mut escaped_value, 0);
+            }
+            result.escape(escaped_value.escaped);
+            if let Some(scope) = scope {
+                scope.invalidate(&mut result);
             }
         }
     } else if let Some(name) = &info.taint.defines {
         // Injected or wrapped definitions without a syntax-level assignment
         // do not establish a local address.
-        result.addresses.retain(|key, _| !in_storage(key, name));
-    }
-    if !result.addresses.is_empty() {
-        let primary_target = assign.map(|assign| assign.target);
-        invalidate_nested_writes(node, primary_target, &resolver, &mut result, cpp);
+        result.invalidate_write(name);
     }
     if result.addresses.len() > MAX_FACTS {
         result.addresses.clear();
@@ -528,48 +795,114 @@ fn transfer(
     result
 }
 
+enum NestedEffect<'tree> {
+    Call(Node<'tree>),
+    Write {
+        target: Node<'tree>,
+        value: Option<Node<'tree>>,
+    },
+}
+
+fn nested_effects<'tree>(
+    node: Node<'tree>,
+    primary_target: Option<Node<'tree>>,
+    code: &[u8],
+) -> impl Iterator<Item = NestedEffect<'tree>> {
+    let mut pending = vec![node];
+    std::iter::from_fn(move || {
+        while let Some(node) = pending.pop() {
+            if node.fkind() == "lambda_expression"
+                || (node.fkind() == "compound_statement"
+                    && node
+                        .parent()
+                        .is_none_or(|parent| parent.fkind() != "parenthesized_expression"))
+                || is_c_unevaluated_operand(node, code)
+            {
+                continue;
+            }
+            pending.extend(named(node));
+            let (target, value) = match node.fkind() {
+                "call_expression" => return Some(NestedEffect::Call(node)),
+                "assignment_expression" => (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ),
+                "update_expression" => (operand(node), None),
+                _ => continue,
+            };
+            if let Some(target) = target.filter(|target| Some(*target) != primary_target) {
+                return Some(NestedEffect::Write { target, value });
+            }
+        }
+        None
+    })
+}
+
 fn invalidate_nested_writes(
     node: Node<'_>,
     primary_target: Option<Node<'_>>,
     resolver: &Resolver<'_>,
     state: &mut State,
-    cpp: bool,
 ) {
-    let mut pending = vec![node];
-    while let Some(node) = pending.pop() {
-        if matches!(node.fkind(), "lambda_expression" | "compound_statement")
-            || is_c_unevaluated_operand(node, resolver.code)
-        {
-            continue;
-        }
-        if node.fkind() == "call_expression"
-            && let Some(args) = node.child_by_field_name("arguments")
-        {
-            invalidate_call(args, resolver, state, cpp);
-        }
-        let target = match node.fkind() {
-            "assignment_expression" => node.child_by_field_name("left"),
-            "update_expression" => operand(node),
-            _ => None,
-        };
-        if let Some(target) = target.filter(|target| Some(*target) != primary_target) {
-            if let Some(place) = resolver.storage(target, 0) {
-                state.addresses.retain(|name, _| !in_storage(name, &place));
-            } else if is_indirect(target, 0) {
-                let mut addressed = state.escaped.clone();
-                addressed.extend(state.addresses.values().cloned());
-                state.invalidate(&addressed);
+    let mut effects = 0;
+    let mut may_write_indirectly = false;
+    for effect in nested_effects(node, primary_target, resolver.code) {
+        effects += 1;
+        match effect {
+            NestedEffect::Call(call) => {
+                invalidate_call(call, resolver, state);
+                may_write_indirectly = true;
+            }
+            NestedEffect::Write { target, value } => {
+                if let Some(value) = value {
+                    pass_addresses(value, resolver, state, 0);
+                }
+                if let Some(scope) = write_scope(target, resolver) {
+                    scope.invalidate(state);
+                }
+                may_write_indirectly |= may_write_through(target, 0);
             }
         }
-        pending.extend(named(node));
     }
+    // Every nested effect is resolved with the incoming facts. If one can
+    // change the destination of another, those per-effect kills cannot
+    // establish a surviving must-alias.
+    if effects > 1 && may_write_indirectly {
+        state.addresses.clear();
+    }
+}
+
+fn direct_result_call<'tree>(
+    node: Node<'tree>,
+    assign: Option<&Assignment<'tree>>,
+) -> Option<Node<'tree>> {
+    let expression = match assign {
+        Some(assign) => assign.value?,
+        None if matches!(node.fkind(), "expression_statement" | "return_statement") => {
+            named(node).next()?
+        }
+        None => node,
+    };
+    let expression = unwrap_parens(expression);
+    (expression.fkind() == "call_expression").then_some(expression)
+}
+
+fn reads_are_stable(node: Node<'_>, assign: Option<&Assignment<'_>>, code: &[u8]) -> bool {
+    // The outer call happens after its arguments have been evaluated.
+    // Nested calls and writes can change a pointer or the value it names
+    // between two operands represented by the same CFG node.
+    let result_call = direct_result_call(node, assign);
+    !nested_effects(node, assign.map(|assign| assign.target), code).any(|effect| match effect {
+        NestedEffect::Call(call) => Some(call) != result_call,
+        NestedEffect::Write { .. } => true,
+    })
 }
 
 #[derive(Default)]
 struct Reads {
     replaced: BTreeMap<String, BTreeSet<String>>,
     kept: BTreeSet<String>,
-    accesses: Vec<(std::ops::Range<usize>, String)>,
+    accesses: Vec<(Range<usize>, AliasPlace)>,
 }
 
 impl Reads {
@@ -581,7 +914,7 @@ impl Reads {
         if matches!(node.fkind(), "lambda_expression" | "compound_statement") {
             return;
         }
-        if is_indirect(node, 0)
+        if resolver.alias_access(node, 0)
             && let Some(place) = resolver.storage(node, 0)
         {
             let mut ids = Vec::new();
@@ -590,8 +923,14 @@ impl Reads {
             for name in ids.into_iter().chain(paths) {
                 self.replaced.entry(name).or_default().insert(place.clone());
             }
-            self.accesses.push((node.byte_range(), place));
+            self.accesses
+                .push((node.byte_range(), AliasPlace::from_storage(&place)));
             return;
+        }
+        if let Some(place) = resolver.coarse_subscript(node) {
+            self.accesses.push((node.byte_range(), place));
+            // A coarse location is an array-model hint; keep the original
+            // operands until the heap read is lowered.
         }
         if matches!(node.fkind(), "identifier" | "field_identifier")
             && let Some(name) = text_of(node, resolver.code)
@@ -634,60 +973,83 @@ fn store_target(
     assign: &Assignment<'_>,
     resolver: &Resolver<'_>,
     state: &State,
-    cpp: bool,
-) -> Option<String> {
-    let target = resolver.storage(assign.target, 0)?;
+) -> Option<(AliasPlace, Option<String>)> {
+    if nested_effects(assign.target, None, resolver.code)
+        .next()
+        .is_some()
+    {
+        return None;
+    }
+    let exact = resolver.storage(assign.target, 0);
+    let place = exact
+        .as_deref()
+        .map(AliasPlace::from_storage)
+        .or_else(|| resolver.coarse_subscript(assign.target))?;
     if let Some(value) = assign.value {
         // The right-hand side may rebind the pointer before the store.
         // Require the same destination on both sides of its evaluation.
         let mut afterward = state.clone();
-        invalidate_nested_writes(value, None, resolver, &mut afterward, cpp);
+        invalidate_nested_writes(value, None, resolver, &mut afterward);
         let afterward = Resolver {
             addresses: &afterward.addresses,
             ..*resolver
         };
-        if afterward.storage(assign.target, 0).as_deref() != Some(&target) {
+        let destination = afterward.storage(assign.target, 0);
+        let after = destination
+            .as_deref()
+            .map(AliasPlace::from_storage)
+            .or_else(|| afterward.coarse_subscript(assign.target));
+        if after.as_ref() != Some(&place) {
             return None;
         }
     }
-    Some(target)
+    Some((place, exact))
 }
 
-fn rewrite(info: &mut NodeInfo, node: Node<'_>, resolver: &Resolver<'_>, state: &State, cpp: bool) {
+fn rewrite(info: &mut NodeInfo, node: Node<'_>, resolver: &Resolver<'_>, state: &State) {
     if matches!(info.kind, StmtKind::Entry | StmtKind::Exit) {
         return;
     }
     let mut reads = Reads::default();
     let mut accesses = AliasAccesses::default();
-    if let Some(assign) = assignment(node, info.taint.defines.as_deref(), resolver.code) {
-        if is_indirect(assign.target, 0)
-            && let Some(target) = store_target(&assign, resolver, state, cpp)
+    let index_set = info.call.callee.as_deref() == Some("__index_set__");
+    let assign = assignment(node, info.taint.defines.as_deref(), resolver.code);
+    let stable_reads = reads_are_stable(node, assign.as_ref(), resolver.code);
+    if let Some(assign) = assign {
+        if (!info.rmw_assign || stable_reads)
+            && resolver.alias_access(assign.target, 0)
+            && let Some((place, exact)) = store_target(&assign, resolver, state)
         {
-            if info.rmw_assign {
+            if info.rmw_assign
+                && let Some(target) = &exact
+            {
                 let mut target_reads = Reads::default();
                 target_reads.collect(assign.target, resolver, 0);
                 target_reads.apply(&mut info.taint.uses);
-                if let Some(pos) = info.taint.uses.iter().position(|name| name == &target) {
+                if let Some(pos) = info.taint.uses.iter().position(|name| name == target) {
                     info.taint.uses.swap(0, pos);
                 }
             }
-            accesses.store = Some((unwrap_parens(assign.target).byte_range(), target.clone()));
-            info.taint.defines = Some(target);
+            accesses.store = Some((unwrap_parens(assign.target).byte_range(), place));
+            if !index_set && exact.is_some() {
+                info.taint.defines = exact;
+            }
         }
-        if let Some(value) = assign.value {
+        if stable_reads && let Some(value) = assign.value {
             reads.collect(value, resolver, 0);
         }
-    } else {
+    } else if stable_reads {
         reads.collect(node, resolver, 0);
     }
-    if info.call.callee.as_deref() == Some("__index_set__") {
+    if index_set {
         if let Some(value_uses) = info.call.arg_uses.get_mut(1) {
             reads.apply(value_uses);
         }
-        return;
+    } else {
+        reads.apply(&mut info.taint.uses);
     }
-    reads.apply(&mut info.taint.uses);
-    if let Some(call) = call_node(node, info)
+    if stable_reads
+        && let Some(call) = call_node(node, info)
         && let Some(args) = call.child_by_field_name("arguments")
     {
         for (arg, uses) in named(args).zip(&mut info.call.arg_uses) {
@@ -728,6 +1090,7 @@ pub(super) fn resolve(
     if (!text.contains(&b'&') && !text.contains(&b'['))
         || (!text.contains(&b'*') && !text.windows(2).any(|pair| pair == b"->"))
         || !crate::pointer::is_enabled()
+        || !super::c_function_pointers::has_structured_local_flow(function, lang, code)
     {
         return;
     }
@@ -748,7 +1111,7 @@ pub(super) fn resolve(
         };
         let output = nodes[index.index()].map_or_else(
             || input.clone(),
-            |node| transfer(&graph[index], node, &locals, input, code, lang == "cpp"),
+            |node| transfer(&graph[index], node, &locals, input, code),
         );
         if budget == 0 || output.escaped.len() > MAX_FACTS {
             return;
@@ -779,7 +1142,6 @@ pub(super) fn resolve(
                     addresses: &state.addresses,
                 },
                 state,
-                lang == "cpp",
             );
         }
     }

@@ -67,6 +67,21 @@ pub enum RhsShape {
     CastView,
 }
 
+/// A declared automatic array or an access lowered to its heap cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CArrayOperation {
+    Declaration,
+    InitializedDeclaration,
+    Read,
+    Write { replaces: bool },
+}
+
+impl CArrayOperation {
+    pub(crate) fn is_declaration(self) -> bool {
+        matches!(self, Self::Declaration | Self::InitializedDeclaration)
+    }
+}
+
 /// How a C / C++ node touches the memory its pointer names point to, for the
 /// use-after-free check.  Built from the node's own expression; operands of
 /// `sizeof`, `alignof`, `offsetof` and `decltype` and the bodies of lambdas
@@ -308,9 +323,8 @@ pub struct NodeInfo {
     #[serde(skip)]
     pub(crate) c_data_pointer_accesses: Option<Box<crate::cfg::c_data_pointers::AliasAccesses>>,
 
-    /// A directly declared automatic C or C++ array.
-    #[serde(default)]
-    pub c_local_array: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_array_operation: Option<CArrayOperation>,
     /// Go: the variable this node defines (or declares with `var` and no
     /// value) has its address taken (`&p`) or is assigned inside a nested
     /// function literal, so it can change without an assignment the SSA form

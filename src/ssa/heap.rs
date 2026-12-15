@@ -428,6 +428,10 @@ impl HeapState {
         self.store(id, slot, caps, origins);
     }
 
+    pub(crate) fn clear_object(&mut self, id: HeapObjectId) {
+        self.entries.retain(|((object, _), _)| *object != id);
+    }
+
     /// Store taint into all heap objects in a points-to set.
     pub fn store_set(
         &mut self,
@@ -625,6 +629,11 @@ impl PointsToResult {
         self.c_array_objects.contains(&receiver)
     }
 
+    pub(crate) fn may_point_to_c_array(&self, receiver: SsaValue) -> bool {
+        self.get(receiver)
+            .is_some_and(|objects| objects.iter().any(|id| self.is_c_array_object(id.0)))
+    }
+
     /// Whether every allocation for this receiver is a modeled local JDK map.
     pub(crate) fn is_local_java_map(&self, v: SsaValue, ssa: &SsaBody, cfg: &Cfg) -> bool {
         self.get(v).is_some_and(|objects| {
@@ -771,9 +780,11 @@ pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> Point
     for block in &body.blocks {
         for inst in block.phis.iter().chain(block.body.iter()) {
             if matches!(lang, Some(Lang::C | Lang::Cpp))
-                && cfg
-                    .node_weight(inst.cfg_node)
-                    .is_some_and(|info| info.c_local_array && inst.var_name == info.taint.defines)
+                && cfg.node_weight(inst.cfg_node).is_some_and(|info| {
+                    info.c_array_operation
+                        .is_some_and(crate::cfg::CArrayOperation::is_declaration)
+                        && inst.var_name == info.taint.defines
+                })
             {
                 pts.insert(inst.value, PointsToSet::singleton(HeapObjectId(inst.value)));
                 c_array_objects.insert(inst.value);
@@ -841,6 +852,9 @@ pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> Point
             }
             // Process body
             for inst in &block.body {
+                if c_array_objects.contains(&inst.value) {
+                    continue;
+                }
                 match &inst.op {
                     SsaOp::Assign(uses) => {
                         let mut merged = PointsToSet::empty();

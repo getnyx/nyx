@@ -184,3 +184,225 @@ fn rhs_calls_cannot_turn_a_rebound_pointer_into_a_strong_store() {
         assert_eq!(observation_args(&graph), [vec!["pointer"]]);
     }
 }
+
+#[test]
+fn unknown_index_writes_invalidate_pointer_slots() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(int index) {
+                char *initial = 0;
+                char *replacement = 0;
+                char **slots[2];
+                slots[1] = &initial;
+                slots[index] = &replacement;
+                char **chosen = slots[1];
+                observe(*chosen);
+            }"#,
+            lang,
+        );
+        assert_eq!(observation_args(&graph), [vec!["chosen"]]);
+    }
+}
+
+#[test]
+fn a_cast_does_not_hide_writeback_to_a_local_pointer() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(void) {
+                char *initial = 0;
+                char *replacement = 0;
+                char **stored = &initial;
+                void *opaque = (void *) &stored;
+                *(char ***) opaque = &replacement;
+                observe(*stored);
+                stored = &initial;
+                rewrite((void *) &stored);
+                observe(*stored);
+            }"#,
+            lang,
+        );
+        assert_eq!(observation_args(&graph), [vec!["stored"], vec!["stored"]]);
+    }
+}
+
+#[test]
+fn passing_an_element_address_exposes_sibling_pointer_slots() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(void) {
+                char *initial = 0;
+                char **slots[2];
+                slots[1] = &initial;
+                rewrite(&slots[0]);
+                char **chosen = slots[1];
+                observe(*chosen);
+            }"#,
+            lang,
+        );
+        assert_eq!(observation_args(&graph), [vec!["chosen"]]);
+    }
+}
+
+#[test]
+fn a_by_value_c_record_still_exposes_its_pointer_fields() {
+    let graph = graph(
+        r#"struct Wrapper { char ***slot; };
+        void inspect(void) {
+            char *initial = 0;
+            char **stored = &initial;
+            struct Wrapper wrapper;
+            wrapper.slot = &stored;
+            rewrite(wrapper);
+            observe(*stored);
+        }"#,
+        "c",
+    );
+    assert_eq!(observation_args(&graph), [vec!["stored"]]);
+}
+
+#[test]
+fn a_cpp_method_may_use_the_receivers_saved_pointer() {
+    let graph = graph(
+        r#"struct Wrapper { char ***slot; void rewrite(); };
+        void inspect() {
+            char *initial = 0;
+            char **stored = &initial;
+            Wrapper wrapper;
+            wrapper.slot = &stored;
+            wrapper.rewrite();
+            observe(*stored);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["stored"]]);
+}
+
+#[test]
+fn cpp_overloaded_address_of_does_not_bind_the_original_record() {
+    let graph = graph(
+        r#"struct Item { Item *operator&(); char *value; };
+        void inspect() {
+            Item item;
+            Item *pointer = &item;
+            observe(pointer->value);
+        }"#,
+        "cpp",
+    );
+    let args = observation_args(&graph);
+    assert!(args[0].iter().any(|name| name == "pointer"));
+    assert!(args[0].iter().all(|name| name != "item.value"));
+}
+
+#[test]
+fn pointer_facts_do_not_outlive_the_target_binding() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(void) {
+                char **stored;
+                {
+                    char *temporary = 0;
+                    stored = &temporary;
+                    observe(*stored);
+                }
+                observe(*stored);
+            }"#,
+            lang,
+        );
+        assert_eq!(
+            observation_args(&graph),
+            [vec!["temporary"], vec!["stored"]]
+        );
+    }
+}
+
+#[test]
+fn overlapping_c_fields_do_not_keep_old_pointer_facts() {
+    let graph = graph(
+        r#"typedef union { char **left; char **right; } Slots;
+        void inspect(void) {
+            char *initial = 0;
+            char *replacement = 0;
+            Slots slots;
+            slots.left = &initial;
+            slots.right = &replacement;
+            observe(*slots.left);
+        }"#,
+        "c",
+    );
+    let args = observation_args(&graph);
+    assert!(args[0].iter().any(|name| name == "slots.left"));
+    assert!(args[0].iter().all(|name| name != "initial"));
+}
+
+#[test]
+fn indirect_cpp_reference_can_rebind_a_local_pointer() {
+    let graph = graph(
+        r#"void inspect() {
+            char *initial = 0;
+            char *replacement = 0;
+            char **stored = &initial;
+            char ***alias = &stored;
+            char **&reference = *alias;
+            reference = &replacement;
+            observe(*stored);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["stored"]]);
+}
+
+#[test]
+fn reads_in_an_effectful_expression_do_not_use_incoming_pointer_facts() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(void) {
+                char *initial = 0;
+                char *replacement = 0;
+                char **current = &initial;
+                observe((current = &replacement, *current));
+                current = &initial;
+                observe((rebind(&current), *current));
+                current = &initial;
+                observe((initial = replacement, *current));
+                current = &initial;
+                observe(*current);
+            }"#,
+            lang,
+        );
+        let observations: Vec<_> = graph
+            .node_weights()
+            .filter(|info| info.call.callee.as_deref() == Some("observe"))
+            .collect();
+        assert_eq!(observations.len(), 4, "{lang}");
+        for observation in &observations[..3] {
+            assert!(observation.c_data_pointer_accesses.is_none(), "{lang}");
+            assert!(
+                observation.call.arg_uses[0]
+                    .iter()
+                    .any(|name| name == "current"),
+                "{lang}"
+            );
+        }
+        assert_eq!(observations[3].call.arg_uses, [vec!["initial"]], "{lang}");
+    }
+}
+
+#[test]
+fn nested_rebinding_does_not_leave_a_stale_pointee_on_the_next_node() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(void) {
+                char *first = 0;
+                char *second = 0;
+                char *third = 0;
+                char **left = &first;
+                char **right = &second;
+                char ***alias = &left;
+                (alias = &right, *alias = &third);
+                observe(*right);
+            }"#,
+            lang,
+        );
+        assert_eq!(observation_args(&graph), [vec!["right"]], "{lang}");
+    }
+}

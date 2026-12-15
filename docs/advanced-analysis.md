@@ -177,13 +177,15 @@ identity independent of the parent value.
 The pass is **on by default**. The env-var override exists so you can
 compare against the pre-pointer baseline.
 
-In C and C++, the taint analysis follows chains of local pointers through
-loads and stores such as `**out = value` and `p->field`, including proven
-constant offsets into local raw arrays. A local function
+In C and C++, the taint analysis follows chains of proven local pointers
+through loads and stores such as `**out = value` and constant offsets
+into raw arrays. In C, these chains can also resolve record fields such as
+`p->field`. A local function
 pointer resolves to a callee when its reaching assignments and copies
-agree on one known function. A direct assignment to a literal index of
-a local raw array replaces that element's taint. Other elements keep their
-own taint, and unknown-index writes can reach any element of the array.
+agree on one known function. Literal-index assignments to a raw array
+declared individually in the outer block of a function replace the
+selected element's taint. Other elements keep their own taint, and
+unknown-index writes can reach any element of the array.
 
 **Limits.** Escaped pointers, paths with different alias or callback
 targets, and complex pointer arithmetic can leave flows unresolved. Array

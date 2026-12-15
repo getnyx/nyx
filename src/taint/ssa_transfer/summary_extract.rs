@@ -374,12 +374,9 @@ fn return_reaching_param_values(
             reached.insert(v);
         }
         let op = op_for_value(ssa, v);
-        if matches!(op, Some(SsaOp::Call { callee, .. }) if callee == "__index_get__")
-            && ssa
-                .def_of(v)
-                .var_name
-                .as_deref()
-                .is_some_and(|name| name.starts_with(crate::cfg::C_ARRAY_READ_PREFIX))
+        if matches!(op, Some(SsaOp::Call { .. }))
+            && cfg[ssa.def_of(v).cfg_node].c_array_operation
+                == Some(crate::cfg::CArrayOperation::Read)
         {
             // The probe follows reaching heap writes to the selected cell.
             // A walk through the receiver sees writes to unrelated cells

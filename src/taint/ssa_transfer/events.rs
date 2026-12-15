@@ -228,12 +228,7 @@ pub(super) fn reconstruct_flow_path(
                     None => break,
                 }
             }
-            SsaOp::Call {
-                callee,
-                args,
-                receiver,
-                ..
-            } => {
+            SsaOp::Call { args, receiver, .. } => {
                 steps.push(FlowStepRaw {
                     cfg_node: inst.cfg_node,
                     var_name: inst.var_name.clone(),
@@ -241,11 +236,7 @@ pub(super) fn reconstruct_flow_path(
                 });
                 // The load has no SSA operand for the reaching store. Its
                 // heap taint already records the source.
-                if callee == "__index_get__"
-                    && inst
-                        .var_name
-                        .as_deref()
-                        .is_some_and(|name| name.starts_with(crate::cfg::C_ARRAY_READ_PREFIX))
+                if cfg[inst.cfg_node].c_array_operation == Some(crate::cfg::CArrayOperation::Read)
                     && origin.source_span.is_none()
                     && let Some(source) = cfg.node_weight(origin.node)
                     && source

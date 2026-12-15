@@ -315,6 +315,11 @@ pub(super) fn rename_variables(
                     args,
                     receiver,
                 }
+            } else if info.c_array_operation
+                == Some(crate::cfg::CArrayOperation::InitializedDeclaration)
+            {
+                // The synthetic stores carry each positional initializer.
+                SsaOp::Const(None)
             } else if info.taint.defines.is_some()
                 && info.taint.uses.is_empty()
                 && !info

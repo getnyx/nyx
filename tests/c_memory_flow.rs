@@ -184,12 +184,74 @@ static const char *untouched_neighbor(const char *sample) {
     return values[0];
 }
 
+static const char *identity(const char *value) {
+    return value;
+}
+
+static const char *overwritten_argument(const char *sample) {
+    const char *values[1];
+    values[0] = sample;
+    values[0] = "safe";
+    const char *result = identity(values[0]);
+    return result;
+}
+
 void returned(void) {
     const char *input = flow_sample();
     const char *result = selected_element(input);
     flow_observe(result); // returned element
     const char *neighbor = untouched_neighbor(input);
     flow_observe(neighbor); // clean returned neighbor
+    const char *argument = overwritten_argument(input);
+    flow_observe(argument); // clean argument through identity
+}
+
+void initialized(void) {
+    const char *sample = flow_sample();
+    const char *values[2] = {sample, "safe"};
+    flow_observe(values[0]); // sampled initializer
+    flow_observe(values[1]); // clean initializer
+    values[0] = "safe";
+    flow_observe(values[0]); // clean overwritten initializer
+}
+
+void copy_cells(void) {
+    const char *original[2] = {"safe", "safe"};
+    original[0] = flow_sample();
+    const char *copy[2] = {original[0], "safe"};
+    const char *separate[2] = {original[1] + 0, "safe"};
+    copy[1] = flow_sample();
+    separate[1] = flow_sample();
+    flow_observe(copy[0]);     // copied initializer slot
+    flow_observe(copy[1]);     // sampled independent cell
+    flow_observe(separate[1]); // sampled cell after complex initialization
+    flow_observe(original[1]); // clean in source allocation
+}
+
+void adjusted(void) {
+    const char *sample = flow_sample();
+    int offsets[1] = {0};
+    sample += offsets[0];
+    flow_observe(sample); // preserved compound target
+}
+
+void restarted(int count) {
+again: ;
+    const char *values[2] = {"safe", "safe"};
+    flow_observe(values[1]); // clean after reinitialization
+    values[1] = flow_sample();
+    if (count-- > 0) goto again;
+}
+
+#define OPEN_SAMPLE_BRANCH if (choose) { int
+#define CLOSE_SAMPLE_BRANCH } int
+void macro_conditional_overwrite(int choose) {
+    const char *values[1];
+    values[0] = flow_sample();
+    OPEN_SAMPLE_BRANCH local;
+    values[0] = "safe";
+    CLOSE_SAMPLE_BRANCH unused;
+    flow_observe(values[0]); // conditional macro overwrite
 }
 "#;
     let markers = [
@@ -199,6 +261,12 @@ void returned(void) {
         "untouched element",
         "unknown write",
         "returned element",
+        "sampled initializer",
+        "copied initializer slot",
+        "sampled independent cell",
+        "sampled cell after complex initialization",
+        "preserved compound target",
+        "conditional macro overwrite",
     ];
     for lang in ["c", "cpp"] {
         let dir = tempfile::tempdir().unwrap();
@@ -232,18 +300,42 @@ void inspect(void) {
     const char *items[3];
     const char **base = &items[0];
     const char ***alias = &base;
+    const char **tail = &items[1];
     items[1] = flow_sample();
     flow_observe(*(*alias + 1)); // read through offset
+    flow_observe(base[1]);       // read through subscript
+    flow_observe(tail[0]);       // read from an interior base
+    items[0] = *(*alias + 1);
+    flow_observe(items[0]);      // read copied cell
     *(*alias + 1) = "clean";
     flow_observe(items[1]);      // clean after alias overwrite
     *(*alias + 2) = flow_sample();
     flow_observe(items[2]);      // read direct after alias write
-    flow_observe(items[0]);      // clean neighboring cell
+    items[0] = "clean";
+    flow_observe(items[0]);      // clean overwritten neighboring cell
+
+    const char *scalar = "clean";
+    const char **scalar_alias = &scalar;
+    scalar = flow_sample();
+    items[0] = *scalar_alias;
+    flow_observe(items[0]);      // read from scalar alias
+}
+
+void variable_offset(int index) {
+    const char *items[3];
+    const char **tail = &items[1];
+    tail[index] = flow_sample();
+    flow_observe(items[1]);      // read after unknown offset
 }
 "#;
     let expected = [
         line_of(source, "read through offset"),
+        line_of(source, "read through subscript"),
+        line_of(source, "read from an interior base"),
+        line_of(source, "read copied cell"),
         line_of(source, "read direct after alias write"),
+        line_of(source, "read from scalar alias"),
+        line_of(source, "read after unknown offset"),
     ];
     for lang in ["c", "cpp"] {
         let dir = tempfile::tempdir().unwrap();
