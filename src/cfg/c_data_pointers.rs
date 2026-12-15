@@ -2,7 +2,8 @@
 //!
 //! Facts describe addresses, so an alias observes the current value of its
 //! target even if the target is assigned after the alias was created. A join
-//! retains an address only when every incoming path agrees.
+//! retains a rewrite address only when every incoming path agrees. Possible
+//! targets survive disagreement and are used for write and escape effects.
 
 use super::fast_kind::FastKind;
 use super::helpers::{collect_idents, collect_idents_with_paths, text_of};
@@ -16,6 +17,8 @@ const MAX_DEPTH: usize = 24;
 const MAX_FACTS: usize = 64;
 
 type Addresses = BTreeMap<String, String>;
+type Places = BTreeSet<String>;
+type PossibleAddresses = BTreeMap<String, Places>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AliasPlace {
@@ -65,39 +68,113 @@ impl AliasAccesses {
 #[derive(Clone, Default)]
 struct State {
     addresses: Addresses,
-    escaped: BTreeSet<String>,
+    possible: PossibleAddresses,
+    escaped: Places,
+    deferred: Places,
 }
 
 impl State {
     fn merge(&mut self, other: &Self) -> bool {
-        let previous = (self.addresses.len(), self.escaped.len());
+        let previous = self.sizes();
         self.addresses
             .retain(|name, place| other.addresses.get(name) == Some(place));
+        for (name, places) in &other.possible {
+            self.possible
+                .entry(name.clone())
+                .or_default()
+                .extend(places.iter().cloned());
+        }
         self.escaped.extend(other.escaped.iter().cloned());
-        previous != (self.addresses.len(), self.escaped.len())
+        self.deferred.extend(other.deferred.iter().cloned());
+        self.sizes() != previous
+    }
+
+    fn sizes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.addresses.len(),
+            self.possible.values().map(Places::len).sum(),
+            self.escaped.len(),
+            self.deferred.len(),
+        )
+    }
+
+    fn within_limits(&self) -> bool {
+        let (exact, possible, escaped, deferred) = self.sizes();
+        exact <= MAX_FACTS && possible <= MAX_FACTS && escaped <= MAX_FACTS && deferred <= MAX_FACTS
     }
 
     fn invalidate_write(&mut self, place: &str) {
         // Without a layout proof, two fields can overlap in a union.
-        let storage = place.split_once('.').map_or(place, |(base, _)| base);
-        self.addresses.retain(|name, _| !in_storage(name, storage));
+        let aggregate = place.split_once('.').map(|(base, _)| base);
+        self.addresses.retain(|name, pointee| {
+            if in_storage(name, aggregate.unwrap_or(place)) {
+                return false;
+            }
+            !aggregate.is_some_and(|aggregate| {
+                in_storage(pointee, aggregate)
+                    && !in_storage(pointee, place)
+                    && !in_storage(place, pointee)
+            })
+        });
     }
 
-    fn escape(&mut self, places: impl IntoIterator<Item = String>) {
+    fn set_address(&mut self, name: String, exact: Option<String>, possible: Places) {
+        self.invalidate_write(&name);
+        self.possible.retain(|old, _| !in_storage(old, &name));
+        if let Some((aggregate, _)) = name.split_once('.') {
+            for (old, candidates) in &mut self.possible {
+                if in_storage(old, aggregate) {
+                    candidates.extend(possible.iter().cloned());
+                }
+            }
+        }
+        if !possible.is_empty() {
+            self.possible.insert(name.clone(), possible);
+        }
+        if let Some(exact) = exact
+            && self
+                .deferred
+                .iter()
+                .all(|place| !in_storage(&name, place) && !in_storage(&exact, place))
+        {
+            self.addresses.insert(name, exact);
+        }
+    }
+
+    fn reachable(&self, places: impl IntoIterator<Item = String>) -> Places {
         let mut pending: Vec<_> = places.into_iter().collect();
+        let mut reached = Places::new();
         while let Some(place) = pending.pop() {
-            // A callee handed one element can move the pointer to a sibling.
-            let place = array_storage(&place).unwrap_or(&place).to_owned();
-            if !self.escaped.insert(place.clone()) {
+            // Sibling elements are reachable by arithmetic, and fields can
+            // overlap when the containing layout is not known.
+            let place = root(&place).to_owned();
+            if !reached.insert(place.clone()) {
                 continue;
             }
             pending.extend(
-                self.addresses
+                self.possible
                     .iter()
                     .filter(|(name, _)| in_storage(name, &place))
-                    .map(|(_, target)| target.clone()),
+                    .flat_map(|(_, targets)| targets.iter().cloned()),
             );
         }
+        reached
+    }
+
+    fn escape(&mut self, places: impl IntoIterator<Item = String>) {
+        let reachable = self.reachable(places);
+        self.escaped.extend(reachable);
+    }
+
+    fn defer(&mut self, places: impl IntoIterator<Item = String>) {
+        let reachable = self.reachable(places);
+        self.addresses.retain(|name, target| {
+            reachable
+                .iter()
+                .all(|place| !in_storage(name, place) && !in_storage(target, place))
+        });
+        self.escaped.extend(reachable.iter().cloned());
+        self.deferred.extend(reachable);
     }
 }
 
@@ -157,6 +234,7 @@ struct Binding {
     cpp_native_address: bool,
     cpp_pointer_slot: bool,
     cpp_deduced: bool,
+    exact_layout: bool,
 }
 
 #[derive(Default)]
@@ -258,6 +336,12 @@ impl Locals {
                             || ty.is_some_and(builtin_type),
                         cpp_pointer_slot: native_pointer || native_array,
                         cpp_deduced: ty.is_some_and(|ty| ty.utf8_text(code) == Ok("auto")),
+                        exact_layout: ty.is_some_and(|ty| {
+                            let written = ty.utf8_text(code).unwrap_or_default();
+                            (builtin_type(ty) && written != "void")
+                                || matches!(ty.fkind(), "struct_specifier" | "enum_specifier")
+                                || (cpp && written == "auto")
+                        }),
                     });
                     locals
                         .names
@@ -300,6 +384,21 @@ impl Locals {
                             && (binding.scope.start == point || addresses.contains_key(place)))
                 }))
     }
+
+    fn certified_layout(&self, place: &str) -> bool {
+        !place.contains('.')
+            && self
+                .binding(place)
+                .is_some_and(|binding| binding.exact_layout)
+    }
+
+    fn may_own_cpp_effects(&self, place: &str) -> bool {
+        self.cpp
+            && (place.contains('.')
+                || self
+                    .binding(place)
+                    .is_some_and(|binding| !binding.cpp_native_address))
+    }
 }
 
 pub(super) fn automatic_array_names(
@@ -338,6 +437,7 @@ struct Resolver<'a> {
     code: &'a [u8],
     locals: &'a Locals,
     addresses: &'a Addresses,
+    possible: &'a PossibleAddresses,
 }
 
 impl Resolver<'_> {
@@ -364,16 +464,124 @@ impl Resolver<'_> {
                 Some(format!("{base}.{field}"))
             }
             "subscript_expression" => {
-                let index = node.child_by_field_name("index").or_else(|| {
-                    let indices = node.child_by_field_name("indices")?;
-                    let mut children = named(indices);
-                    let first = children.next()?;
-                    children.next().is_none().then_some(first)
-                })?;
+                let index = subscript_index(node)?;
                 let offset = integer_offset(index, self.code)?;
                 offset_address(self.address(operand(node)?, depth)?, offset)
             }
             _ => None,
+        }
+    }
+
+    fn possible_storage(&self, node: Node<'_>, depth: usize) -> Places {
+        if depth == MAX_DEPTH {
+            return Places::new();
+        }
+        if let Some(exact) = self.storage(node, depth) {
+            return Places::from([exact]);
+        }
+        let node = unwrap_parens(node);
+        let Some(base) = operand(node) else {
+            return Places::new();
+        };
+        let depth = depth + 1;
+        match node.fkind() {
+            "pointer_expression" if operator(node) == Some("*") => {
+                self.possible_address(base, depth)
+            }
+            "subscript_expression" => {
+                let offset =
+                    subscript_index(node).and_then(|index| integer_offset(index, self.code));
+                self.possible_address(base, depth)
+                    .into_iter()
+                    .map(|place| effect_offset(place, offset))
+                    .collect()
+            }
+            "field_expression" => {
+                let owners = if operator(node) == Some("->") {
+                    self.possible_address(base, depth)
+                } else {
+                    self.possible_storage(base, depth)
+                };
+                let Some(field) = node
+                    .child_by_field_name("field")
+                    .and_then(|n| text_of(n, self.code))
+                else {
+                    return Places::new();
+                };
+                owners
+                    .into_iter()
+                    .map(|owner| format!("{owner}.{field}"))
+                    .collect()
+            }
+            _ => Places::new(),
+        }
+    }
+
+    fn possible_address(&self, node: Node<'_>, depth: usize) -> Places {
+        if depth == MAX_DEPTH {
+            return Places::new();
+        }
+        if let Some(exact) = self.address(node, depth) {
+            return Places::from([exact]);
+        }
+        let node = unwrap_parens(node);
+        let depth = depth + 1;
+        match node.fkind() {
+            "pointer_expression" if operator(node) == Some("&") => {
+                operand(node).map_or_else(Places::new, |place| self.possible_storage(place, depth))
+            }
+            "cast_expression" => node
+                .child_by_field_name("value")
+                .map_or_else(Places::new, |value| self.possible_address(value, depth)),
+            "conditional_expression" => ["consequence", "alternative"]
+                .into_iter()
+                .filter_map(|field| node.child_by_field_name(field))
+                .flat_map(|value| self.possible_address(value, depth))
+                .collect(),
+            "comma_expression" => node
+                .child_by_field_name("right")
+                .map_or_else(Places::new, |value| self.possible_address(value, depth)),
+            "binary_expression" if matches!(operator(node), Some("+" | "-")) => {
+                let mut places = Places::new();
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    let minus = operator(node) == Some("-");
+                    let offset = integer_offset(right, self.code).and_then(|offset| {
+                        if minus {
+                            offset.checked_neg()
+                        } else {
+                            Some(offset)
+                        }
+                    });
+                    places.extend(
+                        self.possible_address(left, depth)
+                            .into_iter()
+                            .map(|place| effect_offset(place, offset)),
+                    );
+                    if !minus {
+                        let offset = integer_offset(left, self.code);
+                        places.extend(
+                            self.possible_address(right, depth)
+                                .into_iter()
+                                .map(|place| effect_offset(place, offset)),
+                        );
+                    }
+                }
+                places
+            }
+            _ => self
+                .possible_storage(node, depth)
+                .into_iter()
+                .flat_map(|place| {
+                    self.possible
+                        .iter()
+                        .filter(move |(name, _)| in_storage(name, &place))
+                        .flat_map(|(_, targets)| targets.iter().cloned())
+                })
+                .filter(|place| self.locals.live(place, node.start_byte()))
+                .collect(),
         }
     }
 
@@ -463,6 +671,22 @@ impl Resolver<'_> {
             }
         }
     }
+}
+
+fn subscript_index(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("index").or_else(|| {
+        let indices = node.child_by_field_name("indices")?;
+        let mut children = named(indices);
+        let first = children.next()?;
+        children.next().is_none().then_some(first)
+    })
+}
+
+fn effect_offset(place: String, offset: Option<i64>) -> String {
+    if let Some(exact) = offset.and_then(|offset| offset_address(place.clone(), offset)) {
+        return exact;
+    }
+    array_storage(&place).unwrap_or(&place).to_owned()
 }
 
 fn integer_offset(node: Node<'_>, code: &[u8]) -> Option<i64> {
@@ -585,53 +809,67 @@ fn call_node<'a>(node: Node<'a>, info: &NodeInfo) -> Option<Node<'a>> {
     (node.fkind() == "call_expression").then_some(node)
 }
 
-fn pass_addresses(node: Node<'_>, resolver: &Resolver<'_>, state: &mut State, depth: usize) {
+fn passed_addresses(node: Node<'_>, resolver: &Resolver<'_>, depth: usize, places: &mut Places) {
     if depth == MAX_DEPTH || is_c_unevaluated_operand(node, resolver.code) {
         return;
     }
     let node = unwrap_parens(node);
-    let address = resolver.address(node, 0);
-    if let Some(place) = &address {
-        state.escape([place.clone()]);
-    }
-    if let Some(value) = resolver.storage(node, 0) {
-        // A C aggregate is passed by value, but its pointer fields still
-        // give the callee access to the pointees.
-        let fields = resolver
-            .addresses
-            .iter()
-            .filter(|(name, _)| in_storage(name, &value));
-        state.escape(fields.map(|(_, place)| place.clone()));
+    places.extend(resolver.possible_address(node, 0));
+    for value in resolver.possible_storage(node, 0) {
+        // A by-value record does not expose its local fields for rebinding,
+        // but copied pointers still let the callee reach their pointees.
+        places.extend(
+            resolver
+                .possible
+                .iter()
+                .filter(|(name, _)| in_storage(name, &value))
+                .flat_map(|(_, targets)| targets.iter().cloned()),
+        );
     }
     match node.fkind() {
         "cast_expression" => {
             if let Some(value) = node.child_by_field_name("value") {
-                pass_addresses(value, resolver, state, depth + 1);
+                passed_addresses(value, resolver, depth + 1, places);
             }
         }
         "conditional_expression"
         | "binary_expression"
         | "comma_expression"
         | "initializer_list"
+        | "argument_list"
         | "compound_literal_expression" => {
             for child in named(node) {
-                pass_addresses(child, resolver, state, depth + 1);
+                passed_addresses(child, resolver, depth + 1, places);
             }
         }
-        "pointer_expression" if operator(node) == Some("&") && address.is_none() => {
-            if let Some(value) = operand(node) {
-                // This can be an overloaded C++ operator or an unbounded
-                // subscript. Neither supplies a must-alias.
-                state.escape(resolver.storage(value, 0));
-                if value.fkind() == "subscript_expression"
-                    && let Some(base) = operand(value)
-                {
-                    pass_addresses(base, resolver, state, depth + 1);
+        "lambda_expression" => {
+            if let Some(captures) = node.child_by_field_name("captures") {
+                // Use all live pointer targets for a capture default. The
+                // lambda body can call code that reads any captured copy.
+                let first = named(captures).next();
+                if first.is_some_and(|capture| capture.fkind() == "lambda_default_capture") {
+                    places.extend(
+                        resolver
+                            .possible
+                            .iter()
+                            .filter(|(name, _)| resolver.locals.live(name, node.start_byte()))
+                            .flat_map(|(_, targets)| targets.iter().cloned()),
+                    );
+                }
+                for capture in named(captures) {
+                    let value = capture.child_by_field_name("value").unwrap_or(capture);
+                    passed_addresses(value, resolver, depth + 1, places);
                 }
             }
         }
         _ => {}
     }
+}
+
+fn pass_addresses(node: Node<'_>, resolver: &Resolver<'_>, state: &mut State) {
+    let mut places = Places::new();
+    passed_addresses(node, resolver, 0, &mut places);
+    state.escape(places);
 }
 
 fn invalidate_escaped(state: &mut State) {
@@ -643,10 +881,10 @@ fn invalidate_escaped(state: &mut State) {
 fn invalidate_call(call: Node<'_>, resolver: &Resolver<'_>, state: &mut State) {
     if let Some(args) = call.child_by_field_name("arguments") {
         for arg in named(args) {
-            pass_addresses(arg, resolver, state, 0);
+            pass_addresses(arg, resolver, state);
             if resolver.locals.cpp {
                 // An unresolved call may take a native lvalue by mutable reference.
-                state.escape(resolver.storage(arg, 0));
+                state.escape(resolver.possible_storage(arg, 0));
             }
         }
     }
@@ -656,9 +894,9 @@ fn invalidate_call(call: Node<'_>, resolver: &Resolver<'_>, state: &mut State) {
         && let Some(receiver) = operand(member)
     {
         if operator(member) == Some("->") {
-            pass_addresses(receiver, resolver, state, 0);
+            pass_addresses(receiver, resolver, state);
         } else {
-            state.escape(resolver.storage(receiver, 0));
+            state.escape(resolver.possible_storage(receiver, 0));
         }
     }
     invalidate_escaped(state);
@@ -706,6 +944,7 @@ fn transfer(info: &NodeInfo, node: Node<'_>, locals: &Locals, input: &State, cod
         code,
         locals,
         addresses: &input.addresses,
+        possible: &input.possible,
     };
     let mut result = input.clone();
     let assign = assignment(node, info.taint.defines.as_deref(), code);
@@ -719,70 +958,100 @@ fn transfer(info: &NodeInfo, node: Node<'_>, locals: &Locals, input: &State, cod
     if let Some(assign) = &assign {
         let resolver = Resolver {
             addresses: &result.addresses,
+            possible: &result.possible,
             ..resolver
         };
         if assign.reference_binding {
-            if let Some(place) = assign.value.and_then(|value| resolver.storage(value, 0)) {
-                result.escape([place]);
-                invalidate_escaped(&mut result);
-            } else {
+            let places = assign
+                .value
+                .map_or_else(Places::new, |value| resolver.possible_storage(value, 0));
+            if places.is_empty() {
                 result.addresses.clear();
+            } else {
+                result.escape(places);
+                invalidate_escaped(&mut result);
             }
         } else if let Some(target) = resolver.storage(assign.target, 0) {
-            let address = match (assign.op, assign.value) {
-                ("=", Some(value)) => resolver.address(value, 0),
-                ("+=" | "-=", Some(value)) => resolver.address(assign.target, 0).and_then(|base| {
-                    let offset = integer_offset(value, code)?;
-                    let offset = if assign.op == "-=" {
-                        offset.checked_neg()?
-                    } else {
-                        offset
-                    };
-                    offset_address(base, offset)
-                }),
-                ("++" | "--", _) => resolver
-                    .address(assign.target, 0)
-                    .and_then(|base| offset_address(base, if assign.op == "++" { 1 } else { -1 })),
+            let shift = match (assign.op, assign.value) {
+                ("+=", Some(value)) => integer_offset(value, code),
+                ("-=", Some(value)) => integer_offset(value, code).and_then(i64::checked_neg),
+                ("++", _) => Some(1),
+                ("--", _) => Some(-1),
                 _ => None,
+            };
+            let (address, possible) = match (assign.op, assign.value) {
+                ("=", Some(value)) => (
+                    resolver.address(value, 0),
+                    resolver.possible_address(value, 0),
+                ),
+                ("+=" | "-=" | "++" | "--", _) => (
+                    shift.and_then(|offset| {
+                        offset_address(resolver.address(assign.target, 0)?, offset)
+                    }),
+                    resolver
+                        .possible_address(assign.target, 0)
+                        .into_iter()
+                        .map(|place| effect_offset(place, shift))
+                        .collect(),
+                ),
+                _ => (None, Places::new()),
             };
             let native = locals.stores_native_pointer(
                 &target,
                 assign.target.start_byte(),
                 &result.addresses,
             );
-            let mut escaped_value = State::default();
+            let certified = native && locals.certified_layout(&target);
+            let defer = assign.value.is_some_and(|value| {
+                locals.cpp && unwrap_parens(value).fkind() == "lambda_expression"
+            }) || locals.may_own_cpp_effects(&target);
+            let mut escaped = Places::new();
             if let Some(value) = assign.value {
-                let may_copy_fields = resolver.storage(value, 0).is_some_and(|source| {
+                let may_copy_fields = resolver.possible_storage(value, 0).iter().any(|source| {
                     resolver
-                        .addresses
+                        .possible
                         .keys()
-                        .any(|name| name != &source && in_storage(name, &source))
+                        .any(|name| name != source && in_storage(name, source))
                 });
-                if !native
+                if defer
+                    || !native
                     || result
                         .escaped
                         .iter()
                         .any(|place| in_storage(&target, place))
-                    || (assign.op == "=" && (address.is_none() || may_copy_fields))
+                    || (assign.op == "=" && (possible.is_empty() || may_copy_fields))
                 {
-                    pass_addresses(value, &resolver, &mut escaped_value, 0);
+                    passed_addresses(value, &resolver, 0, &mut escaped);
                 }
             }
-            result.escape(escaped_value.escaped);
-            result.invalidate_write(&target);
-            if native && let Some(address) = address {
-                result.addresses.insert(target, address);
+            if defer {
+                result.defer(escaped);
+            } else {
+                result.escape(escaped);
             }
+            result.set_address(target, address.filter(|_| certified), possible);
         } else {
             let scope = write_scope(assign.target, &resolver);
-            let mut escaped_value = State::default();
+            let destinations = resolver.possible_storage(assign.target, 0);
+            let mut escaped = Places::new();
+            let mut written = Places::new();
             if let Some(value) = assign.value {
-                pass_addresses(value, &resolver, &mut escaped_value, 0);
+                passed_addresses(value, &resolver, 0, &mut escaped);
+                written = resolver.possible_address(value, 0);
             }
-            result.escape(escaped_value.escaped);
             if let Some(scope) = scope {
                 scope.invalidate(&mut result);
             }
+            for destination in destinations {
+                if !written.is_empty() {
+                    result
+                        .possible
+                        .entry(destination)
+                        .or_default()
+                        .extend(written.iter().cloned());
+                }
+            }
+            result.escape(escaped);
         }
     } else if let Some(name) = &info.taint.defines {
         // Injected or wrapped definitions without a syntax-level assignment
@@ -820,6 +1089,18 @@ fn nested_effects<'tree>(
             {
                 continue;
             }
+            if matches!(
+                node.fkind(),
+                "if_statement"
+                    | "switch_statement"
+                    | "while_statement"
+                    | "do_statement"
+                    | "for_statement"
+                    | "for_range_loop"
+            ) {
+                pending.extend(node.child_by_field_name("condition"));
+                continue;
+            }
             pending.extend(named(node));
             let (target, value) = match node.fkind() {
                 "call_expression" => return Some(NestedEffect::Call(node)),
@@ -855,7 +1136,7 @@ fn invalidate_nested_writes(
             }
             NestedEffect::Write { target, value } => {
                 if let Some(value) = value {
-                    pass_addresses(value, resolver, state, 0);
+                    pass_addresses(value, resolver, state);
                 }
                 if let Some(scope) = write_scope(target, resolver) {
                     scope.invalidate(state);
@@ -1113,7 +1394,7 @@ pub(super) fn resolve(
             || input.clone(),
             |node| transfer(&graph[index], node, &locals, input, code),
         );
-        if budget == 0 || output.escaped.len() > MAX_FACTS {
+        if budget == 0 || !output.within_limits() {
             return;
         }
         budget -= 1;
@@ -1125,6 +1406,13 @@ pub(super) fn resolve(
                     true
                 }
             };
+            if changed
+                && inputs[next.index()]
+                    .as_ref()
+                    .is_some_and(|state| !state.within_limits())
+            {
+                return;
+            }
             if changed && !queued[next.index()] {
                 pending.push_back(next);
                 queued[next.index()] = true;
@@ -1140,6 +1428,7 @@ pub(super) fn resolve(
                     code,
                     locals: &locals,
                     addresses: &state.addresses,
+                    possible: &state.possible,
                 },
                 state,
             );

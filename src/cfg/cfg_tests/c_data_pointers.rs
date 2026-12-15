@@ -359,11 +359,11 @@ fn reads_in_an_effectful_expression_do_not_use_incoming_pointer_facts() {
                 char *initial = 0;
                 char *replacement = 0;
                 char **current = &initial;
-                observe((current = &replacement, *current));
+                observe(((current = &replacement), *current));
                 current = &initial;
                 observe((rebind(&current), *current));
                 current = &initial;
-                observe((initial = replacement, *current));
+                observe(((initial = replacement), *current));
                 current = &initial;
                 observe(*current);
             }"#,
@@ -398,11 +398,134 @@ fn nested_rebinding_does_not_leave_a_stale_pointee_on_the_next_node() {
                 char **left = &first;
                 char **right = &second;
                 char ***alias = &left;
-                (alias = &right, *alias = &third);
+                ((alias = &right), (*alias = &third));
                 observe(*right);
             }"#,
             lang,
         );
         assert_eq!(observation_args(&graph), [vec!["right"]], "{lang}");
     }
+}
+
+#[test]
+fn ambiguous_addresses_and_their_copies_still_reach_call_side_effects() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(int choose) {
+                char *first = 0;
+                char *second = 0;
+                char *replacement = 0;
+                char **left = &first;
+                char **right = &second;
+                char ***slot;
+                if (choose) slot = &left;
+                else slot = &right;
+                char ***copy = slot;
+                slot = &right;
+                rewrite(copy, &replacement);
+                observe(*left);
+            }"#,
+            lang,
+        );
+        assert_eq!(observation_args(&graph), [vec!["left"]], "{lang}");
+    }
+}
+
+#[test]
+fn definite_rebinding_replaces_obsolete_possible_targets() {
+    for lang in ["c", "cpp"] {
+        let graph = graph(
+            r#"void inspect(int choose) {
+                char *first = 0;
+                char *second = 0;
+                char *replacement = 0;
+                char **left = &first;
+                char **right = &second;
+                char ***slot;
+                if (choose) slot = &left;
+                else slot = &right;
+                slot = &right;
+                rewrite(slot, &replacement);
+                observe(*left);
+            }"#,
+            lang,
+        );
+        assert_eq!(observation_args(&graph), [vec!["first"]], "{lang}");
+    }
+}
+
+#[test]
+fn value_capture_can_keep_a_pointee_reachable() {
+    let graph = graph(
+        r#"void inspect() {
+            char *initial = 0;
+            char **current = &initial;
+            char ***slot = &current;
+            auto update = [slot]() { *slot = 0; };
+            update();
+            observe(*current);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["current"]]);
+}
+
+#[test]
+fn a_local_cpp_object_can_write_through_a_pointer_after_a_rebind() {
+    let graph = graph(
+        r#"struct Setter { char ***slot; ~Setter(); };
+        void inspect() {
+            char *initial = 0;
+            char **current = &initial;
+            {
+                Setter setter{&current};
+                current = &initial;
+            }
+            observe(*current);
+        }"#,
+        "cpp",
+    );
+    assert_eq!(observation_args(&graph), [vec!["current"]]);
+}
+
+#[test]
+fn overlapping_field_writes_invalidate_an_alias_to_a_different_member() {
+    let graph = graph(
+        r#"typedef union { int left; int right; } Value;
+        void inspect(void) {
+            Value value;
+            int *pointer = &value.left;
+            value.left = 1;
+            observe(*pointer);
+            value.right = 2;
+            observe(*pointer);
+        }"#,
+        "c",
+    );
+    assert_eq!(
+        observation_args(&graph),
+        [vec!["value.left"], vec!["pointer"]]
+    );
+}
+
+#[test]
+fn an_implicit_void_pointer_round_trip_cannot_normalize_a_byte_store() {
+    let graph = graph(
+        r#"void inspect(unsigned long input) {
+            unsigned long value = input;
+            void *erased = &value;
+            unsigned char *byte = erased;
+            *byte = 0;
+            observe(value);
+        }"#,
+        "c",
+    );
+    assert_eq!(
+        graph
+            .node_weights()
+            .filter(|info| info.taint.defines.as_deref() == Some("value"))
+            .count(),
+        1
+    );
+    assert_eq!(observation_args(&graph), [vec!["value"]]);
 }
