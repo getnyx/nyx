@@ -1,24 +1,81 @@
 //! Dockerfile review using only instructions and stage relationships in the file.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::{commands::scan::Diag, evidence::Confidence};
 
 use super::diagnostic;
 
-const ROOT_USER: &str = "docker.runtime.root_user";
+pub(super) const ROOT_USER: &str = "docker.runtime.root_user";
+pub(super) const SECRET_VARIABLE: &str = "docker.build.secret_variable";
 const SHELL_FORM: &str = "docker.runtime.shell_form";
 const DEPENDENCY_CACHE: &str = "docker.build.dependency_cache";
 
-pub(super) fn is_runtime_rule(id: &str) -> bool {
+fn is_runtime_rule(id: &str) -> bool {
     matches!(id, ROOT_USER | SHELL_FORM)
 }
 
 pub(super) fn scan(path: &Path, bytes: &[u8]) -> Vec<Diag> {
     std::str::from_utf8(bytes)
         .ok()
-        .and_then(|source| review(path, source))
+        .and_then(|source| review(path, source, Selection::Default))
         .unwrap_or_default()
+}
+
+pub(super) fn apply_compose_builds(
+    findings: &mut Vec<Diag>,
+    paths: &[PathBuf],
+    cfg: &crate::utils::Config,
+) {
+    let builds = super::compose::resolve_builds(paths);
+    if builds.wasi_only.is_empty() && builds.targets.is_empty() {
+        return;
+    }
+    // Remove default-stage recommendations for proven WASI-only deployments
+    // before adding any separately selected stages.
+    findings.retain(|hit| {
+        !is_runtime_rule(&hit.id)
+            || !fs::canonicalize(&hit.path).is_ok_and(|file| builds.wasi_only.contains(&file))
+    });
+    if builds.targets.is_empty() {
+        return;
+    }
+    let mut reviewed = HashSet::new();
+    for path in paths {
+        let Some((real, targets)) = path.canonicalize().ok().and_then(|real| {
+            let targets = builds.targets.get(&real)?;
+            Some((real, targets))
+        }) else {
+            continue;
+        };
+        let custom_name = !path
+            .file_name()
+            .and_then(|file| file.to_str())
+            .is_some_and(super::is_dockerfile);
+        if !custom_name && targets.iter().all(String::is_empty) {
+            continue;
+        }
+        if !reviewed.insert(real.clone()) {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        let selection = Selection::Compose {
+            targets,
+            custom_name,
+        };
+        if let Some(mut hits) = review(path, &source, selection) {
+            if builds.wasi_only.contains(&real) {
+                hits.retain(|hit| !is_runtime_rule(&hit.id));
+            }
+            findings.extend(super::enabled_findings(hits, cfg));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +218,7 @@ impl Stage {
             return None;
         }
         let start = instruction.location;
-        let base = bases.get(image);
+        let base = bases.get(&image.to_ascii_lowercase());
         let mut facts = if let Some(base) = base {
             base.facts
         } else if image == "scratch" {
@@ -226,7 +283,13 @@ impl Stage {
         Some(())
     }
 
-    fn apply(&mut self, path: &Path, i: &Instruction, findings: &mut Vec<Diag>) -> Option<()> {
+    fn apply(
+        &mut self,
+        path: &Path,
+        i: &Instruction,
+        findings: &mut Vec<Diag>,
+        review_build: bool,
+    ) -> Option<()> {
         let facts = &self.facts;
         let args = i.args.as_str();
         match i.name.as_str() {
@@ -245,7 +308,7 @@ impl Stage {
                     });
                 }
             }
-            "RUN" if !i.heredoc && !facts.windows => {
+            "RUN" if review_build && !i.heredoc && !facts.windows => {
                 if let Some(copy) = facts.full_context_copy
                     && installs_npm_dependencies(args, facts.custom_shell)
                 {
@@ -269,7 +332,7 @@ impl Stage {
         Some(())
     }
 
-    fn review_final(&self, path: &Path, review_shell: bool, findings: &mut Vec<Diag>) {
+    fn review_runtime(&self, path: &Path, review_shell: bool, findings: &mut Vec<Diag>) {
         let Facts {
             user,
             entrypoint,
@@ -283,23 +346,20 @@ impl Stage {
         let root = match user {
             User::Root(location) => Some((
                 location,
-                "The final stage's image is configured to run as root by default.",
+                "This stage's image is configured to run as root by default.",
             )),
             User::ScratchDefault(location) if entrypoint.configured() || cmd.configured() => {
                 Some((
                     location,
-                    "The final stage's scratch-based image defaults to the root user.",
+                    "This stage's scratch-based image defaults to the root user.",
                 ))
             }
             _ => None,
         };
         if let Some((location, message)) = root {
             let mut finding = location.finding(path, ROOT_USER, Confidence::High, message);
-            finding.labels.push((
-                "Final stage".into(),
-                format!("FROM at line {}", self.start.line),
-            ));
-            finding.labels.push(("Review".into(), "Set USER in the final stage to the non-root account or UID the application can run as.".into()));
+            self.identify_stage(&mut finding);
+            finding.labels.push(("Review".into(), "Set USER for this build stage to the non-root account or UID the application can run as.".into()));
             findings.push(finding);
         }
 
@@ -310,17 +370,17 @@ impl Stage {
             Startup::Shell { .. } => (
                 entrypoint,
                 "ENTRYPOINT",
-                "The final image uses a shell-form ENTRYPOINT. A shell wrapper can prevent stop signals from reaching the application.",
+                "This image uses a shell-form ENTRYPOINT. A shell wrapper can prevent stop signals from reaching the application.",
             ),
             Startup::Absent => (
                 cmd,
                 "CMD",
-                "The final image uses a shell-form CMD. A shell wrapper can prevent stop signals from reaching the application.",
+                "This image uses a shell-form CMD. A shell wrapper can prevent stop signals from reaching the application.",
             ),
             Startup::Unknown => (
                 cmd,
                 "CMD",
-                "The final image uses a shell-form CMD. If CMD starts the application, a shell wrapper can prevent stop signals from reaching it.",
+                "This image uses a shell-form CMD. If CMD starts the application, a shell wrapper can prevent stop signals from reaching it.",
             ),
             Startup::Exec => return,
         };
@@ -330,38 +390,173 @@ impl Stage {
         } = startup
         {
             let mut finding = location.finding(path, SHELL_FORM, Confidence::Medium, message);
-            finding.labels.push((
-                "Final stage".into(),
-                format!("FROM at line {}", self.start.line),
-            ));
+            self.identify_stage(&mut finding);
             finding.labels.push(("Review".into(), format!("Use exec-form {instruction} when the application should handle stop signals directly.")));
             findings.push(finding);
         }
     }
+
+    fn identify_stage(&self, finding: &mut Diag) {
+        let stage = self.alias.as_deref().unwrap_or("default");
+        finding.finding_id = self.alias.as_ref().map_or_else(
+            || "stage/default".into(),
+            |name| format!("stage/named/{name}"),
+        );
+        finding.labels.push((
+            "Build stage".into(),
+            format!("{stage} (FROM at line {})", self.start.line),
+        ));
+    }
 }
 
-fn review(path: &Path, source: &str) -> Option<Vec<Diag>> {
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Default,
+    Compose {
+        targets: &'a HashSet<String>,
+        custom_name: bool,
+    },
+}
+
+fn review(path: &Path, source: &str, selection: Selection<'_>) -> Option<Vec<Diag>> {
     let mut parser = Parser::new(source)?;
     let mut stages = HashMap::new();
     let mut current: Option<Stage> = None;
     let mut findings = Vec::new();
+    let include_build_checks = matches!(
+        selection,
+        Selection::Default
+            | Selection::Compose {
+                custom_name: true,
+                ..
+            }
+    );
+    let mut stage_number = 0;
     while let Some(instruction) = parser.next().ok()? {
+        if include_build_checks {
+            review_secret_variables(path, &instruction, stage_number, &mut findings);
+        }
         if instruction.name == "FROM" {
-            if let Some(mut stage) = current.take()
-                && let Some(alias) = stage.alias.take()
+            if let Some(stage) = current.take()
+                && let Some(alias) = &stage.alias
             {
-                stages.insert(alias, stage);
+                stages.insert(alias.clone(), stage);
             }
             current = Some(Stage::parse(&instruction, &stages)?);
+            stage_number += 1;
         } else if let Some(stage) = &mut current {
-            stage.apply(path, &instruction, &mut findings)?;
+            stage.apply(path, &instruction, &mut findings, include_build_checks)?;
         } else if instruction.name != "ARG" {
             return None;
         }
     }
-    current?.review_final(path, parser.review_shell, &mut findings);
-    findings.sort_by_key(|finding| (finding.line, finding.col));
+    let final_stage = current?;
+    match selection {
+        Selection::Default => final_stage.review_runtime(path, parser.review_shell, &mut findings),
+        Selection::Compose {
+            targets,
+            custom_name,
+        } => {
+            if custom_name
+                && (targets.contains("")
+                    || final_stage
+                        .alias
+                        .as_ref()
+                        .is_some_and(|alias| targets.contains(alias)))
+            {
+                final_stage.review_runtime(path, parser.review_shell, &mut findings);
+            }
+            for target in targets {
+                if let Some(stage) = stages.get(target) {
+                    stage.review_runtime(path, parser.review_shell, &mut findings);
+                }
+            }
+        }
+    }
+    findings.sort_by(|a, b| {
+        (a.line, a.col, &a.id, &a.finding_id).cmp(&(b.line, b.col, &b.id, &b.finding_id))
+    });
     Some(findings)
+}
+
+fn review_secret_variables(
+    path: &Path,
+    instruction: &Instruction,
+    stage: usize,
+    findings: &mut Vec<Diag>,
+) {
+    let (name, args) = if instruction.name == "ONBUILD" {
+        let (name, args) = split_head(&instruction.args);
+        (name, args)
+    } else {
+        (instruction.name.as_str(), instruction.args.as_str())
+    };
+    let name = if name.eq_ignore_ascii_case("ARG") {
+        "ARG"
+    } else if name.eq_ignore_ascii_case("ENV") {
+        "ENV"
+    } else {
+        return;
+    };
+    let Ok(mut words) = raw_words(args) else {
+        return;
+    };
+    if name == "ENV" && words.first().is_some_and(|first| !first.contains('=')) {
+        // The legacy ENV instruction assigns the whole remainder to one key.
+        words.truncate(1);
+    }
+    let mut keys: Vec<_> = words
+        .into_iter()
+        .filter_map(|word| {
+            let key = word
+                .split_once('=')
+                .map_or(word, |(name, _)| name)
+                .trim_matches(['\'', '"']);
+            secret_variable(key).then_some(key)
+        })
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut hit = instruction.location.finding(
+        path,
+        SECRET_VARIABLE,
+        Confidence::High,
+        "This instruction declares a secret-bearing variable. Its value can be retained in image or build metadata.",
+    );
+    hit.finding_id = format!("stage/{stage}/{name}/{}", keys.join(","));
+    hit.labels.push(("Variables".into(), keys.join(", ")));
+    hit.labels.push(("Review".into(),
+        "Pass build-time credentials through BuildKit secret mounts and supply runtime credentials through the deployment secret store.".into()));
+    findings.push(hit);
+}
+
+fn secret_variable(key: &str) -> bool {
+    if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return false;
+    }
+    let key = key.to_ascii_uppercase();
+    const SUFFIXES: &[&str] = &[
+        "ACCESS_KEY_ID",
+        "API_KEY",
+        "AUTH_KEY",
+        "CREDENTIALS",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "SECRET",
+        "SECRET_ACCESS_KEY",
+        "SECRET_KEY",
+        "TOKEN",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        key == *suffix
+            || key
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
 }
 
 fn copies_context(mut args: &str) -> bool {
@@ -698,7 +893,8 @@ mod tests {
                 finding
                     .labels
                     .iter()
-                    .any(|(name, value)| name == "Final stage" && value == "FROM at line 4")
+                    .any(|(name, value)| name == "Build stage"
+                        && value.ends_with("(FROM at line 4)"))
             );
         }
     }

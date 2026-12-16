@@ -387,7 +387,7 @@ pub enum Commands {
         #[arg(long, help_heading = "Analysis")]
         database: bool,
 
-        /// Review Terraform, Kubernetes, Dockerfiles, and saved AWS evidence
+        /// Review Terraform, Kubernetes, Dockerfiles, GitHub Actions, and saved AWS evidence
         #[arg(long, help_heading = "Analysis")]
         infrastructure: bool,
 

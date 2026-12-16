@@ -282,7 +282,13 @@ struct Scope<'src, 'tree> {
     definition_scope: Option<usize>,
     kind: ScopeKind<'tree>,
     bindings: HashMap<&'src str, Binding<'src, 'tree>>,
+    time_aliases: HashMap<&'src str, Vec<TimeAlias<'src>>>,
     wildcard_import: bool,
+}
+
+enum TimeAlias<'src> {
+    Import,
+    Name(&'src str),
 }
 
 impl<'src, 'tree> Scope<'src, 'tree> {
@@ -292,6 +298,7 @@ impl<'src, 'tree> Scope<'src, 'tree> {
             definition_scope: parent,
             kind,
             bindings: HashMap::new(),
+            time_aliases: HashMap::new(),
             wildcard_import: false,
         }
     }
@@ -472,6 +479,28 @@ impl<'src, 'tree> Index<'src, 'tree> {
             } else {
                 Origin::Unknown
             };
+            if self.auto && target.kind() == "identifier" {
+                let mut value = match node.kind() {
+                    "assignment" => node.child_by_field_name("right"),
+                    "named_expression" => node.child_by_field_name("value"),
+                    _ => None,
+                };
+                while let Some(assignment) = value.filter(|value| value.kind() == "assignment") {
+                    value = assignment.child_by_field_name("right");
+                }
+                if let Some(value) = value
+                    .and_then(unwrap_parentheses)
+                    .filter(|value| value.kind() == "identifier")
+                {
+                    let name = self.text(target);
+                    let alias = TimeAlias::Name(self.text(value));
+                    self.scopes[scope]
+                        .time_aliases
+                        .entry(name)
+                        .or_default()
+                        .push(alias);
+                }
+            }
             self.bind_target(target, scope, node.end_byte(), origin, depth);
         }
     }
@@ -559,8 +588,12 @@ impl<'src, 'tree> Index<'src, 'tree> {
         self.sleep_uncertain |= mutations.iter().any(|mutation| {
             matches!(mutation.target, MutationTarget::Attribute(target)
                 if target.child_by_field_name("attribute").is_some_and(|name| self.text(name) == "sleep")
-                && (self.auto || matches!(self.resolve(target, mutation.scope, 0),
-                    Some(Resolved::Qualified(name)) if name == "time.sleep")))
+                && (matches!(self.resolve(target, mutation.scope, 0),
+                    Some(Resolved::Qualified(name)) if name == "time.sleep")
+                    || self.auto && target.child_by_field_name("object")
+                        .and_then(unwrap_parentheses)
+                        .is_some_and(|receiver| receiver.kind() == "identifier"
+                            && self.may_alias_time(mutation.scope, self.text(receiver), &mut HashSet::new(), 0))))
         });
         if !self.auto {
             mutations.retain(|mutation| !self.only_requests_auth_lookup(mutation));
@@ -591,6 +624,36 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 }
                 current = self.scopes[scope].parent;
             }
+        }
+    }
+
+    fn may_alias_time(
+        &self,
+        mut scope: usize,
+        name: &'src str,
+        visited: &mut HashSet<(usize, &'src str)>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_DEPTH {
+            return true;
+        }
+        loop {
+            let entry = &self.scopes[scope];
+            if entry.bindings.contains_key(name) {
+                return visited.insert((scope, name))
+                    && entry.time_aliases.get(name).is_some_and(|aliases| {
+                        aliases.iter().any(|alias| match alias {
+                            TimeAlias::Import => true,
+                            TimeAlias::Name(name) => {
+                                self.may_alias_time(scope, name, visited, depth + 1)
+                            }
+                        })
+                    });
+            }
+            let Some(parent) = entry.parent else {
+                return false;
+            };
+            scope = parent;
         }
     }
 
@@ -655,6 +718,13 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 };
                 (alias.unwrap_or(package), origin)
             };
+            if self.auto && module.is_none() && name == "time" {
+                self.scopes[scope]
+                    .time_aliases
+                    .entry(bound)
+                    .or_default()
+                    .push(TimeAlias::Import);
+            }
             let sleep_alias = alias.is_some() && matches!(bound, "time" | "sleep");
             let origin = if direct && !(self.auto && sleep_alias) {
                 origin
@@ -1480,6 +1550,8 @@ async def job(delay=time.sleep(1)):
         for patch in [
             "time.sleep = replacement",
             "clock = time\nclock.sleep = replacement",
+            "import time as clock\nclock.sleep = replacement",
+            "clock = other\nif enabled:\n    clock = time\nalias = clock\ndel alias.sleep",
             "setattr(time, 'sleep', replacement)",
             "monkeypatch.setattr('time.sleep', replacement)",
             "mock.patch('time.sleep').start()",
@@ -1503,6 +1575,27 @@ async def job():
         let late_import = "async def job():\n    time.sleep(1)\nimport time\n";
         assert!(scan_source(late_import, true).is_empty());
         assert_eq!(coordinates(&review(late_import)), [(SLEEP, 2, 5)]);
+    }
+
+    #[test]
+    fn unrelated_sleep_attributes_preserve_automatic_suggestions() {
+        let source = "import time
+from time import sleep
+
+class Scheduler:
+    def setup(self):
+        self.sleep = replacement
+    def setup_local(self, time):
+        alias = time
+        alias.sleep = replacement
+
+async def job():
+    time.sleep(1)
+    sleep(1)
+";
+        let expected = [(SLEEP, 12, 5), (SLEEP, 13, 5)];
+        assert_eq!(coordinates(&scan_source(source, true)), expected);
+        assert_eq!(coordinates(&review(source)), expected);
     }
 
     #[test]

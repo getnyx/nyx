@@ -1412,7 +1412,7 @@ mod tests {
 
     #[tokio::test]
     async fn performance_suppression_note_takes_priority_over_legacy_notes_on_read_and_edit() {
-        use crate::server::models::{compute_fingerprint, legacy_performance_fingerprint};
+        use crate::server::models::{compute_fingerprint, legacy_advisory_fingerprint};
         let dir = tempfile::tempdir().unwrap();
         let root = project_root(dir.path(), "project");
         let state = test_state(root.clone(), 9700);
@@ -1432,7 +1432,7 @@ mod tests {
         );
         let pool = state.db_pool_for(&root).unwrap();
         let idx = Indexer::from_pool("_triage", &pool).unwrap();
-        let old = legacy_performance_fingerprint(&current.id, &current.path).unwrap();
+        let old = legacy_advisory_fingerprint(&current.id, &current.path).unwrap();
         let key = compute_fingerprint(&current);
         idx.set_triage_note(&old, &current, &root, "legacy", "import_note")
             .unwrap();
@@ -1453,7 +1453,7 @@ mod tests {
     #[tokio::test]
     async fn performance_triage_and_history_resolve_sites_in_legacy_and_current_indexes() {
         use crate::patterns::FindingCategory::{Performance, Quality};
-        use crate::server::models::{compute_fingerprint, legacy_performance_fingerprint};
+        use crate::server::models::{compute_fingerprint, legacy_advisory_fingerprint};
         let dir = tempfile::tempdir().unwrap();
         let root = project_root(dir.path(), "project");
         let state = test_state(root.clone(), 9700);
@@ -1470,7 +1470,7 @@ mod tests {
             line: 8,
             ..first.clone()
         };
-        let old = legacy_performance_fingerprint(&first.id, &first.path).unwrap();
+        let old = legacy_advisory_fingerprint(&first.id, &first.path).unwrap();
         let position = compute_fingerprint(&first);
         store_snapshot(
             &state,
@@ -1863,6 +1863,115 @@ mod tests {
         assert_eq!(edit.action, "edit_note");
         assert_eq!(edit.previous_state, "accepted_risk");
         assert_eq!(edit.new_state, "accepted_risk");
+    }
+
+    #[tokio::test]
+    async fn mysql_plan_triage_exports_only_the_reviewed_site_when_it_is_absent() {
+        use crate::server::models::{compute_fingerprint, compute_portable_fingerprint};
+        use crate::server::triage_sync::{apply_triage_to_diags, load_triage_file_checked};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let app = build_router(state.clone());
+        let token = session_token(&state).await;
+        let table = serde_json::json!({
+            "table": {"access_type":"ALL", "rows_examined_per_scan": 20_000, "filtered": 5},
+        });
+        let plan = serde_json::json!({"query_block": {"nested_loop": [table.clone(), table]}});
+        let name = "orders.mysql-plan.json";
+        let findings = {
+            let mut cfg = state.config.write();
+            cfg.server.triage_sync = false;
+            cfg.advisory.database = true;
+            crate::advisory::scan_artifact(&root.join(name), plan.to_string().as_bytes(), &cfg)
+        };
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].id, findings[1].id);
+        let fingerprint = compute_fingerprint(&findings[0]);
+        assert_ne!(fingerprint, compute_fingerprint(&findings[1]));
+        let previous = [findings[1].clone(), findings[0].clone()];
+        store_snapshot(&state, &root, "previous", "0", &previous);
+        let old_key =
+            crate::server::models::legacy_advisory_fingerprint(&findings[0].id, &findings[0].path)
+                .unwrap();
+        let pool = state.db_pool_for(&root).unwrap();
+        pool.get()
+            .unwrap()
+            .execute(
+                "INSERT INTO scan_finding_fingerprints(scan_id, finding_index, fingerprint)
+             VALUES ('previous', -1, ''), ('previous', 0, ?1), ('previous', 1, ?1)",
+                [&old_key],
+            )
+            .unwrap();
+        store_snapshot(&state, &root, "plan", "1", &findings);
+        let decision = serde_json::json!({
+            "target_id": target.id, "scan_id": "plan", "fingerprints": [fingerprint],
+            "state": "fixed", "note": "index added",
+        });
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", decision).await,
+            StatusCode::OK
+        );
+        for (i, expected) in ["fixed", "open"].into_iter().enumerate() {
+            let (_, finding) = get_json(
+                &app,
+                &format!("/api/targets/{}/scans/plan/findings/{i}", target.id),
+            )
+            .await;
+            assert_eq!(finding["triage_state"], expected);
+        }
+        let (_, history) = get_json(
+            &app,
+            &format!("/api/targets/{}/scans/plan/findings/0/history", target.id),
+        )
+        .await;
+        assert_eq!(history[0]["scan_id"], "previous");
+        assert_eq!(history[0]["finding_index"], 1);
+
+        // A first manual export must work even when the latest scan omits the artifact.
+        store_snapshot(&state, &root, "empty", "2", &[]);
+        assert!(load_triage_file_checked(&root).unwrap().is_none());
+        assert_eq!(
+            post_json(&app, &token, "/api/triage/export", serde_json::json!({})).await,
+            StatusCode::OK,
+        );
+        let file = load_triage_file_checked(&root).unwrap().unwrap();
+        assert_eq!(file.decisions.len(), 1);
+        assert_eq!(file.decisions[0].path, name);
+        assert_eq!(file.decisions[0].rule_id, findings[0].id);
+        assert_eq!(
+            file.decisions[0].fingerprint,
+            compute_portable_fingerprint(&findings[0], &root)
+        );
+
+        let other_root = dir.path().join("other");
+        let mut reformatted = crate::advisory::scan_artifact(
+            &other_root.join(name),
+            serde_json::to_string_pretty(&plan).unwrap().as_bytes(),
+            &state.config.read(),
+        );
+        assert_ne!(findings[0].line, reformatted[0].line);
+        apply_triage_to_diags(&mut reformatted, &other_root, &file).unwrap();
+        assert_eq!(reformatted[0].triage_state, "fixed");
+        assert_eq!(reformatted[0].triage_note, "index added");
+        assert_eq!(reformatted[1].triage_state, "open");
+
+        let legacy =
+            crate::server::models::legacy_advisory_fingerprint(&findings[0].id, name).unwrap();
+        let mut file = file;
+        file.decisions
+            .push(crate::server::triage_sync::TriageDecision {
+                fingerprint: legacy,
+                state: "accepted_risk".into(),
+                note: String::new(),
+                rule_id: String::new(),
+                path: String::new(),
+            });
+        apply_triage_to_diags(&mut reformatted, &other_root, &file).unwrap();
+        assert_eq!(reformatted[0].triage_state, "fixed");
+        assert_eq!(reformatted[1].triage_state, "accepted_risk");
     }
 
     #[tokio::test]

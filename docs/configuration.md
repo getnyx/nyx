@@ -135,7 +135,7 @@ excluded_extensions = ["foo"]
 | `[advisory]` key | Type | Default | Effect |
 |---|---|---|---|
 | `database` | bool | `false` | Review per-item reads across all ten languages, SQL pagination, PostgreSQL migrations and workloads, and [saved PostgreSQL, MySQL and SQLite plans](features/advisory-scans.md#database) |
-| `infrastructure` | bool | `false` | Enable Terraform, Kubernetes, Dockerfile, and saved AWS utilization and transfer review |
+| `infrastructure` | bool | `false` | Enable Terraform, Kubernetes, Dockerfile, GitHub Actions, and saved AWS review |
 | `performance` | string or bool | `"auto"` | Use high-confidence source checks. `"full"` or `true` adds the full review, saved Cargo reports and [CPU profiles](features/advisory-scans.md#measured-cpu-profiles). `"off"` or `false` skips performance analysis. |
 | `apis` | bool | `false` | Enable OpenAPI contract and consumer compatibility review |
 
@@ -176,7 +176,7 @@ See [advisory scans](features/advisory-scans.md).
 | `require_git_to_read_vcsignore` | bool | `true` | Require a Git repository for Git-specific ignore rules |
 | `one_file_system` | bool | `false` | Don't cross filesystem boundaries |
 | `follow_symlinks` | bool | `false` | Follow symbolic links |
-| `scan_hidden_files` | bool | `false` | Scan dot-files |
+| `scan_hidden_files` | bool | `false` | Scan dot-files. Infrastructure review also discovers `.github/workflows` by default. |
 | `include_nonprod` | bool | `false` | Keep original severity for test/vendor paths |
 | `enable_state_analysis` | bool | `true` | Enable resource lifecycle + auth state analysis. Detects use-after-close, double-close, resource leaks (per-function scope), and unauthenticated access. Runs in `full`, `cfg`, and `taint` modes. |
 | `enable_auth_analysis` | bool | `true` | Enable auth-state analysis within the state engine. Framework authorization checks are configured separately under `[analysis.languages.<slug>.auth]`. |

@@ -208,6 +208,16 @@ pub(super) const SCHEMA: &str = r#"
             note TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS triage_sites (
+            scan_root TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            portable_fingerprint TEXT NOT NULL,
+            windows_fingerprint TEXT,
+            rule_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            PRIMARY KEY (scan_root, fingerprint)
+        ) WITHOUT ROWID;
+
         CREATE TABLE IF NOT EXISTS triage_audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             fingerprint TEXT NOT NULL,

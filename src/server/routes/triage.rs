@@ -1,10 +1,8 @@
 use crate::commands::scan::Diag;
-use crate::database::index::Indexer;
+use crate::database::index::{Indexer, TriageSite};
 use crate::server::app::AppState;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::models::{
-    TriageKeys, compute_fingerprint, finding_from_diag, is_valid_triage_state,
-};
+use crate::server::models::{TriageKeys, compute_fingerprint, is_valid_triage_state};
 use crate::server::routes::findings::load_latest_for_root;
 use crate::server::routes::targets::resolve_target_root;
 use axum::extract::{Query, State};
@@ -12,7 +10,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -95,17 +94,13 @@ async fn set_triage(
         Indexer::from_pool("_triage", &pool).map_err(|e| ApiError::internal(e.to_string()))?;
     ensure_exclusive_triage_target(&state, &idx, &scan_root, body.target_id.as_deref())?;
 
-    let snapshot = if let Some(scan_id) = body.scan_id.as_deref() {
-        Some(super::scans::load_scan_findings(
-            &state, &scan_root, scan_id,
-        )?)
+    let findings = if let Some(scan_id) = body.scan_id.as_deref() {
+        super::scans::load_scan_findings(&state, &scan_root, scan_id)?
     } else {
-        None
+        load_latest_for_root(&state, &scan_root).findings
     };
 
     let Some(status) = body.state.as_deref() else {
-        let findings =
-            snapshot.unwrap_or_else(|| load_latest_for_root(&state, &scan_root).findings);
         let fingerprint = &body.fingerprints[0];
         let finding = findings
             .iter()
@@ -120,30 +115,29 @@ async fn set_triage(
         )
         .map_err(|e| ApiError::internal(e.to_string()))?;
         drop(idx);
-        auto_sync_to_file(&state, &scan_root, std::slice::from_ref(finding));
+        auto_sync_to_file(&state, &scan_root);
         return Ok(Json(serde_json::json!({ "updated": 1 })));
     };
 
-    if let Some(findings) = &snapshot {
-        let mut missing: std::collections::HashSet<_> =
-            body.fingerprints.iter().map(String::as_str).collect();
-        for diag in findings.iter() {
-            missing.remove(compute_fingerprint(diag).as_str());
-            if missing.is_empty() {
-                break;
-            }
+    let mut missing: HashSet<_> = body.fingerprints.iter().map(String::as_str).collect();
+    let mut sites = HashMap::new();
+    for diag in findings.iter() {
+        if missing.remove(compute_fingerprint(diag).as_str())
+            && let Some((fp, site)) = TriageSite::for_finding(diag, &scan_root).next()
+        {
+            sites.insert(fp, site);
         }
-        if !missing.is_empty() {
-            return Err(ApiError::not_found(
-                "A selected finding is absent from this scan.",
-            ));
+        if missing.is_empty() {
+            break;
         }
+    }
+    if body.scan_id.is_some() && !missing.is_empty() {
+        return Err(ApiError::not_found(
+            "A selected finding is absent from this scan.",
+        ));
     }
 
     let inherited = if body.note.is_none() {
-        let findings = snapshot
-            .clone()
-            .unwrap_or_else(|| load_latest_for_root(&state, &scan_root).findings);
         inherited_notes(&idx, &findings)?
     } else {
         HashMap::new()
@@ -160,11 +154,11 @@ async fn set_triage(
         } else {
             "set_state"
         },
+        (&scan_root, &sites),
     )?;
 
     drop(idx);
-    let reviewed = snapshot.as_deref().map(Vec::as_slice).unwrap_or_default();
-    auto_sync_to_file(&state, &scan_root, reviewed);
+    auto_sync_to_file(&state, &scan_root);
 
     Ok(Json(serde_json::json!({
         "updated": body.fingerprints.len(),
@@ -187,7 +181,7 @@ fn inherited_notes(idx: &Indexer, findings: &[Diag]) -> ApiResult<HashMap<String
     for diag in findings {
         if rules.is_empty()
             && diag.triage_note.is_empty()
-            && !crate::advisory::is_performance_rule(&diag.id)
+            && !crate::advisory::is_domain_rule(&diag.id)
         {
             continue;
         }
@@ -213,14 +207,16 @@ fn apply_decisions(
     state: &str,
     note: Option<&str>,
     action: &str,
+    (root, sites): (&Path, &HashMap<String, TriageSite>),
 ) -> ApiResult<()> {
     let findings = fingerprints.iter().map(|fp| {
         (
             fp.as_str(),
             inherited.get(fp).map(String::as_str).unwrap_or_default(),
+            sites.get(fp).map(|site| (root, site)),
         )
     });
-    idx.update_triage_states(findings, state, note, action)
+    idx.update_triage_states_with_sites(findings, state, note, action)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(())
 }
@@ -367,36 +363,40 @@ async fn add_suppression(
     } else {
         HashMap::new()
     };
-    let rule_id = idx
-        .upsert_suppression_rule(&body.by, &body.value, "suppressed", body.note.as_deref())
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let views: Vec<_> = findings
-        .iter()
-        .enumerate()
-        .map(|(i, d)| finding_from_diag(i, d))
-        .collect();
-
     // Find matching fingerprints
-    let matching_fps: Vec<String> = views
+    let mut sites = HashMap::new();
+    let matching_fps: Vec<String> = findings
         .iter()
-        .filter(|v| match body.by.as_str() {
-            "fingerprint" => TriageKeys::for_view(v).iter().any(|key| key == body.value),
-            "rule" => v.rule_id == body.value,
-            "rule_in_file" => {
-                let key = format!("{}:{}", v.rule_id, v.path);
-                key == body.value
-            }
-            "file" => v.path == body.value,
-            _ => false,
-        })
-        .map(|v| {
-            if body.by == "fingerprint" {
-                body.value.clone()
-            } else {
-                v.fingerprint.clone()
-            }
+        .filter_map(|diag| {
+            let mut pairs = TriageSite::for_finding(diag, &scan_root);
+            let matched = match body.by.as_str() {
+                "fingerprint" => pairs.find(|(fp, _)| *fp == body.value),
+                "rule" if diag.id == body.value => pairs.next(),
+                "rule_in_file" if format!("{}:{}", diag.id, diag.path) == body.value => {
+                    pairs.next()
+                }
+                "file" if diag.path == body.value => pairs.next(),
+                _ => None,
+            };
+            matched.map(|(fp, site)| {
+                sites.insert(fp.clone(), site);
+                fp
+            })
         })
         .collect();
+    let site = (body.by == "fingerprint")
+        .then(|| sites.get(&body.value))
+        .flatten()
+        .map(|site| (scan_root.as_path(), site));
+    let rule_id = idx
+        .upsert_suppression_rule_with_site(
+            &body.by,
+            &body.value,
+            "suppressed",
+            body.note.as_deref(),
+            site,
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let affected = matching_fps.len();
     if !matching_fps.is_empty() {
@@ -407,13 +407,13 @@ async fn add_suppression(
             "suppressed",
             body.note.as_deref(),
             "suppress_pattern",
+            (&scan_root, &sites),
         )?;
     }
-    drop(views);
 
     // Auto-sync to .nyx/triage.json
     drop(idx);
-    auto_sync_to_file(&state, &scan_root, &findings);
+    auto_sync_to_file(&state, &scan_root);
 
     Ok(Json(serde_json::json!({
         "rule_id": rule_id,
@@ -463,24 +463,22 @@ async fn remove_suppression(
 
     // Auto-sync to .nyx/triage.json
     drop(idx);
-    auto_sync_to_file(&state, &scan_root, &[]);
+    auto_sync_to_file(&state, &scan_root);
 
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 // ── Auto-sync helper ────────────────────────────────────────────────────────
 
-fn auto_sync_to_file(state: &AppState, scan_root: &std::path::Path, reviewed: &[Diag]) {
+fn auto_sync_to_file(state: &AppState, scan_root: &Path) {
     let sync_enabled = state.config.read().server.triage_sync;
     if !sync_enabled {
         return;
     }
     if let Some(pool) = state.db_pool_for(scan_root) {
-        // A scoped edit may refer to a site missing from the latest scan.
         let latest = load_latest_for_root(state, scan_root).findings;
-        let findings = latest.iter().chain(reviewed);
         if let Err(error) =
-            crate::server::triage_sync::save_current_triage(&pool, findings, scan_root)
+            crate::server::triage_sync::save_current_triage(&pool, latest.as_slice(), scan_root)
         {
             tracing::warn!(%error, "Failed to sync triage decisions");
         }

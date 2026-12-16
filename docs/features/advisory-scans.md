@@ -831,16 +831,32 @@ S3 or DynamoDB traffic that could use a gateway endpoint. See
 | Input | Findings |
 |---|---|
 | Kubernetes YAML or JSON manifest | Selectors that fail to match Pod labels, explicit selectors on CronJob job templates, invalid rollout settings, resource requests above limits, and port-declaring workloads without readiness probes |
-| `Dockerfile`, `Containerfile`, or a named variant | Explicit or locally inherited root defaults, shell-form startup commands, and npm dependency installs after a full-context copy |
+| `Dockerfile`, `Containerfile`, or a named variant | Explicit or locally inherited root defaults, secret-bearing ARG and ENV names, shell-form startup commands, and npm dependency installs after a full-context copy |
 
 For Helm, scan the rendered manifests. Kubernetes review handles multiple
 documents, built-in workload types, and saved API collections such as
 `DeploymentList`. Resource request and limit comparisons apply Kubernetes
 quantity rounding. Dockerfile review uses the instructions and the local
-stage graph. A project scan also checks local Compose build definitions for
-Dockerfiles whose default stage builds exclusively for WASI. Runtime user and
-startup recommendations are omitted for those builds. External base image
-settings require image metadata.
+stage graph. A project scan evaluates named stages selected by local Compose
+builds, including Dockerfiles with custom filenames. Runtime user and startup
+recommendations are omitted for builds proven to target WASI exclusively.
+External base image settings require image metadata. Root-user and secret-variable
+findings are MEDIUM and appear with the `ci` profile.
+
+## GitHub Actions
+
+With `--infrastructure`, Nyx discovers `.github/workflows/*.yml` and
+`.github/workflows/*.yaml` with the default hidden-file setting. It reports
+`permissions: write-all`, mutable remote action and reusable-workflow
+references, direct interpolation of recognized untrusted event fields in
+`run` scripts, and supported explicit checkout of untrusted revisions in
+`pull_request_target` or `workflow_run` jobs. Project scans also recognize
+action references covered by the workflow's local `actions.lock`. Remote
+reusable-workflow references still require a full commit SHA.
+
+```sh
+nyx scan . --infrastructure --profile ci --no-verify --format sarif
+```
 
 ## OpenAPI compatibility
 

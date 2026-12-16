@@ -628,7 +628,7 @@ pub fn compute_portable_fingerprint(d: &Diag, scan_root: &Path) -> String {
 }
 
 pub(crate) fn relative_path<'a>(d: &'a Diag, scan_root: &Path) -> Cow<'a, str> {
-    if !crate::advisory::is_performance_rule(&d.id) {
+    if !crate::advisory::is_domain_rule(&d.id) {
         // Preserve the existing portable fingerprints of unrelated rules.
         return Cow::Borrowed(
             d.path
@@ -649,10 +649,9 @@ pub(crate) fn relative_path<'a>(d: &'a Diag, scan_root: &Path) -> Cow<'a, str> {
     }
 }
 
-/// Performance advisories previously had no source, sink or function evidence.
-/// The resulting file-wide key remains a read fallback, never a new site's ID.
-pub(crate) fn legacy_performance_fingerprint(rule_id: &str, path: &str) -> Option<String> {
-    crate::advisory::is_performance_rule(rule_id).then(|| {
+/// Advisories previously used a file-wide key when no flow evidence was available.
+pub(crate) fn legacy_advisory_fingerprint(rule_id: &str, path: &str) -> Option<String> {
+    crate::advisory::is_domain_rule(rule_id).then(|| {
         blake3::hash(format!("{rule_id}\0{path}\0\0\0").as_bytes())
             .to_hex()
             .to_string()
@@ -676,10 +675,9 @@ pub(crate) struct TriageKeys {
 
 impl TriageKeys {
     fn new(primary: String, rule: &str, path: &str, line: usize, col: usize) -> Self {
-        let legacy = legacy_performance_fingerprint(rule, path);
-        let location = legacy
-            .as_ref()
-            .map(|_| location_fingerprint(rule, path, line, col))
+        let legacy = legacy_advisory_fingerprint(rule, path);
+        let location = crate::advisory::is_performance_rule(rule)
+            .then(|| location_fingerprint(rule, path, line, col))
             .filter(|key| *key != primary);
         Self {
             primary,
@@ -701,7 +699,7 @@ impl TriageKeys {
     pub(crate) fn portable_read_keys(
         d: &Diag,
         root: &Path,
-    ) -> impl Iterator<Item = (String, Option<String>)> {
+    ) -> impl Iterator<Item = (String, Option<String>)> + use<> {
         let path = relative_path(d, root);
         let keys = Self::at_path(d, &path);
         let mut windows = (keys.legacy.is_some() && !path.contains('\\'))
@@ -759,17 +757,22 @@ impl TriageKeys {
 }
 
 fn fingerprint_at_path(d: &Diag, path: &str) -> String {
-    // Category changes between automatic and full review. Use rule metadata
-    // so both share a decision, and database rules retain their old identity.
-    if crate::advisory::is_performance_rule(&d.id) {
-        if d.finding_id.is_empty() {
-            // Earlier snapshots and saved reports have no function-relative ID.
-            return location_fingerprint(&d.id, path, d.line, d.col);
+    // Rule metadata keeps the same site key across review modes. JSON pointers
+    // distinguish findings in structured artifacts even after reformatting.
+    if crate::advisory::is_domain_rule(&d.id) {
+        if !d.finding_id.is_empty() {
+            let input = format!("{}\0{path}\0site\0{}", d.id, d.finding_id);
+            return blake3::hash(input.as_bytes()).to_hex().to_string();
         }
-        let input = format!("{}\0{path}\0site\0{}", d.id, d.finding_id);
-        return blake3::hash(input.as_bytes()).to_hex().to_string();
+        if !crate::advisory::is_performance_rule(&d.id)
+            && let Some((_, pointer)) = d.labels.iter().find(|(key, _)| key == "JSON pointer")
+        {
+            let input = format!("{}\0{path}\0pointer\0{pointer}", d.id);
+            return blake3::hash(input.as_bytes()).to_hex().to_string();
+        }
+        return location_fingerprint(&d.id, path, d.line, d.col);
     }
-    // Preserve the existing evidence-based identity for all other rules.
+    // Preserve the existing evidence-based identity for scanner rules.
     let sink_snippet = d
         .evidence
         .as_ref()

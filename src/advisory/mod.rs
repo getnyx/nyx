@@ -10,6 +10,7 @@ mod cloud_transfer;
 mod cloud_utilization;
 mod compose;
 mod dockerfile;
+pub(crate) mod github_workflow;
 mod index_usage;
 mod json_location;
 mod kubernetes;
@@ -1104,7 +1105,7 @@ const RULES: &[(&str, &str, &str, Review)] = &[
         Review::Infrastructure,
     ),
     (
-        "docker.runtime.root_user",
+        dockerfile::ROOT_USER,
         "Docker image defaults to the root user",
         "dockerfile",
         Review::Infrastructure,
@@ -1119,6 +1120,36 @@ const RULES: &[(&str, &str, &str, Review)] = &[
         "docker.build.dependency_cache",
         "Docker dependency install follows a full-context copy",
         "dockerfile",
+        Review::Infrastructure,
+    ),
+    (
+        dockerfile::SECRET_VARIABLE,
+        "Docker build uses a secret-bearing ARG or ENV",
+        "dockerfile",
+        Review::Infrastructure,
+    ),
+    (
+        github_workflow::WRITE_ALL,
+        "GitHub Actions token has unrestricted write permissions",
+        "github-actions",
+        Review::Infrastructure,
+    ),
+    (
+        github_workflow::MUTABLE_REFERENCE,
+        "GitHub Actions dependency uses a mutable reference",
+        "github-actions",
+        Review::Infrastructure,
+    ),
+    (
+        github_workflow::UNTRUSTED_SCRIPT,
+        "GitHub Actions script interpolates untrusted input",
+        "github-actions",
+        Review::Infrastructure,
+    ),
+    (
+        github_workflow::UNTRUSTED_CHECKOUT,
+        "Privileged GitHub Actions workflow checks out untrusted code",
+        "github-actions",
         Review::Infrastructure,
     ),
     (
@@ -1238,7 +1269,7 @@ pub(crate) fn rule_availability(id: &str, cfg: &Config) -> Option<(bool, &'stati
         {
             return Some((false, "scanner.mode"));
         }
-        if Severity::Low > cfg.scanner.min_severity {
+        if rule_severity(id) > cfg.scanner.min_severity {
             return Some((false, "scanner.min_severity"));
         }
     }
@@ -1290,17 +1321,18 @@ pub(crate) fn scan_source(
     lang: &str,
     cfg: &Config,
 ) -> Vec<Diag> {
-    if Severity::Low > cfg.scanner.min_severity {
-        return Vec::new();
-    }
     let mut findings = Vec::new();
     if cfg.advisory.infrastructure
+        && Severity::Medium <= cfg.scanner.min_severity
         && path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_dockerfile)
     {
         findings.extend(dockerfile::scan(path, bytes));
+    }
+    if Severity::Low > cfg.scanner.min_severity {
+        return enabled_findings(findings, cfg);
     }
     if cfg.advisory.database {
         findings.extend(query_loops::scan(root, bytes, path, lang));
@@ -1329,12 +1361,20 @@ pub(crate) fn scan_source(
 }
 
 pub(crate) fn scan_artifact(path: &Path, bytes: &[u8], cfg: &Config) -> Vec<Diag> {
-    if Severity::Low > cfg.scanner.min_severity {
-        return Vec::new();
-    }
     let Some(file) = path.file_name().and_then(|file| file.to_str()) else {
         return Vec::new();
     };
+    if cfg.advisory.infrastructure {
+        if github_workflow::is_workflow(path) {
+            return enabled_findings(github_workflow::scan(path, bytes), cfg);
+        }
+        if Severity::Medium <= cfg.scanner.min_severity && is_dockerfile(file) {
+            return enabled_findings(dockerfile::scan(path, bytes), cfg);
+        }
+    }
+    if Severity::Low > cfg.scanner.min_severity {
+        return Vec::new();
+    }
     if let Some(scan) = saved_artifact_scanner(file, &cfg.advisory) {
         return enabled_findings(scan(path, bytes), cfg);
     }
@@ -1342,9 +1382,6 @@ pub(crate) fn scan_artifact(path: &Path, bytes: &[u8], cfg: &Config) -> Vec<Diag
         && let Some(engine) = sql_queries::Engine::for_path(path)
     {
         return enabled_findings(sql_queries::scan(path, engine, bytes), cfg);
-    }
-    if cfg.advisory.infrastructure && is_dockerfile(file) {
-        return enabled_findings(dockerfile::scan(path, bytes), cfg);
     }
     if cfg.advisory.infrastructure
         && path.extension().is_some_and(|ext| {
@@ -1410,7 +1447,12 @@ pub(crate) fn artifact_size_limit_diagnostic(
     max_file_size_mb: u64,
     cfg: &AdvisoryConfig,
 ) -> Option<Diag> {
-    saved_artifact_scanner(path.file_name()?.to_str()?, cfg)?;
+    let file = path.file_name()?.to_str()?;
+    if saved_artifact_scanner(file, cfg).is_none()
+        && !(cfg.infrastructure && (is_dockerfile(file) || github_workflow::is_workflow(path)))
+    {
+        return None;
+    }
     Some(diagnostic(
         path,
         1,
@@ -1457,22 +1499,15 @@ pub(crate) fn add_project_advisories(
     snapshot: Option<PostgresSummarySnapshot<'_>>,
 ) -> NyxResult<()> {
     findings.extend(scan_postgres(files, cfg, index, snapshot)?);
-    if cfg.advisory.infrastructure && Severity::Low <= cfg.scanner.min_severity {
-        findings.extend(enabled_findings(scan_terraform_source(files, index)?, cfg));
-        // Runtime findings are cached by Dockerfile. Apply project platform
-        // context to the assembled results on each scan.
-        if findings
-            .iter()
-            .any(|finding| dockerfile::is_runtime_rule(&finding.id))
-        {
-            let wasi_builds = compose::wasi_only_dockerfiles(files);
-            if !wasi_builds.is_empty() {
-                findings.retain(|finding| {
-                    !dockerfile::is_runtime_rule(&finding.id)
-                        || !std::fs::canonicalize(&finding.path)
-                            .is_ok_and(|path| wasi_builds.contains(&path))
-                });
-            }
+    if cfg.advisory.infrastructure {
+        if Severity::Low <= cfg.scanner.min_severity {
+            findings.extend(enabled_findings(scan_terraform_source(files, index)?, cfg));
+        }
+        if Severity::Medium <= cfg.scanner.min_severity {
+            // Compose selections and dependency locks can change without
+            // changing the cached Dockerfile or workflow.
+            dockerfile::apply_compose_builds(findings, files, cfg);
+            github_workflow::apply_dependency_locks(findings, files);
         }
     }
     Ok(())
@@ -1541,6 +1576,7 @@ fn scan_postgres(
         .iter()
         .filter(|path| {
             sql_queries::Engine::for_path(path) == Some(sql_queries::Engine::Unspecified)
+                && postgres::FileKind::of(&path.to_string_lossy()).is_some()
         })
         .collect();
     paths.sort_unstable();
@@ -1685,8 +1721,22 @@ fn collect_sql_calls(
 }
 
 fn enabled_findings(mut findings: Vec<Diag>, cfg: &Config) -> Vec<Diag> {
-    findings.retain(|finding| !cfg.analysis.disabled_rules.contains(&finding.id));
+    findings.retain(|finding| {
+        finding.severity <= cfg.scanner.min_severity
+            && !cfg.analysis.disabled_rules.contains(&finding.id)
+    });
     findings
+}
+
+fn rule_severity(id: &str) -> Severity {
+    match id {
+        github_workflow::UNTRUSTED_CHECKOUT | github_workflow::UNTRUSTED_SCRIPT => Severity::High,
+        dockerfile::ROOT_USER
+        | dockerfile::SECRET_VARIABLE
+        | github_workflow::WRITE_ALL
+        | github_workflow::MUTABLE_REFERENCE => Severity::Medium,
+        _ => Severity::Low,
+    }
 }
 
 pub(crate) fn diagnostic(
@@ -1697,13 +1747,18 @@ pub(crate) fn diagnostic(
     confidence: Confidence,
     message: impl Into<String>,
 ) -> Diag {
+    let severity = rule_severity(id);
     Diag {
         path: path.to_string_lossy().into_owned(),
         line,
         col,
-        severity: Severity::Low,
+        severity,
         id: id.into(),
-        category: FindingCategory::Quality,
+        category: if severity == Severity::Low {
+            FindingCategory::Quality
+        } else {
+            FindingCategory::Security
+        },
         path_validated: false,
         guard_kind: None,
         message: Some(message.into()),

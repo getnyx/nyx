@@ -24,6 +24,7 @@ pub use files::IssueRow;
 pub(crate) use files::Pass2File;
 pub use scans::ScanRecord;
 pub use schema::SCHEMA_VERSION;
+pub(crate) use triage::TriageSite;
 pub use triage::{AuditEntry, SuppressionRule};
 pub(crate) use write_queue::{IndexWriteQueue, IndexWriteSender};
 

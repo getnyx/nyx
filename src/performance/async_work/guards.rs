@@ -122,18 +122,21 @@ impl Guard {
                 guard.condition(parent.child_by_field_name("left")?, sense, bytes, &actual)?;
                 continue;
             }
-            if parent
-                .parent()
-                .is_some_and(|p| p.kind() == "statement_block")
+            if let Some(block) = parent.parent()
+                && matches!(block.kind(), "block" | "statement_block")
             {
                 for previous in
                     std::iter::successors(parent.prev_named_sibling(), Node::prev_named_sibling)
                         .take(32)
                 {
                     if previous.kind() == "if_statement"
-                        && previous.child_by_field_name("alternative").is_none()
                         && let Some(branch) = previous.child_by_field_name("consequence")
-                        && super::super::ecma::exits(branch)
+                        && if block.kind() == "block" {
+                            python_exits(branch)
+                        } else {
+                            previous.child_by_field_name("alternative").is_none()
+                                && super::super::ecma::exits(branch)
+                        }
                     {
                         guard.condition(
                             previous.child_by_field_name("condition")?,
@@ -218,4 +221,17 @@ impl Guard {
         }
         Some(outer)
     }
+}
+
+fn python_exits(branch: Node<'_>) -> bool {
+    // An exit in a nested statement can be conditional or apply only to its
+    // own loop. Direct exits govern the remaining statements in this block.
+    branch.kind() == "block"
+        && !branch.has_error()
+        && children(branch).any(|statement| {
+            matches!(
+                statement.kind(),
+                "return_statement" | "raise_statement" | "break_statement" | "continue_statement"
+            )
+        })
 }

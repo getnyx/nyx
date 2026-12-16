@@ -7,7 +7,15 @@ use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 use yaml_rust2::{Yaml, YamlLoader};
 
-pub(super) fn wasi_only_dockerfiles(paths: &[PathBuf]) -> HashSet<PathBuf> {
+#[derive(Default)]
+pub(super) struct Builds {
+    pub(super) wasi_only: HashSet<PathBuf>,
+    /// Stages selected by local builds, keyed by canonical Dockerfile path.
+    /// An empty name designates the default stage.
+    pub(super) targets: HashMap<PathBuf, HashSet<String>>,
+}
+
+pub(super) fn resolve_builds(paths: &[PathBuf]) -> Builds {
     let mut projects: HashMap<PathBuf, Vec<(&Path, FileKind)>> = HashMap::new();
     for path in paths {
         let Some(kind) = FileKind::classify(path) else {
@@ -25,6 +33,7 @@ pub(super) fn wasi_only_dockerfiles(paths: &[PathBuf]) -> HashSet<PathBuf> {
     let mut builds = HashMap::<PathBuf, bool>::new();
     let mut unresolved = Vec::new();
     let mut references = Vec::new();
+    let mut targets = HashMap::<PathBuf, HashSet<String>>::new();
     for (directory, mut files) in projects {
         files.sort_unstable();
         files.dedup();
@@ -69,12 +78,19 @@ pub(super) fn wasi_only_dockerfiles(paths: &[PathBuf]) -> HashSet<PathBuf> {
         if review.unresolved {
             unresolved.push(directory);
         }
+        merge_targets(&mut targets, review.targets);
         references.extend(review.references);
     }
-    if !references.is_empty() && builds.values().any(|&wasi_only| wasi_only) {
-        veto_references(paths, references, &mut builds, &mut unresolved);
+    if !references.is_empty() {
+        resolve_references(
+            paths,
+            references,
+            &mut builds,
+            &mut unresolved,
+            &mut targets,
+        );
     }
-    builds
+    let wasi_only = builds
         .into_iter()
         .filter(|(path, wasi_only)| {
             *wasi_only
@@ -83,14 +99,31 @@ pub(super) fn wasi_only_dockerfiles(paths: &[PathBuf]) -> HashSet<PathBuf> {
                     .any(|directory| path.starts_with(directory))
         })
         .map(|(path, _)| path)
-        .collect()
+        .collect();
+    targets.retain(|path, names| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| !super::is_dockerfile(name))
+            || names.iter().any(|name| !name.is_empty())
+    });
+    Builds { wasi_only, targets }
 }
 
-fn veto_references(
+fn merge_targets(
+    existing: &mut HashMap<PathBuf, HashSet<String>>,
+    incoming: HashMap<PathBuf, HashSet<String>>,
+) {
+    for (file, targets) in incoming {
+        existing.entry(file).or_default().extend(targets);
+    }
+}
+
+fn resolve_references(
     paths: &[PathBuf],
     mut references: Vec<Reference>,
     builds: &mut HashMap<PathBuf, bool>,
     unresolved: &mut Vec<PathBuf>,
+    targets: &mut HashMap<PathBuf, HashSet<String>>,
 ) {
     let inventory: HashSet<_> = paths
         .iter()
@@ -164,6 +197,7 @@ fn veto_references(
         if review.unresolved || incomplete || files.len() > 1 {
             unresolved.push(directory);
         }
+        merge_targets(targets, review.targets);
         references.extend(review.references);
     }
 }
@@ -183,6 +217,9 @@ struct ExtendedBuild {
     context: Option<(PathBuf, Yaml)>,
     dockerfile: Option<Yaml>,
     inline: Option<Yaml>,
+    target: Option<Yaml>,
+    platform: Option<Yaml>,
+    build_platforms: Vec<Yaml>,
 }
 
 impl ExtendedBuild {
@@ -193,10 +230,20 @@ impl ExtendedBuild {
             context: None,
             dockerfile: None,
             inline: None,
+            target: None,
+            platform: None,
+            build_platforms: Vec::new(),
         }
     }
 
-    fn inherit(&mut self, directory: &Path, build: &Yaml) {
+    fn inherit(&mut self, directory: &Path, service: &Yaml) {
+        let build = &service["build"];
+        if self.platform.is_none() && !absent(&service["platform"]) {
+            self.platform = Some(service["platform"].clone());
+        }
+        if !absent(&build["platforms"]) && !self.build_platforms.contains(&build["platforms"]) {
+            self.build_platforms.push(build["platforms"].clone());
+        }
         self.declared |= !absent(build);
         let context = context_field(build);
         if self.context.is_none() && !absent(context) {
@@ -207,6 +254,9 @@ impl ExtendedBuild {
         }
         if self.inline.is_none() && !absent(&build["dockerfile_inline"]) {
             self.inline = Some(build["dockerfile_inline"].clone());
+        }
+        if self.target.is_none() && !absent(&build["target"]) {
+            self.target = Some(build["target"].clone());
         }
     }
 }
@@ -435,6 +485,7 @@ fn check_yaml_budget(source: &str) -> Option<Vec<(usize, usize)>> {
 #[derive(Default)]
 struct Review {
     builds: HashMap<PathBuf, bool>,
+    targets: HashMap<PathBuf, HashSet<String>>,
     unresolved: bool,
     references: Vec<Reference>,
 }
@@ -528,7 +579,7 @@ impl Review {
             return;
         }
         self.includes(directory, &doc["include"]);
-        build.inherit(directory, &service["build"]);
+        build.inherit(directory, service);
         self.veto_inherited_service(directory, &[doc], extends, build);
     }
 
@@ -541,7 +592,7 @@ impl Review {
             .flat_map(|services| services.values())
         {
             let mut variant = build.clone();
-            variant.inherit(directory, &service["build"]);
+            variant.inherit(directory, service);
             self.veto_extended_build(&variant);
         }
     }
@@ -557,7 +608,13 @@ impl Review {
         let dockerfile = build.dockerfile.as_ref().unwrap_or(&Yaml::BadValue);
         let inline = build.inline.as_ref().unwrap_or(&Yaml::BadValue);
         if let Some(path) = self.dockerfile_path(directory, context, dockerfile, inline) {
-            self.builds.insert(path, false);
+            self.builds.insert(path.clone(), false);
+            let platform = build.platform.as_ref().unwrap_or(&Yaml::BadValue);
+            self.record_build_target(
+                path,
+                build.target.as_ref().unwrap_or(&Yaml::BadValue),
+                wasi_platforms(platform, &build.build_platforms),
+            );
         }
     }
 
@@ -605,7 +662,7 @@ impl Review {
                 let (build, extends) = paths
                     .entry(name)
                     .or_insert_with(|| (ExtendedBuild::new(directory), &Yaml::BadValue));
-                build.inherit(directory, &service["build"]);
+                build.inherit(directory, service);
                 *extends = prefer(&service["extends"], extends);
             }
         }
@@ -629,8 +686,8 @@ impl Review {
                 continue;
             }
             let mut build = ExtendedBuild::new(directory);
-            build.inherit(directory, &overlay["build"]);
-            build.inherit(directory, &base["build"]);
+            build.inherit(directory, overlay);
+            build.inherit(directory, base);
             self.veto_inherited_service(directory, documents, extends, build);
             inherited_build = true;
         }
@@ -661,7 +718,7 @@ impl Review {
             let mut parent = &Yaml::BadValue;
             for doc in documents.iter().rev() {
                 let service = &doc["services"][name];
-                build.inherit(directory, &service["build"]);
+                build.inherit(directory, service);
                 parent = prefer(&service["extends"], parent);
             }
             extends = parent;
@@ -696,13 +753,31 @@ impl Review {
         };
         let target = prefer(&primary["target"], &secondary["target"]);
         let platform = prefer(&base["platform"], &overlay["platform"]);
-        let wasi_only = absent(inline)
-            && literal_or_default(target, "") == Some("")
-            && wasi_platforms(platform, &primary["platforms"], &secondary["platforms"]);
+        let wasi_platform =
+            wasi_platforms(platform, [&primary["platforms"], &secondary["platforms"]]);
+        let wasi_only =
+            absent(inline) && literal_or_default(target, "") == Some("") && wasi_platform;
         self.builds
-            .entry(dockerfile)
+            .entry(dockerfile.clone())
             .and_modify(|prior| *prior &= wasi_only)
             .or_insert(wasi_only);
+        self.record_build_target(dockerfile, target, wasi_platform);
+    }
+
+    fn record_build_target(&mut self, dockerfile: PathBuf, target: &Yaml, wasi_only: bool) {
+        if !wasi_only {
+            let targets = self.targets.entry(dockerfile).or_default();
+            if let Some(name) = literal_or_default(target, "") {
+                targets.insert(name.to_ascii_lowercase());
+            }
+        } else if dockerfile
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| !super::is_dockerfile(name))
+        {
+            // A nonstandard pathname still needs build-time checks for WASI.
+            self.targets.entry(dockerfile).or_default();
+        }
     }
 
     fn dockerfile_path(
@@ -816,11 +891,11 @@ fn literal_or_default<'a>(value: &'a Yaml, default: &'a str) -> Option<&'a str> 
     value.as_str().filter(|text| !text.contains('$'))
 }
 
-fn wasi_platforms(platform: &Yaml, base: &Yaml, overlay: &Yaml) -> bool {
+fn wasi_platforms<'a>(platform: &Yaml, builds: impl IntoIterator<Item = &'a Yaml>) -> bool {
     let Some(service) = literal_or_default(platform, "") else {
         return false;
     };
-    let mut targets = [base, overlay]
+    let mut targets = builds
         .into_iter()
         .filter(|value| !absent(value))
         .map(Yaml::as_vec);
@@ -875,7 +950,8 @@ mod tests {
                 path
             })
             .collect();
-        wasi_only_dockerfiles(&paths)
+        resolve_builds(&paths)
+            .wasi_only
             .iter()
             .map(|path| path.strip_prefix(&directory).unwrap().display().to_string())
             .collect()

@@ -28,7 +28,7 @@ fn site(path: &Path, line: usize, col: usize) -> Diag {
 }
 
 #[test]
-fn location_fallback_includes_column_and_only_changes_performance_rules() {
+fn location_fallback_includes_column_and_preserves_non_advisory_keys() {
     let root = Path::new("/project");
     let mut first = site(root, 10, 1);
     let mut second = site(root, 10, 18);
@@ -36,6 +36,7 @@ fn location_fallback_includes_column_and_only_changes_performance_rules() {
         SLEEP,
         "perf.python.http_missing_timeout",
         "perf.rust.redundant_buffer_clone",
+        "perf.django.query_in_loop",
     ] {
         first.id = id.into();
         second.id = id.into();
@@ -46,12 +47,11 @@ fn location_fallback_includes_column_and_only_changes_performance_rules() {
             compute_portable_fingerprint(&second, root)
         );
     }
-    for id in ["perf.django.query_in_loop", "rs.quality.unwrap"] {
-        first.id = id.into();
-        second.id = id.into();
-        assert_eq!(compute_fingerprint(&first), file_key(id, &first.path));
-        assert_eq!(compute_fingerprint(&first), compute_fingerprint(&second));
-    }
+    let id = "rs.quality.unwrap";
+    first.id = id.into();
+    second.id = id.into();
+    assert_eq!(compute_fingerprint(&first), file_key(id, &first.path));
+    assert_eq!(compute_fingerprint(&first), compute_fingerprint(&second));
 }
 
 #[test]

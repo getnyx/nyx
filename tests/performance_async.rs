@@ -368,6 +368,84 @@ async def report():
 }
 
 #[test]
+fn python_early_exits_guard_only_work_that_follows_in_the_same_block() {
+    let helpers = r#"from time import sleep
+
+def pause(enabled):
+    if not enabled:
+        prepare()
+        return
+    sleep(1)
+
+def forward(enabled):
+    if not enabled:
+        raise ValueError()
+    pause(True)
+
+def nested(enabled):
+    for _ in range(1):
+        if not enabled:
+            break
+    sleep(1)
+
+def conditional(enabled, stop):
+    if not enabled:
+        if stop:
+            return
+    sleep(1)
+
+def overwritten(enabled):
+    enabled = True
+    if not enabled:
+        return
+    sleep(1)
+"#;
+    let drivers = r#"async def disabled():
+    pause(False)
+    forward(False)
+
+async def enabled():
+    pause(True)
+
+async def after_loop():
+    nested(False)
+
+async def may_continue():
+    conditional(False, False)
+
+async def changed_parameter():
+    overwritten(False)
+"#;
+    let expected = [6, 9, 12, 15];
+    let check = |report: Value, offset| {
+        let mut lines: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["line"].as_u64().unwrap())
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected.map(|line| line + offset), "{report}");
+    };
+    let app = Project::new(&format!("{helpers}{drivers}"));
+    for flags in [FULL, &["--performance", "--mode", "ast"]] {
+        check(
+            app.check("off", flags, &[SLEEP; 4]),
+            helpers.lines().count() as u64,
+        );
+    }
+
+    app.write("helpers.py", helpers);
+    app.write(
+        "driver.py",
+        &format!("from helpers import pause, forward, nested, conditional, overwritten\n{drivers}"),
+    );
+    for index in ["off", "auto", "auto"] {
+        check(app.check(index, FULL, &[SLEEP; 4]), 1);
+    }
+}
+
+#[test]
 fn sync_factory_runs_before_its_future_is_awaited() {
     let app =
         Project::new("from helpers import factory\nasync def run():\n    return await factory()\n");

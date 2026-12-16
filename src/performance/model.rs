@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
-pub const MODEL_VERSION: u16 = 17;
+pub const MODEL_VERSION: u16 = 18;
 
 /// Async behavior requires an execution witness. An async declaration or
 /// an unpolled future alone is insufficient.

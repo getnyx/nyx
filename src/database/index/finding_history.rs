@@ -1,6 +1,7 @@
 //! Finding presence in completed scan snapshots. A scan-local position is only
 //! a link target. Across scans we use the same fingerprint as Compare.
 use super::Indexer;
+use super::scans::ADVISORY_SITE_INDEX;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
 use crate::server::models::compute_fingerprint;
@@ -25,8 +26,8 @@ pub(crate) struct HistoryCell {
 struct HistoryScan {
     id: String,
     started_at: Option<String>,
-    // No rows means a pre-index snapshot. Nonempty older indexes start at
-    // zero, while site-aware indexes include the -1 sentinel.
+    // No rows means a pre-index snapshot. Older indexes start at zero or use
+    // -1, which marked indexes with distinct sites for performance rules.
     first_index: Option<i64>,
 }
 
@@ -124,11 +125,14 @@ impl Indexer {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Older snapshots either have no index or group all performance sites
-        // in a file. Only those comparisons need the viewed diagnostic.
+        // Comparisons with an older index may need the viewed diagnostic to
+        // recover its site rather than relying on the saved file-wide key.
         let live_diags = live.map(|(_, diags)| diags);
         let saved_diag = if live_diags.is_none()
-            && (first_index != Some(-1) || prior.iter().any(|s| s.first_index != Some(-1)))
+            && (first_index != Some(ADVISORY_SITE_INDEX)
+                || prior
+                    .iter()
+                    .any(|s| s.first_index != Some(ADVISORY_SITE_INDEX)))
         {
             let (size, count, json): (Option<i64>, Option<i64>, Option<String>) = tx.query_row(
                 "SELECT octet_length(findings_json), finding_count + COALESCE(performance_count, 0),
@@ -177,29 +181,36 @@ impl Indexer {
         prior.reverse();
         let mut cells = Vec::with_capacity(prior.len() + 1);
         for scan in prior.into_iter().chain([anchor]) {
-            let needs_site = scan.first_index == Some(0)
-                && diag.is_some_and(|d| crate::advisory::is_performance_rule(&d.id));
-            let matches =
-                if diag.is_none() && (scan.first_index == Some(0) || first_index == Some(0)) {
-                    // Without the viewed diagnostic we cannot tell if an older
-                    // indexed key represents a whole file or this specific site.
-                    None
-                } else if scan.first_index.is_some() && !needs_site {
-                    Some(tx.query_row(
-                        "SELECT COUNT(*), MIN(finding_index) FROM scan_finding_fingerprints
+            let needs_site = diag.is_some_and(|d| match scan.first_index {
+                Some(0) => crate::advisory::is_domain_rule(&d.id),
+                Some(-1) => {
+                    crate::advisory::is_domain_rule(&d.id)
+                        && !crate::advisory::is_performance_rule(&d.id)
+                }
+                _ => false,
+            });
+            let matches = if diag.is_none()
+                && (matches!(scan.first_index, Some(0 | -1)) || matches!(first_index, Some(0 | -1)))
+            {
+                // Without the viewed diagnostic we cannot tell if an older
+                // indexed key represents a whole file or this specific site.
+                None
+            } else if scan.first_index.is_some() && !needs_site {
+                Some(tx.query_row(
+                    "SELECT COUNT(*), MIN(finding_index) FROM scan_finding_fingerprints
                      WHERE scan_id = ?1 AND fingerprint = ?2",
-                        params![scan.id, fingerprint],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?)
-                } else if let Some(diags) = live_diags.filter(|_| scan.id == scan_id) {
-                    let count = diags
-                        .iter()
-                        .filter(|d| compute_fingerprint(d) == fingerprint)
-                        .count();
-                    Some((count as i64, Some(sql_index)))
-                } else {
-                    legacy_matches(&tx, &scan.id, diag, &fingerprint)?
-                };
+                    params![scan.id, fingerprint],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            } else if let Some(diags) = live_diags.filter(|_| scan.id == scan_id) {
+                let count = diags
+                    .iter()
+                    .filter(|d| compute_fingerprint(d) == fingerprint)
+                    .count();
+                Some((count as i64, Some(sql_index)))
+            } else {
+                legacy_matches(&tx, &scan.id, diag, &fingerprint)?
+            };
             cells.push(scan.cell(matches));
         }
         // If the viewed scan itself has duplicates, a prior occurrence cannot

@@ -805,13 +805,8 @@ pub fn handle(
         }
         cfg
     };
-    // Exceptions need the complete set of findings to check for ambiguous
-    // fingerprints. Apply the CLI limit after filtering suppressed findings.
-    let deferred_limit = if resolved_config.policy.exceptions.is_empty() {
-        None
-    } else {
-        resolved_config.output.max_results.take()
-    };
+    // Apply the CLI limit after policy and visibility filters have run.
+    let deferred_limit = resolved_config.output.max_results.take();
     let config = &resolved_config;
 
     let is_machine = format == OutputFormat::Json || format == OutputFormat::Sarif;
@@ -887,9 +882,7 @@ pub fn handle(
             };
             (diags, surface_map)
         };
-    if let Some(limit) = deferred_limit {
-        resolved_config.output.max_results = Some(limit);
-    }
+    resolved_config.output.max_results = deferred_limit;
     let config = &resolved_config;
 
     // Print the Preview-tier banner to stderr once, after file enumeration
@@ -948,7 +941,7 @@ pub fn handle(
     // never enter LOW budgets, verification, baselines, chains or CI gates.
     let mut performance = separate_performance(&mut diags);
     // ── Prioritization: category filter, rollup, LOW budgets ─────────
-    let stats = prioritize(&mut diags, &config.output, show_instances);
+    let mut stats = prioritize(&mut diags, &config.output, show_instances);
 
     tracing::debug!("Emitting {:?} issues (post-filter).", diags.len());
 
@@ -1080,11 +1073,12 @@ pub fn handle(
         &chains,
         config.output.show_chain_constituents,
     );
-    if diags_for_output.is_empty() {
-        diags_for_output = performance;
-    } else {
-        diags_for_output.append(&mut performance);
+    if let Some(max) = config.output.max_results {
+        let before = performance.len();
+        performance.truncate((max as usize).saturating_sub(diags_for_output.len()));
+        stats.max_results_dropped += before - performance.len();
     }
+    diags_for_output.append(&mut performance);
 
     let mut profiles = cpu_out.into_inner().unwrap_or_default();
     crate::performance::link_cpu(&mut profiles, &diags_for_output, &scan_path);

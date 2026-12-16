@@ -100,3 +100,51 @@ fn postgres_project_analysis_skips_changed_inputs_before_cache_access() {
     assert!(scan().is_empty());
     assert_eq!(cache_count(), 1);
 }
+
+#[test]
+fn postgres_project_analysis_ignores_rollback_files_before_reads_and_snapshot_checks() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let migrations = root.join("migrations");
+    fs::create_dir_all(migrations.join("rollback")).unwrap();
+    let schema = root.join("schema.sql");
+    let forward = migrations.join("001_index.up.sql");
+    let down = migrations.join("001_index.down.sql");
+    let rollback = migrations.join("rollback").join("001_index.sql");
+    let missing = migrations.join("002_missing.down.sql");
+    let inputs = [
+        (
+            schema.as_path(),
+            "CREATE TABLE events (id int); CREATE INDEX first_event ON events (id);",
+        ),
+        (
+            forward.as_path(),
+            "CREATE INDEX CONCURRENTLY second_event ON events (id);",
+        ),
+    ];
+    let hashes: HashMap<_, _> = inputs
+        .iter()
+        .map(|(path, source)| {
+            fs::write(path, source).unwrap();
+            (*path, blake3::hash(source.as_bytes()))
+        })
+        .collect();
+    fs::write(&down, [0xff]).unwrap();
+    fs::write(&rollback, "DROP INDEX first_event;").unwrap();
+    let files = [schema.clone(), forward.clone(), down, rollback, missing];
+
+    let mut cfg = Config::default();
+    cfg.advisory.database = true;
+    let findings = scan_postgres(
+        &files,
+        &cfg,
+        None,
+        Some(PostgresSummarySnapshot {
+            summaries: &Default::default(),
+            file_hash: &|path| Some(hashes[path]),
+        }),
+    )
+    .unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].id, "postgres.duplicate-index");
+}

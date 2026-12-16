@@ -355,6 +355,150 @@ fn migration_order_honors_drops_replacements_renames_and_rollback_files() {
 }
 
 #[test]
+fn temporary_relations_shadow_permanent_tables_and_indexes_within_the_session() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE events (shadowed int, retired int);\n\
+            CREATE INDEX live_index ON events (shadowed);",
+        ),
+        (
+            "migrations/001_scratch.sql",
+            "\
+            CREATE TEMP TABLE events (shadowed int, retired int);\n\
+            CREATE INDEX live_index ON events (shadowed);\n\
+            DROP INDEX live_index;\n\
+            ALTER TABLE events DROP COLUMN shadowed;\n\
+            ALTER TABLE pg_temp.events DROP COLUMN retired;",
+        ),
+        (
+            "migrations/002_retire.sql",
+            "\
+            ALTER TABLE events DROP COLUMN IF EXISTS retired;\n\
+            CREATE INDEX CONCURRENTLY peer_index ON events (shadowed);",
+        ),
+        ("queries.sql", "SELECT shadowed, retired FROM events;"),
+    ]);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert_eq!(
+        (
+            findings[0].path.as_str(),
+            findings[0].line,
+            findings[0].rule_id
+        ),
+        (
+            "migrations/002_retire.sql",
+            1,
+            super::MIGRATION_DROPPED_COLUMN,
+        ),
+        "{findings:?}",
+    );
+    assert!(findings[0].message.contains("public.events.retired"));
+    assert_eq!(
+        (findings[1].line, findings[1].rule_id),
+        (2, DUPLICATE_INDEX)
+    );
+    assert!(findings[1].message.contains("public.live_index"));
+}
+
+#[test]
+fn temporary_per_file_tables_do_not_hide_new_permanent_tables() {
+    let findings = analyze(&[
+        (
+            "queries.sql",
+            "\
+            SELECT id FROM events WHERE account = 1 ORDER BY id;\n\
+            CREATE TEMP TABLE scratch (id int, account int);\n\
+            SELECT id FROM scratch WHERE account = 1 ORDER BY id;",
+        ),
+        (
+            "migrations/001_scratch.sql",
+            "\
+            CREATE TEMP TABLE events (id int, account int);\n\
+            CREATE INDEX events_scratch ON events (account, id);",
+        ),
+        (
+            "migrations/002_permanent.sql",
+            "\
+            CREATE TABLE events (id int, account int);\n\
+            CREATE TABLE scratch (id int, account int);",
+        ),
+    ]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(
+        (findings[0].line, findings[0].rule_id),
+        (1, COMPOSITE_INDEX)
+    );
+    assert!(findings[0].message.contains("public.events"));
+}
+
+#[test]
+fn temporary_table_visibility_follows_search_path_and_on_commit_drop() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "CREATE TABLE events (public_first int, temp_first int, after_commit int);",
+        ),
+        (
+            "migrations/001_scratch.sql",
+            "\
+            BEGIN;\n\
+            CREATE TEMP TABLE events (public_first int, temp_first int, after_commit int) ON COMMIT DROP;\n\
+            SET LOCAL search_path TO public, pg_temp;\n\
+            ALTER TABLE events DROP COLUMN IF EXISTS public_first;\n\
+            SET LOCAL search_path TO pg_temp, public;\n\
+            ALTER TABLE events DROP COLUMN IF EXISTS temp_first;\n\
+            COMMIT;\n\
+            ALTER TABLE events DROP COLUMN IF EXISTS after_commit;",
+        ),
+        (
+            "queries.sql",
+            "SELECT public_first, temp_first, after_commit FROM events;",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [4, 8].map(|line| (line, super::MIGRATION_DROPPED_COLUMN)),
+        "{findings:?}",
+    );
+}
+
+#[test]
+fn drop_column_if_exists_records_only_columns_that_can_be_removed() {
+    let findings = analyze(&[
+        ("schema.sql", "CREATE TABLE events (present int);"),
+        (
+            "queries.sql",
+            "SELECT already_absent, present, maybe_present FROM events;",
+        ),
+        (
+            "migrations/001_drop.sql",
+            "\
+            ALTER TABLE events DROP COLUMN IF EXISTS already_absent, DROP COLUMN IF EXISTS present;\n\
+            ALTER TABLE events DROP COLUMN IF EXISTS present;\n\
+            ALTER TABLE events ADD COLUMN maybe_present int;\n\
+            ALTER TABLE events DROP COLUMN IF EXISTS maybe_present;",
+        ),
+    ]);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    for (finding, (line, column)) in findings.iter().zip([(1, "present"), (4, "maybe_present")]) {
+        assert_eq!(
+            (finding.line, finding.rule_id),
+            (line, super::MIGRATION_DROPPED_COLUMN)
+        );
+        assert!(
+            finding
+                .message
+                .contains(&format!("public.events.{column} "))
+        );
+    }
+}
+
+#[test]
 fn constraint_owned_indexes_and_rolled_back_changes_do_not_yield_duplicate_findings() {
     let findings = analyze(&[
         (

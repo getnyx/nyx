@@ -9,7 +9,9 @@ mod transaction_checks;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use sqlparser::ast::{ContextModifier, Expr, Ident, ObjectName, Reset, Set, Statement, Value};
+use sqlparser::ast::{
+    ContextModifier, Expr, Ident, ObjectName, OnCommit, Reset, Set, Statement, Value,
+};
 use sqlparser::keywords::ALL_KEYWORDS;
 
 use schema::Schema;
@@ -21,6 +23,7 @@ pub(super) const MIGRATION_LOCK: &str = "postgres.migration-lock";
 pub(super) const MIGRATION_REWRITE: &str = "postgres.migration-table-rewrite";
 pub(super) const MIGRATION_DROPPED_COLUMN: &str = "postgres.migration-dropped-column";
 pub(super) const MIGRATION_TRANSACTION_STATEMENT: &str = "postgres.migration-transaction-statement";
+const TEMP_SCHEMA: &str = "pg_temp";
 
 #[derive(Debug)]
 pub(super) struct Finding {
@@ -61,6 +64,10 @@ struct Name {
 }
 
 impl Name {
+    fn is_temporary(&self) -> bool {
+        self.schema == TEMP_SCHEMA
+    }
+
     fn display(&self) -> String {
         format!("{}.{}", identifier(&self.schema), identifier(&self.object))
     }
@@ -153,10 +160,19 @@ pub(super) fn analyze_with_queries(
             if let Operation::Statement(ref parsed) = statement.operation {
                 if kind == FileKind::Baseline
                     && let Some(reference) = impact::Reference::of(parsed)
+                    && !state
+                        .schema
+                        .resolves_to_temporary(&reference.table, state.search_path.current())
                 {
                     references.push((location, state.search_path.current().to_vec(), reference));
                 }
                 match parsed.as_ref() {
+                    Statement::CreateTable(table)
+                        if transaction.is_none() && table.on_commit == Some(OnCommit::Drop) =>
+                    {
+                        // The table is dropped at the end of this implicit transaction.
+                        continue;
+                    }
                     Statement::Set(Set::SingleAssignment {
                         scope,
                         variable,
@@ -182,7 +198,11 @@ pub(super) fn analyze_with_queries(
                         continue;
                     }
                     Statement::Query(query) => {
-                        if let Some(shape) = query::QueryShape::of(query) {
+                        if let Some(shape) = query::QueryShape::of(query)
+                            && !state
+                                .schema
+                                .resolves_to_temporary(&shape.table, state.search_path.current())
+                        {
                             queries.push((location, state.search_path.current().to_vec(), shape));
                         }
                     }
@@ -203,6 +223,7 @@ pub(super) fn analyze_with_queries(
             Some(active) => active.before.schema,
             None => state.schema,
         };
+        schema.end_session();
     }
     let mut sites: Vec<_> = sites.iter().collect();
     sites.sort_by_key(|site| (site.path, site.line));
@@ -306,6 +327,8 @@ fn transaction_control<'a>(
             if let Some(active) = transaction.take() {
                 if active.failed || matches!(statement, Statement::Rollback { .. }) {
                     *state = active.before;
+                } else {
+                    state.schema.commit(&mut state.created);
                 }
                 state.search_path.local = None;
                 if *chain {
@@ -377,7 +400,7 @@ fn parse_search_path(values: &[Expr]) -> Vec<String> {
             },
             _ => None,
         })
-        .filter(|schema| !matches!(schema.as_str(), "$user" | "pg_temp"))
+        .filter(|schema| schema != "$user")
         .collect()
 }
 
@@ -414,13 +437,13 @@ fn identifier(name: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum FileKind {
+pub(super) enum FileKind {
     Baseline,
     Migration,
 }
 
 impl FileKind {
-    fn of(path: &str) -> Option<Self> {
+    pub(super) fn of(path: &str) -> Option<Self> {
         let lower = path.to_ascii_lowercase();
         let basename = lower.rsplit(['/', '\\']).next()?;
         let stem = basename.strip_suffix(".sql").unwrap_or(basename);

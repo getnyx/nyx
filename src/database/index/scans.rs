@@ -3,6 +3,8 @@ use crate::errors::NyxResult;
 use rusqlite::{OptionalExtension, Row, params};
 use std::path::Path;
 
+pub(super) const ADVISORY_SITE_INDEX: i64 = -2;
+
 /// A scan record for DB persistence.
 #[derive(Debug, Clone)]
 pub struct ScanRecord {
@@ -169,9 +171,8 @@ impl Indexer {
                 "INSERT INTO scan_finding_fingerprints(scan_id, finding_index, fingerprint)
                  VALUES (?1, ?2, ?3)",
             )?;
-            // A negative position cannot be a finding. Mark site-aware indexes,
-            // including clean scans, without rewriting older snapshots.
-            insert.execute(params![id, -1, ""])?;
+            // A negative position distinguishes the identity version, even in clean scans.
+            insert.execute(params![id, ADVISORY_SITE_INDEX, ""])?;
             for (index, fingerprint) in fingerprints.iter().enumerate() {
                 insert.execute(params![id, index as i64, fingerprint])?;
             }

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterIndexOperation, AlterTableOperation, CascadeOption, ColumnDef,
     CreateIndex, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, IndexColumn,
-    IndexType, Insert, LimitClause, ObjectName, ObjectType, OrderByOptions, Query,
+    IndexType, Insert, LimitClause, ObjectName, ObjectType, OnCommit, OrderByOptions, Query,
     RenameTableNameKind, ReplicaIdentity, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
     Statement, TableObject, TriggerEvent, TriggerPeriod, Truncate, Value,
 };
@@ -14,7 +15,8 @@ use super::constraints::{
 use super::migration::TextLimit;
 use super::sql::{AlterTableActions, IndexAttachment, Located, Operation, ReindexTarget};
 use super::{
-    DUPLICATE_INDEX, FileKind, Finding, Location, Name, migration, normalize, object_parts,
+    DUPLICATE_INDEX, FileKind, Finding, Location, Name, TEMP_SCHEMA, migration, normalize,
+    object_parts,
 };
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -74,7 +76,8 @@ pub(super) struct Table {
     columns: BTreeMap<String, Option<TextLimit>>,
     unbound_indexes: Vec<Option<Definition>>,
     other_constraints: BTreeSet<String>,
-    temporary: bool,
+    columns_may_be_incomplete: bool,
+    drop_on_commit: bool,
     partitioned: bool,
     may_have_rows: bool,
     has_inheritors: bool,
@@ -111,6 +114,39 @@ pub(super) struct Schema<'a> {
 }
 
 impl<'a> Schema<'a> {
+    pub fn end_session(&mut self) {
+        let first = temporary_namespace_start();
+        remove_temporary_entries(&mut self.tables, &first);
+        remove_temporary_entries(&mut self.indexes, &first);
+        remove_temporary_entries(&mut self.domain_constraints, &first);
+        remove_temporary_entries(&mut self.dropped, &first);
+        for set in [&mut self.other_relations, &mut self.uncertain] {
+            let names: Vec<_> = set
+                .range((Included(&first), Unbounded))
+                .take_while(|name| name.is_temporary())
+                .cloned()
+                .collect();
+            for name in names {
+                set.remove(&name);
+            }
+        }
+        self.uncertain_namespaces.remove(TEMP_SCHEMA);
+        self.uncertain_index_namespaces.remove(TEMP_SCHEMA);
+    }
+
+    pub fn commit(&mut self, created: &mut BTreeSet<Name>) {
+        let drops: Vec<_> = self
+            .tables
+            .range(temporary_namespace_start()..)
+            .take_while(|(name, _)| name.is_temporary())
+            .filter(|(_, table)| table.drop_on_commit)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in drops {
+            self.drop_table(&name, created);
+        }
+    }
+
     pub fn reindex_transaction_command(
         &self,
         operation: &Operation,
@@ -134,13 +170,9 @@ impl<'a> Schema<'a> {
             return false;
         };
         match statement.as_ref() {
-            Statement::CreateTable(table) if !table.if_not_exists && !table.temporary => {
-                bind(&table.name, path, |_| false).is_some_and(|name| {
-                    !self.uncertain.contains(&name)
-                        && self
-                            .tables
-                            .get(&name)
-                            .is_some_and(|existing| !existing.temporary)
+            Statement::CreateTable(table) if !table.if_not_exists => {
+                create_relation_name(&table.name, path, table.temporary).is_some_and(|name| {
+                    !self.uncertain.contains(&name) && self.tables.contains_key(&name)
                 })
             }
             Statement::CreateIndex(index) if !index.if_not_exists => self
@@ -180,11 +212,17 @@ impl<'a> Schema<'a> {
         match located.operation {
             Operation::Statement(stmt) => match *stmt {
                 Statement::CreateTable(table) => {
-                    let Some(name) = bind(&table.name, path, |_| false) else {
+                    let Some(name) = create_relation_name(&table.name, path, table.temporary)
+                    else {
                         return;
                     };
                     let mut definition = Table {
-                        temporary: table.temporary,
+                        columns_may_be_incomplete: table.partition_of.is_some()
+                            || table.inherits.is_some()
+                            || table.like.is_some()
+                            || table.query.is_some(),
+                        drop_on_commit: name.is_temporary()
+                            && table.on_commit == Some(OnCommit::Drop),
                         partitioned: table.partition_by.is_some(),
                         may_have_rows: !located.without_data
                             && table
@@ -223,17 +261,15 @@ impl<'a> Schema<'a> {
                         created.insert(name);
                     }
                 }
-                Statement::CreateView(view) if !view.temporary => {
-                    if let Some(name) = bind(&view.name, path, |_| false) {
+                Statement::CreateView(view) => {
+                    if let Some(name) = create_relation_name(&view.name, path, view.temporary) {
                         self.other_relations.insert(name);
                     }
                 }
                 Statement::CreateSequence {
-                    name,
-                    temporary: false,
-                    ..
+                    name, temporary, ..
                 } => {
-                    if let Some(name) = bind(&name, path, |_| false) {
+                    if let Some(name) = create_relation_name(&name, path, temporary) {
                         self.other_relations.insert(name);
                     }
                 }
@@ -283,7 +319,11 @@ impl<'a> Schema<'a> {
                     };
                     let existing =
                         index_name(&index, &table).is_some_and(|name| self.relation_exists(&name));
-                    if kind == FileKind::Migration && !created.contains(&table) && !existing {
+                    if kind == FileKind::Migration
+                        && !table.is_temporary()
+                        && !created.contains(&table)
+                        && !existing
+                    {
                         let partitioned = self
                             .tables
                             .get(&table)
@@ -304,6 +344,7 @@ impl<'a> Schema<'a> {
                                 if let Some(name) = self.resolve_index(name, path) {
                                     let index = self.indexes.get(&name);
                                     if kind == FileKind::Migration
+                                        && !name.is_temporary()
                                         && !located.concurrently
                                         && !index.is_some_and(|index| {
                                             index.owner.is_some() || created.contains(&index.table)
@@ -326,18 +367,13 @@ impl<'a> Schema<'a> {
                             }
                             ObjectType::Table | ObjectType::MaterializedView => {
                                 if let Some(name) = self.resolve_table(name, path) {
-                                    self.tables.remove(&name);
-                                    self.other_relations.remove(&name);
-                                    self.indexes.retain(|_, index| index.table != name);
-                                    self.uncertain.remove(&name);
-                                    self.dropped.remove(&name);
-                                    created.remove(&name);
+                                    self.drop_table(&name, created);
                                 }
                             }
                             ObjectType::View | ObjectType::Sequence => {
-                                if let Some(name) =
-                                    bind(name, path, |name| self.other_relations.contains(name))
-                                {
+                                if let Some(name) = bind_relation(name, path, |name| {
+                                    self.other_relations.contains(name)
+                                }) {
                                     self.other_relations.remove(&name);
                                 }
                             }
@@ -441,7 +477,7 @@ impl<'a> Schema<'a> {
                 }
             }
             Operation::UnknownRelationNames(name) => {
-                if let Some(name) = bind(&name, path, |name| {
+                if let Some(name) = bind_relation(&name, path, |name| {
                     self.relation_exists(name) || self.domain_constraints.contains_key(name)
                 }) {
                     self.uncertain_namespaces.insert(name.schema);
@@ -449,10 +485,8 @@ impl<'a> Schema<'a> {
             }
             Operation::Reindex(target) if kind == FileKind::Migration => {
                 if let Some((name, table)) = self.resolve_reindex(&target, path)
-                    && !table.is_some_and(|table| {
-                        created.contains(&table)
-                            || self.tables.get(&table).is_some_and(|table| table.temporary)
-                    })
+                    && !name.is_temporary()
+                    && !table.is_some_and(|table| created.contains(&table))
                 {
                     migration::reindex(&target, &name, location, findings);
                 }
@@ -506,7 +540,7 @@ impl<'a> Schema<'a> {
         created: &mut BTreeSet<Name>,
         findings: &mut Vec<Finding>,
     ) {
-        for operation in operations {
+        for mut operation in operations {
             if let AlterTableOperation::AddColumn { column_def, .. } = &operation
                 && self
                     .tables
@@ -515,7 +549,23 @@ impl<'a> Schema<'a> {
             {
                 continue;
             }
-            if kind == FileKind::Migration {
+            if let AlterTableOperation::DropColumn {
+                column_names,
+                if_exists: true,
+                ..
+            } = &mut operation
+                && !self.uncertain.contains(table)
+                && let Some(definition) = self
+                    .tables
+                    .get(table)
+                    .filter(|definition| !definition.columns_may_be_incomplete)
+            {
+                column_names.retain(|column| definition.has_column(&normalize(column)));
+                if column_names.is_empty() {
+                    continue;
+                }
+            }
+            if kind == FileKind::Migration && !table.is_temporary() {
                 let new_table = created.contains(table);
                 let definition = self
                     .tables
@@ -662,12 +712,17 @@ impl<'a> Schema<'a> {
     }
 
     pub fn resolve_table(&self, name: &ObjectName, path: &[String]) -> Option<Name> {
-        bind(name, path, |candidate| {
+        bind_relation(name, path, |candidate| {
             self.tables.contains_key(candidate)
                 || self.other_relations.contains(candidate)
                 || self.dropped.contains_key(candidate)
                 || self.indexes.values().any(|index| &index.table == candidate)
         })
+    }
+
+    pub fn resolves_to_temporary(&self, name: &ObjectName, path: &[String]) -> bool {
+        self.resolve_table(name, path)
+            .is_some_and(|name| name.is_temporary() && self.relation_exists(&name))
     }
 
     pub fn application_search_path(&self, name: &ObjectName) -> Option<Vec<String>> {
@@ -691,20 +746,18 @@ impl<'a> Schema<'a> {
     }
 
     fn resolve_index(&self, name: &ObjectName, path: &[String]) -> Option<Name> {
-        bind(name, path, |candidate| self.indexes.contains_key(candidate))
+        bind_relation(name, path, |candidate| self.indexes.contains_key(candidate))
     }
 
     fn relation_exists(&self, name: &Name) -> bool {
-        self.tables.get(name).is_some_and(|table| !table.temporary)
+        self.tables.contains_key(name)
             || self.indexes.contains_key(name)
             || self.other_relations.contains(name)
     }
 
     fn constraint_exists(&self, name: &Name) -> bool {
         self.tables.iter().any(|(table, definition)| {
-            table.schema == name.schema
-                && !definition.temporary
-                && definition.other_constraints.contains(&name.object)
+            table.schema == name.schema && definition.other_constraints.contains(&name.object)
         }) || self.domain_constraints.iter().any(|(domain, constraints)| {
             domain.schema == name.schema && constraints.contains(&name.object)
         })
@@ -727,18 +780,15 @@ impl<'a> Schema<'a> {
             immediate_unique: !constraint.deferrable,
             nulls_distinct: constraint.nulls_distinct,
         });
-        let temporary = table_definition.temporary;
         let name = constraint.name.or_else(|| {
             let columns = constraint.columns.as_deref()?;
             let label = if constraint.primary { "pkey" } else { "key" };
             let columns = (!constraint.primary).then_some(columns);
-            (!temporary)
-                .then(|| self.generated_index_name(table, columns, label, true))
-                .flatten()
+            self.generated_index_name(table, columns, label, true)
                 .map(|name| name.object)
         });
         match name {
-            Some(owner) if !temporary => {
+            Some(owner) => {
                 self.register_constraint_index(table, owner, definition, location);
             }
             _ => {
@@ -779,9 +829,6 @@ impl<'a> Schema<'a> {
         definition: Option<Definition>,
         location: Location<'a>,
     ) {
-        if self.tables.get(table).is_some_and(|table| table.temporary) {
-            return;
-        }
         self.indexes
             .entry(table.sibling(&owner))
             .or_insert_with(|| Index {
@@ -807,8 +854,6 @@ impl<'a> Schema<'a> {
     fn create_index(&mut self, index: &CreateIndex, table: Name, location: Location<'a>) {
         let name = if index.name.is_some() {
             index_name(index, &table)
-        } else if self.tables.get(&table).is_some_and(|table| table.temporary) {
-            return;
         } else {
             index_column_names(index)
                 .and_then(|columns| self.generated_index_name(&table, Some(&columns), "idx", false))
@@ -1025,7 +1070,19 @@ impl<'a> Schema<'a> {
         }
     }
 
+    fn drop_table(&mut self, name: &Name, created: &mut BTreeSet<Name>) {
+        self.tables.remove(name);
+        self.other_relations.remove(name);
+        self.indexes.retain(|_, index| &index.table != name);
+        self.uncertain.remove(name);
+        self.dropped.remove(name);
+        created.remove(name);
+    }
+
     fn move_table(&mut self, old: &Name, new: Name, created: &mut BTreeSet<Name>) {
+        if old.is_temporary() != new.is_temporary() {
+            return;
+        }
         if let Some(table) = self.tables.remove(old) {
             self.tables.insert(new.clone(), table);
         }
@@ -1094,7 +1151,7 @@ impl<'a> Schema<'a> {
         table: &'s Name,
     ) -> Option<impl Iterator<Item = (&'s [Key], bool)> + 's> {
         let definition = self.tables.get(table)?;
-        if self.uncertain.contains(table) || definition.temporary {
+        if self.uncertain.contains(table) || table.is_temporary() {
             return None;
         }
         Some(
@@ -1116,11 +1173,12 @@ impl<'a> Schema<'a> {
     }
 
     pub fn dropped_column(&self, table: &Name, column: &str) -> Option<Location<'a>> {
-        if self.uncertain.contains(table)
+        if table.is_temporary()
+            || self.uncertain.contains(table)
             || self
                 .tables
                 .get(table)
-                .is_some_and(|definition| definition.temporary || definition.has_column(column))
+                .is_some_and(|definition| definition.has_column(column))
         {
             return None;
         }
@@ -1298,6 +1356,24 @@ fn literal(expr: &Expr) -> Option<&Value> {
     }
 }
 
+fn temporary_namespace_start() -> Name {
+    Name {
+        schema: TEMP_SCHEMA.to_owned(),
+        object: String::new(),
+    }
+}
+
+fn remove_temporary_entries<T>(map: &mut BTreeMap<Name, T>, first: &Name) {
+    let names: Vec<_> = map
+        .range((Included(first), Unbounded))
+        .take_while(|(name, _)| name.is_temporary())
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in names {
+        map.remove(&name);
+    }
+}
+
 fn bind(name: &ObjectName, path: &[String], exists: impl Fn(&Name) -> bool) -> Option<Name> {
     match object_parts(name)?.as_slice() {
         [schema, object] => Some(Name {
@@ -1319,4 +1395,41 @@ fn bind(name: &ObjectName, path: &[String], exists: impl Fn(&Name) -> bool) -> O
             }),
         _ => None,
     }
+}
+
+fn create_relation_name(name: &ObjectName, path: &[String], temporary: bool) -> Option<Name> {
+    if temporary {
+        match object_parts(name)?.as_slice() {
+            [object] => Some(Name {
+                schema: TEMP_SCHEMA.to_owned(),
+                object: object.clone(),
+            }),
+            [schema, object] if schema == TEMP_SCHEMA => Some(Name {
+                schema: schema.clone(),
+                object: object.clone(),
+            }),
+            _ => None,
+        }
+    } else {
+        bind(name, path, |_| false)
+    }
+}
+
+fn bind_relation(
+    name: &ObjectName,
+    path: &[String],
+    exists: impl Fn(&Name) -> bool,
+) -> Option<Name> {
+    if !path.iter().any(|schema| schema == TEMP_SCHEMA)
+        && let [object] = object_parts(name)?.as_slice()
+    {
+        let temporary = Name {
+            schema: TEMP_SCHEMA.to_owned(),
+            object: object.clone(),
+        };
+        if exists(&temporary) {
+            return Some(temporary);
+        }
+    }
+    bind(name, path, exists)
 }

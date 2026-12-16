@@ -338,6 +338,49 @@ fn scanner_filters_and_global_cap_apply_without_displacing_existing_results() {
 }
 
 #[test]
+fn result_cap_counts_only_visible_findings_and_automatic_suggestions() {
+    let app = Project::new();
+    let root = app.0.path().join("app");
+    fs::write(
+        root.join("other.py"),
+        "from time import sleep\nasync def job():\n    sleep(1)\n",
+    )
+    .unwrap();
+    let config = root.join("nyx.toml");
+    let limit = "[output]\nmax_results = 1\n";
+    fs::write(&config, limit).unwrap();
+    for index in ["off", "auto"] {
+        let visible = app.scan(
+            "json",
+            index,
+            &["--trust-project-config", "--fail-on", "LOW"],
+            0,
+        );
+        assert!(sites(&visible).is_empty());
+        assert_eq!(suggestions(&visible), [(SLEEP, 3)]);
+    }
+
+    fs::write(
+        &config,
+        format!(
+            "{limit}\n[[policy.exceptions]]\nfingerprint='{}'\nreason='reviewed'\nexpires='9999-01-01'\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    for index in ["off", "auto"] {
+        let capped = app.scan(
+            "json",
+            index,
+            &["--trust-project-config", "--all", "--fail-on", "LOW"],
+            1,
+        );
+        assert_eq!(sites(&capped), [(UNWRAP, 3)]);
+        assert!(capped.get("performance_advisories").is_none());
+    }
+}
+
+#[test]
 fn inline_suppression_and_project_triage_apply_to_automatic_checks_after_edits() {
     let app = Project::new();
     let root = app.0.path().join("app").canonicalize().unwrap();
