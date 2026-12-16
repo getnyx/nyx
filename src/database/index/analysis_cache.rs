@@ -4,6 +4,36 @@ use rusqlite::{OptionalExtension, params};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl Indexer {
+    pub(crate) fn load_project_analysis(
+        &self,
+        analyzer: &str,
+        fingerprint: &[u8],
+    ) -> NyxResult<Option<Vec<u8>>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT payload FROM project_analysis
+                 WHERE project = ?1 AND analyzer = ?2 AND fingerprint = ?3",
+                params![self.project, analyzer, fingerprint],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn store_project_analysis(
+        &self,
+        analyzer: &str,
+        fingerprint: &[u8],
+        payload: &[u8],
+    ) -> NyxResult<()> {
+        self.c().execute(
+            "INSERT OR REPLACE INTO project_analysis (project, analyzer, fingerprint, payload)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![self.project, analyzer, fingerprint, payload],
+        )?;
+        Ok(())
+    }
+
     /// Persist a [`crate::surface::SurfaceMap`] for this project.
     ///
     /// Replaces any previously-persisted map; the table holds one row

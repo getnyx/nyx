@@ -16,14 +16,19 @@ const groups = new Map([
   ['sanitizer', 'Sanitizers'],
   ['sink', 'Sinks'],
   ['gated_sink', 'Gated sinks'],
+  ['advisory', 'Advisories'],
 ]);
 
 const languageNames: Record<string, string> = {
   all: 'All languages',
+  aws: 'AWS',
+  cargo: 'Cargo',
   cpp: 'C++',
   javascript: 'JavaScript',
+  openapi: 'OpenAPI',
   typescript: 'TypeScript',
   php: 'PHP',
+  sql: 'SQL',
 };
 
 function languageName(language: string) {
@@ -78,31 +83,35 @@ function RuleDetail({ variants }: { variants: RuleListItem[] }) {
         </dd>
         <dt>Language</dt>
         <dd>{languageName(rule.language)}</dd>
-        <dt>Capability</dt>
-        <dd>
-          {variants.length > 1 ? (
-            <select
-              aria-label="Capability"
-              value={index}
-              onChange={(event) => {
-                setIndex(Number(event.target.value));
-                clone.reset();
-              }}
-            >
-              {variants.map((variant, i) => (
-                <option key={i} value={i}>
-                  {variant.cap}
-                  {repeatedCaps &&
-                    (variant.case_sensitive
-                      ? ' (case sensitive)'
-                      : ' (case insensitive)')}
-                </option>
-              ))}
-            </select>
-          ) : (
-            rule.cap
-          )}
-        </dd>
+        {rule.cap && (
+          <>
+            <dt>Capability</dt>
+            <dd>
+              {variants.length > 1 ? (
+                <select
+                  aria-label="Capability"
+                  value={index}
+                  onChange={(event) => {
+                    setIndex(Number(event.target.value));
+                    clone.reset();
+                  }}
+                >
+                  {variants.map((variant, i) => (
+                    <option key={i} value={i}>
+                      {variant.cap}
+                      {repeatedCaps &&
+                        (variant.case_sensitive
+                          ? ' (case sensitive)'
+                          : ' (case insensitive)')}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                rule.cap
+              )}
+            </dd>
+          </>
+        )}
         {rule.matchers.length > 0 && (
           <>
             <dt>Case sensitive</dt>
@@ -137,7 +146,7 @@ function RuleDetail({ variants }: { variants: RuleListItem[] }) {
             {rule.enabled ? 'Disable rule' : 'Enable rule'}
           </button>
         )}
-        {!rule.is_custom && !rule.is_class && (
+        {!rule.is_custom && !rule.is_class && rule.matchers.length > 0 && (
           <button
             type="button"
             className="btn btn-sm"

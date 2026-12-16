@@ -194,6 +194,8 @@ pub struct RuleListItem {
 /// Full rule detail for GET /api/rules/:id
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleDetailView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_setting: Option<&'static str>,
     pub id: String,
     pub title: String,
     pub language: String,

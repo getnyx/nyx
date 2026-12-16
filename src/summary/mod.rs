@@ -237,6 +237,14 @@ pub struct CalleeSite {
     pub span: Option<(u32, u32)>,
 }
 
+/// Constant SQL passed to an explicitly PostgreSQL-typed call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PostgresQuerySite {
+    pub line: usize,
+    pub col: usize,
+    pub sql: String,
+}
+
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
@@ -390,6 +398,9 @@ pub struct FuncSummary {
     /// `CalleeSite { name, .. }` with no additional metadata.
     #[serde(default, deserialize_with = "deserialize_callee_sites")]
     pub callees: Vec<CalleeSite>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub postgres_queries: Vec<PostgresQuerySite>,
 
     // ── Identity discriminators ──────────────────────────────────────────
     /// Enclosing container path (class / impl / module / outer function),
@@ -573,6 +584,9 @@ pub struct FuncSummary {
     /// `CalleeSite { name, .. }` with no additional metadata.
     #[serde(default, deserialize_with = "deserialize_callee_sites")]
     pub callees: Vec<CalleeSite>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub postgres_queries: Vec<PostgresQuerySite>,
 
     // ── Identity discriminators ──────────────────────────────────────────
     /// Enclosing container path (class / impl / module / outer function),

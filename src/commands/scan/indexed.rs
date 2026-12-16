@@ -15,7 +15,7 @@ use crate::server::progress::{ScanMetrics, ScanProgress, ScanStage};
 use crate::server::scan_log::ScanLogCollector;
 use crate::summary::{self, GlobalSummaries};
 use crate::utils::config::Config;
-use crate::walk::spawn_file_walker;
+use crate::walk::collect_scan_inputs;
 use dashmap::DashMap;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -106,9 +106,8 @@ pub fn scan_with_index_parallel_observer(
         p.set_stage(ScanStage::Discovering);
     }
     let walk_start = std::time::Instant::now();
-    let (rx, handle) = spawn_file_walker(scan_root, cfg);
-    let files: Vec<PathBuf> = rx.into_iter().flatten().collect();
-    if let Err(err) = handle.join() {
+    let (files, walk_diags, walk_result) = collect_scan_inputs(scan_root, cfg);
+    if let Err(err) = walk_result {
         tracing::error!("walker thread panicked: {:#?}", err);
         if let Some(l) = logs {
             l.error(
@@ -690,17 +689,17 @@ pub fn scan_with_index_parallel_observer(
         let persist_errors_ref = Arc::clone(&persist_errors);
         let unchanged_files_ref = Arc::clone(&unchanged_files);
         let progress_ref = progress.cloned();
-        files.into_par_iter().for_each_init(
+        files.par_iter().for_each_init(
             || Indexer::from_pool(project, &pool).expect("db pool"),
             |idx, path| {
                 if let Some(p) = &progress_ref {
                     p.set_current_file(&path.to_string_lossy());
                 }
-                let bytes_opt = std::fs::read(&path).ok();
+                let bytes_opt = std::fs::read(path).ok();
                 let hash = bytes_opt.as_ref().map(|b| Indexer::digest_bytes(b));
 
                 let changed = match (&hash, &bytes_opt) {
-                    (Some(h), _) => idx.should_scan_with_hash(&path, h).unwrap_or(true),
+                    (Some(h), _) => idx.should_scan_with_hash(path, h).unwrap_or(true),
                     _ => true,
                 };
 
@@ -715,12 +714,12 @@ pub fn scan_with_index_parallel_observer(
                     p.inc_analyzed(1);
                 }
                 let mut diags =
-                    recover_or_propagate(cfg.scanner.enable_panic_recovery, &path, logs, || {
+                    recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
                         match &bytes_opt {
                             Some(bytes) => {
-                                run_rules_on_bytes(bytes, &path, cfg, None, Some(scan_root))
+                                run_rules_on_bytes(bytes, path, cfg, None, Some(scan_root))
                             }
-                            None => run_rules_on_file(&path, cfg, None, Some(scan_root)),
+                            None => run_rules_on_file(path, cfg, None, Some(scan_root)),
                         }
                     })
                     .unwrap_or_default();
@@ -791,6 +790,14 @@ pub fn scan_with_index_parallel_observer(
         writer_result?;
 
         let mut diags: Vec<Diag> = diag_map.into_iter().flat_map(|(_, v)| v).collect();
+        crate::advisory::add_project_advisories(
+            &mut diags,
+            &files,
+            cfg,
+            Some(&Indexer::from_pool(project, &pool)?),
+            None,
+        )?;
+        diags.extend(walk_diags);
         let post_process_start = std::time::Instant::now();
         post_process_diags(&mut diags, cfg, scan_root);
         if let Some(p) = progress {
@@ -1026,6 +1033,17 @@ pub fn scan_with_index_parallel_observer(
     fill_cross_file_trace_hashes(&mut diags, scan_root, |path| {
         blake3::Hash::from_slice(safe_hashes.get(path)?).ok()
     });
+    crate::advisory::add_project_advisories(
+        &mut diags,
+        &files,
+        cfg,
+        Some(&Indexer::from_pool(project, &pool)?),
+        Some(crate::advisory::PostgresSummarySnapshot {
+            summaries: &global_summaries,
+            file_hash: &|path| blake3::Hash::from_slice(safe_hashes.get(path)?).ok(),
+        }),
+    )?;
+    diags.extend(walk_diags);
 
     // Phase 21: build + persist the SurfaceMap from the post-pass-2
     // view.  Errors here are logged but not propagated — the surface

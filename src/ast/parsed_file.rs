@@ -280,12 +280,28 @@ impl<'a> ParsedFile<'a> {
         }
     }
 
-    pub(super) fn export_summaries_with_root(&self, scan_root: Option<&Path>) -> Vec<FuncSummary> {
+    pub(super) fn export_summaries_with_root(
+        &self,
+        scan_root: Option<&Path>,
+        collect_sql_calls: bool,
+    ) -> Vec<FuncSummary> {
         let mut out = export_summaries(
             self.local_summaries(),
             &self.source.file_path_str,
             self.source.lang_slug,
         );
+
+        if collect_sql_calls
+            && self.source.lang_slug == "rust"
+            && self.source.bytes.windows(4).any(|bytes| bytes == b"sqlx")
+        {
+            crate::advisory::sql_calls::attach(
+                self.file_cfg.function_bodies().iter(),
+                &self.source.tree,
+                self.source.bytes,
+                &mut out,
+            );
+        }
 
         // every
         // `FuncSummary` exported from this file carries a copy of the

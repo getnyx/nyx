@@ -18,6 +18,12 @@
 - [Language maturity](language-maturity.md)
 - [Rules](rules.md)
 - [Auth analysis](auth.md)
+- [Database, performance, infrastructure, and API review](features/advisory-scans.md)
+  - [Collect PostgreSQL workload evidence](features/postgres-workload.md)
+  - [Review AWS utilization](features/aws-utilization.md)
+  - [Review AWS data transfer](features/aws-transfer.md)
+  - [Review Cargo builds and dependencies](features/cargo-review.md)
+  - [Check OpenAPI changes against consumers](features/openapi-consumers.md)
 
 # Under the hood
 

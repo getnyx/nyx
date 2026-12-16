@@ -12,10 +12,10 @@ use crate::server::progress::{ScanMetrics, ScanProgress, ScanStage};
 use crate::server::scan_log::ScanLogCollector;
 use crate::summary::GlobalSummaries;
 use crate::utils::config::Config;
-use crate::walk::spawn_file_walker;
+use crate::walk::collect_scan_inputs;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,17 +76,16 @@ pub(crate) fn scan_filesystem_with_observer(
 
     // ── Collect file list ────────────────────────────────────────────────
     let walk_start = std::time::Instant::now();
-    let all_paths: Vec<PathBuf> = {
+    let (all_paths, walk_diags) = {
         let _span = tracing::info_span!("walk_files").entered();
-        let (rx, handle) = spawn_file_walker(root, cfg);
-        let paths: Vec<PathBuf> = rx.into_iter().flatten().collect();
-        if let Err(err) = handle.join() {
+        let (paths, diagnostics, result) = collect_scan_inputs(root, cfg);
+        if let Err(err) = result {
             tracing::error!("walker thread panicked: {:#?}", err);
             if let Some(l) = logs {
                 l.error("Walker thread panicked", None, Some(format!("{err:#?}")));
             }
         }
-        paths
+        (paths, diagnostics)
     };
     tracing::info!(file_count = all_paths.len(), "file walk complete");
 
@@ -196,6 +195,8 @@ pub(crate) fn scan_filesystem_with_observer(
             })
             .collect();
         pb.finish_and_clear();
+        crate::advisory::add_project_advisories(&mut diags, &all_paths, cfg, None, None)?;
+        diags.extend(walk_diags);
 
         if let Some(p) = progress {
             p.set_stage(ScanStage::Complete);
@@ -630,6 +631,17 @@ pub(crate) fn scan_filesystem_with_observer(
         .filter_map(|(path, digest)| Some((path.as_path(), digest?)))
         .collect();
     fill_cross_file_trace_hashes(&mut diags, root, |path| trace_hashes.get(path).copied());
+    crate::advisory::add_project_advisories(
+        &mut diags,
+        &all_paths,
+        cfg,
+        None,
+        Some(crate::advisory::PostgresSummarySnapshot {
+            summaries: &gs,
+            file_hash: &|path| trace_hashes.get(path).copied(),
+        }),
+    )?;
+    diags.extend(walk_diags);
 
     // Phase 21: build the SurfaceMap from the post-pass-2 view.
     // No persistence here; the index-backed path persists into the

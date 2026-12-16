@@ -118,6 +118,35 @@ it('keeps shared IDs together and copies the selected capability', async () => {
   );
 });
 
+it('lists advisory rules and shows the domain setting they require', async () => {
+  const task = userEvent.setup();
+  const advisory: RuleListItem = {
+    ...sink,
+    id: 'postgres.plan.sort_spill',
+    title: 'PostgreSQL sort used disk',
+    kind: 'advisory',
+    language: 'sql',
+    cap: '',
+    matchers: [],
+    enabled: false,
+    is_gated: false,
+    required_setting: 'advisory.database',
+  };
+  vi.mocked(apiGet).mockImplementation(async (path) =>
+    path === '/rules' ? [advisory, findingClass] : [],
+  );
+  open('/rules?kind=advisory');
+  await task.click(
+    await screen.findByRole('link', { name: /PostgreSQL sort used disk/ }),
+  );
+  const detail = screen.getByRole('region', { name: advisory.title });
+  expect(within(detail).getByText('advisory.database')).toBeVisible();
+  expect(within(detail).queryByText('Capability')).not.toBeInTheDocument();
+  expect(
+    within(detail).queryByRole('button', { name: /copy/i }),
+  ).not.toBeInTheDocument();
+});
+
 it('recovers from empty filters and stale detail links', async () => {
   const user = userEvent.setup();
   open('/rules/missing?custom=1');

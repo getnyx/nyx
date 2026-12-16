@@ -52,6 +52,18 @@ Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any dif
 
 **Deprecated aliases**: `--no-index` (use `--index off`), `--rebuild-index` (use `--index rebuild`).
 
+### Advisory scans
+
+| Flag | Default | Inputs |
+|------|---------|--------|
+| `--database` | off | Django application code, PostgreSQL `.sql` files, saved query plans, and workload captures |
+| `--infrastructure` | off | Terraform `.tf` source and saved `*.tfplan.json` plans, Kubernetes manifests, Dockerfiles, and saved `*.aws-utilization.json` and `*.aws-transfer.json` captures |
+| `--performance` | off | Application performance and saved Cargo dependency and timing evidence |
+| `--apis` | off | Saved `*.openapi-review.json` contract comparisons with optional consumer cases |
+| `--all-domains` | off | Enable all advisory domains |
+
+See [advisory scans](features/advisory-scans.md) for rule coverage and artifact formats.
+
 ### Output
 
 | Flag | Default | Description |
@@ -452,7 +464,7 @@ Add a terminator function (e.g. `process.exit`). Written to `nyx.local`.
 
 ## `nyx rules`
 
-Browse the built-in rule registry from the terminal. Same dataset the dashboard's Rules page reads from: cap-class entries (one per `Cap` with a canonical rule id), per-language label rules (sink / source / sanitizer), gated sinks, and custom rules from your config. The text report shows the exact IDs used by `analysis.disabled_rules`.
+Browse the built-in rule registry from the terminal. Same dataset the dashboard's Rules page reads from: cap-class entries (one per `Cap` with a canonical rule id), per-language label rules (sink / source / sanitizer), gated sinks, advisory rules, and custom rules from your config. The text report shows the exact IDs used by `analysis.disabled_rules`.
 
 ### `nyx rules list`
 
@@ -463,9 +475,9 @@ nyx rules list [--lang <SLUG>] [--kind <KIND>] [--class-only|--no-class] [--json
 | Flag | Values |
 |------|--------|
 | `--lang` | Language slug (`javascript`, `typescript`, `python`, `java`, `php`, `go`, `ruby`, `rust`, `c`, `cpp`). Cap-class entries (`language = "all"`) still surface alongside any language filter unless `--no-class` is set. |
-| `--kind` | `class` (cap-class entry), `source`, `sink`, `sanitizer` |
+| `--kind` | `class` (cap-class entry), `source`, `sink`, `sanitizer`, `advisory` |
 | `--class-only` | Show only the cap-class registry entries, suppressing per-language label rules and gated sinks. |
-| `--no-class` | Suppress cap-class registry entries, show only per-language label rules and gated sinks. Conflicts with `--class-only`. |
+| `--no-class` | Suppress cap-class registry entries. Conflicts with `--class-only`. |
 | `--json` | Emit JSON instead of the human-readable table. Returns an array of rule records. Finding counts and suppression rates are available through the browser API. |
 
 <p align="center"><img src="assets/screenshots/docs/cli-rules-list.png" alt="Nyx lists two C sanitizer rules with full IDs and matchers. The rule c.sanitizer.e0e384b5 matches atoi, atol, strtol, and strtoul." width="900"/></p>

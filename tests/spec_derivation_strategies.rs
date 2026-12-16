@@ -209,6 +209,7 @@ mod spec_strategies {
             tainted_sink_params: vec![1],
             param_to_sink: vec![],
             callees: vec![],
+            postgres_queries: vec![],
             container: String::new(),
             disambig: None,
             kind: Default::default(),

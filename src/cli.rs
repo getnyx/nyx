@@ -358,6 +358,26 @@ pub enum Commands {
         #[arg(long, help_heading = "Output")]
         include_quality: bool,
 
+        /// Review database queries, migrations, saved query plans, and workload captures
+        #[arg(long, help_heading = "Analysis")]
+        database: bool,
+
+        /// Review Terraform, Kubernetes, Dockerfiles, and saved AWS evidence
+        #[arg(long, help_heading = "Analysis")]
+        infrastructure: bool,
+
+        /// Review application performance and Cargo dependency and timing evidence
+        #[arg(long, help_heading = "Analysis")]
+        performance: bool,
+
+        /// Compare OpenAPI contracts and review saved consumer cases
+        #[arg(long, help_heading = "Analysis")]
+        apis: bool,
+
+        /// Enable all advisory domains
+        #[arg(long, help_heading = "Analysis")]
+        all_domains: bool,
+
         /// Maximum total LOW findings to show
         #[arg(long, help_heading = "Output")]
         max_low: Option<u32>,
@@ -819,7 +839,7 @@ pub enum RulesAction {
         #[arg(long)]
         lang: Option<String>,
 
-        /// Filter by rule kind (`class`, `source`, `sink`, `sanitizer`).
+        /// Filter by rule kind (`class`, `source`, `sink`, `sanitizer`, `advisory`).
         #[arg(long)]
         kind: Option<String>,
 

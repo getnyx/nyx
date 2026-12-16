@@ -106,6 +106,7 @@ pub fn run_rules_on_bytes(
         out.extend(source.run_ast_queries(cfg, global_summaries, scan_root));
         let parsed = ParsedFile::from_source(source, cfg);
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
+        out.extend(scan_source_advisories(&parsed.source, cfg));
         parsed.source.finalize_diags(&mut out, cfg);
     }
 
@@ -132,6 +133,7 @@ fn run_parsed_cfg_rules(
         );
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
     }
+    out.extend(scan_source_advisories(&parsed.source, cfg));
     parsed.source.finalize_diags(&mut out, cfg);
     out
 }
@@ -396,7 +398,12 @@ fn analyse_file_fused_impl(
     };
 
     let cfg_nodes = parsed.cfg_graph().node_count();
-    let summaries = parsed.export_summaries_with_root(scan_root);
+    let summaries = parsed.export_summaries_with_root(
+        scan_root,
+        cfg.advisory.database
+            && cfg.scanner.mode != AnalysisMode::Ast
+            && global_summaries.is_none(),
+    );
 
     let mut out = Vec::new();
 
@@ -564,6 +571,7 @@ fn analyse_file_fused_impl(
         }
     }
     if report_findings {
+        out.extend(scan_source_advisories(&parsed.source, cfg));
         parsed.source.finalize_diags(&mut out, cfg);
     }
 
@@ -584,19 +592,25 @@ fn analyse_file_fused_impl(
     })
 }
 
-/// Run text-based pattern scanners on files whose extension is not supported
-/// by tree-sitter.  Currently handles `.ejs` templates.
+fn scan_source_advisories(source: &ParsedSource<'_>, cfg: &Config) -> Vec<Diag> {
+    crate::advisory::scan_source(
+        source.tree.root_node(),
+        source.bytes,
+        source.path,
+        source.lang_slug,
+        cfg,
+    )
+}
+
+/// Run file-based checks outside the application-language parser pipeline.
 fn scan_text_based_patterns(bytes: &[u8], path: &Path, cfg: &Config) -> Vec<Diag> {
-    let ext = lowercase_ext(path);
-    match ext {
-        Some("ejs") => {
-            let mut diags = crate::patterns::ejs::scan_ejs_file(path, bytes);
-            // Respect severity filter
-            diags.retain(|d| d.severity <= cfg.scanner.min_severity);
-            diags
-        }
-        _ => vec![],
+    let mut diags = crate::advisory::scan_artifact(path, bytes, cfg);
+    if lowercase_ext(path) == Some("ejs") {
+        let mut template = crate::patterns::ejs::scan_ejs_file(path, bytes);
+        template.retain(|d| d.severity <= cfg.scanner.min_severity);
+        diags.extend(template);
     }
+    diags
 }
 
 #[cfg(test)]

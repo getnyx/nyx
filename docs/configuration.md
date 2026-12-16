@@ -129,6 +129,19 @@ excluded_extensions = ["foo"]
 
 ## Configuration reference
 
+### Advisory scans
+
+| `[advisory]` key | Type | Default | Effect |
+|---|---|---|---|
+| `database` | bool | `false` | Enable Django query, PostgreSQL schema and migration, and saved plan and workload review |
+| `infrastructure` | bool | `false` | Enable Terraform, Kubernetes, Dockerfile, and saved AWS utilization and transfer review |
+| `performance` | bool | `false` | Enable application performance and saved Cargo dependency and timing review |
+| `apis` | bool | `false` | Enable OpenAPI contract and consumer compatibility review |
+
+These settings apply to CLI and browser scans. The CLI also accepts
+`--database`, `--infrastructure`, `--performance`, `--apis`, and `--all-domains`.
+See [advisory scans](features/advisory-scans.md).
+
 ### `[scanner]`
 
 | Field | Type | Default | Description |

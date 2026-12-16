@@ -290,6 +290,15 @@ pub(super) const SCHEMA: &str = r#"
             PRIMARY KEY (project, file_path)
         );
 
+        -- Results whose evidence spans the full set of inputs to an analyzer.
+        CREATE TABLE IF NOT EXISTS project_analysis (
+            project TEXT NOT NULL,
+            analyzer TEXT NOT NULL,
+            fingerprint BLOB NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (project, analyzer)
+        );
+
         -- Indexes on (project, file_path) for the per-file replace_* paths.
         -- Without these, every DELETE WHERE project=? AND file_path=? does a
         -- full table scan, which dominates indexing time as the cache grows.

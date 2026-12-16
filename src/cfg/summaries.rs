@@ -147,6 +147,7 @@ pub(crate) fn export_summaries(
                 // for populating this field when it has tree access.
                 param_to_sink: Vec::new(),
                 callees: local.callees.clone(),
+                postgres_queries: Vec::new(),
                 container: local.container.clone(),
                 disambig: local.disambig,
                 kind: local.kind,
@@ -198,6 +199,7 @@ pub(crate) fn export_summaries(
                 // for populating this field when it has tree access.
                 param_to_sink: Vec::new(),
                 callees: local.callees.clone(),
+                postgres_queries: Vec::new(),
                 container: local.container.clone(),
                 disambig: local.disambig,
                 kind: local.kind,

@@ -16,6 +16,8 @@ Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0
 
 ### Reports and review
 
+- Added opt-in [advisory scans](docs/features/advisory-scans.md) for infrastructure, PostgreSQL, API compatibility, and performance. The PostgreSQL review uses migration history and saved workload statistics. Infrastructure checks use Terraform, Kubernetes, and Docker inputs.
+
 - Missing ownership checks now appear at Medium severity. Nyx filters out permission lookups and queries already scoped to the signed-in user. High severity now requires a dynamic or response-changing header, or a property write that can reach a shared prototype. The scanner also recognizes more non-production code, including migrations, seed data, upgrade steps, release scripts, command-line tools, examples and browser tests. Across 14 applications the High count fell from 3,251 to 507. [#341](https://github.com/getnyx/nyx/pull/341)
 - Flow descriptions name the original parameter when it passes through a project helper. Nyx also recognizes helpers that return a value sanitized for the reported operation. The debug panels display all 24 capability names. [#343](https://github.com/getnyx/nyx/pull/343)
 - Static reports use the physical file for package findings. JavaScript locations point to the expression under review, including in callbacks. [#317](https://github.com/getnyx/nyx/pull/317) · [#320](https://github.com/getnyx/nyx/pull/320) · [#324](https://github.com/getnyx/nyx/pull/324)

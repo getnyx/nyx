@@ -1,0 +1,1322 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use sqlparser::ast::{
+    AlterColumnOperation, AlterIndexOperation, AlterTableOperation, CascadeOption, ColumnDef,
+    CreateIndex, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, IndexColumn,
+    IndexType, Insert, LimitClause, ObjectName, ObjectType, OrderByOptions, Query,
+    RenameTableNameKind, ReplicaIdentity, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, TableObject, TriggerEvent, TriggerPeriod, Truncate, Value,
+};
+
+use super::constraints::{
+    Constraint, IDENTIFIER_BYTES, column_constraints, generated_name, table_constraints, truncate,
+};
+use super::migration::TextLimit;
+use super::sql::{AlterTableActions, IndexAttachment, Located, Operation, ReindexTarget};
+use super::{
+    DUPLICATE_INDEX, FileKind, Finding, Location, Name, migration, normalize, object_parts,
+};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Key {
+    pub column: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+impl Key {
+    pub fn new(column: String, options: OrderByOptions) -> Self {
+        let descending = options.asc == Some(false);
+        Self {
+            column,
+            descending,
+            nulls_first: options.nulls_first.unwrap_or(descending),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Definition {
+    keys: Vec<Key>,
+    include: Vec<String>,
+    immediate_unique: bool,
+    nulls_distinct: bool,
+}
+
+pub(super) fn keys(columns: &[IndexColumn]) -> Option<Vec<Key>> {
+    columns
+        .iter()
+        .map(|column| match &column.column.expr {
+            Expr::Identifier(name)
+                if column.operator_class.is_none() && column.column.with_fill.is_none() =>
+            {
+                Some(Key::new(normalize(name), column.column.options))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct Index<'a> {
+    table: Name,
+    definition: Option<Definition>,
+    opaque_columns: Option<BTreeSet<String>>,
+    duplicate_candidate: bool,
+    location: Location<'a>,
+    owner: Option<String>,
+    protected: bool,
+    order: usize,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Table {
+    columns: BTreeMap<String, Option<TextLimit>>,
+    unbound_indexes: Vec<Option<Definition>>,
+    other_constraints: BTreeSet<String>,
+    temporary: bool,
+    partitioned: bool,
+    may_have_rows: bool,
+    has_inheritors: bool,
+    has_after_truncate_trigger: bool,
+}
+
+impl Table {
+    pub fn has_column(&self, name: &str) -> bool {
+        self.columns.contains_key(name)
+    }
+
+    pub fn text_limit(&self, name: &str) -> Option<TextLimit> {
+        self.columns.get(name).copied().flatten()
+    }
+
+    fn add_column(&mut self, column: &ColumnDef) {
+        self.columns
+            .entry(normalize(&column.name))
+            .or_insert_with(|| TextLimit::for_type(&column.data_type));
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Schema<'a> {
+    pub tables: BTreeMap<Name, Table>,
+    indexes: BTreeMap<Name, Index<'a>>,
+    other_relations: BTreeSet<Name>,
+    domain_constraints: BTreeMap<Name, BTreeSet<String>>,
+    uncertain_namespaces: BTreeSet<String>,
+    uncertain_index_namespaces: BTreeSet<String>,
+    uncertain: BTreeSet<Name>,
+    dropped: BTreeMap<Name, BTreeMap<String, Location<'a>>>,
+    index_order: usize,
+}
+
+impl<'a> Schema<'a> {
+    pub fn reindex_transaction_command(
+        &self,
+        operation: &Operation,
+        path: &[String],
+    ) -> Option<&'static str> {
+        let Operation::Reindex(target) = operation else {
+            return None;
+        };
+        let (_, table) = self.resolve_reindex(target, path)?;
+        self.tables
+            .get(&table?)?
+            .partitioned
+            .then_some(match target {
+                ReindexTarget::Index(_) => "REINDEX INDEX on a partitioned index",
+                ReindexTarget::Table(_) => "REINDEX TABLE on a partitioned table",
+            })
+    }
+
+    pub fn known_migration_error(&self, operation: &Operation, path: &[String]) -> bool {
+        let Operation::Statement(statement) = operation else {
+            return false;
+        };
+        match statement.as_ref() {
+            Statement::CreateTable(table) if !table.if_not_exists && !table.temporary => {
+                bind(&table.name, path, |_| false).is_some_and(|name| {
+                    !self.uncertain.contains(&name)
+                        && self
+                            .tables
+                            .get(&name)
+                            .is_some_and(|existing| !existing.temporary)
+                })
+            }
+            Statement::CreateIndex(index) if !index.if_not_exists => self
+                .resolve_table(&index.table_name, path)
+                .filter(|table| !self.uncertain.contains(table))
+                .and_then(|table| index_name(index, &table))
+                .is_some_and(|name| self.relation_exists(&name)),
+            Statement::AlterTable(alter) => {
+                let [
+                    AlterTableOperation::AddColumn {
+                        column_def,
+                        if_not_exists: false,
+                        ..
+                    },
+                ] = alter.operations.as_slice()
+                else {
+                    return false;
+                };
+                self.resolve_table(&alter.name, path)
+                    .filter(|table| !self.uncertain.contains(table))
+                    .and_then(|table| self.tables.get(&table))
+                    .is_some_and(|table| table.has_column(&normalize(&column_def.name)))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn apply(
+        &mut self,
+        located: Located,
+        path: &[String],
+        location: Location<'a>,
+        kind: FileKind,
+        created: &mut BTreeSet<Name>,
+        findings: &mut Vec<Finding>,
+    ) {
+        match located.operation {
+            Operation::Statement(stmt) => match *stmt {
+                Statement::CreateTable(table) => {
+                    let Some(name) = bind(&table.name, path, |_| false) else {
+                        return;
+                    };
+                    let mut definition = Table {
+                        temporary: table.temporary,
+                        partitioned: table.partition_by.is_some(),
+                        may_have_rows: !located.without_data
+                            && table
+                                .query
+                                .as_deref()
+                                .is_some_and(|query| !query_returns_no_rows(query)),
+                        ..Table::default()
+                    };
+                    for column in &table.columns {
+                        definition.add_column(column);
+                    }
+                    if let Some(existing) = self.tables.get(&name) {
+                        if kind == FileKind::Baseline
+                            && existing.columns.keys().ne(definition.columns.keys())
+                            && !table.if_not_exists
+                        {
+                            self.uncertain.insert(name);
+                        }
+                    } else if !self.relation_exists(&name) {
+                        self.tables.insert(name.clone(), definition);
+                        if let Some(parents) = &table.inherits {
+                            for parent in parents {
+                                self.record_inheritance(parent, path);
+                            }
+                        }
+                        if table.partition_of.is_some()
+                            || table.inherits.is_some()
+                            || table.like.is_some()
+                        {
+                            self.uncertain_namespaces.insert(name.schema.clone());
+                        }
+                        for constraint in table_constraints(&table) {
+                            self.add_constraint(&name, constraint, location);
+                        }
+                        self.dropped.remove(&name);
+                        created.insert(name);
+                    }
+                }
+                Statement::CreateView(view) if !view.temporary => {
+                    if let Some(name) = bind(&view.name, path, |_| false) {
+                        self.other_relations.insert(name);
+                    }
+                }
+                Statement::CreateSequence {
+                    name,
+                    temporary: false,
+                    ..
+                } => {
+                    if let Some(name) = bind(&name, path, |_| false) {
+                        self.other_relations.insert(name);
+                    }
+                }
+                Statement::CreateDomain(domain) => {
+                    if let Some(name) = bind(&domain.name, path, |_| false) {
+                        let constraints = domain
+                            .constraints
+                            .iter()
+                            .filter_map(|constraint| {
+                                Constraint::from_table(constraint).other_name()
+                            })
+                            .collect();
+                        self.domain_constraints.insert(name, constraints);
+                    }
+                }
+                Statement::DropDomain(domain) => {
+                    if let Some(name) = bind(&domain.name, path, |name| {
+                        self.domain_constraints.contains_key(name)
+                    }) {
+                        self.domain_constraints.remove(&name);
+                    }
+                }
+                Statement::Insert(insert) if kind == FileKind::Migration => {
+                    self.record_insert(&insert, path, created);
+                }
+                Statement::Query(query) if kind == FileKind::Migration => {
+                    if let SetExpr::Insert(Statement::Insert(insert)) = query.body.as_ref() {
+                        self.record_insert(insert, path, created);
+                    }
+                }
+                Statement::CreateTrigger(trigger)
+                    if trigger.period == Some(TriggerPeriod::After)
+                        && trigger.events.contains(&TriggerEvent::Truncate) =>
+                {
+                    if let Some(table) = self.resolve_table(&trigger.table_name, path)
+                        && let Some(table) = self.tables.get_mut(&table)
+                    {
+                        table.has_after_truncate_trigger = true;
+                    }
+                }
+                Statement::Truncate(truncate) if kind == FileKind::Migration => {
+                    self.record_truncate(&truncate, path, created);
+                }
+                Statement::CreateIndex(index) => {
+                    let Some(table) = self.resolve_table(&index.table_name, path) else {
+                        return;
+                    };
+                    let existing =
+                        index_name(&index, &table).is_some_and(|name| self.relation_exists(&name));
+                    if kind == FileKind::Migration && !created.contains(&table) && !existing {
+                        let partitioned = self
+                            .tables
+                            .get(&table)
+                            .is_some_and(|table| table.partitioned);
+                        migration::create_index(&index, &table, partitioned, location, findings);
+                    }
+                    self.create_index(&index, table, location);
+                }
+                Statement::Drop {
+                    object_type,
+                    names,
+                    cascade,
+                    ..
+                } => {
+                    for name in &names {
+                        match object_type {
+                            ObjectType::Index => {
+                                if let Some(name) = self.resolve_index(name, path) {
+                                    let index = self.indexes.get(&name);
+                                    if kind == FileKind::Migration
+                                        && !located.concurrently
+                                        && !index.is_some_and(|index| {
+                                            index.owner.is_some() || created.contains(&index.table)
+                                        })
+                                    {
+                                        let partitioned = index
+                                            .and_then(|index| self.tables.get(&index.table))
+                                            .is_some_and(|table| table.partitioned);
+                                        migration::drop_index(
+                                            &name,
+                                            !partitioned && !cascade && names.len() == 1,
+                                            location,
+                                            findings,
+                                        );
+                                    }
+                                    if !index.is_some_and(|index| index.owner.is_some()) {
+                                        self.indexes.remove(&name);
+                                    }
+                                }
+                            }
+                            ObjectType::Table | ObjectType::MaterializedView => {
+                                if let Some(name) = self.resolve_table(name, path) {
+                                    self.tables.remove(&name);
+                                    self.other_relations.remove(&name);
+                                    self.indexes.retain(|_, index| index.table != name);
+                                    self.uncertain.remove(&name);
+                                    self.dropped.remove(&name);
+                                    created.remove(&name);
+                                }
+                            }
+                            ObjectType::View | ObjectType::Sequence => {
+                                if let Some(name) =
+                                    bind(name, path, |name| self.other_relations.contains(name))
+                                {
+                                    self.other_relations.remove(&name);
+                                }
+                            }
+                            ObjectType::Type => {
+                                if let Some(name) = bind(name, path, |name| {
+                                    self.domain_constraints.contains_key(name)
+                                }) {
+                                    self.domain_constraints.remove(&name);
+                                }
+                            }
+                            ObjectType::Schema => {
+                                if let Some(parts) = object_parts(name) {
+                                    if let [schema] = parts.as_slice() {
+                                        self.tables.retain(|name, _| &name.schema != schema);
+                                        self.indexes.retain(|name, _| &name.schema != schema);
+                                        self.other_relations.retain(|name| &name.schema != schema);
+                                        self.domain_constraints
+                                            .retain(|name, _| &name.schema != schema);
+                                        self.uncertain_namespaces.remove(schema);
+                                        self.uncertain_index_namespaces.remove(schema);
+                                        self.uncertain.retain(|name| &name.schema != schema);
+                                        self.dropped.retain(|name, _| &name.schema != schema);
+                                        created.retain(|name| &name.schema != schema);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Statement::AlterTable(alter) => {
+                    if let Some(table) = self.resolve_table(&alter.name, path) {
+                        self.apply_alter_actions(
+                            &table,
+                            AlterTableActions {
+                                operations: alter.operations,
+                                index_attachments: Vec::new(),
+                            },
+                            location,
+                            kind,
+                            created,
+                            findings,
+                        );
+                    }
+                }
+                Statement::AlterIndex {
+                    name,
+                    operation: AlterIndexOperation::RenameIndex { index_name },
+                } => {
+                    if let (Some(name), Some(parts)) =
+                        (self.resolve_index(&name, path), object_parts(&index_name))
+                    {
+                        if let [new] = parts.as_slice() {
+                            if let Some(mut index) = self.indexes.remove(&name) {
+                                if index.owner.is_some() {
+                                    index.owner = Some(new.clone());
+                                }
+                                self.indexes.insert(name.sibling(new), index);
+                            } else {
+                                self.mark_unbound_indexes_uncertain(&name);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Operation::AlterTable { table, actions } => {
+                if let Some(table) = self.resolve_table(&table, path) {
+                    self.apply_alter_actions(&table, actions, location, kind, created, findings);
+                }
+            }
+            Operation::MoveTable { table, schema } => {
+                if let Some(table) = self.resolve_table(&table, path) {
+                    let destination = Name {
+                        schema: normalize(&schema),
+                        object: table.object.clone(),
+                    };
+                    self.move_table(&table, destination, created);
+                }
+            }
+            Operation::RenameRelation { name, destination } => {
+                if let Some(name) = self.resolve_table(&name, path) {
+                    self.move_table(&name, name.sibling(&normalize(&destination)), created);
+                }
+            }
+            Operation::OpaqueConstraintIndex { table, constraint } => {
+                if let Some(table) = self.resolve_table(&table, path) {
+                    self.register_constraint_index(&table, normalize(&constraint), None, location);
+                }
+            }
+            Operation::UnknownTable { table, .. } => self.mark_table_uncertain(&table, path),
+            Operation::InheritTable { table, parent } => {
+                self.mark_table_uncertain(&table, path);
+                self.record_inheritance(&parent, path);
+            }
+            Operation::UnknownIndex(index) => {
+                if let Some(name) = self.resolve_index(&index, path) {
+                    if let Some(index) = self.indexes.get(&name) {
+                        self.uncertain.insert(index.table.clone());
+                    }
+                }
+            }
+            Operation::UnknownRelationNames(name) => {
+                if let Some(name) = bind(&name, path, |name| {
+                    self.relation_exists(name) || self.domain_constraints.contains_key(name)
+                }) {
+                    self.uncertain_namespaces.insert(name.schema);
+                }
+            }
+            Operation::Reindex(target) if kind == FileKind::Migration => {
+                if let Some((name, table)) = self.resolve_reindex(&target, path)
+                    && !table.is_some_and(|table| {
+                        created.contains(&table)
+                            || self.tables.get(&table).is_some_and(|table| table.temporary)
+                    })
+                {
+                    migration::reindex(&target, &name, location, findings);
+                }
+            }
+            Operation::Reindex(_) | Operation::TransactionForbidden(_) => {}
+        }
+    }
+
+    fn apply_alter_actions(
+        &mut self,
+        table: &Name,
+        mut actions: AlterTableActions,
+        location: Location<'a>,
+        kind: FileKind,
+        created: &mut BTreeSet<Name>,
+        findings: &mut Vec<Finding>,
+    ) {
+        let drops = |operation: &AlterTableOperation| {
+            matches!(
+                operation,
+                AlterTableOperation::DropConstraint { .. } | AlterTableOperation::DropColumn { .. }
+            )
+        };
+        // PostgreSQL frees names during its drop pass and attaches existing indexes
+        // before creating new indexes.
+        actions
+            .operations
+            .sort_by_key(|operation| !drops(operation));
+        let drop_count = actions.operations.partition_point(drops);
+        let mut operations = actions.operations.into_iter();
+        self.apply_alter_operations(
+            table,
+            operations.by_ref().take(drop_count),
+            location,
+            kind,
+            created,
+            findings,
+        );
+        for attachment in actions.index_attachments {
+            self.attach_index(table, attachment);
+        }
+        self.apply_alter_operations(table, operations, location, kind, created, findings);
+    }
+
+    fn apply_alter_operations(
+        &mut self,
+        table: &Name,
+        operations: impl IntoIterator<Item = AlterTableOperation>,
+        location: Location<'a>,
+        kind: FileKind,
+        created: &mut BTreeSet<Name>,
+        findings: &mut Vec<Finding>,
+    ) {
+        for operation in operations {
+            if let AlterTableOperation::AddColumn { column_def, .. } = &operation
+                && self
+                    .tables
+                    .get(table)
+                    .is_some_and(|definition| definition.has_column(&normalize(&column_def.name)))
+            {
+                continue;
+            }
+            if kind == FileKind::Migration {
+                let new_table = created.contains(table);
+                let definition = self
+                    .tables
+                    .get(table)
+                    .filter(|_| !self.uncertain.contains(table));
+                let populated_here =
+                    new_table && definition.is_some_and(|table| table.may_have_rows);
+                if !new_table
+                    || populated_here
+                        && matches!(
+                            &operation,
+                            AlterTableOperation::AddColumn {
+                                if_not_exists: false,
+                                ..
+                            }
+                        )
+                {
+                    migration::alter_table(
+                        &operation,
+                        table,
+                        definition,
+                        populated_here,
+                        location,
+                        findings,
+                    );
+                }
+                if !new_table
+                    && let AlterTableOperation::DropColumn { column_names, .. } = &operation
+                {
+                    let removals = self.dropped.entry(table.clone()).or_default();
+                    for column in column_names {
+                        removals.entry(normalize(column)).or_insert(location);
+                    }
+                }
+            }
+            self.alter_table(table, operation, created, location);
+        }
+    }
+
+    fn attach_index(&mut self, table: &Name, attachment: IndexAttachment) {
+        let IndexAttachment {
+            constraint,
+            index,
+            deferrable,
+        } = attachment;
+        let index_name = table.sibling(&normalize(&index));
+        let owner = constraint
+            .as_ref()
+            .map_or_else(|| index_name.object.clone(), normalize);
+        let destination = table.sibling(&owner);
+        if self
+            .indexes
+            .get(&index_name)
+            .is_some_and(|index| &index.table == table)
+            && (destination == index_name || !self.relation_exists(&destination))
+            && let Some(mut index) = self.indexes.remove(&index_name)
+        {
+            index.owner = Some(owner);
+            if let Some(definition) = &mut index.definition {
+                definition.immediate_unique &= !deferrable;
+            }
+            self.indexes.insert(destination, index);
+        } else {
+            self.uncertain.insert(table.clone());
+        }
+    }
+
+    fn record_insert(&mut self, insert: &Insert, path: &[String], created: &BTreeSet<Name>) {
+        if let TableObject::TableName(target) = &insert.table
+            && let Some(target) = self.resolve_table(target, path)
+            && created.contains(&target)
+            && let Some(table) = self.tables.get_mut(&target)
+            && !table.may_have_rows
+            && !insert.source.as_deref().is_some_and(query_returns_no_rows)
+        {
+            table.may_have_rows = true;
+        }
+    }
+
+    fn record_truncate(&mut self, truncate: &Truncate, path: &[String], created: &BTreeSet<Name>) {
+        if truncate.cascade == Some(CascadeOption::Cascade) || truncate.partitions.is_some() {
+            return;
+        }
+        let mut names = Vec::with_capacity(truncate.table_names.len());
+        let mut may_repopulate = false;
+        for target in &truncate.table_names {
+            let Some(name) = self.resolve_table(&target.name, path) else {
+                return;
+            };
+            let Some(table) = self.tables.get(&name) else {
+                return;
+            };
+            if !created.contains(&name)
+                || self.uncertain.contains(&name)
+                || target.has_asterisk
+                || table.partitioned
+                || table.has_inheritors
+            {
+                return;
+            }
+            may_repopulate |= table.has_after_truncate_trigger;
+            names.push(name);
+        }
+
+        // AFTER TRUNCATE triggers run after every target is emptied and may write to any of them.
+        for name in names {
+            if let Some(table) = self.tables.get_mut(&name) {
+                table.may_have_rows = may_repopulate;
+            }
+        }
+    }
+
+    fn mark_table_uncertain(&mut self, name: &ObjectName, path: &[String]) {
+        if let Some(name) = self.resolve_table(name, path) {
+            self.uncertain_namespaces.insert(name.schema.clone());
+            self.uncertain.insert(name);
+        }
+    }
+
+    fn record_inheritance(&mut self, parent: &ObjectName, path: &[String]) {
+        if let Some(parent) = self.resolve_table(parent, path)
+            && let Some(parent) = self.tables.get_mut(&parent)
+        {
+            parent.has_inheritors = true;
+        }
+    }
+
+    fn resolve_reindex(
+        &self,
+        target: &ReindexTarget,
+        path: &[String],
+    ) -> Option<(Name, Option<Name>)> {
+        match target {
+            ReindexTarget::Table(table) => {
+                let table = self.resolve_table(table, path)?;
+                Some((table.clone(), Some(table)))
+            }
+            ReindexTarget::Index(index) => {
+                let name = self.resolve_index(index, path)?;
+                let table = self.indexes.get(&name).map(|index| index.table.clone());
+                Some((name, table))
+            }
+        }
+    }
+
+    pub fn resolve_table(&self, name: &ObjectName, path: &[String]) -> Option<Name> {
+        bind(name, path, |candidate| {
+            self.tables.contains_key(candidate)
+                || self.other_relations.contains(candidate)
+                || self.dropped.contains_key(candidate)
+                || self.indexes.values().any(|index| &index.table == candidate)
+        })
+    }
+
+    pub fn application_search_path(&self, name: &ObjectName) -> Option<Vec<String>> {
+        match object_parts(name)?.as_slice() {
+            [_, _] => Some(Vec::new()),
+            [object] => {
+                let mut relations = self
+                    .tables
+                    .keys()
+                    .chain(self.other_relations.iter())
+                    .chain(self.dropped.keys())
+                    .chain(self.indexes.values().map(|index| &index.table))
+                    .chain(&self.uncertain)
+                    .filter(|candidate| &candidate.object == object);
+                let schema = &relations.next()?.schema;
+                (!relations.any(|candidate| &candidate.schema != schema))
+                    .then(|| vec![schema.clone()])
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_index(&self, name: &ObjectName, path: &[String]) -> Option<Name> {
+        bind(name, path, |candidate| self.indexes.contains_key(candidate))
+    }
+
+    fn relation_exists(&self, name: &Name) -> bool {
+        self.tables.get(name).is_some_and(|table| !table.temporary)
+            || self.indexes.contains_key(name)
+            || self.other_relations.contains(name)
+    }
+
+    fn constraint_exists(&self, name: &Name) -> bool {
+        self.tables.iter().any(|(table, definition)| {
+            table.schema == name.schema
+                && !definition.temporary
+                && definition.other_constraints.contains(&name.object)
+        }) || self.domain_constraints.iter().any(|(domain, constraints)| {
+            domain.schema == name.schema && constraints.contains(&name.object)
+        })
+    }
+
+    fn add_constraint(&mut self, table: &Name, constraint: Constraint, location: Location<'a>) {
+        let Some(table_definition) = self.tables.get_mut(table) else {
+            self.uncertain_namespaces.insert(table.schema.clone());
+            return;
+        };
+        let Constraint::Index(constraint) = constraint else {
+            if let Some(name) = constraint.other_name() {
+                table_definition.other_constraints.insert(name);
+            }
+            return;
+        };
+        let definition = constraint.keys.map(|keys| Definition {
+            keys,
+            include: Vec::new(),
+            immediate_unique: !constraint.deferrable,
+            nulls_distinct: constraint.nulls_distinct,
+        });
+        let temporary = table_definition.temporary;
+        let name = constraint.name.or_else(|| {
+            let columns = constraint.columns.as_deref()?;
+            let label = if constraint.primary { "pkey" } else { "key" };
+            let columns = (!constraint.primary).then_some(columns);
+            (!temporary)
+                .then(|| self.generated_index_name(table, columns, label, true))
+                .flatten()
+                .map(|name| name.object)
+        });
+        match name {
+            Some(owner) if !temporary => {
+                self.register_constraint_index(table, owner, definition, location);
+            }
+            _ => {
+                let table = self.tables.entry(table.clone()).or_default();
+                table.unbound_indexes.push(definition);
+            }
+        }
+    }
+
+    fn generated_index_name(
+        &self,
+        table: &Name,
+        columns: Option<&str>,
+        label: &str,
+        constraint: bool,
+    ) -> Option<Name> {
+        if self.uncertain_namespaces.contains(&table.schema)
+            || !constraint && self.uncertain_index_namespaces.contains(&table.schema)
+        {
+            return None;
+        }
+        (0..).find_map(|suffix| {
+            let label = if suffix == 0 {
+                label.to_owned()
+            } else {
+                format!("{label}{suffix}")
+            };
+            let name = table.sibling(&generated_name(&table.object, columns, &label));
+            (!self.relation_exists(&name) && (!constraint || !self.constraint_exists(&name)))
+                .then_some(name)
+        })
+    }
+
+    fn register_constraint_index(
+        &mut self,
+        table: &Name,
+        owner: String,
+        definition: Option<Definition>,
+        location: Location<'a>,
+    ) {
+        if self.tables.get(table).is_some_and(|table| table.temporary) {
+            return;
+        }
+        self.indexes
+            .entry(table.sibling(&owner))
+            .or_insert_with(|| Index {
+                table: table.clone(),
+                definition,
+                opaque_columns: None,
+                duplicate_candidate: false,
+                location,
+                owner: Some(owner),
+                protected: false,
+                order: 0,
+            });
+    }
+
+    fn mark_unbound_indexes_uncertain(&mut self, name: &Name) {
+        for (table, definition) in &self.tables {
+            if table.schema == name.schema && !definition.unbound_indexes.is_empty() {
+                self.uncertain.insert(table.clone());
+            }
+        }
+    }
+
+    fn create_index(&mut self, index: &CreateIndex, table: Name, location: Location<'a>) {
+        let name = if index.name.is_some() {
+            index_name(index, &table)
+        } else if self.tables.get(&table).is_some_and(|table| table.temporary) {
+            return;
+        } else {
+            index_column_names(index)
+                .and_then(|columns| self.generated_index_name(&table, Some(&columns), "idx", false))
+        };
+        let Some(name) = name else {
+            if index.name.is_none() {
+                self.uncertain_index_namespaces.insert(table.schema.clone());
+            }
+            self.uncertain.insert(table);
+            return;
+        };
+        if self.relation_exists(&name) {
+            return;
+        }
+        let is_btree =
+            matches!(index.using, None | Some(IndexType::BTree)) && index.index_options.is_empty();
+        let definition = (is_btree && index.predicate.is_none())
+            .then(|| keys(&index.columns))
+            .flatten()
+            .map(|keys| Definition {
+                keys,
+                include: index.include.iter().map(normalize).collect(),
+                immediate_unique: index.unique,
+                nulls_distinct: index.nulls_distinct.unwrap_or(true),
+            });
+        let opaque_columns = if definition.is_none() {
+            self.tables
+                .get(&table)
+                .and_then(|table| index_dependencies(index, table))
+        } else {
+            None
+        };
+        self.index_order += 1;
+        self.indexes.insert(
+            name,
+            Index {
+                table,
+                definition,
+                opaque_columns,
+                duplicate_candidate: index.with.is_empty() && index.alter_options.is_empty(),
+                location,
+                owner: None,
+                protected: false,
+                order: self.index_order,
+            },
+        );
+    }
+
+    fn alter_table(
+        &mut self,
+        table: &Name,
+        op: AlterTableOperation,
+        created: &mut BTreeSet<Name>,
+        location: Location<'a>,
+    ) {
+        match op {
+            AlterTableOperation::AddColumn { column_def, .. } => {
+                if let Some(removals) = self.dropped.get_mut(table) {
+                    removals.remove(&normalize(&column_def.name));
+                }
+                if let Some(definition) = self.tables.get_mut(table) {
+                    definition.add_column(&column_def);
+                }
+                for constraint in column_constraints(&column_def) {
+                    self.add_constraint(table, constraint, location);
+                }
+            }
+            AlterTableOperation::AlterColumn {
+                column_name,
+                op: AlterColumnOperation::SetDataType { data_type, .. },
+            } => {
+                if let Some(definition) = self.tables.get_mut(table)
+                    && let Some(limit) = definition.columns.get_mut(&normalize(&column_name))
+                {
+                    *limit = TextLimit::for_type(&data_type);
+                }
+            }
+            AlterTableOperation::AddConstraint { constraint, .. } => {
+                self.add_constraint(table, Constraint::from_table(&constraint), location);
+            }
+            AlterTableOperation::DropConstraint { name, .. } => {
+                let name = normalize(&name);
+                if !self.remove_constraint_index(table, &name)
+                    && let Some(definition) = self.tables.get_mut(table)
+                    && !definition.other_constraints.remove(&name)
+                    && !definition.unbound_indexes.is_empty()
+                {
+                    self.uncertain.insert(table.clone());
+                }
+            }
+            AlterTableOperation::RenameConstraint { old_name, new_name } => {
+                let old = normalize(&old_name);
+                let new = normalize(&new_name);
+                let old_index = table.sibling(&old);
+                if self.indexes.get(&old_index).is_some_and(|index| {
+                    &index.table == table && index.owner.as_deref() == Some(&old)
+                }) {
+                    if let Some(mut index) = self.indexes.remove(&old_index) {
+                        index.owner = Some(new.clone());
+                        self.indexes.insert(table.sibling(&new), index);
+                    }
+                } else if let Some(definition) = self.tables.get_mut(table) {
+                    if definition.other_constraints.remove(&old) {
+                        definition.other_constraints.insert(new);
+                    } else if !definition.unbound_indexes.is_empty() {
+                        self.uncertain.insert(table.clone());
+                    }
+                }
+            }
+            AlterTableOperation::ReplicaIdentity { identity } => {
+                for (name, index) in &mut self.indexes {
+                    if &index.table == table {
+                        index.protected = matches!(&identity, ReplicaIdentity::Index(ident) if normalize(ident) == name.object);
+                    }
+                }
+            }
+            AlterTableOperation::RenameTable {
+                table_name: RenameTableNameKind::As(name) | RenameTableNameKind::To(name),
+            } => {
+                if let Some(parts) = object_parts(&name) {
+                    if let [object] = parts.as_slice() {
+                        self.move_table(table, table.sibling(object), created);
+                    }
+                }
+            }
+            AlterTableOperation::RenameColumn {
+                old_column_name,
+                new_column_name,
+            } => {
+                let old = normalize(&old_column_name);
+                let new = normalize(&new_column_name);
+                if let Some(removals) = self.dropped.get_mut(table) {
+                    removals.remove(&new);
+                }
+                if let Some(definition) = self.tables.get_mut(table) {
+                    let limit = definition.columns.remove(&old).flatten();
+                    definition.columns.insert(new.clone(), limit);
+                    for index in definition.unbound_indexes.iter_mut().flatten() {
+                        rename_key(&mut index.keys, &old, &new);
+                    }
+                }
+                for index in self
+                    .indexes
+                    .values_mut()
+                    .filter(|index| &index.table == table)
+                {
+                    if let Some(definition) = &mut index.definition {
+                        rename_key(&mut definition.keys, &old, &new);
+                        for column in &mut definition.include {
+                            if *column == old {
+                                column.clone_from(&new);
+                            }
+                        }
+                    }
+                    if let Some(columns) = &mut index.opaque_columns
+                        && columns.remove(&old)
+                    {
+                        columns.insert(new.clone());
+                    }
+                }
+            }
+            AlterTableOperation::DropColumn { column_names, .. } => {
+                let removed: BTreeSet<_> = column_names.iter().map(normalize).collect();
+                let has_removed_key =
+                    |keys: &[Key]| keys.iter().any(|key| removed.contains(&key.column));
+                if let Some(definition) = self.tables.get_mut(table) {
+                    definition
+                        .columns
+                        .retain(|column, _| !removed.contains(column));
+                    definition.unbound_indexes.retain(|index| {
+                        index
+                            .as_ref()
+                            .is_none_or(|index| !has_removed_key(&index.keys))
+                    });
+                    if !definition.other_constraints.is_empty() {
+                        self.uncertain_namespaces.insert(table.schema.clone());
+                    }
+                }
+                if self.indexes.values().any(|index| {
+                    &index.table == table && index.owner.is_some() && index.definition.is_none()
+                }) {
+                    self.uncertain_namespaces.insert(table.schema.clone());
+                }
+                self.indexes.retain(|_, index| {
+                    &index.table != table
+                        || index.definition.as_ref().is_some_and(|definition| {
+                            !has_removed_key(&definition.keys)
+                                && definition
+                                    .include
+                                    .iter()
+                                    .all(|column| !removed.contains(column))
+                        })
+                        || index
+                            .opaque_columns
+                            .as_ref()
+                            .is_some_and(|columns| columns.is_disjoint(&removed))
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_constraint_index(&mut self, table: &Name, owner: &str) -> bool {
+        let name = table.sibling(owner);
+        if self
+            .indexes
+            .get(&name)
+            .is_some_and(|index| &index.table == table && index.owner.as_deref() == Some(owner))
+        {
+            self.indexes.remove(&name);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_table(&mut self, old: &Name, new: Name, created: &mut BTreeSet<Name>) {
+        if let Some(table) = self.tables.remove(old) {
+            self.tables.insert(new.clone(), table);
+        }
+        if self.other_relations.remove(old) {
+            self.other_relations.insert(new.clone());
+        }
+        if self.uncertain.remove(old) {
+            self.uncertain.insert(new.clone());
+        }
+        if let Some(removals) = self.dropped.remove(old) {
+            self.dropped.insert(new.clone(), removals);
+        }
+        if created.remove(old) {
+            created.insert(new.clone());
+        }
+        let indexes: Vec<_> = self
+            .indexes
+            .iter()
+            .filter(|(_, index)| &index.table == old)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in indexes {
+            if let Some(mut index) = self.indexes.remove(&name) {
+                index.table = new.clone();
+                self.indexes.insert(
+                    Name {
+                        schema: new.schema.clone(),
+                        object: name.object,
+                    },
+                    index,
+                );
+            }
+        }
+    }
+
+    pub fn duplicate_findings(&self, findings: &mut Vec<Finding>) {
+        let mut ordered: Vec<_> = self.indexes.iter().collect();
+        ordered.sort_by_key(|(_, index)| index.order);
+        let mut first = BTreeMap::new();
+        for (name, index) in ordered {
+            let Some(definition) = &index.definition else {
+                continue;
+            };
+            if !index.duplicate_candidate
+                || self.uncertain.contains(&index.table)
+                || index.owner.is_some()
+                || index.protected
+            {
+                continue;
+            }
+            match first.entry((&index.table, definition)) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(name);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    findings.push(index.location.finding(DUPLICATE_INDEX, format!(
+                        "Indexes {} and {} have the same B-tree definition on {}.", name.display(), entry.get().display(), index.table.display()
+                    ), Some("Confirm dependency and workload requirements before removing one index.".to_owned())));
+                }
+            }
+        }
+    }
+
+    pub fn query_indexes<'s>(
+        &'s self,
+        table: &'s Name,
+    ) -> Option<impl Iterator<Item = (&'s [Key], bool)> + 's> {
+        let definition = self.tables.get(table)?;
+        if self.uncertain.contains(table) || definition.temporary {
+            return None;
+        }
+        Some(
+            definition
+                .unbound_indexes
+                .iter()
+                .flatten()
+                .map(|index| (index.keys.as_slice(), index.immediate_unique))
+                .chain(
+                    self.indexes
+                        .values()
+                        .filter(move |index| &index.table == table)
+                        .filter_map(|index| {
+                            let definition = index.definition.as_ref()?;
+                            Some((definition.keys.as_slice(), definition.immediate_unique))
+                        }),
+                ),
+        )
+    }
+
+    pub fn dropped_column(&self, table: &Name, column: &str) -> Option<Location<'a>> {
+        if self.uncertain.contains(table)
+            || self
+                .tables
+                .get(table)
+                .is_some_and(|definition| definition.temporary || definition.has_column(column))
+        {
+            return None;
+        }
+        self.dropped.get(table)?.get(column).copied()
+    }
+}
+
+fn index_name(index: &CreateIndex, table: &Name) -> Option<Name> {
+    let names = object_parts(index.name.as_ref()?)?;
+    Some(table.sibling(names.last()?))
+}
+
+fn index_dependencies(index: &CreateIndex, table: &Table) -> Option<BTreeSet<String>> {
+    let mut columns = index.include.iter().map(normalize).collect();
+    for expr in index
+        .columns
+        .iter()
+        .map(|key| &key.column.expr)
+        .chain(index.predicate.iter())
+    {
+        record_index_dependencies(expr, table, &mut columns)?;
+    }
+    Some(columns)
+}
+
+fn record_index_dependencies(
+    expr: &Expr,
+    table: &Table,
+    columns: &mut BTreeSet<String>,
+) -> Option<()> {
+    match expr {
+        Expr::Identifier(name) => {
+            let column = normalize(name);
+            if !table.has_column(&column) {
+                return None;
+            }
+            columns.insert(column);
+        }
+        Expr::Value(_) => {}
+        Expr::Cast {
+            expr, format: None, ..
+        }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::Nested(expr)
+        | Expr::UnaryOp { expr, .. } => record_index_dependencies(expr, table, columns)?,
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            record_index_dependencies(left, table, columns)?;
+            record_index_dependencies(right, table, columns)?;
+        }
+        Expr::Function(function) => {
+            let FunctionArguments::List(args) = &function.args else {
+                return None;
+            };
+            if !matches!(function.parameters, FunctionArguments::None)
+                || function.filter.is_some()
+                || function.over.is_some()
+                || !function.within_group.is_empty()
+                || !args.clauses.is_empty()
+            {
+                return None;
+            }
+            for arg in &args.args {
+                let (FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+                | FunctionArg::Named {
+                    arg: FunctionArgExpr::Expr(expr),
+                    ..
+                }) = arg
+                else {
+                    return None;
+                };
+                record_index_dependencies(expr, table, columns)?;
+            }
+        }
+        // Unsupported expressions may refer to a dropped column or a whole row.
+        _ => return None,
+    }
+    Some(())
+}
+
+fn index_column_names(index: &CreateIndex) -> Option<String> {
+    let count = index.columns.len() + index.include.len();
+    if index.columns.is_empty() || count > 32 {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(count);
+    for column in &index.columns {
+        let Expr::Identifier(name) = &column.column.expr else {
+            return None;
+        };
+        columns.push(normalize(name));
+    }
+    columns.extend(index.include.iter().map(normalize));
+
+    // PostgreSQL disambiguates repeated index attribute names before joining them.
+    let mut used = BTreeSet::new();
+    for column in &mut columns {
+        if used.insert(column.clone()) {
+            continue;
+        }
+        for suffix in 1.. {
+            let suffix = suffix.to_string();
+            let short = truncate(column, IDENTIFIER_BYTES - suffix.len());
+            let candidate = format!("{short}{suffix}");
+            if used.insert(candidate.clone()) {
+                *column = candidate;
+                break;
+            }
+        }
+    }
+    Some(columns.join("_"))
+}
+
+fn rename_key(keys: &mut [Key], old: &str, new: &str) {
+    for key in keys {
+        if key.column == old {
+            key.column = new.to_owned();
+        }
+    }
+}
+
+fn query_returns_no_rows(query: &Query) -> bool {
+    fn is_zero(expr: &Expr) -> bool {
+        matches!(literal(expr), Some(Value::Number(value, _)) if value == "0")
+    }
+
+    if matches!(&query.limit_clause, Some(LimitClause::LimitOffset { limit: Some(limit), .. }) if is_zero(limit))
+        || query
+            .fetch
+            .as_ref()
+            .and_then(|fetch| fetch.quantity.as_ref())
+            .is_some_and(is_zero)
+    {
+        return true;
+    }
+    match query.body.as_ref() {
+        SetExpr::Query(query) => query_returns_no_rows(query),
+        SetExpr::Select(select) => {
+            // Aggregation may return a row even when WHERE removes every input row.
+            matches!(
+                select.selection.as_ref().and_then(literal),
+                Some(Value::Boolean(false) | Value::Null)
+            ) && select.distinct.is_none()
+                && select.having.is_none()
+                && select.named_window.is_empty()
+                && query.order_by.is_none()
+                && matches!(&select.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty())
+                && select.projection.iter().all(|item| match item {
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                        matches!(
+                            expr,
+                            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)
+                        )
+                    }
+                    SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(_),
+                        _,
+                    )
+                    | SelectItem::Wildcard(_) => true,
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn literal(expr: &Expr) -> Option<&Value> {
+    match expr {
+        Expr::Value(value) => Some(&value.value),
+        Expr::Nested(expr) => literal(expr),
+        _ => None,
+    }
+}
+
+fn bind(name: &ObjectName, path: &[String], exists: impl Fn(&Name) -> bool) -> Option<Name> {
+    match object_parts(name)?.as_slice() {
+        [schema, object] => Some(Name {
+            schema: schema.clone(),
+            object: object.clone(),
+        }),
+        [object] => path
+            .iter()
+            .map(|schema| Name {
+                schema: schema.clone(),
+                object: object.clone(),
+            })
+            .find(exists)
+            .or_else(|| {
+                path.first().map(|schema| Name {
+                    schema: schema.clone(),
+                    object: object.clone(),
+                })
+            }),
+        _ => None,
+    }
+}

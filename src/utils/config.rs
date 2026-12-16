@@ -25,6 +25,19 @@ pub enum AnalysisMode {
     Taint,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdvisoryConfig {
+    /// PostgreSQL SQL and query plans, plus supported application query checks.
+    pub database: bool,
+    /// Infrastructure change and configuration review.
+    pub infrastructure: bool,
+    /// Application performance review.
+    pub performance: bool,
+    /// API contract comparison.
+    pub apis: bool,
+}
+
 /// The kind of a custom label rule: source, sanitizer, or sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -988,6 +1001,7 @@ pub struct Config {
     pub policy: project::Policy,
     pub scanner: ScannerConfig,
     pub database: DatabaseConfig,
+    pub advisory: AdvisoryConfig,
     pub output: OutputConfig,
     pub performance: PerformanceConfig,
     pub analysis: AnalysisRulesConfig,
@@ -1091,6 +1105,7 @@ impl Config {
             "rules": &self.analysis,
             "engine": crate::utils::analysis_options::current(),
             "detectors": &self.detectors,
+            "advisory": &self.advisory,
             "mode": self.scanner.mode,
             "min_severity": self.scanner.min_severity,
             "include_nonprod": self.scanner.include_nonprod,
@@ -1368,6 +1383,7 @@ fn create_example_config(config_dir: &Path) -> NyxResult<()> {
 /// supply new exclusions and overriding everything else.
 pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     default.policy = user.policy;
+    default.advisory = user.advisory;
     // --- ScannerConfig ---
     default.scanner.mode = user.scanner.mode;
     default.scanner.min_severity = user.scanner.min_severity;

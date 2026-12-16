@@ -574,10 +574,12 @@ pub(crate) fn prioritize(
         return stats;
     }
 
-    // ── 1. Category filter: drop Quality unless include_quality ────────
+    // Enabled advisory domains are visible alongside the default categories.
     if !config.include_quality {
         let before = diags.len();
-        diags.retain(|d| d.category != FindingCategory::Quality);
+        diags.retain(|d| {
+            d.category != FindingCategory::Quality || crate::advisory::is_domain_rule(&d.id)
+        });
         stats.quality_dropped = before - diags.len();
     }
 
@@ -768,8 +770,8 @@ fn apply_low_budgets(
 
     let before = diags.len();
     diags.retain(|d| {
-        // High/Medium always kept
-        if d.severity != Severity::Low {
+        // Coverage diagnostics describe files skipped before analysis.
+        if d.severity != Severity::Low || d.id == crate::advisory::ARTIFACT_SIZE_LIMIT {
             return true;
         }
 
@@ -809,6 +811,10 @@ fn apply_suppressions(diags: &mut [Diag]) {
     // Group diag indices by path (clone path strings to avoid borrowing diags).
     let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, d) in diags.iter().enumerate() {
+        // A file rejected by the size limit must stay unread.
+        if d.id == crate::advisory::ARTIFACT_SIZE_LIMIT {
+            continue;
+        }
         by_path.entry(d.path.clone()).or_default().push(i);
     }
 

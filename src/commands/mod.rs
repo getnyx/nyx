@@ -86,6 +86,11 @@ pub fn handle_command(
             show_suppressed,
             show_all,
             include_quality,
+            database,
+            infrastructure,
+            performance,
+            apis,
+            all_domains,
             max_low,
             max_low_per_file,
             max_low_per_rule,
@@ -280,6 +285,10 @@ pub fn handle_command(
             if include_quality {
                 config.output.include_quality = true;
             }
+            config.advisory.database |= database || all_domains;
+            config.advisory.infrastructure |= infrastructure || all_domains;
+            config.advisory.performance |= performance || all_domains;
+            config.advisory.apis |= apis || all_domains;
             if let Some(value) = max_low {
                 config.output.max_low = value;
             }
@@ -726,6 +735,18 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     row_plain("Taint (SSA)", &onoff(pipeline_on));
     row_plain("State analysis", &onoff(scanner.enable_state_analysis));
     row_plain("Auth analysis", &onoff(scanner.enable_auth_analysis));
+    row_flag("Database review", config.advisory.database, "--database");
+    row_flag(
+        "Infrastructure review",
+        config.advisory.infrastructure,
+        "--infrastructure",
+    );
+    row_flag(
+        "Performance review",
+        config.advisory.performance,
+        "--performance",
+    );
+    row_flag("API review", config.advisory.apis, "--apis");
 
     section("Engine toggles");
     row_flag(

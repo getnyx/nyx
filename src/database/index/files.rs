@@ -164,10 +164,15 @@ impl Indexer {
     /// * AST-pattern ids look up their declared
     ///   [`crate::patterns::PatternCategory`] in a one-time index built
     ///   over every language's pattern registry;
+    /// * registered advisory ids are quality findings;
     /// * everything else (taint flows, etc.) stays `Security`.
     fn category_for_rule_id(rule_id: &str) -> crate::patterns::FindingCategory {
         use crate::patterns::FindingCategory;
         use std::sync::OnceLock;
+
+        if crate::advisory::is_domain_rule(rule_id) {
+            return FindingCategory::Quality;
+        }
 
         // Structural / state-machine findings are not AST patterns and
         // carry no language slug; classify them by id directly.

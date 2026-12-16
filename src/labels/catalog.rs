@@ -451,6 +451,22 @@ impl RuleInfo {
         if self.is_class && self.cap_bits == Cap::UNAUTHORIZED_ID.bits() {
             self.enabled = config.scanner.enable_auth_as_taint;
             self.required_setting = (!self.enabled).then_some("scanner.enable_auth_as_taint");
+        } else if self.kind == "advisory" {
+            let setting = crate::advisory::rule_setting(&self.id);
+            self.enabled = match setting {
+                Some("advisory") => {
+                    config.advisory.database
+                        || config.advisory.infrastructure
+                        || config.advisory.performance
+                        || config.advisory.apis
+                }
+                Some("advisory.database") => config.advisory.database,
+                Some("advisory.infrastructure") => config.advisory.infrastructure,
+                Some("advisory.performance") => config.advisory.performance,
+                Some("advisory.apis") => config.advisory.apis,
+                _ => false,
+            };
+            self.required_setting = setting.filter(|_| !self.enabled);
         }
         self.enabled &= !config.analysis.disabled_rules.contains(&self.id);
     }
@@ -543,6 +559,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
         }
     }
 
+    out.extend(crate::advisory::rule_catalog());
     out
 }
 

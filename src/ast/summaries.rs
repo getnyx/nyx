@@ -37,7 +37,7 @@ pub fn extract_summaries_from_bytes_with_root(
         return Ok(vec![]);
     };
     let parsed = ParsedFile::from_source(source, cfg);
-    Ok(parsed.export_summaries_with_root(scan_root))
+    Ok(parsed.export_summaries_with_root(scan_root, cfg.advisory.database))
 }
 
 /// Convenience wrapper that reads the file then delegates to
@@ -107,7 +107,7 @@ pub(crate) fn extract_summaries_with_cfg_node_count(
     };
     let lang_slug = source.lang_slug;
     let parsed = ParsedFile::from_source(source, cfg);
-    let func_summaries = parsed.export_summaries_with_root(scan_root);
+    let func_summaries = parsed.export_summaries_with_root(scan_root, cfg.advisory.database);
     let (ssa_summaries, ssa_bodies) =
         parsed.extract_ssa_artifacts(None, scan_root, cfg.module_graph.as_deref());
     // Both auth fact sets come from ONE authorization model: the indexed

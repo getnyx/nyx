@@ -8,9 +8,11 @@
 //! All paths are checked via [`crate::utils::path::path_stays_within_root`]
 //! before entering a batch, preventing traversal outside the scan root.
 
+use crate::advisory::{ARTIFACT_SIZE_LIMIT, artifact_size_limit_diagnostic};
+use crate::commands::scan::Diag;
 use crate::utils::Config;
 use crate::utils::path::path_stays_within_root;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use std::thread::JoinHandle;
 use std::{
@@ -95,6 +97,31 @@ fn build_overrides(root: &Path, cfg: &Config) -> ignore::overrides::Override {
 
 /// Walk `root` and send *batches* of paths through the returned channel.
 pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHandle<()>) {
+    spawn_file_walker_with_diagnostics(root, cfg, None)
+}
+
+pub(crate) fn collect_scan_inputs(
+    root: &Path,
+    cfg: &Config,
+) -> (Paths, Vec<Diag>, thread::Result<()>) {
+    let (diag_tx, diag_rx) = unbounded();
+    let disabled = cfg
+        .analysis
+        .disabled_rules
+        .iter()
+        .any(|id| id == ARTIFACT_SIZE_LIMIT);
+    let diagnostics = (!disabled).then_some(diag_tx);
+    let (paths, handle) = spawn_file_walker_with_diagnostics(root, cfg, diagnostics);
+    let paths = paths.into_iter().flatten().collect();
+    let result = handle.join();
+    (paths, diag_rx.into_iter().collect(), result)
+}
+
+fn spawn_file_walker_with_diagnostics(
+    root: &Path,
+    cfg: &Config,
+    diagnostics: Option<Sender<Diag>>,
+) -> (Receiver<Paths>, JoinHandle<()>) {
     let _span = tracing::info_span!("spawn_file_walker", root = %root.display()).entered();
     let overrides = build_overrides(root, cfg);
 
@@ -106,7 +133,9 @@ pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHan
     let canonical_root = std::fs::canonicalize(&root).ok();
     let scan_hidden = cfg.scanner.scan_hidden_files;
     let follow = cfg.scanner.follow_symlinks;
-    let max_bytes = cfg.scanner.max_file_size_mb.unwrap_or(0) * 1_048_576;
+    let max_file_size_mb = cfg.scanner.max_file_size_mb.unwrap_or(0);
+    let max_bytes = max_file_size_mb.saturating_mul(1_048_576);
+    let advisory = cfg.advisory;
     let batch_size = cfg.performance.batch_size;
     let max_depth = cfg.performance.max_depth;
     let same_file_system = cfg.scanner.one_file_system;
@@ -145,6 +174,7 @@ pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHan
             .run(move || {
                 let mut bs = BatchSender::new(tx.clone(), batch_size);
                 let canonical_root = canonical_root.clone();
+                let diagnostics = diagnostics.clone();
 
                 Box::new(move |entry| {
                     if let Ok(e) = entry {
@@ -161,8 +191,19 @@ pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHan
                             path_stays_within_root(root, e.path()).unwrap_or(false)
                         });
 
-                        if is_file && under_limit && path_allowed {
-                            bs.push_path(e.into_path());
+                        if is_file && path_allowed {
+                            if under_limit {
+                                bs.push_path(e.into_path());
+                            } else if let Some(diagnostics) = &diagnostics
+                                && let Some(diag) = artifact_size_limit_diagnostic(
+                                    e.path(),
+                                    metadata.len(),
+                                    max_file_size_mb,
+                                    &advisory,
+                                )
+                            {
+                                let _ = diagnostics.send(diag);
+                            }
                         }
                     }
                     WalkState::Continue

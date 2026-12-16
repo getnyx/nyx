@@ -323,7 +323,16 @@ fn render_diag(d: &Diag, width: usize, scan_root: Option<&Path>) -> String {
         (d.id.clone(), false)
     };
     let title = wrap_text(&title, width, 3 + measure_text_width(&sev));
-    out.push_str(&format!("  {sev} {}\n", style(&title).bold()));
+    let title = style(&title).bold();
+    let title = if matches!(
+        d.id.as_str(),
+        "postgres.workload.execution_regression" | "perf.cargo.build_review.wall_time_regression"
+    ) {
+        title.red()
+    } else {
+        title
+    };
+    out.push_str(&format!("  {sev} {title}\n"));
 
     let indent_str = " ".repeat(BODY_INDENT);
     let mut metadata = format!("{}:{}", d.line, d.col);

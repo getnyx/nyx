@@ -565,6 +565,7 @@ impl Indexer {
     DROP TABLE IF EXISTS router_facts;
     DROP TABLE IF EXISTS pass2_units;
     DROP TABLE IF EXISTS surface_probes;
+    DROP TABLE IF EXISTS project_analysis;
 
     PRAGMA foreign_keys = ON;
     VACUUM;

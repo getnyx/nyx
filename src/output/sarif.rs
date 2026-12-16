@@ -11,7 +11,11 @@ use crate::patterns::{self, Severity};
 use once_cell::sync::Lazy;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::fmt::Write;
+use std::path::{Component, Path};
+
+// An absolute URI keeps the redaction distinct from every relative file URI.
+const REDACTED_ARTIFACT_URI: &str = "urn:nyx:out-of-root";
 
 /// Lazily-built global map: pattern ID → description from all language registries.
 static PATTERN_DESCRIPTIONS: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
@@ -89,6 +93,9 @@ pub(crate) fn rule_description(id: &str) -> &str {
     if let Some(desc) = cfg_rule_description(base_id) {
         return desc;
     }
+    if let Some(title) = crate::advisory::rule_title(base_id) {
+        return title;
+    }
     match base_id {
         "taint-unsanitised-flow" => "Unsanitised data flows from source to sink",
         "taint-data-exfiltration" => {
@@ -104,6 +111,41 @@ pub(crate) fn severity_to_level(sev: Severity) -> &'static str {
         Severity::Medium => "warning",
         Severity::Low => "note",
     }
+}
+
+fn artifact_path<'a>(file: &'a str, scan_root: &Path) -> Option<&'a Path> {
+    let path = Path::new(file);
+    let relative = path.strip_prefix(scan_root).ok()?;
+    if relative.as_os_str().is_empty() {
+        // A single-file scan uses the artifact itself as its root.
+        path.file_name().map(Path::new)
+    } else {
+        Some(relative)
+    }
+}
+
+fn relative_artifact_uri(path: &Path) -> Option<String> {
+    let mut uri = String::new();
+    for component in path.components() {
+        let name = match component {
+            Component::Normal(name) => name.to_str()?,
+            Component::CurDir => continue,
+            _ => return None,
+        };
+        if !uri.is_empty() {
+            uri.push('/');
+        }
+        // RFC 3986 path segment characters, excluding ':' so the first
+        // segment cannot be mistaken for a scheme.
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=@".contains(&byte) {
+                uri.push(char::from(byte));
+            } else {
+                write!(uri, "%{byte:02X}").expect("writing to a String cannot fail");
+            }
+        }
+    }
+    (!uri.is_empty()).then_some(uri)
 }
 
 /// Build a SARIF 2.1.0 JSON value from a list of diagnostics.
@@ -159,15 +201,15 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
             let base = sarif_base_id(&d.id);
             let rule_index = rule_index_map[base];
 
-            let uri = match Path::new(&d.path).strip_prefix(scan_root) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => {
+            let uri = match artifact_path(&d.path, scan_root).and_then(relative_artifact_uri) {
+                Some(uri) => uri,
+                None => {
                     tracing::warn!(
                         path = %d.path,
                         scan_root = %scan_root.display(),
                         "SARIF: finding path is outside scan root; redacting"
                     );
-                    "<out-of-root>".to_string()
+                    REDACTED_ARTIFACT_URI.to_string()
                 }
             };
 
@@ -199,10 +241,11 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
                     .flow_steps
                     .iter()
                     .map(|step| {
-                        let step_uri = Path::new(&step.file)
-                            .strip_prefix(scan_root)
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|_| step.file.clone());
+                        let step_uri = artifact_path(&step.file, scan_root)
+                            .and_then(relative_artifact_uri)
+                            // Evidence may already store a project-relative path.
+                            .or_else(|| relative_artifact_uri(Path::new(&step.file)))
+                            .unwrap_or_else(|| REDACTED_ARTIFACT_URI.to_string());
                         let mut loc = json!({
                             "location": {
                                 "physicalLocation": {
@@ -229,6 +272,9 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
 
             let mut props = serde_json::Map::new();
             props.insert("category".into(), json!(d.category.to_string()));
+            if crate::advisory::is_domain_rule(&d.id) && !d.labels.is_empty() {
+                props.insert("advisoryDetails".into(), json!(d.labels));
+            }
             if let Some(conf) = d.confidence {
                 props.insert("confidence".into(), json!(conf.to_string()));
             }
@@ -648,16 +694,134 @@ mod tests {
     }
 
     #[test]
+    fn relative_artifact_uris_distinguish_files_with_literal_percent_escapes() {
+        for (path, expected) in [
+            ("src/net box.rs", "src/net%20box.rs"),
+            ("src/net%20box.rs", "src/net%2520box.rs"),
+            ("src%2Fnet box.rs", "src%252Fnet%20box.rs"),
+            ("urn:nyx:out-of-root", "urn%3Anyx%3Aout-of-root"),
+        ] {
+            assert_eq!(
+                relative_artifact_uri(Path::new(path)).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_artifact_uris_encode_literal_unix_backslashes() {
+        assert_eq!(
+            relative_artifact_uri(Path::new(r"src\lib.rs")).as_deref(),
+            Some("src%5Clib.rs")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_artifact_uris_use_forward_slashes_for_windows_separators() {
+        let mut diag = make_diag("rule-x", Severity::High);
+        diag.path = r"C:\workspace\src dir\lib.rs".into();
+        let sarif = build_sarif(&[diag], Path::new(r"C:\workspace"));
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+                ["uri"],
+            "src%20dir/lib.rs"
+        );
+    }
+
+    #[test]
+    fn build_sarif_single_file_scan_uses_file_name_in_locations() {
+        use crate::evidence::{Evidence, FlowStep, FlowStepKind};
+
+        let file = "/workspace/api #review?25% é.openapi-review.json";
+        let mut diag = make_diag("openapi.compat.operation_removed", Severity::Low);
+        diag.path = file.into();
+        diag.rollup = Some(RollupData {
+            count: 2,
+            occurrences: vec![Location { line: 5, col: 1 }],
+        });
+        diag.evidence = Some(Evidence {
+            flow_steps: vec![FlowStep {
+                step: 1,
+                kind: FlowStepKind::Source,
+                file: file.into(),
+                line: 5,
+                col: 1,
+                snippet: None,
+                variable: None,
+                callee: None,
+                function: None,
+                is_cross_file: false,
+            }],
+            ..Evidence::default()
+        });
+        let sarif = build_sarif(&[diag], Path::new(file));
+        let result = &sarif["runs"][0]["results"][0];
+        for location in [
+            &result["locations"][0],
+            &result["relatedLocations"][0],
+            &result["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"],
+        ] {
+            assert_eq!(
+                location["physicalLocation"]["artifactLocation"]["uri"],
+                "api%20%23review%3F25%25%20%C3%A9.openapi-review.json"
+            );
+        }
+    }
+
+    #[test]
     fn build_sarif_path_outside_scan_root_is_redacted() {
+        use crate::evidence::{Evidence, FlowStep, FlowStepKind};
+
         let mut diag = make_diag("rule-x", Severity::High);
         diag.path = "/other/place/file.rs".into();
+        let files = [
+            diag.path.as_str(),
+            "/workspace/../other/place/file.rs",
+            "../other/place/file.rs",
+            "src/net box.rs",
+        ];
+        diag.evidence = Some(Evidence {
+            flow_steps: files
+                .iter()
+                .enumerate()
+                .map(|(i, file)| FlowStep {
+                    step: (i + 1) as u32,
+                    kind: FlowStepKind::Source,
+                    file: (*file).into(),
+                    line: 5,
+                    col: 1,
+                    snippet: None,
+                    variable: None,
+                    callee: None,
+                    function: None,
+                    is_cross_file: true,
+                })
+                .collect(),
+            ..Evidence::default()
+        });
         let sarif = build_sarif(&[diag], Path::new("/workspace"));
-        let uri =
-            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
-                ["uri"]
-                .as_str()
-                .unwrap();
-        assert_eq!(uri, "<out-of-root>");
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "urn:nyx:out-of-root"
+        );
+        let steps = &result["codeFlows"][0]["threadFlows"][0]["locations"];
+        for (i, expected) in [
+            "urn:nyx:out-of-root",
+            "urn:nyx:out-of-root",
+            "urn:nyx:out-of-root",
+            "src/net%20box.rs",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                steps[i]["location"]["physicalLocation"]["artifactLocation"]["uri"],
+                expected
+            );
+        }
     }
 
     #[test]
