@@ -17,6 +17,7 @@ export interface ScanSummary {
   started_at?: string;
   duration_secs?: number;
   finding_count?: number;
+  performance_count?: number;
 }
 
 export interface Insight {
@@ -38,6 +39,8 @@ export interface OverviewResponse {
   previous_scan_id?: string;
   state: string;
   total_findings: number;
+  performance_count?: number;
+  open_performance_count?: number;
   new_since_last: number;
   fixed_since_last: number;
   high_confidence_rate: number;

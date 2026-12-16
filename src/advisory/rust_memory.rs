@@ -10,6 +10,34 @@ const CLONE: &str = "perf.rust.redundant_buffer_clone";
 const ALLOCATION: &str = "perf.rust.repeated_buffer_allocation";
 const GROWTH: &str = "perf.rust.unbounded_vec_growth";
 
+#[cfg(test)]
+pub(super) fn scan_auto(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec<Diag> {
+    if lang != "rust" || root.has_error() {
+        return Vec::new();
+    }
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !source.contains("len") {
+        return Vec::new();
+    }
+
+    // Jump directly to possible method names on the existing tree. The AST
+    // determines the call shape, including whitespace and comments.
+    let mut scan = Scan::new(bytes, path, true);
+    for (start, word) in source.match_indices("clone") {
+        let end = start + word.len();
+        if let Some(method) = root.named_descendant_for_byte_range(start, end)
+            && method.kind() == "field_identifier"
+            && method.byte_range() == (start..end)
+            && let Some(call) = method.parent().and_then(|field| field.parent())
+        {
+            scan.buffer_clone(call);
+        }
+    }
+    scan.findings
+}
+
 pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec<Diag> {
     if lang != "rust"
         || ![&b"clone"[..], b"with_capacity", b"push"]
@@ -19,12 +47,7 @@ pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec
         return Vec::new();
     }
 
-    let mut scan = Scan {
-        bytes,
-        path,
-        scopes: HashMap::new(),
-        findings: Vec::new(),
-    };
+    let mut scan = Scan::new(bytes, path, false);
     for node in subtree(root) {
         match node.kind() {
             "call_expression" => scan.buffer_clone(node),
@@ -75,6 +98,8 @@ impl Buffer {
 struct Scope<'src> {
     imports: RustUseMap,
     types: HashSet<&'src str>,
+    values: HashSet<&'src str>,
+    consuming: Option<Result<HashSet<&'src str>, ()>>,
     no_prelude: bool,
 }
 
@@ -87,11 +112,77 @@ enum TypeName {
 struct Scan<'src> {
     bytes: &'src [u8],
     path: &'src Path,
+    auto: bool,
     scopes: HashMap<usize, Scope<'src>>,
     findings: Vec<Diag>,
 }
 
+/// Share the Rust source checks' lexical type resolution with the structural
+/// checks. One cache per file avoids rescanning every scope per operation.
+pub(crate) struct TypeScope<'src>(Scan<'src>);
+
+impl<'src> TypeScope<'src> {
+    pub(crate) fn new(bytes: &'src [u8], path: &'src Path) -> Self {
+        Self(Scan::new(bytes, path, false))
+    }
+
+    /// Resolve a crate-qualified name or an explicit import at its use site.
+    /// An absolute path bypasses local names, including modules and type aliases.
+    pub(crate) fn path(&mut self, at: Node<'_>, raw: &str) -> Option<String> {
+        if let Some(path) = raw.strip_prefix("::") {
+            return Some(path.to_owned());
+        }
+        let (head, tail) = raw.split_at(raw.find("::").unwrap_or(raw.len()));
+        match self.0.visible_type(at, head) {
+            TypeName::Shadowed => None,
+            TypeName::Implicit => (!tail.is_empty()).then(|| raw.to_owned()),
+            TypeName::Imported(mut path) => {
+                // A local value can replace a directly imported function.
+                if tail.is_empty() && at.kind() == "identifier" && self.0.local_value(at) {
+                    return None;
+                }
+                let root = path.split("::").next()?;
+                if root != head && !matches!(self.0.visible_type(at, root), TypeName::Implicit) {
+                    return None;
+                }
+                path.push_str(tail);
+                Some(path)
+            }
+        }
+    }
+
+    pub(crate) fn unshadowed(&mut self, node: Node<'_>, name: &str) -> bool {
+        if matches!(name, "clone" | "to_vec" | "to_owned" | "contains")
+            && self.0.custom_buffer_method(node, &[name])
+        {
+            return false;
+        }
+        match self.0.visible_type(node, name) {
+            TypeName::Implicit => true,
+            TypeName::Shadowed => false,
+            TypeName::Imported(path) => match (name, path.trim_start_matches("::")) {
+                ("Regex", "regex::Regex" | "regex::bytes::Regex") => true,
+                ("Vec", "std::vec::Vec" | "alloc::vec::Vec")
+                | ("String", "std::string::String" | "alloc::string::String") => {
+                    self.0.standard_type(&path, node).is_some()
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
 impl<'src> Scan<'src> {
+    fn new(bytes: &'src [u8], path: &'src Path, auto: bool) -> Self {
+        Self {
+            bytes,
+            path,
+            auto,
+            scopes: HashMap::new(),
+            findings: Vec::new(),
+        }
+    }
+
     fn text(&self, node: Node<'_>) -> &'src str {
         node.utf8_text(self.bytes).unwrap_or_default()
     }
@@ -120,10 +211,14 @@ impl<'src> Scan<'src> {
         if self.name(clone_method) != "clone" || expressions(args).next().is_some() {
             return;
         }
-        let Some((mut read, mut args, mut read_call)) = receiver_use(shared_borrow(call)) else {
+        let used = if self.auto { call } else { shared_borrow(call) };
+        let Some((mut read, mut args, mut read_call)) = receiver_use(used) else {
             return;
         };
         let first_method = self.name(read);
+        if (self.auto && first_method != "len") || !self.may_execute(read_call) {
+            return;
+        }
         let view = if matches!(first_method, "as_str" | "as_bytes" | "as_slice")
             && expressions(args).next().is_none()
         {
@@ -143,7 +238,10 @@ impl<'src> Scan<'src> {
         let Some(buffer) = self.receiver_buffer(receiver, 0) else {
             return;
         };
-        if !buffer.is_copyable_buffer() || view.is_some_and(|view| !buffer.shared_view(view)) {
+        if !buffer.is_copyable_buffer()
+            || view.is_some_and(|view| !buffer.shared_view(view))
+            || self.custom_buffer_method(receiver, &["clone", first_method, method])
+        {
             return;
         }
 
@@ -157,6 +255,100 @@ impl<'src> Scan<'src> {
                 buffer.name()
             ),
         );
+    }
+
+    // A trait's by-value method can precede a standard method requiring an
+    // implicit borrow. An enclosing module's traits do not enter a child
+    // module unless the child imports them.
+    fn custom_buffer_method(&mut self, receiver: Node<'_>, methods: &[&str]) -> bool {
+        ancestors(receiver)
+            .take_while(|node| node.kind() != "mod_item")
+            .filter(|scope| matches!(scope.kind(), "block" | "source_file" | "declaration_list"))
+            .any(|node| {
+                if self.scope(node).consuming.is_none() {
+                    let result = self.consuming_methods(node);
+                    self.scope(node).consuming = Some(result);
+                }
+                let Some(Ok(consuming)) = &self.scope(node).consuming else {
+                    return true; // An alias cycle or excessive chain is ambiguous.
+                };
+                methods.iter().any(|method| consuming.contains(method))
+            })
+    }
+
+    // Stop at the selected branch of a constant condition. A conditional
+    // return with a live fallthrough must not hide a later buffer operation.
+    fn always_exits(&self, stmt: Node<'_>, depth: usize) -> bool {
+        if depth >= 16 {
+            return false;
+        }
+        let stmt = unparenthesize(statement_expr(stmt));
+        let exits = |node| self.always_exits(node, depth + 1);
+        match stmt.kind() {
+            "return_expression" | "break_expression" | "continue_expression" => true,
+            "block" if stmt.named_child(0).is_none_or(|n| n.kind() != "label") => {
+                expressions(stmt).any(exits)
+            }
+            "else_clause" => only_arg(stmt).is_some_and(exits),
+            "if_expression" => {
+                let condition = stmt
+                    .child_by_field_name("condition")
+                    .map(|n| self.text(unparenthesize(n)));
+                let branch = |field| stmt.child_by_field_name(field).is_some_and(exits);
+                match condition {
+                    Some("true") => branch("consequence"),
+                    Some("false") => branch("alternative"),
+                    _ => branch("consequence") && branch("alternative"),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn may_execute(&self, call: Node<'_>) -> bool {
+        let mut child = call;
+        for parent in ancestors(call) {
+            let is_field = |field| parent.child_by_field_name(field) == Some(child);
+            match parent.kind() {
+                "function_item" => return true,
+                "closure_expression" | "async_block" | "const_block" => return !self.auto,
+                "block"
+                    if expressions(parent)
+                        .take_while(|stmt| *stmt != child)
+                        .any(|stmt| self.always_exits(stmt, 0)) =>
+                {
+                    return false;
+                }
+                "if_expression" => {
+                    if let Some(condition) = parent.child_by_field_name("condition") {
+                        match self.text(unparenthesize(condition)) {
+                            "false" if is_field("consequence") => return false,
+                            "true" if is_field("alternative") => return false,
+                            _ => {}
+                        }
+                    }
+                }
+                "for_expression" | "while_expression"
+                    if is_field("body") && !self.loop_may_run(parent, 1) =>
+                {
+                    return false;
+                }
+                "binary_expression" if is_field("right") => {
+                    if let (Some(left), Some(op)) = (
+                        parent.child_by_field_name("left"),
+                        parent.child_by_field_name("operator"),
+                    ) && matches!(
+                        (self.text(unparenthesize(left)), op.kind()),
+                        ("false", "&&") | ("true", "||")
+                    ) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            child = parent;
+        }
+        !self.auto
     }
 
     fn loop_allocation(&mut self, decl: Node<'_>) {
@@ -173,7 +365,7 @@ impl<'src> Scan<'src> {
         if binding.kind() != "identifier"
             || loop_node.child_by_field_name("body") != Some(block)
             || loop_node.has_error()
-            || !self.may_repeat(loop_node)
+            || !self.loop_may_run(loop_node, 2)
         {
             return;
         }
@@ -285,7 +477,7 @@ impl<'src> Scan<'src> {
             if reported.contains(name) {
                 continue;
             }
-            let Some(decl) = self.local_binding(receiver) else {
+            let Some(decl) = local_binding(self.bytes, receiver) else {
                 continue;
             };
             if decl.kind() != "let_declaration" || decl.start_byte() >= loop_node.start_byte() {
@@ -355,7 +547,7 @@ impl<'src> Scan<'src> {
         })
     }
 
-    fn may_repeat(&self, node: Node<'_>) -> bool {
+    fn loop_may_run(&self, node: Node<'_>, iterations: usize) -> bool {
         match node.kind() {
             "loop_expression" => true,
             "while_expression" => node
@@ -369,13 +561,15 @@ impl<'src> Scan<'src> {
                         let mut cursor = value.walk();
                         let inclusive =
                             value.children(&mut cursor).any(|part| part.kind() == "..=");
-                        ends.next()
-                            .zip(ends.next())
-                            .is_none_or(|(start, end)| self.range_may_repeat(start, end, inclusive))
+                        ends.next().zip(ends.next()).is_none_or(|(start, end)| {
+                            self.range_may_run(start, end, inclusive, iterations)
+                        })
                     }
                     "array_expression" => match value.child_by_field_name("length") {
-                        Some(len) => self.integer(len).is_none_or(|len| len > 1),
-                        None => expressions(value).nth(1).is_some(),
+                        Some(len) => self
+                            .integer(len)
+                            .is_none_or(|len| len >= iterations as u128),
+                        None => expressions(value).nth(iterations - 1).is_some(),
                     },
                     _ => true,
                 }
@@ -384,13 +578,20 @@ impl<'src> Scan<'src> {
         }
     }
 
-    fn range_may_repeat(&self, start: Node<'_>, end: Node<'_>, inclusive: bool) -> bool {
+    fn range_may_run(
+        &self,
+        start: Node<'_>,
+        end: Node<'_>,
+        inclusive: bool,
+        iterations: usize,
+    ) -> bool {
+        let distance = iterations - usize::from(inclusive);
         if let (Some(start), Some(end)) = (self.integer(start), self.integer(end)) {
-            return end.saturating_sub(start) > u128::from(!inclusive);
+            return end >= start && end - start >= distance as u128;
         }
         self.signed_integer(start)
             .zip(self.signed_integer(end))
-            .is_none_or(|(start, end)| end.saturating_sub(start) > i128::from(!inclusive))
+            .is_none_or(|(start, end)| end.saturating_sub(start) >= distance as i128)
     }
 
     fn signed_integer(&self, node: Node<'_>) -> Option<i128> {
@@ -425,12 +626,26 @@ impl<'src> Scan<'src> {
             && self.name(node) == name
     }
 
-    fn pattern_binds(&self, pattern: Node<'_>, name: &str) -> bool {
-        subtree(pattern).any(|node| self.mentions(node, name))
+    fn local_value(&mut self, at: Node<'_>) -> bool {
+        let name = self.name(at);
+        Self::value_declaration(self.bytes, at).is_some()
+            || ancestors(at)
+                .filter(|node| node.kind() == "block")
+                .any(|node| self.scope(node).values.contains(name))
     }
 
-    fn local_binding<'tree>(&self, at: Node<'tree>) -> Option<Node<'tree>> {
-        let name = self.name(at);
+    fn value_declaration<'tree>(bytes: &[u8], at: Node<'tree>) -> Option<Node<'tree>> {
+        let name = |n: Node<'_>| {
+            n.utf8_text(bytes)
+                .unwrap_or_default()
+                .trim_start_matches("r#")
+        };
+        let key = name(at);
+        let binds = |pattern| {
+            subtree(pattern).any(|n| {
+                matches!(n.kind(), "identifier" | "shorthand_field_identifier") && name(n) == key
+            })
+        };
         let mut child = at;
         for node in ancestors(at) {
             match node.kind() {
@@ -438,20 +653,16 @@ impl<'src> Scan<'src> {
                     let mut prior = child.prev_named_sibling();
                     while let Some(stmt) = prior {
                         if stmt.kind() == "let_declaration"
-                            && let Some(pattern) = stmt.child_by_field_name("pattern")
-                            && self.pattern_binds(pattern, name)
+                            && stmt.child_by_field_name("pattern").is_some_and(binds)
                         {
-                            return (pattern.kind() == "identifier").then_some(stmt);
+                            return Some(stmt);
                         }
                         prior = stmt.prev_named_sibling();
                     }
                 }
                 "for_expression" | "match_arm" => {
-                    if node
-                        .child_by_field_name("pattern")
-                        .is_some_and(|pattern| self.pattern_binds(pattern, name))
-                    {
-                        return None;
+                    if node.child_by_field_name("pattern").is_some_and(binds) {
+                        return Some(node);
                     }
                 }
                 "if_expression" | "while_expression" => {
@@ -459,22 +670,17 @@ impl<'src> Scan<'src> {
                         matches!(cond.kind(), "let_condition" | "let_chain")
                             && subtree(cond).any(|part| {
                                 part.kind() == "let_condition"
-                                    && part
-                                        .child_by_field_name("pattern")
-                                        .is_some_and(|pat| self.pattern_binds(pat, name))
+                                    && part.child_by_field_name("pattern").is_some_and(binds)
                             })
                     }) {
-                        return None;
+                        return Some(node);
                     }
                 }
                 "function_item" | "closure_expression" => {
                     if let Some(params) = node.child_by_field_name("parameters") {
                         for param in expressions(params) {
-                            let pattern = param.child_by_field_name("pattern").unwrap_or(param);
-                            if self.pattern_binds(pattern, name) {
-                                return (pattern.kind() == "identifier"
-                                    && param.kind() == "parameter")
-                                    .then_some(param);
+                            if binds(param.child_by_field_name("pattern").unwrap_or(param)) {
+                                return Some(param);
                             }
                         }
                     }
@@ -493,11 +699,29 @@ impl<'src> Scan<'src> {
         if node.kind() != "identifier" || depth >= 8 {
             return None;
         }
-        let binding = self.local_binding(node)?;
+        let binding = local_binding(self.bytes, node)?;
+        // Items and imports are visible throughout a block, even before the
+        // declaration. Only inspect blocks nested inside the candidate binding.
+        let name = self.name(node);
+        if ancestors(node)
+            .take_while(|parent| parent.start_byte() > binding.start_byte())
+            .filter(|parent| parent.kind() == "block")
+            .any(|block| {
+                let scope = self.scope(block);
+                scope.values.contains(name)
+                    || scope.imports.aliases.contains_key(name)
+                    || scope.imports.aliases.contains_key(&format!("r#{name}"))
+            })
+        {
+            return None;
+        }
         if let Some(mut ty) = binding.child_by_field_name("type") {
             // A method call on `&String` or `&Vec<T>` selects `Clone` on the
             // buffer. On a double shared reference it can clone the reference.
             if ty.kind() == "reference_type" {
+                if self.auto {
+                    return None;
+                }
                 ty = ty.child_by_field_name("type")?;
             }
             return self.buffer_type(ty);
@@ -505,6 +729,10 @@ impl<'src> Scan<'src> {
         let value = unparenthesize(binding.child_by_field_name("value")?);
         if let Some((buffer, _, _)) = self.constructor(value) {
             return Some(buffer);
+        }
+        if self.auto {
+            // Avoid assumptions about method dispatch and alias chains.
+            return None;
         }
         if let Some((literal, method, args)) = method_call(value)
             && matches!(literal.kind(), "string_literal" | "raw_string_literal")
@@ -541,6 +769,9 @@ impl<'src> Scan<'src> {
             ty
         };
         let head_text = self.text(head);
+        if self.auto && !matches!(head_text.rsplit("::").next()?, "String" | "Vec") {
+            return None;
+        }
         let buffer = if head_text.contains("::") {
             self.standard_type(head_text, head)?
         } else {
@@ -559,7 +790,12 @@ impl<'src> Scan<'src> {
         {
             let element = only_arg(args)?;
             return Some(Buffer::Vec(
-                if element.kind() == "primitive_type"
+                if (element.kind() == "primitive_type"
+                    && (!self.auto
+                        || matches!(
+                            self.visible_type(element, self.name(element)),
+                            TypeName::Implicit
+                        )))
                     || (matches!(element.kind(), "type_identifier" | "scoped_type_identifier")
                         && self.buffer_type(element) == Some(Buffer::String))
                 {
@@ -590,6 +826,59 @@ impl<'src> Scan<'src> {
         }
     }
 
+    fn scope(&mut self, node: Node<'_>) -> &mut Scope<'src> {
+        self.scopes.entry(node.id()).or_insert_with(|| {
+            let imports = parse_scope_uses(self.bytes, node);
+            let mut scope = Scope {
+                imports,
+                ..Scope::default()
+            };
+            for item in expressions(node) {
+                if item.kind() == "inner_attribute_item" {
+                    scope.no_prelude |=
+                        ["no_std", "no_core", "no_implicit_prelude"]
+                            .iter()
+                            .any(|attr| {
+                                item.named_child(0)
+                                    .is_some_and(|n| n.utf8_text(self.bytes) == Ok(*attr))
+                            });
+                } else if node.kind() == "block"
+                    && matches!(item.kind(), "const_item" | "static_item" | "function_item")
+                    && let Some(name) = item.child_by_field_name("name")
+                    && let Ok(raw) = name.utf8_text(self.bytes)
+                {
+                    scope.values.insert(raw.trim_start_matches("r#"));
+                } else if matches!(
+                    item.kind(),
+                    "struct_item"
+                        | "macro_definition"
+                        | "enum_item"
+                        | "union_item"
+                        | "type_item"
+                        | "trait_item"
+                        | "mod_item"
+                        | "extern_crate_declaration"
+                ) && let Some(n) = item
+                    .child_by_field_name("alias")
+                    .or_else(|| item.child_by_field_name("name"))
+                    && let Ok(raw) = n.utf8_text(self.bytes)
+                {
+                    let name = raw.strip_prefix("r#").unwrap_or(raw);
+                    if item.kind() == "macro_definition" && !matches!(name, "format" | "vec") {
+                        continue;
+                    }
+                    if item.kind() != "extern_crate_declaration"
+                        || item.child_by_field_name("alias").is_some()
+                        || !matches!(name, "std" | "alloc")
+                    {
+                        scope.types.insert(name);
+                    }
+                }
+            }
+            scope
+        })
+    }
+
     fn visible_type(&mut self, at: Node<'_>, name: &str) -> TypeName {
         let mut no_prelude = false;
         let mut in_module = false;
@@ -610,45 +899,7 @@ impl<'src> Scan<'src> {
             if !matches!(node.kind(), "block" | "source_file" | "declaration_list") {
                 continue;
             }
-            let scope = self.scopes.entry(node.id()).or_insert_with(|| {
-                let imports = parse_scope_uses(self.bytes, node);
-                let mut scope = Scope {
-                    imports,
-                    ..Scope::default()
-                };
-                for item in expressions(node) {
-                    if item.kind() == "inner_attribute_item" {
-                        scope.no_prelude |= ["no_std", "no_core", "no_implicit_prelude"]
-                            .iter()
-                            .any(|attr| {
-                                item.named_child(0)
-                                    .is_some_and(|n| n.utf8_text(self.bytes) == Ok(*attr))
-                            });
-                    } else if matches!(
-                        item.kind(),
-                        "struct_item"
-                            | "enum_item"
-                            | "union_item"
-                            | "type_item"
-                            | "trait_item"
-                            | "mod_item"
-                            | "extern_crate_declaration"
-                    ) && let Some(n) = item
-                        .child_by_field_name("alias")
-                        .or_else(|| item.child_by_field_name("name"))
-                        && let Ok(raw) = n.utf8_text(self.bytes)
-                    {
-                        let name = raw.strip_prefix("r#").unwrap_or(raw);
-                        if item.kind() != "extern_crate_declaration"
-                            || item.child_by_field_name("alias").is_some()
-                            || !matches!(name, "std" | "alloc")
-                        {
-                            scope.types.insert(name);
-                        }
-                    }
-                }
-                scope
-            });
+            let scope = self.scope(node);
             no_prelude |= scope.no_prelude;
             if !in_module {
                 if scope.types.contains(name) {
@@ -682,6 +933,174 @@ impl<'src> Scan<'src> {
             TypeName::Implicit
         }
     }
+}
+
+impl<'src> Scan<'src> {
+    fn consuming_methods(&mut self, scope: Node<'_>) -> Result<HashSet<&'src str>, ()> {
+        let mut traits: Vec<_> = expressions(scope)
+            .filter(|item| item.kind() == "trait_item")
+            .collect();
+        let imports = self.scope(scope).imports.clone();
+        for (alias, path) in &imports.aliases {
+            if alias != "_" {
+                self.import_traits(scope, path, false, &mut traits, 0)?;
+            }
+        }
+        for path in &imports.wildcards {
+            self.import_traits(scope, path, true, &mut traits, 0)?;
+        }
+        // Several anonymous imports can share the map key "_". Keep each one,
+        // including group prefixes, even if a later import overwrites the key.
+        if imports.aliases.contains_key("_") {
+            for item in expressions(scope).filter(|item| item.kind() == "use_declaration") {
+                for alias in subtree(item).filter(|n| n.kind() == "use_as_clause") {
+                    if alias
+                        .child_by_field_name("alias")
+                        .is_some_and(|a| self.name(a) == "_")
+                    {
+                        let mut parts: Vec<_> = std::iter::once(alias)
+                            .chain(ancestors(alias))
+                            .take_while(|n| *n != item)
+                            .filter(|n| matches!(n.kind(), "scoped_use_list" | "use_as_clause"))
+                            .filter_map(|n| n.child_by_field_name("path"))
+                            .map(|n| self.text(n))
+                            .collect();
+                        parts.reverse();
+                        self.import_traits(scope, &parts.join("::"), false, &mut traits, 0)?;
+                    }
+                }
+            }
+        }
+        Ok(traits
+            .into_iter()
+            .filter_map(|item| item.child_by_field_name("body"))
+            .flat_map(expressions)
+            .filter_map(|method| {
+                let method_name = self.name(method.child_by_field_name("name")?);
+                let params = method.child_by_field_name("parameters")?;
+                let receiver = if method_name == "contains" {
+                    expressions(params).next()?
+                } else {
+                    only_arg(params)?
+                };
+                let by_value = match receiver.kind() {
+                    "self_parameter" => receiver.child(0)?.kind() != "&",
+                    "parameter" => {
+                        let mut ty = receiver.child_by_field_name("type")?;
+                        // Rust's grammar uses tuple_type for (Self) too.
+                        while ty.kind() == "tuple_type" {
+                            ty = only_arg(ty)?;
+                        }
+                        receiver.child_by_field_name("pattern")?.kind() == "self"
+                            && self.name(ty) == "Self"
+                    }
+                    _ => false,
+                };
+                by_value.then_some(method_name)
+            })
+            .collect())
+    }
+
+    // Resolve the first component lexically, then look only inside each
+    // selected module. A re-export starts lookup in its own defining scope.
+    fn import_traits<'tree>(
+        &mut self,
+        scope: Node<'tree>,
+        path: &str,
+        glob: bool,
+        traits: &mut Vec<Node<'tree>>,
+        depth: usize,
+    ) -> Result<(), ()> {
+        if depth >= 16 || path.len() > 4096 {
+            return Err(());
+        }
+        let enclosing = |at: Node<'tree>| {
+            std::iter::once(at).chain(ancestors(at)).find(|node| {
+                node.kind() == "source_file"
+                    || (node.kind() == "declaration_list"
+                        && node.parent().is_some_and(|n| n.kind() == "mod_item"))
+            })
+        };
+        let mut body = scope;
+        let mut remaining = path;
+        let mut first = true;
+        loop {
+            let (part, tail) = remaining.split_once("::").unwrap_or((remaining, ""));
+            let part = part.trim();
+            let leaf = tail.is_empty() && !glob;
+            body = match part {
+                "crate" => ancestors(scope).last().unwrap_or(scope),
+                "self" => enclosing(body).ok_or(())?,
+                "super" => enclosing(body)
+                    .and_then(|n| n.parent())
+                    .and_then(enclosing)
+                    .ok_or(())?,
+                _ => {
+                    let mut next = None;
+                    for parent in std::iter::once(body)
+                        .chain(ancestors(body))
+                        .take_while(|n| n.kind() != "mod_item" && (first || *n == body))
+                        .filter(|n| {
+                            matches!(n.kind(), "source_file" | "declaration_list" | "block")
+                        })
+                    {
+                        let bindings = self.scope(parent);
+                        if let Some(alias) = bindings.imports.aliases.get(part)
+                            && alias != part
+                            // In `use anyhow::{anyhow, Result}`, the first
+                            // component names the crate. Replacing it with
+                            // the imported member would expand indefinitely.
+                            && (leaf || alias.split("::").next() != Some(part))
+                        {
+                            let expanded = if tail.is_empty() {
+                                alias.clone()
+                            } else {
+                                format!("{alias}::{tail}")
+                            };
+                            return self.import_traits(parent, &expanded, glob, traits, depth + 1);
+                        }
+                        let name = part.trim_start_matches("r#");
+                        if !bindings.types.contains(name) {
+                            continue;
+                        }
+                        let items = expressions(parent).filter(|item| {
+                            matches!(item.kind(), "trait_item" | "mod_item")
+                                && item
+                                    .child_by_field_name("name")
+                                    .is_some_and(|n| self.name(n) == name)
+                        });
+                        if leaf {
+                            traits.extend(items.filter(|n| n.kind() == "trait_item"));
+                            return Ok(());
+                        }
+                        next = items
+                            .filter(|n| n.kind() == "mod_item")
+                            .find_map(|item| item.child_by_field_name("body"));
+                        break;
+                    }
+                    let Some(next) = next else { return Ok(()) };
+                    next
+                }
+            };
+            if tail.is_empty() {
+                if glob {
+                    traits.extend(expressions(body).filter(|n| n.kind() == "trait_item"));
+                }
+                return Ok(());
+            }
+            first = false;
+            remaining = tail;
+        }
+    }
+}
+
+/// The nearest simple, statically named local or parameter. A pattern
+/// binding hides the outer declaration even if its type cannot be recovered.
+pub(crate) fn local_binding<'tree>(bytes: &[u8], at: Node<'tree>) -> Option<Node<'tree>> {
+    let decl = Scan::value_declaration(bytes, at)?;
+    (matches!(decl.kind(), "let_declaration" | "parameter")
+        && decl.child_by_field_name("pattern")?.kind() == "identifier")
+        .then_some(decl)
 }
 
 fn read_only(method: &str) -> bool {
@@ -807,6 +1226,10 @@ mod tests {
     use super::*;
 
     fn scan_source(source: &str) -> Vec<Diag> {
+        review(source, false)
+    }
+
+    fn review(source: &str, auto: bool) -> Vec<Diag> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -817,12 +1240,238 @@ mod tests {
             "{}",
             tree.root_node().to_sexp()
         );
-        scan(
+        let scanner = if auto { scan_auto } else { scan };
+        scanner(
             tree.root_node(),
             source.as_bytes(),
             Path::new("sample.rs"),
             "rust",
         )
+    }
+
+    #[test]
+    fn automatic_clone_lengths_match_full_findings_exactly() {
+        let source = r#"
+fn lengths(text: String, bytes: Vec<u8>, names: ::std::vec::Vec<String>) {
+    let _ = (text.clone()).len();
+    let _ = bytes.clone /* copy */ ().len();
+    let _ = names.clone().len();
+    let payload = String::from("hello");
+    let _ = payload.clone().len();
+    let _ = text.clone().is_empty();
+    let _ = bytes.clone().as_slice().len();
+    for _ in 0..4 {
+        let mut scratch = Vec::<u8>::with_capacity(128);
+        scratch.push(1);
+        consume(scratch.as_slice());
+    }
+}
+"#;
+        let automatic = review(source, true);
+        assert_eq!(
+            automatic
+                .iter()
+                .map(|d| (d.line, d.id.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, CLONE), (4, CLONE), (5, CLONE), (7, CLONE)]
+        );
+        let full = scan_source(source);
+        assert!(full.iter().any(|d| d.id == ALLOCATION));
+        assert!(full.iter().any(|d| d.id == CLONE && d.line == 8));
+        for finding in automatic {
+            let expected = serde_json::to_value(&finding).unwrap();
+            assert_eq!(
+                full.iter()
+                    .filter(|other| serde_json::to_value(other).unwrap() == expected)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_clone_lengths_require_unambiguous_owned_buffers() {
+        let source = r#"
+use std::string::String as Text;
+struct Custom;
+type Alias = String;
+fn keep<T>(text: Text, other: T, alias: Alias, names: Vec<Text>, custom: Custom,
+           arc: std::sync::Arc<String>, items: Vec<T>, cheap: Vec<()>, borrowed: &String,
+           owned: String) {
+    let _ = text.clone().len();
+    let _ = other.clone().len();
+    let _ = alias.clone().len();
+    let _ = names.clone().len();
+    let _ = custom.clone().len();
+    let _ = arc.clone().len();
+    let _ = items.clone().len();
+    let _ = cheap.clone().len();
+    let _ = borrowed.clone().len();
+    let _ = owned.clone().capacity();
+    let _ = (&owned.clone()).len();
+    let _ = owned.clone();
+    let moved = owned;
+    let _ = moved.clone().len();
+}
+mod shadow {
+    struct String;
+    fn size<Vec>(text: String, list: Vec) {
+        let _ = text.clone().len();
+        let _ = list.clone().len();
+    }
+}
+mod unknown {
+    use custom::*;
+    fn size(text: String) { let _ = text.clone().len(); }
+}
+"#;
+        assert!(review(source, true).is_empty());
+        assert!(!scan_source(source).is_empty());
+        let custom_method = r#"
+trait Consume { fn clone(self) -> Vec<u8>; }
+impl Consume for String { fn clone(self) -> Vec<u8> { self.into_bytes() } }
+fn size(text: String) -> usize { text.clone().len() }
+"#;
+        assert!(review(custom_method, true).is_empty());
+        assert!(scan_source(custom_method).is_empty());
+    }
+
+    #[test]
+    fn consuming_trait_methods_follow_imports_and_module_boundaries() {
+        let source = r#"
+mod custom {
+    pub trait T { fn clone(self: Self) -> Vec<u8>; }
+    impl T for String { fn clone(self: Self) -> Vec<u8> { vec![1, 2] } }
+    pub trait Other { fn count(self) -> usize; }
+}
+mod unrelated { pub trait T { fn count(self) -> usize; } }
+mod wrapped {
+    trait ByValue { fn clone(self: ((Self))) -> Vec<u8>; }
+    impl ByValue for String { fn clone(self: ((Self))) -> Vec<u8> { vec![1] } }
+    fn size(s: String) -> usize { s.clone().len() }
+}
+mod sibling {
+    use super::custom::T;
+    fn size(s: String) -> usize { s.clone().len() }
+}
+mod alias {
+    use crate::custom as c;
+    use c::T as Imported;
+    fn size(s: String) -> usize { s.clone().len() }
+}
+mod anonymous {
+    use crate::custom::{T as _, Other as _};
+    fn size(s: ::std::string::String) -> usize { s.clone().len() }
+}
+fn local(s: String) -> usize { use custom::T as _; s.clone().len() }
+fn control(s: String) -> usize { use unrelated::T; s.clone().len() }
+mod parent {
+    pub trait Consume { fn len(self) -> usize; }
+    impl Consume for String { fn len(self) -> usize { 17 } }
+    fn size(s: String) -> usize { s.clone().len() }
+    mod child { fn control(s: String) -> usize { s.clone().len() } }
+}
+"#;
+        for auto in [true, false] {
+            let found = review(source, auto);
+            assert_eq!(found.len(), 2, "{found:?}");
+            assert!(found.iter().all(|d| {
+                source
+                    .lines()
+                    .nth(d.line - 1)
+                    .unwrap()
+                    .contains("fn control")
+            }));
+        }
+    }
+
+    #[test]
+    fn trait_reexports_and_inherited_module_aliases_keep_their_defining_scope() {
+        let custom = r#"
+mod custom {
+    pub trait T { fn clone(self) -> Vec<u8>; }
+    impl T for String { fn clone(self) -> Vec<u8> { vec![1] } }
+    pub trait Other { fn count(self) -> usize; }
+}
+"#;
+        for (imports, call) in [
+            (
+                "pub use custom::T;",
+                "mod other { use super::T; fn n(s: String) -> usize { s.clone().len() } }",
+            ),
+            (
+                "use custom as c;",
+                "fn n(s: String) -> usize { use c::T; s.clone().len() }",
+            ),
+            (
+                "pub use custom::T as Exported;",
+                "mod other { use crate::Exported as _; fn n(s: String) -> usize { s.clone().len() } }",
+            ),
+        ] {
+            let source = format!("{custom}\n{imports}\n{call}");
+            let ordinary = source
+                .replace("custom::T", "custom::Other")
+                .replace("c::T", "c::Other")
+                .replace("super::T", "super::Other");
+            for auto in [true, false] {
+                assert!(review(&source, auto).is_empty(), "{source}");
+                assert_eq!(review(&ordinary, auto).len(), 1, "{ordinary}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_items_hide_parameters_and_only_definite_exits_hide_later_uses() {
+        for auto in [true, false] {
+            for (prefix, reachable) in [
+                ("const s: &str = \"abc\";", false),
+                ("static s: &str = \"abc\";", false),
+                ("use c::FOO as s;", false),
+                ("{ use c::FOO as s; }", true),
+                ("if true { return 0; }", false),
+                ("if false {} else { return 0; }", false),
+                ("if flag { return 0; } else { return 1; }", false),
+                ("if flag { return 0; }", true),
+                ("if false { return 0; }", true),
+                ("let f = || { return 0; };", true),
+            ] {
+                let source = format!(
+                    r#"
+mod c {{ pub const FOO: &str = "abc"; }}
+fn size(s: String, flag: bool) -> usize {{ {prefix} s.clone().len() }}
+"#
+                );
+                assert_eq!(
+                    review(&source, auto).len(),
+                    usize::from(reachable),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_clone_lengths_exclude_dead_code_and_deferred_bodies() {
+        let source = r#"
+fn length(text: String) {
+    let _ = || text.clone().len();
+    let _ = async { text.clone().len() };
+    if false { let _ = text.clone().len(); }
+    if true {} else { let _ = text.clone().len(); }
+    while false { let _ = text.clone().len(); }
+    let _ = false && text.clone().len() == 0;
+    for _ in 0..0 { let _ = text.clone().len(); }
+    for _ in 2..=1 { let _ = text.clone().len(); }
+    let text = replacement();
+    let _ = text.clone().len();
+}
+fn finished(text: String) {
+    return;
+    let _ = text.clone().len();
+}
+"#;
+        assert!(review(source, true).is_empty());
+        assert!(!scan_source(source).is_empty());
     }
 
     #[test]

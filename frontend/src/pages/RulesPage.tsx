@@ -1,6 +1,13 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { useRules } from '../api/queries/rules';
+import { useFindingFilters } from '../api/queries/findings';
+import { domainName } from '../utils/advisory';
+import { useConfig } from '../api/queries/config';
+import {
+  configuredPerformanceMode,
+  performanceLabels,
+} from '../utils/performanceMode';
 import { useToggleRule, useCloneRule } from '../api/mutations/rules';
 import type { RuleListItem } from '../api/types';
 import { CloseIcon } from '../components/icons/Icons';
@@ -59,6 +66,16 @@ function catalogById(rules: RuleListItem[]) {
 function RuleDetail({ variants }: { variants: RuleListItem[] }) {
   const [index, setIndex] = useState(0);
   const rule = variants[index] ?? variants[0];
+  const { data: config } = useConfig(!!rule.performance_tier);
+  // An automatic check can also run as part of a full review. Use the
+  // latest scan's queue, since the saved defaults can change between scans.
+  const checkQueue = rule.performance_tier === 'auto' && rule.finding_count > 0;
+  const { data: automatic } = useFindingFilters(true, checkQueue);
+  const findingParams = new URLSearchParams({ rule_id: rule.id });
+  if (checkQueue && automatic?.rules.includes(rule.id))
+    findingParams.set('category', 'Performance');
+  else if (rule.advisory_domain)
+    findingParams.set('advisory_domain', rule.advisory_domain);
   const toggle = useToggleRule();
   const clone = useCloneRule();
   const busy = toggle.isPending || clone.isPending;
@@ -83,6 +100,49 @@ function RuleDetail({ variants }: { variants: RuleListItem[] }) {
         </dd>
         <dt>Language</dt>
         <dd>{languageName(rule.language)}</dd>
+        {rule.advisory_domain && (
+          <>
+            <dt>Domain</dt>
+            <dd>{domainName(rule.advisory_domain)}</dd>
+            <dt>Latest scan</dt>
+            <dd>
+              {rule.finding_count > 0 ? (
+                !checkQueue || automatic ? (
+                  <Link to={`/findings?${findingParams}`}>
+                    {rule.finding_count.toLocaleString()}{' '}
+                    {rule.finding_count === 1 ? 'finding' : 'findings'}
+                  </Link>
+                ) : (
+                  rule.finding_count.toLocaleString()
+                )
+              ) : (
+                'No findings'
+              )}
+            </dd>
+          </>
+        )}
+        {rule.performance_tier && (
+          <>
+            <dt>Performance checks</dt>
+            <dd>
+              {rule.performance_tier === 'auto'
+                ? 'Automatic and full review'
+                : 'Full review only'}
+            </dd>
+            {config && (
+              <>
+                <dt>Saved mode</dt>
+                <dd>
+                  {
+                    performanceLabels[
+                      configuredPerformanceMode(config.advisory?.performance)
+                    ]
+                  }
+                </dd>
+              </>
+            )}
+          </>
+        )}
         {rule.cap && (
           <>
             <dt>Capability</dt>
@@ -134,7 +194,16 @@ function RuleDetail({ variants }: { variants: RuleListItem[] }) {
       <div className="catalog-actions">
         {rule.required_setting ? (
           <p>
-            Requires <code>{rule.required_setting}</code>.
+            Requires{' '}
+            <Link
+              to={
+                rule.required_setting.startsWith('advisory')
+                  ? '/config#config-advisory'
+                  : '/config#config-scanner'
+              }
+            >
+              <code>{rule.required_setting}</code>
+            </Link>
           </p>
         ) : (
           <button
@@ -173,11 +242,21 @@ export function RulesPage() {
   const query = params.get('q') ?? '';
   const language = params.get('language') ?? '';
   const kind = params.get('kind') ?? '';
+  const domain = params.get('advisory_domain') ?? '';
   const rawStatus = params.get('status');
   const status =
     rawStatus === 'enabled' || rawStatus === 'disabled' ? rawStatus : '';
   const custom = params.get('custom') === '1';
   const catalog = useMemo(() => catalogById(data ?? []), [data]);
+  const domains = useMemo(
+    () =>
+      [
+        ...new Set(
+          data?.flatMap((r) => (r.advisory_domain ? [r.advisory_domain] : [])),
+        ),
+      ].sort(),
+    [data],
+  );
   const selected = id ? catalog.get(id) : undefined;
   const languages = useMemo(
     () =>
@@ -194,13 +273,17 @@ export function RulesPage() {
       if (language && rule.language !== language) continue;
       const group = rule.is_gated ? 'gated_sink' : rule.kind;
       if (kind && group !== kind) continue;
+      if (domain && rule.advisory_domain !== domain) continue;
       if (status && rule.enabled !== (status === 'enabled')) continue;
       if (custom && !rule.is_custom) continue;
       if (
         term &&
-        ![rule.id, rule.title, ...rule.matchers].some((value) =>
-          value.toLowerCase().includes(term),
-        )
+        ![
+          rule.id,
+          rule.title,
+          domainName(rule.advisory_domain ?? ''),
+          ...rule.matchers,
+        ].some((value) => value.toLowerCase().includes(term))
       )
         continue;
       const rows = result.get(group);
@@ -208,7 +291,7 @@ export function RulesPage() {
       else result.set(group, [rule]);
     }
     return result;
-  }, [catalog, query, language, kind, status, custom]);
+  }, [catalog, query, language, kind, domain, status, custom]);
 
   const listRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -228,7 +311,7 @@ export function RulesPage() {
 
   useLayoutEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [query, language, kind, status, custom]);
+  }, [query, language, kind, domain, status, custom]);
 
   if (isLoading) return <LoadingState message="Loading rules…" />;
   if (error) return <ErrorState error={error} />;
@@ -236,6 +319,7 @@ export function RulesPage() {
   const chips = [
     { field: 'language', label: language && languageName(language) },
     { field: 'kind', label: kind && (groups.get(kind) ?? kind) },
+    { field: 'advisory_domain', label: domain && domainName(domain) },
     {
       field: 'status',
       label: status && (status === 'enabled' ? 'Enabled' : 'Disabled'),
@@ -296,7 +380,17 @@ export function RulesPage() {
               <select
                 aria-label="Kind"
                 value={kind}
-                onChange={(e) => update({ kind: e.target.value }, true)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  update(
+                    {
+                      kind: next,
+                      advisory_domain:
+                        next && next !== 'advisory' ? null : domain,
+                    },
+                    true,
+                  );
+                }}
               >
                 <option value="">All kinds</option>
                 {[...groups].map(([key, label]) => (
@@ -305,6 +399,28 @@ export function RulesPage() {
                   </option>
                 ))}
               </select>
+              {!!domains.length && (
+                <select
+                  aria-label="Advisory domain"
+                  value={domain}
+                  onChange={(e) =>
+                    update(
+                      {
+                        advisory_domain: e.target.value,
+                        kind: kind === 'advisory' ? kind : null,
+                      },
+                      true,
+                    )
+                  }
+                >
+                  <option value="">All advisory domains</option>
+                  {domains.map((value) => (
+                    <option key={value} value={value}>
+                      {domainName(value)}
+                    </option>
+                  ))}
+                </select>
+              )}
               <select
                 aria-label="Rule status"
                 value={status}
@@ -343,6 +459,13 @@ export function RulesPage() {
                           aria-current={id === rule.id ? 'page' : undefined}
                         >
                           <span className="catalog-name">{ruleName(rule)}</span>{' '}
+                          {rule.performance_tier && (
+                            <small>
+                              {rule.performance_tier === 'auto'
+                                ? 'Automatic'
+                                : 'Full only'}
+                            </small>
+                          )}
                           {!rule.enabled && status !== 'disabled' && (
                             <span className="catalog-off">Off</span>
                           )}

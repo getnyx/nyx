@@ -419,6 +419,9 @@ pub fn rule_id(lang: &str, kind: &str, matchers: &[&str]) -> String {
 pub struct RuleInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_setting: Option<&'static str>,
+    /// Lowest review level at which this performance rule can produce findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance_tier: Option<&'static str>,
     pub id: String,
     pub title: String,
     pub language: String,
@@ -452,21 +455,12 @@ impl RuleInfo {
             self.enabled = config.scanner.enable_auth_as_taint;
             self.required_setting = (!self.enabled).then_some("scanner.enable_auth_as_taint");
         } else if self.kind == "advisory" {
-            let setting = crate::advisory::rule_setting(&self.id);
-            self.enabled = match setting {
-                Some("advisory") => {
-                    config.advisory.database
-                        || config.advisory.infrastructure
-                        || config.advisory.performance
-                        || config.advisory.apis
-                }
-                Some("advisory.database") => config.advisory.database,
-                Some("advisory.infrastructure") => config.advisory.infrastructure,
-                Some("advisory.performance") => config.advisory.performance,
-                Some("advisory.apis") => config.advisory.apis,
-                _ => false,
-            };
-            self.required_setting = setting.filter(|_| !self.enabled);
+            if let Some((enabled, setting)) = crate::advisory::rule_availability(&self.id, config) {
+                self.enabled = enabled;
+                self.required_setting = (!enabled).then_some(setting);
+            } else {
+                self.enabled = false;
+            }
         }
         self.enabled &= !config.analysis.disabled_rules.contains(&self.id);
     }
@@ -482,6 +476,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
     for meta in CAP_RULE_REGISTRY {
         out.push(RuleInfo {
             required_setting: None,
+            performance_tier: None,
             id: meta.rule_id.to_string(),
             title: meta.title.to_string(),
             language: "all".to_string(),
@@ -512,6 +507,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
                 let title = format!("{} ({})", first, kind_str);
                 out.push(RuleInfo {
                     required_setting: None,
+                    performance_tier: None,
                     id,
                     title,
                     language: lang.to_string(),
@@ -541,6 +537,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
                 let title = format!("{} (gated {})", gate.callee_matcher, kind_str);
                 out.push(RuleInfo {
                     required_setting: None,
+                    performance_tier: None,
                     id,
                     title,
                     language: lang.to_string(),

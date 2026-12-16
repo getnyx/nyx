@@ -389,6 +389,71 @@ pub(crate) fn save_local_config(path: &Path, config: &Config) -> NyxResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::config::{PerformanceMode, ScanProfile};
+
+    #[test]
+    fn rule_and_profile_edits_preserve_advisory_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        for (setting, mode) in [
+            (r#""auto""#, PerformanceMode::Auto),
+            ("true", PerformanceMode::Full),
+            ("false", PerformanceMode::Off),
+        ] {
+            fs::write(
+                &path,
+                format!(
+                    r#"
+                [advisory]
+                database = true
+                performance = {setting}
+                [scanner]
+                min_severity = "High"
+                [output]
+                max_results = 5
+                [performance]
+                worker_threads = 3
+                [analysis]
+                disabled_rules = ["perf.python.blocking_sleep"]
+            "#
+                ),
+            )
+            .unwrap();
+
+            add_rule(
+                dir.path(),
+                "javascript",
+                "escapeHtml",
+                "sanitizer",
+                "html_escape",
+            )
+            .unwrap();
+            let (mut cfg, _) = Config::load(dir.path()).unwrap();
+            assert_eq!(cfg.advisory.performance, mode);
+            cfg.apply_profile("ci").unwrap();
+            cfg.profiles.insert(
+                "custom".into(),
+                ScanProfile {
+                    quiet: Some(true),
+                    ..Default::default()
+                },
+            );
+            save_local_config(&path, &cfg).unwrap();
+
+            let (mut saved, _) = Config::load(dir.path()).unwrap();
+            saved.apply_profile("custom").unwrap();
+            assert!(saved.output.quiet);
+            assert_eq!(saved.advisory.performance, mode);
+            assert!(saved.advisory.database);
+            assert_eq!(saved.scanner.min_severity, crate::patterns::Severity::High);
+            assert_eq!(saved.output.max_results, Some(5));
+            assert_eq!(saved.performance.worker_threads, Some(3));
+            assert_eq!(
+                saved.analysis.disabled_rules,
+                ["perf.python.blocking_sleep"]
+            );
+        }
+    }
 
     #[test]
     fn add_rule_writes_valid_toml() {

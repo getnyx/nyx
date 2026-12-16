@@ -1,5 +1,6 @@
 use crate::commands::scan::Diag;
 use crate::database::index::{Indexer, finding_history::HistoryCell};
+use crate::patterns::FindingCategory;
 use crate::server::app::{AppState, CachedFindings};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::jobs::JobStatus;
@@ -115,13 +116,16 @@ fn cached_for_latest(state: &AppState, root: &std::path::Path) -> CachedFindings
         })
         .collect();
     let summary = summarize_findings(&loaded.findings);
-    let filters = collect_filter_values(&loaded.findings);
+    let (ordinary, performance) = crate::server::models::split_snapshot(&loaded.findings);
+    let mut performance_filters = collect_filter_values(performance);
+    performance_filters.verification_statuses.clear();
 
     let entry = CachedFindings {
         scope: loaded.scope,
         views: Arc::new(views),
         summary: Arc::new(summary),
-        filters: Arc::new(filters),
+        filters: Arc::new(collect_filter_values(ordinary)),
+        performance_filters: Arc::new(performance_filters),
     };
     *guard = Some(entry.clone());
     entry
@@ -132,15 +136,23 @@ fn cached_for_latest(state: &AppState, root: &std::path::Path) -> CachedFindings
 /// Triage state is overlaid onto a freshly-cloned `Vec` rather than mutating
 /// the cached views so concurrent readers see consistent data and the cache
 /// stays valid across triage edits.
-fn apply_triage_overlay(state: &AppState, root: &std::path::Path, views: &mut [FindingView]) {
+pub(super) fn apply_triage_overlay(
+    state: &AppState,
+    root: &std::path::Path,
+    views: &mut [FindingView],
+) {
     if let Some(pool) = state.db_pool_for(root) {
         if let Ok(idx) = Indexer::from_pool("_triage", &pool) {
             let triage_map = idx.get_all_triage_states().unwrap_or_default();
             let rules = idx.get_suppression_rules().unwrap_or_default();
             overlay_triage_states(views, &triage_map, &rules);
             let notes = idx.get_triage_notes().unwrap_or_default();
+            if notes.is_empty() {
+                return;
+            }
             for view in views {
-                if let Some(note) = notes.get(&view.fingerprint) {
+                let keys = crate::server::models::TriageKeys::for_view(view);
+                if let Some(note) = keys.standalone_note(&triage_map, &rules, &notes) {
                     view.triage_note.clone_from(note);
                 }
             }
@@ -148,10 +160,20 @@ fn apply_triage_overlay(state: &AppState, root: &std::path::Path, views: &mut [F
     }
 }
 
+/// Performance gets its own queue. A normal listing (including severity
+/// and verification filters) must agree with the main findings count.
+pub(super) fn matches_category(category: FindingCategory, filter: Option<&str>) -> bool {
+    match filter {
+        Some(value) => category.to_string().eq_ignore_ascii_case(value),
+        None => category != FindingCategory::Performance,
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct FindingsQuery {
     severity: Option<String>,
     category: Option<String>,
+    advisory_domain: Option<String>,
     rule_id: Option<String>,
     path: Option<String>,
     search: Option<String>,
@@ -165,22 +187,35 @@ struct FindingsQuery {
     per_page: Option<usize>,
 }
 
+pub(super) fn matches_advisory_labels(labels: &[(String, String)], needle: &str) -> bool {
+    labels.iter().any(|(name, value)| {
+        name.to_ascii_lowercase().contains(needle) || value.to_ascii_lowercase().contains(needle)
+    })
+}
+
 async fn list_findings(
     State(state): State<AppState>,
     Query(query): Query<FindingsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let root = state.active_scan_root();
     let cached = cached_for_latest(&state, &root);
-    let mut views: Vec<FindingView> = (*cached.views).clone();
+    let mut views: Vec<FindingView> = cached
+        .views
+        .iter()
+        .filter(|f| matches_category(f.category, query.category.as_deref()))
+        .filter(|f| {
+            query
+                .advisory_domain
+                .as_deref()
+                .is_none_or(|domain| f.advisory_domain == Some(domain))
+        })
+        .cloned()
+        .collect();
     apply_triage_overlay(&state, &root, &mut views);
 
     if let Some(ref sev) = query.severity {
         let sev_upper = sev.to_ascii_uppercase();
         views.retain(|f| f.severity.as_db_str() == sev_upper);
-    }
-    if let Some(ref cat) = query.category {
-        let cat_lower = cat.to_ascii_lowercase();
-        views.retain(|f| f.category.to_string().to_ascii_lowercase() == cat_lower);
     }
     if let Some(ref rule) = query.rule_id {
         views.retain(|f| f.rule_id == *rule);
@@ -211,6 +246,9 @@ async fn list_findings(
     if let Some(ref verification) = query.verification {
         let verification_lower = verification.to_ascii_lowercase();
         views.retain(|f| {
+            if f.category == FindingCategory::Performance {
+                return false;
+            }
             let status = f
                 .dynamic_verdict
                 .as_ref()
@@ -224,6 +262,7 @@ async fn list_findings(
         views.retain(|f| {
             f.path.to_ascii_lowercase().contains(&needle)
                 || f.rule_id.to_ascii_lowercase().contains(&needle)
+                || (f.advisory_domain.is_some() && matches_advisory_labels(&f.labels, &needle))
                 || f.message
                     .as_ref()
                     .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
@@ -269,6 +308,8 @@ async fn list_findings(
     Ok(Json(serde_json::json!({
         "findings": page_views,
         "scan_root": root,
+        "finding_count": cached.summary.total,
+        "performance_count": cached.summary.performance_count,
         "total": total,
         "page": page,
         "per_page": per_page,
@@ -279,8 +320,16 @@ async fn findings_summary(State(state): State<AppState>) -> Json<FindingSummary>
     Json((*cached_for_latest(&state, &state.active_scan_root()).summary).clone())
 }
 
-async fn findings_filters(State(state): State<AppState>) -> Json<FilterValues> {
-    Json((*cached_for_latest(&state, &state.active_scan_root()).filters).clone())
+async fn findings_filters(
+    State(state): State<AppState>,
+    Query(query): Query<FindingsQuery>,
+) -> Json<FilterValues> {
+    let cached = cached_for_latest(&state, &state.active_scan_root());
+    if matches_category(FindingCategory::Performance, query.category.as_deref()) {
+        Json((*cached.performance_filters).clone())
+    } else {
+        Json((*cached.filters).clone())
+    }
 }
 
 async fn get_finding(
@@ -359,10 +408,58 @@ fn finding_detail(
         .get(index)
         .ok_or_else(|| ApiError::not_found(format!("finding {index} not found")))?;
     let mut view = finding_from_diag_with_detail(index, diag, root, findings);
+    if diag.id.starts_with("perf.")
+        && !diag.finding_id.is_empty()
+        && let Some(scope) = &scope
+        && let Some(profiles) = scan_profiles(state, root, &scope.scan_id)
+    {
+        for profile in profiles.iter().filter(|p| p.status == "ready") {
+            let Some(workload) = &profile.workload else {
+                continue;
+            };
+            for h in &profile.hotspots {
+                if h.sites.iter().any(|site| {
+                    site.index == index
+                        && site.finding_id == diag.finding_id
+                        && site.rule_id == diag.id
+                }) {
+                    view.cpu_measurements
+                        .push(crate::server::models::FunctionMeasurement {
+                            workload: workload.clone(),
+                            manifest: profile.manifest.clone(),
+                            function: h.function.clone(),
+                            path: h.path.clone(),
+                            line: h.line,
+                            col: h.col,
+                            rank: h.rank,
+                            exclusive_ns: h.exclusive_ns,
+                            inclusive_ns: h.inclusive_ns,
+                            exclusive_percent: h.exclusive_percent,
+                            inclusive_percent: h.inclusive_percent,
+                        });
+                }
+            }
+        }
+    }
     view.scope = scope;
     view.scan_started_at = started_at;
     apply_triage_overlay(state, root, std::slice::from_mut(&mut view));
     Ok(Json(view))
+}
+
+fn scan_profiles(
+    state: &AppState,
+    root: &std::path::Path,
+    id: &str,
+) -> Option<Arc<Vec<crate::performance::CpuProfile>>> {
+    if let Some(job) = state.job_manager.get_job(id) {
+        return (job.scan_root == root && job.status == JobStatus::Completed)
+            .then_some(job.cpu_profiles);
+    }
+    let pool = state.db_pool_for(root)?;
+    let idx = Indexer::from_pool("_scans", &pool).ok()?;
+    let json = idx.cpu_profiles_for_scan(root, id).ok()??;
+    serde_json::from_str(&json).ok().map(Arc::new)
 }
 
 /// Public alias for callers (overview, explorer, triage) that just want

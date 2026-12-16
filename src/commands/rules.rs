@@ -65,6 +65,7 @@ fn list(
             let enabled = !config.analysis.disabled_rules.contains(&id);
             rules.push(RuleInfo {
                 required_setting: None,
+                performance_tier: None,
                 id,
                 title,
                 language: canonical.to_string(),
@@ -196,6 +197,13 @@ fn render_class_row(out: &mut String, rule: &RuleInfo) {
 fn render_label_row(out: &mut String, rule: &RuleInfo, width: usize) {
     if rule.kind == "advisory" {
         out.push_str(&format!("    {}  {}", style(&rule.id).bold(), rule.title));
+        if let Some(tier) = rule.performance_tier {
+            out.push_str(if tier == "auto" {
+                " · automatic"
+            } else {
+                " · full review"
+            });
+        }
         if !rule.enabled {
             out.push_str(" · disabled");
         }

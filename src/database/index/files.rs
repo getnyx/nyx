@@ -2,7 +2,7 @@ use super::Indexer;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
 use crate::patterns::Severity;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -15,6 +15,51 @@ pub struct IssueRow<'a> {
     pub severity: &'a str,
     pub line: i64,
     pub col: i64,
+}
+
+/// A pass-2 update. Collect metadata before acquiring SQLite's writer lock.
+pub(crate) struct Pass2File<'a> {
+    path: &'a Path,
+    hash: &'a [u8],
+    mtime: i64,
+    issues: &'a [&'a Diag],
+}
+
+fn file_mtime(path: &Path) -> NyxResult<i64> {
+    Ok(fs::metadata(path)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)?
+        .as_secs() as i64)
+}
+
+impl<'a> Pass2File<'a> {
+    pub(crate) fn new(path: &'a Path, hash: &'a [u8], issues: &'a [&'a Diag]) -> NyxResult<Self> {
+        Ok(Self {
+            path,
+            hash,
+            mtime: file_mtime(path)?,
+            issues,
+        })
+    }
+
+    pub(super) fn write(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        project: &str,
+        now: i64,
+    ) -> NyxResult<()> {
+        let file_id = Indexer::upsert_file_row(tx, project, self.path, self.hash, self.mtime, now)?;
+        Indexer::replace_issue_rows(
+            tx,
+            file_id,
+            self.issues.iter().map(|d| IssueRow {
+                rule_id: &d.id,
+                severity: d.severity.as_db_str(),
+                line: d.line as i64,
+                col: d.col as i64,
+            }),
+        )
+    }
 }
 
 impl Indexer {
@@ -83,27 +128,35 @@ impl Indexer {
     /// Insert or update the `files` row using a pre-computed hash.
     /// Avoids redundant file reads when the caller already has the hash.
     pub fn upsert_file_with_hash(&self, path: &Path, hash: &[u8]) -> NyxResult<i64> {
-        let meta = fs::metadata(path)?;
-        let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs() as i64;
-        let scanned_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Self::upsert_file_row(self.c(), &self.project, path, hash, file_mtime(path)?, now)
+    }
+
+    fn upsert_file_row(
+        conn: &Connection,
+        project: &str,
+        path: &Path,
+        hash: &[u8],
+        mtime: i64,
+        scanned_at: i64,
+    ) -> NyxResult<i64> {
         let path_str = path.to_string_lossy();
 
-        // Use a single statement: upsert then query the id.
-        self.c().execute(
-            "INSERT INTO files (project, path, hash, mtime, scanned_at)
+        // Step through DONE so a failure to commit an autocommit write
+        // reaches the caller even after RETURNING has produced its row.
+        let id = conn
+            .prepare_cached(
+                "INSERT INTO files (project, path, hash, mtime, scanned_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(project,path) DO UPDATE
              SET hash = excluded.hash,
                  mtime = excluded.mtime,
-                 scanned_at = excluded.scanned_at",
-            params![self.project, path_str, hash, mtime, scanned_at],
-        )?;
-
-        let id: i64 = self.c().query_row(
-            "SELECT id FROM files WHERE project = ?1 AND path = ?2",
-            params![self.project, path_str],
-            |r| r.get(0),
-        )?;
+                 scanned_at = excluded.scanned_at
+             RETURNING id",
+            )?
+            .query_one(params![project, path_str, hash, mtime, scanned_at], |r| {
+                r.get(0)
+            })?;
         Ok(id)
     }
 
@@ -121,29 +174,35 @@ impl Indexer {
         issues: impl IntoIterator<Item = IssueRow<'a>>,
     ) -> NyxResult<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM issues WHERE file_id = ?", params![file_id])?;
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO issues (file_id, rule_id, severity, line, col)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let mut seen: std::collections::HashSet<(String, i64, i64)> =
-                std::collections::HashSet::new();
-            for iss in issues {
-                if !seen.insert((iss.rule_id.to_string(), iss.line, iss.col)) {
-                    continue;
-                }
-                stmt.execute(params![
-                    file_id,
-                    iss.rule_id,
-                    iss.severity,
-                    iss.line,
-                    iss.col
-                ])?;
-            }
-        }
+        Self::replace_issue_rows(&tx, file_id, issues)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn replace_issue_rows<'a>(
+        conn: &Connection,
+        file_id: i64,
+        issues: impl IntoIterator<Item = IssueRow<'a>>,
+    ) -> NyxResult<()> {
+        conn.prepare_cached("DELETE FROM issues WHERE file_id = ?")?
+            .execute(params![file_id])?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO issues (file_id, rule_id, severity, line, col)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        for iss in issues {
+            if !seen.insert((iss.rule_id, iss.line, iss.col)) {
+                continue;
+            }
+            stmt.execute(params![
+                file_id,
+                iss.rule_id,
+                iss.severity,
+                iss.line,
+                iss.col
+            ])?;
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use super::Indexer;
+use super::{Indexer, Pass2File};
 use crate::errors::{NyxError, NyxResult};
 use rusqlite::{OptionalExtension, params};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -98,8 +98,23 @@ impl Indexer {
         upserts: &[(String, Vec<u8>)],
         keep: &std::collections::HashSet<String>,
     ) -> NyxResult<()> {
+        self.write_pass2_results(upserts, keep, &[])
+    }
+
+    /// Commit units, stamps and even empty replacements together. If either
+    /// side fails, a retry must see the previous findings for every reusable
+    /// unit, including callers whose own source never changed.
+    pub(crate) fn write_pass2_results(
+        &mut self,
+        upserts: &[(String, Vec<u8>)],
+        keep: &std::collections::HashSet<String>,
+        files: &[Pass2File<'_>],
+    ) -> NyxResult<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let tx = self.conn.transaction()?;
+        for file in files {
+            file.write(&tx, &self.project, now)?;
+        }
         {
             let mut put = tx.prepare(
                 "INSERT OR REPLACE INTO pass2_units (project, unit_key, payload, updated_at)

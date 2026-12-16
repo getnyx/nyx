@@ -1,5 +1,8 @@
 //! Blocking Python coroutine calls and Requests calls with an unbounded timeout.
 
+mod blocking;
+mod execution;
+mod reads;
 mod repeated_http_args;
 mod repeated_http_client;
 mod repeated_http_control;
@@ -7,8 +10,9 @@ mod requests_validation;
 mod work_patterns;
 
 use super::{Confidence, Diag, diagnostic};
+pub(crate) use reads::{PythonReadSites, PythonReads};
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -35,25 +39,36 @@ const SESSION_REQUEST_PARAMETERS: &[&str] = &[
     "json",
 ];
 
+pub(super) fn scan_auto(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec<Diag> {
+    if lang != "python" || root.has_error() {
+        return Vec::new();
+    }
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !source.contains("sleep") || !source.contains("async") || !source.contains("time") {
+        return Vec::new();
+    }
+    scan_checks(root, bytes, path, true)
+}
+
 pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec<Diag> {
     if lang != "python" {
         return Vec::new();
     }
-    let has_async = bytes.windows(5).any(|word| word == b"async");
-    let has_work_patterns = work_patterns::has_candidate(bytes);
+    scan_checks(root, bytes, path, false)
+}
+
+fn scan_checks(root: Node<'_>, bytes: &[u8], path: &Path, auto: bool) -> Vec<Diag> {
+    let has_async = auto || bytes.windows(5).any(|word| word == b"async");
+    let has_work_patterns = !auto && work_patterns::has_candidate(bytes);
     if !has_async && !has_work_patterns {
         return Vec::new();
     }
-    let mut index = Index {
-        bytes,
-        scopes: vec![Scope::new(None, ScopeKind::Module)],
-        scope_ids: HashMap::new(),
-        mutations: Vec::new(),
-        http_client_references: OnceCell::new(),
-        http_namespace_mutations: 0,
-    };
-    index.index(root, 0, true, 0);
-    index.invalidate_mutations();
+    let index = Index::build(root, bytes, auto);
+    if auto && index.sleep_uncertain {
+        return Vec::new();
+    }
 
     let calls: Vec<_> = index
         .scopes
@@ -63,7 +78,11 @@ pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec
             let mut calls = Vec::new();
             let body = match entry.kind {
                 ScopeKind::Module if has_work_patterns => Some(root),
-                ScopeKind::Function { node, .. } => node.child_by_field_name("body"),
+                ScopeKind::Function {
+                    node,
+                    is_async,
+                    is_generator,
+                } if !auto || (is_async && !is_generator) => node.child_by_field_name("body"),
                 _ => None,
             };
             if let Some(body) = body {
@@ -72,9 +91,9 @@ pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec
             calls
         })
         .collect();
-    let summaries = has_async.then(|| summarize(&calls));
+    let summaries = (has_async && !auto).then(|| index.summarize(&calls));
     let mut findings = Vec::new();
-    for (entry, calls) in index.scopes.iter().zip(&calls) {
+    for (scope, (entry, calls)) in index.scopes.iter().zip(&calls).enumerate() {
         for call in calls {
             let point = call.site.start_position();
             if let Some(pattern) = &call.work_pattern {
@@ -99,15 +118,23 @@ pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec
             let Some(target) = call.target else {
                 continue;
             };
-            let Some(summaries) = &summaries else {
-                continue;
-            };
             if !matches!(entry.kind, ScopeKind::Function { is_async: true, .. }) {
                 continue;
             }
+            let Some(guard) = index.blocking_guard(scope, call) else {
+                continue;
+            };
             let (categories, direct) = match target {
                 Target::Blocking { category, api } => (category, Some(api)),
-                Target::Helper(scope) => (summaries[scope], None),
+                Target::Helper(callee) => {
+                    let Some(summaries) = &summaries else {
+                        continue;
+                    };
+                    (
+                        summaries[callee].categories(&index.invocation(scope, call, guard)),
+                        None,
+                    )
+                }
             };
             for (category, id, action) in [
                 (Blocking::SLEEP, SLEEP, "sleep"),
@@ -116,38 +143,35 @@ pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec
                 if categories.0 & category.0 == 0 {
                     continue;
                 }
-                let caller = direct.map_or_else(
-                    || "This synchronous helper".to_owned(),
-                    |api| format!("`{api}`"),
-                );
+                let message = match direct {
+                    Some("time.sleep") => "`time.sleep` can block the event loop. For an async delay, use `await asyncio.sleep(...)`.".to_owned(),
+                    Some(api) => format!("`{api}` can block the event loop to {action}."),
+                    None => format!("This synchronous helper can block the event loop to {action}."),
+                };
                 findings.push(diagnostic(
                     path,
                     point.row + 1,
                     point.column + 1,
                     id,
                     Confidence::High,
-                    format!("{caller} can block the event loop to {action}."),
+                    message,
                 ));
             }
         }
     }
-    index.cached_definitions(path, &mut findings);
+    if !auto {
+        index.cached_definitions(path, &mut findings);
+    }
     findings.sort_by(|a, b| (a.line, a.col, &a.id).cmp(&(b.line, b.col, &b.id)));
     findings
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Blocking(u8);
 
 impl Blocking {
     const SLEEP: Self = Self(1);
     const HTTP: Self = Self(2);
-
-    fn add(&mut self, other: Self) -> bool {
-        let previous = self.0;
-        self.0 |= other.0;
-        previous != self.0
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -168,7 +192,9 @@ struct Call<'tree> {
 
 #[derive(Default)]
 struct HttpArguments<'tree> {
+    method: Option<Node<'tree>>,
     url: Option<Node<'tree>>,
+    params: Option<Node<'tree>>,
     headers: Option<Node<'tree>>,
     auth: Option<Node<'tree>>,
     timeout: Option<Node<'tree>>,
@@ -181,7 +207,9 @@ struct HttpArguments<'tree> {
 impl<'tree> HttpArguments<'tree> {
     fn record(&mut self, parameter: &str, value: Node<'tree>) {
         match parameter {
+            "method" => self.method = Some(value),
             "url" => self.url = Some(value),
+            "params" => self.params = Some(value),
             "headers" => self.headers = Some(value),
             "auth" => self.auth = Some(value),
             "timeout" => self.timeout = Some(value),
@@ -216,35 +244,6 @@ enum UnboundedTimeout {
     Disabled,
 }
 
-fn summarize(calls: &[Vec<Call<'_>>]) -> Vec<Blocking> {
-    let mut callers = vec![Vec::new(); calls.len()];
-    let mut effects = vec![Blocking::default(); calls.len()];
-    let mut pending = VecDeque::new();
-    for (scope, sites) in calls.iter().enumerate() {
-        for site in sites {
-            match site.target {
-                Some(Target::Blocking { category, .. }) => {
-                    effects[scope].add(category);
-                }
-                Some(Target::Helper(callee)) => callers[callee].push(scope),
-                None => {}
-            }
-        }
-        if effects[scope].0 != 0 {
-            pending.push_back(scope);
-        }
-    }
-    while let Some(callee) = pending.pop_front() {
-        let category = effects[callee];
-        for &caller in &callers[callee] {
-            if effects[caller].add(category) {
-                pending.push_back(caller);
-            }
-        }
-    }
-    effects
-}
-
 #[derive(Clone, Copy)]
 enum ScopeKind<'tree> {
     Module,
@@ -260,6 +259,8 @@ enum ScopeKind<'tree> {
 #[derive(Clone, Copy)]
 enum Origin<'src, 'tree> {
     Unknown,
+    Parameter(Option<Node<'tree>>),
+    LoopItem(Node<'tree>),
     Import {
         module: &'src str,
         item: Option<&'src str>,
@@ -308,6 +309,8 @@ impl<'src, 'tree> Scope<'src, 'tree> {
 
 struct Index<'src, 'tree> {
     bytes: &'src [u8],
+    auto: bool,
+    sleep_uncertain: bool,
     scopes: Vec<Scope<'src, 'tree>>,
     scope_ids: HashMap<usize, usize>,
     mutations: Vec<Mutation<'src, 'tree>>,
@@ -328,6 +331,22 @@ enum MutationTarget<'tree> {
 }
 
 impl<'src, 'tree> Index<'src, 'tree> {
+    fn build(root: Node<'tree>, bytes: &'src [u8], auto: bool) -> Self {
+        let mut index = Self {
+            bytes,
+            auto,
+            sleep_uncertain: false,
+            scopes: vec![Scope::new(None, ScopeKind::Module)],
+            scope_ids: HashMap::new(),
+            mutations: Vec::new(),
+            http_client_references: OnceCell::new(),
+            http_namespace_mutations: 0,
+        };
+        index.index(root, 0, true, 0);
+        index.invalidate_mutations();
+        index
+    }
+
     fn text(&self, node: Node<'tree>) -> &'src str {
         node.utf8_text(self.bytes).unwrap_or_default()
     }
@@ -354,6 +373,7 @@ impl<'src, 'tree> Index<'src, 'tree> {
 
     fn index(&mut self, node: Node<'tree>, scope: usize, direct: bool, depth: usize) {
         if depth >= MAX_DEPTH || node.is_error() || node.is_missing() {
+            self.sleep_uncertain = true;
             return;
         }
         let depth = depth + 1;
@@ -387,6 +407,9 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 }
             }
             _ => {
+                if node.kind() == "call" && self.may_patch_sleep(node, scope) {
+                    self.sleep_uncertain = true;
+                }
                 self.index_binding(node, scope, direct, depth);
                 let direct = direct
                     && matches!(
@@ -417,7 +440,7 @@ impl<'src, 'tree> Index<'src, 'tree> {
             "case_clause" => {
                 // A bare name in a case pattern is a capture. Treat more complex
                 // patterns conservatively where their grammar can bind names.
-                if let Some(pattern) = node.named_child(0) {
+                for pattern in children(node).filter(|child| child.kind() == "case_pattern") {
                     self.pattern_binding(pattern, scope, depth);
                 }
                 return;
@@ -425,7 +448,22 @@ impl<'src, 'tree> Index<'src, 'tree> {
             _ => return,
         };
         if let Some(target) = target {
-            if self.index_http_client_initializer(node, target, scope, direct, depth) {
+            if !self.auto
+                && node.kind() == "for_statement"
+                && target.kind() == "identifier"
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                self.bind_target(
+                    target,
+                    scope,
+                    body.start_byte(),
+                    Origin::LoopItem(node),
+                    depth,
+                );
+                return;
+            }
+            if !self.auto && self.index_http_client_initializer(node, target, scope, direct, depth)
+            {
                 return;
             }
             let origin = if direct && node.kind() == "assignment" && target.kind() == "identifier" {
@@ -439,45 +477,14 @@ impl<'src, 'tree> Index<'src, 'tree> {
     }
 
     fn pattern_binding(&mut self, pattern: Node<'tree>, scope: usize, depth: usize) {
-        if depth >= MAX_DEPTH {
-            return;
-        }
-        // Dotted names with several components are value patterns.
-        match pattern.kind() {
-            "dotted_name" if pattern.named_child_count() == 1 => {
-                self.bind_target(
-                    pattern.named_child(0).unwrap(),
-                    scope,
-                    0,
-                    Origin::Unknown,
-                    depth,
-                );
-            }
-            "splat_pattern" => {
-                if let Some(name) = pattern.named_child(0) {
-                    self.bind_target(name, scope, 0, Origin::Unknown, depth);
-                }
-            }
-            "class_pattern" | "keyword_pattern" => {
-                for child in children(pattern).skip(1) {
-                    self.pattern_binding(child, scope, depth + 1);
-                }
-            }
-            "dict_pattern" => {
-                let mut cursor = pattern.walk();
-                for value in pattern.children_by_field_name("value", &mut cursor) {
-                    self.pattern_binding(value, scope, depth + 1);
-                }
-                for rest in children(pattern).filter(|child| child.kind() == "splat_pattern") {
-                    self.pattern_binding(rest, scope, depth + 1);
-                }
-            }
-            "dotted_name" => {}
-            _ => {
-                for child in children(pattern) {
-                    self.pattern_binding(child, scope, depth + 1);
-                }
-            }
+        if !crate::performance::python_captures(
+            pattern,
+            MAX_DEPTH.saturating_sub(depth),
+            &mut |name| {
+                self.bind_target(name, scope, 0, Origin::Unknown, depth);
+            },
+        ) {
+            self.sleep_uncertain = true;
         }
     }
 
@@ -527,6 +534,8 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 }
             }
             "as_pattern_target"
+            | "tuple"
+            | "list"
             | "tuple_pattern"
             | "list_pattern"
             | "pattern_list"
@@ -545,8 +554,18 @@ impl<'src, 'tree> Index<'src, 'tree> {
 
     fn invalidate_mutations(&mut self) {
         let mut mutations = std::mem::take(&mut self.mutations);
-        mutations.retain(|mutation| !self.only_requests_auth_lookup(mutation));
-        self.http_namespace_mutations = self.http_namespace_mutations(&mutations);
+        // Mutating a module through an alias also changes time.sleep at
+        // sites that use the original import. Resolve before invalidation.
+        self.sleep_uncertain |= mutations.iter().any(|mutation| {
+            matches!(mutation.target, MutationTarget::Attribute(target)
+                if target.child_by_field_name("attribute").is_some_and(|name| self.text(name) == "sleep")
+                && (self.auto || matches!(self.resolve(target, mutation.scope, 0),
+                    Some(Resolved::Qualified(name)) if name == "time.sleep")))
+        });
+        if !self.auto {
+            mutations.retain(|mutation| !self.only_requests_auth_lookup(mutation));
+            self.http_namespace_mutations = self.http_namespace_mutations(&mutations);
+        }
         for Mutation {
             scope,
             name,
@@ -611,21 +630,29 @@ impl<'src, 'tree> Index<'src, 'tree> {
             } else {
                 let package = name.split('.').next().unwrap_or(name);
                 let origin = match name {
+                    "pathlib" | "asyncio.threads" if !self.auto => Origin::Import {
+                        module: if alias.is_some() { name } else { package },
+                        item: None,
+                    },
                     "functools" | "json" | "time" | "requests" | "requests.api"
-                    | "requests.sessions" | "httpx" | "urllib.request" | "asyncio" | "mock"
-                    | "unittest" | "unittest.mock" | "pytest" | "asyncio.tasks" | "anyio"
-                    | "trio" | "curio" | "gevent" | "eventlet" | "itertools" | "tenacity"
-                    | "tenacity.asyncio" | "tenacity.nap" | "stamina" | "polling" | "polling2" => {
-                        Origin::Import {
-                            module: if alias.is_some() { name } else { package },
-                            item: None,
-                        }
-                    }
+                    | "requests.sessions" | "httpx" | "sqlite3" | "sqlite3.dbapi2"
+                    | "urllib.request" | "asyncio" | "mock" | "unittest" | "unittest.mock"
+                    | "pytest" | "asyncio.tasks" | "anyio" | "trio" | "curio" | "gevent"
+                    | "eventlet" | "itertools" | "tenacity" | "tenacity.asyncio"
+                    | "tenacity.nap" | "stamina" | "polling" | "polling2" => Origin::Import {
+                        module: if alias.is_some() { name } else { package },
+                        item: None,
+                    },
                     _ => Origin::Unknown,
                 };
                 (alias.unwrap_or(package), origin)
             };
-            let origin = if direct { origin } else { Origin::Unknown };
+            let sleep_alias = alias.is_some() && matches!(bound, "time" | "sleep");
+            let origin = if direct && !(self.auto && sleep_alias) {
+                origin
+            } else {
+                Origin::Unknown
+            };
             self.scopes[scope].bind(bound, node.end_byte(), origin);
         }
     }
@@ -634,12 +661,14 @@ impl<'src, 'tree> Index<'src, 'tree> {
         let kind = if node.kind() == "class_definition" {
             ScopeKind::Class
         } else {
+            let is_async = node.child(0).is_some_and(|child| child.kind() == "async");
             ScopeKind::Function {
                 node,
-                is_async: node.child(0).is_some_and(|child| child.kind() == "async"),
-                is_generator: node
-                    .child_by_field_name("body")
-                    .is_some_and(|body| has_yield(body, depth)),
+                is_async,
+                is_generator: (!self.auto || is_async)
+                    && node
+                        .child_by_field_name("body")
+                        .is_some_and(|body| has_yield(body, depth)),
             }
         };
         let scope = self.lexical_scope(node, enclosing, kind);
@@ -683,7 +712,10 @@ impl<'src, 'tree> Index<'src, 'tree> {
                     };
                     (name, Origin::KeywordArguments)
                 } else {
-                    (target, Origin::Unknown)
+                    (
+                        target,
+                        Origin::Parameter(parameter.child_by_field_name("type")),
+                    )
                 };
                 self.bind_target(target, scope, 0, origin, depth);
             }
@@ -710,7 +742,12 @@ impl<'src, 'tree> Index<'src, 'tree> {
                     self.index(expr, iterable_scope, false, depth);
                 }
                 if let Some(target) = child.child_by_field_name("left") {
-                    self.bind_target(target, scope, 0, Origin::Unknown, depth);
+                    let origin = if !self.auto && first && node.kind() == "list_comprehension" {
+                        Origin::LoopItem(child)
+                    } else {
+                        Origin::Unknown
+                    };
+                    self.bind_target(target, scope, 0, origin, depth);
                 }
                 first = false;
             } else {
@@ -727,9 +764,11 @@ impl<'src, 'tree> Index<'src, 'tree> {
             "identifier" => {
                 let (index, binding) = self.binding(scope, self.text(node), node.start_byte())?;
                 match binding.origin {
-                    Origin::Unknown | Origin::KeywordArguments | Origin::ClientInitializer(_) => {
-                        None
-                    }
+                    Origin::Unknown
+                    | Origin::LoopItem(_)
+                    | Origin::KeywordArguments
+                    | Origin::ClientInitializer(_)
+                    | Origin::Parameter(_) => None,
                     Origin::Import { module, item } => Some(Resolved::Qualified(
                         item.map_or_else(|| module.to_owned(), |item| format!("{module}.{item}")),
                     )),
@@ -789,12 +828,58 @@ impl<'src, 'tree> Index<'src, 'tree> {
         }
     }
 
+    fn direct_sleep(&self, call: Node<'tree>, scope: usize) -> Option<Call<'tree>> {
+        let site = call.child_by_field_name("function")?;
+        let (name, item) = match site.kind() {
+            "identifier" if self.text(site) == "sleep" => ("sleep", Some("sleep")),
+            "attribute" if self.text(site.child_by_field_name("attribute")?) == "sleep" => {
+                let object = site.child_by_field_name("object")?;
+                if object.kind() != "identifier" || self.text(object) != "time" {
+                    return None;
+                }
+                ("time", None)
+            }
+            _ => return None,
+        };
+        let (_, binding) = self.binding(scope, name, site.start_byte())?;
+        if binding.available_from > site.start_byte()
+            || !matches!(binding.origin, Origin::Import { module: "time", item: imported } if imported == item)
+            || self.sleep_patched(site)
+        {
+            return None;
+        }
+
+        // A zero delay can be an intentional yield and negative values raise.
+        // Leave dynamic durations and argument expansion to the full review.
+        let mut args =
+            children(call.child_by_field_name("arguments")?).filter(|arg| !arg.is_extra());
+        let duration = unwrap_parentheses(args.next()?)?;
+        if args.next().is_some() || !matches!(duration.kind(), "integer" | "float") {
+            return None;
+        }
+        let seconds = self.text(duration).replace('_', "").parse::<f64>().ok()?;
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return None;
+        }
+        Some(Call {
+            site,
+            target: blocking_api("time.sleep"),
+            timeout: None,
+            work_pattern: None,
+        })
+    }
+
     fn calls(&self, node: Node<'tree>, scope: usize, output: &mut Vec<Call<'tree>>, depth: usize) {
         if depth >= MAX_DEPTH || node.is_error() || node.is_missing() {
             return;
         }
         let depth = depth + 1;
         match node.kind() {
+            "call" if self.auto => {
+                if let Some(call) = self.direct_sleep(node, scope) {
+                    output.push(call);
+                }
+            }
             "call" if !node.has_error() => {
                 let Some(site) = node.child_by_field_name("function") else {
                     return;
@@ -806,7 +891,7 @@ impl<'src, 'tree> Index<'src, 'tree> {
                     }
                     None => self.resolve(site, scope, 0).filter(|target| {
                         !matches!(target, Resolved::Qualified(name)
-                            if self.direct_http_call_is_patched(site, scope, name))
+                            if self.direct_http_call_is_patched(site, scope, name) || (name == "time.sleep" && self.sleep_patched(site)))
                     }),
                 };
                 let requests_arguments = match resolved.as_ref() {
@@ -818,8 +903,7 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 if requests_arguments
                     .as_ref()
                     .is_some_and(|arguments| self.requests_rejects_before_send(arguments, scope))
-                    && !self
-                        .lexical_http_patch_matches(site, |target| target.starts_with("requests."))
+                    && !self.lexical_patch_matches(site, |target| target.starts_with("requests."))
                 {
                     // The arguments can still contain calls that run before Requests validates them.
                     for child in children(node) {
@@ -855,7 +939,9 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 }
             }
             "conditional_expression" if !node.has_error() => {
-                if let Some(pattern) = self.repeated_dict_lookup(node, scope) {
+                if !self.auto
+                    && let Some(pattern) = self.repeated_dict_lookup(node, scope)
+                {
                     output.push(Call {
                         site: node,
                         target: None,
@@ -886,6 +972,9 @@ impl<'src, 'tree> Index<'src, 'tree> {
                 }
             }
             "function_definition" | "lambda" | "class_definition" => {
+                if self.auto {
+                    return;
+                }
                 for default in parameter_defaults(node) {
                     self.calls(default, scope, output, depth);
                 }
@@ -904,7 +993,9 @@ impl<'src, 'tree> Index<'src, 'tree> {
             | "set_comprehension"
             | "dictionary_comprehension"
             | "generator_expression" => {
-                self.comprehension_calls(node, scope, output, depth);
+                if !self.auto {
+                    self.comprehension_calls(node, scope, output, depth);
+                }
                 return;
             }
             "if_statement" | "while_statement" | "elif_clause" if !node.has_error() => {
@@ -926,17 +1017,55 @@ impl<'src, 'tree> Index<'src, 'tree> {
         }
         for child in children(node) {
             self.calls(child, scope, output, depth);
-            if matches!(node.kind(), "block" | "module")
-                && matches!(
-                    child.kind(),
-                    "return_statement"
-                        | "raise_statement"
-                        | "break_statement"
-                        | "continue_statement"
-                )
-            {
+            if matches!(node.kind(), "block" | "module") && self.exits_block(child, depth) {
                 break;
             }
+        }
+    }
+
+    // A single unconditional branch can terminate the enclosing block.
+    // Require every feasible arm to exit when the condition is unknown.
+    fn exits_block(&self, node: Node<'tree>, depth: usize) -> bool {
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        match node.kind() {
+            "return_statement" | "raise_statement" | "break_statement" | "continue_statement" => {
+                true
+            }
+            "block" => children(node).any(|s| self.exits_block(s, depth + 1)),
+            "try_statement" if !node.has_error() => children(node)
+                .filter(|c| c.kind() == "finally_clause")
+                .flat_map(children)
+                .any(|c| c.kind() == "block" && self.exits_block(c, depth + 1)),
+            "if_statement" if !node.has_error() => {
+                let mut walk = node.walk();
+                for arm in std::iter::once(node)
+                    .chain(node.children_by_field_name("alternative", &mut walk))
+                {
+                    let truth = if arm.kind() == "else_clause" {
+                        Some(true)
+                    } else {
+                        arm.child_by_field_name("condition")
+                            .and_then(|c| self.literal_truth(c, 0))
+                    };
+                    if truth == Some(false) {
+                        continue;
+                    }
+                    if !arm
+                        .child_by_field_name("consequence")
+                        .or_else(|| arm.child_by_field_name("body"))
+                        .is_some_and(|body| self.exits_block(body, depth + 1))
+                    {
+                        return false;
+                    }
+                    if truth == Some(true) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -1159,13 +1288,18 @@ mod tests {
     use super::*;
 
     fn review(source: &str) -> Vec<Diag> {
+        scan_source(source, false)
+    }
+
+    fn scan_source(source: &str, auto: bool) -> Vec<Diag> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(source, None).unwrap();
         assert!(!tree.root_node().has_error(), "invalid test fixture");
-        scan(
+        let scanner = if auto { scan_auto } else { scan };
+        scanner(
             tree.root_node(),
             source.as_bytes(),
             Path::new("service.py"),
@@ -1187,6 +1321,180 @@ mod tests {
             .filter(|finding| finding.id == TIMEOUT)
             .map(|finding| finding.line)
             .collect()
+    }
+
+    #[test]
+    fn automatic_sleeps_are_direct_and_identical_to_the_full_findings() {
+        let source = "import time
+from time import sleep
+import requests
+def pause():
+    time.sleep(1)
+async def job(ready):
+    time.sleep(1)
+    if ready:
+        sleep(0.25)
+    pause()
+    requests.get('https://example.test/')
+async def local():
+    import time
+    time.sleep(1e-3)
+";
+        let automatic = scan_source(source, true);
+        assert_eq!(
+            coordinates(&automatic),
+            [(SLEEP, 7, 5), (SLEEP, 9, 9), (SLEEP, 14, 5)]
+        );
+        assert_eq!(automatic.len(), 3);
+        assert!(automatic.iter().all(|finding| {
+            finding
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("await asyncio.sleep(")
+        }));
+        let full = review(source);
+        assert!(
+            full.iter()
+                .any(|finding| finding.line == 10 && finding.id == SLEEP)
+        );
+        assert!(full.iter().any(|finding| finding.id == HTTP));
+        for finding in automatic {
+            let expected = serde_json::to_value(&finding).unwrap();
+            assert_eq!(
+                full.iter()
+                    .filter(|other| serde_json::to_value(other).unwrap() == expected)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_sleeps_require_local_evidence_of_a_blocking_delay() {
+        let source = "import time
+import time as clock
+from time import sleep as wait
+async def job(delay):
+    clock.sleep(1)
+    wait(1)
+    alias = time
+    alias.sleep(1)
+    sleep = time.sleep
+    sleep(1)
+    time.sleep(0)
+    time.sleep(0.0)
+    time.sleep(-1)
+    time.sleep(delay)
+    time.sleep()
+    time.sleep(1, 2)
+    time.sleep(*[1])
+    time.sleep(seconds=1)
+    time.sleep('1')
+    time.sleep(1e9999)
+";
+        assert!(scan_source(source, true).is_empty());
+        assert!(!review(source).is_empty());
+    }
+
+    #[test]
+    fn automatic_sleeps_exclude_shadowed_unreachable_and_deferred_calls() {
+        let source = "import time
+async def param(time):
+    time.sleep(1)
+async def rebound():
+    time.sleep(1)
+    time = proxy
+async def conditional(enabled):
+    if enabled:
+        import time
+    time.sleep(1)
+async def relative():
+    from .time import sleep
+    sleep(1)
+async def job(delay=time.sleep(1)):
+    def lazy():
+        time.sleep(1)
+    schedule(lambda: time.sleep(1))
+    schedule(time.sleep, 1)
+    pending = (time.sleep(1) for _ in items)
+    if False:
+        time.sleep(1)
+    False and time.sleep(1)
+    for _ in range(0):
+        time.sleep(1)
+    return
+    time.sleep(1)
+";
+        assert!(scan_source(source, true).is_empty());
+    }
+
+    #[test]
+    fn sleep_resolution_respects_matching_aliases_mock_scopes_and_proven_exits() {
+        for body in [
+            "match arg:\n        case _ as time:\n            time.sleep(1)",
+            "match arg:\n        case (1, _ as time):\n            time.sleep(1)",
+            "match arg:\n        case 1, time:\n            time.sleep(1)",
+            "clock = time\n    clock.sleep = arg\n    time.sleep(1)",
+            "try: pass\n    finally: return\n    time.sleep(1)",
+            "with patch(f'{__name__}.time'):\n        time.sleep(1)",
+            "with patch.dict(time.__dict__, sleep=lambda x:None):\n        time.sleep(1)",
+            "with arg as (time, msg):\n        time.sleep(1)",
+            "with arg as [time, msg]:\n        time.sleep(1)",
+            "if True: return\n    time.sleep(1)",
+            "if arg: return\n    else: raise ValueError()\n    time.sleep(1)",
+            "with patch('app.time'):\n        time.sleep(1)",
+            "with patch('app.sleep'):\n        sleep(1)",
+            "with patch.multiple(time, sleep=lambda _: None):\n        time.sleep(1)",
+            "with patch.multiple('time', sleep=lambda _: None):\n        time.sleep(1)",
+        ] {
+            let source = format!(
+                "import time\nfrom time import sleep\nfrom unittest.mock import patch\nasync def run(arg):\n    {body}\n"
+            );
+            for auto in [true, false] {
+                let result = scan_source(&source, auto);
+                assert!(result.is_empty(), "{body}, auto={auto}, {result:?}");
+            }
+        }
+        for auto in [true, false] {
+            let source = "import time\nfrom unittest.mock import patch\nNAME = 'time.sleep'\npatch(NAME).start()\nasync def run():\n    time.sleep(1)\n";
+            assert!(scan_source(source, auto).is_empty());
+            let source = "import time\nfrom time import sleep\nfrom unittest.mock import patch\nasync def run():\n    with patch.multiple(time, sleep=lambda _: None):\n        time.sleep(1)\n        sleep(1)\n    with patch('time.sleep'):\n        sleep(1)\n    time.sleep(1)\n";
+            assert_eq!(
+                coordinates(&scan_source(source, auto)),
+                [(SLEEP, 7, 9), (SLEEP, 9, 9), (SLEEP, 10, 5)]
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_sleeps_exclude_replaced_apis() {
+        for patch in [
+            "time.sleep = replacement",
+            "clock = time\nclock.sleep = replacement",
+            "setattr(time, 'sleep', replacement)",
+            "monkeypatch.setattr('time.sleep', replacement)",
+            "mock.patch('time.sleep').start()",
+            "mock.patch.object(time, 'sleep').start()",
+            "from unittest.mock import patch as replace\nreplace('time.sleep').start()",
+            "gevent.monkey.patch_all()",
+            "from external import *",
+            "time = fake_time",
+        ] {
+            let source = format!("import time\n{patch}\nasync def job():\n    time.sleep(1)\n");
+            assert!(scan_source(&source, true).is_empty(), "{patch}");
+        }
+        let source = "import time
+from unittest.mock import patch
+async def job():
+    with patch('time.sleep'):
+        time.sleep(1)
+    time.sleep(1)
+";
+        assert_eq!(coordinates(&scan_source(source, true)), [(SLEEP, 6, 5)]);
+        let late_import = "async def job():\n    time.sleep(1)\nimport time\n";
+        assert!(scan_source(late_import, true).is_empty());
+        assert_eq!(coordinates(&review(late_import)), [(SLEEP, 2, 5)]);
     }
 
     #[test]
@@ -1529,6 +1837,21 @@ async def endpoint(url):
                 (HTTP, 15, 5),
             ]
         );
+    }
+
+    #[test]
+    fn comprehension_items_do_not_inherit_the_shadowed_argument() {
+        let source = "import time
+def work(seconds):
+    return [time.sleep(seconds) for seconds in (1,)]
+def forward(seconds):
+    return [time.sleep(seconds) for item in (1,)]
+async def run():
+    work(0)
+    forward(0)
+    forward(1)
+";
+        assert_eq!(coordinates(&review(source)), [(SLEEP, 7, 5), (SLEEP, 9, 5)]);
     }
 
     #[test]

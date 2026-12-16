@@ -1,7 +1,7 @@
 import { useFindingOrigin } from '../hooks/useFindingOrigin';
 import { FindingLink } from '../components/ui/FindingLink';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { useFindingsURLState } from '../hooks/useFindingsURLState';
 import { useDebounce } from '../hooks/useDebounce';
@@ -24,6 +24,11 @@ import { VerdictBadge } from '../components/VerdictBadge';
 import { sourcePath } from '../utils/sourceLocation';
 import { truncPath } from '../utils/truncPath';
 import { findingsToMarkdown } from '../utils/findingMarkdown';
+import {
+  advisorySubject,
+  domainName,
+  measuredRegression,
+} from '../utils/advisory';
 import { ApiError } from '../api/client';
 import type { FindingView } from '../api/types';
 
@@ -279,22 +284,25 @@ const SORT_FIELDS = {
 // ── Main Component ──────────────────────────────────────────────────────────
 
 export function FindingsPage() {
-  usePageTitle('Findings');
   const navigate = useNavigate();
   const { path: findingOrigin } = useFindingOrigin();
   const queryClient = useQueryClient();
   const toast = useToast();
   const { state, updateState, resetFilters, hasActiveFilters } =
     useFindingsURLState();
+  const performance = state.category.toLowerCase() === 'performance';
+  const advisoryOnly = performance || !!state.advisory_domain;
+  usePageTitle(performance ? 'Performance advisories' : 'Findings');
 
   const activeFilters = [
     state.severity,
     state.confidence,
-    state.category,
+    !performance && state.category,
+    state.advisory_domain && domainName(state.advisory_domain),
     state.language,
     state.rule_id,
     state.status,
-    state.verification,
+    !advisoryOnly && state.verification,
   ].filter(Boolean);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
@@ -309,18 +317,19 @@ export function FindingsPage() {
       sort_dir: state.sort_dir !== 'asc' ? state.sort_dir : undefined,
       severity: state.severity || undefined,
       category: state.category || undefined,
+      advisory_domain: state.advisory_domain || undefined,
       confidence: state.confidence || undefined,
       language: state.language || undefined,
       rule_id: state.rule_id || undefined,
       status: state.status || undefined,
-      verification: state.verification || undefined,
+      verification: (!advisoryOnly && state.verification) || undefined,
       search: debouncedSearch || undefined,
     }),
-    [state, debouncedSearch],
+    [state, debouncedSearch, advisoryOnly],
   );
 
   const { data, isLoading, isError, error } = useFindings(queryParams);
-  const { data: filters } = useFindingFilters();
+  const { data: filters } = useFindingFilters(performance);
 
   // Selection state
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -554,6 +563,28 @@ export function FindingsPage() {
 
   return (
     <div className="findings-page page-shell">
+      {(performance || !!data?.performance_count) && (
+        <nav aria-label="Scan results" className="scan-detail-tabs">
+          <Link
+            className={`scan-detail-tab${performance ? '' : ' active'}`}
+            aria-current={!performance ? 'page' : undefined}
+            to="/findings"
+          >
+            Findings
+            {data?.finding_count != null &&
+              ` · ${data.finding_count.toLocaleString()}`}
+          </Link>
+          <Link
+            className={`scan-detail-tab${performance ? ' active' : ''}`}
+            aria-current={performance ? 'page' : undefined}
+            to="/findings?category=Performance"
+          >
+            Performance
+            {data?.performance_count != null &&
+              ` · ${data.performance_count.toLocaleString()}`}
+          </Link>
+        </nav>
+      )}
       {/* Filter bar */}
       <div className="filter-bar">
         <input
@@ -641,9 +672,19 @@ export function FindingsPage() {
             onChange={(v) => handleFilterChange('confidence', v)}
           />
           <FilterSelect
+            id="filter-domain"
+            label="Advisory domains"
+            values={performance ? undefined : filters?.advisory_domains}
+            current={state.advisory_domain}
+            formatValue={domainName}
+            onChange={(advisory_domain) =>
+              updateState({ advisory_domain, category: '', verification: '' })
+            }
+          />
+          <FilterSelect
             id="filter-category"
             label="Categories"
-            values={filters?.categories}
+            values={advisoryOnly ? undefined : filters?.categories}
             current={state.category}
             onChange={(v) => handleFilterChange('category', v)}
           />
@@ -671,7 +712,7 @@ export function FindingsPage() {
           <FilterSelect
             id="filter-verification"
             label="Verification"
-            values={filters?.verification_statuses}
+            values={advisoryOnly ? undefined : filters?.verification_statuses}
             current={state.verification}
             onChange={(v) => handleFilterChange('verification', v)}
             formatValue={formatVerificationStatus}
@@ -693,7 +734,7 @@ export function FindingsPage() {
         <LoadingState message="Loading findings..." />
       ) : data.findings.length === 0 ? (
         <div className="empty-state">
-          <h3>No findings</h3>
+          <h3>{performance ? 'No performance advisories' : 'No findings'}</h3>
           <p>Run a scan to see results, or adjust your filters.</p>
         </div>
       ) : (
@@ -710,17 +751,19 @@ export function FindingsPage() {
                       onChange={(e) => toggleSelectAll(e.target.checked)}
                     />
                   </th>
-                  <th>Finding</th>
+                  <th>{advisoryOnly ? 'Advisory' : 'Finding'}</th>
                   <th>Severity</th>
                   <th>Confidence</th>
                   <th>Status</th>
-                  <th>Verification</th>
+                  {!advisoryOnly && <th>Verification</th>}
                 </tr>
               </thead>
               <tbody>
                 {data.findings.map((f, i) => {
                   const title = f.message?.trim() || f.rule_id;
-                  const location = `${sourcePath(f.path, data.scan_root)}:${f.line}`;
+                  const subject =
+                    f.advisory_domain && advisorySubject(f.labels ?? []);
+                  const location = `${sourcePath(f.path, data.scan_root)}:${f.line}${f.advisory_domain && f.col ? ':' + f.col : ''}`;
                   const status = f.status || f.triage_state;
                   const verdict =
                     f.dynamic_verdict ?? f.evidence?.dynamic_verdict;
@@ -741,14 +784,20 @@ export function FindingsPage() {
                       </td>
                       <td className="finding-subject">
                         <FindingLink
-                          className="finding-title"
+                          className={`finding-title${measuredRegression(f.rule_id) ? ' measured-regression' : ''}`}
                           to={findingPath(f.index, f)}
                           title={f.rule_id}
                         >
                           {title}
                         </FindingLink>
                         <code className="finding-location" title={f.path}>
+                          {f.advisory_domain && !advisoryOnly && (
+                            <span className="finding-domain">
+                              {domainName(f.advisory_domain)} ·{' '}
+                            </span>
+                          )}
                           {location}
+                          {subject && ` · ${subject}`}
                         </code>
                       </td>
                       <td className="finding-attribute">
@@ -774,13 +823,19 @@ export function FindingsPage() {
                           {formatTriageState(status)}
                         </span>
                       </td>
-                      <td className="finding-attribute">
-                        {verdict ? (
-                          <VerdictBadge verdict={verdict} />
-                        ) : (
-                          <span className="finding-no-verdict">Unverified</span>
-                        )}
-                      </td>
+                      {!advisoryOnly && (
+                        <td className="finding-attribute">
+                          {verdict ? (
+                            <VerdictBadge verdict={verdict} />
+                          ) : f.advisory_domain ? (
+                            <span aria-label="Not applicable">—</span>
+                          ) : (
+                            <span className="finding-no-verdict">
+                              Unverified
+                            </span>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   );
                 })}

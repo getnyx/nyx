@@ -16,12 +16,19 @@ Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0
 
 ### Reports and review
 
-- Added opt-in [advisory scans](docs/features/advisory-scans.md) for infrastructure, PostgreSQL, API compatibility, and performance. The PostgreSQL review uses migration history and saved workload statistics. Infrastructure checks use Terraform, Kubernetes, and Docker inputs.
-
 - Missing ownership checks now appear at Medium severity. Nyx filters out permission lookups and queries already scoped to the signed-in user. High severity now requires a dynamic or response-changing header, or a property write that can reach a shared prototype. The scanner also recognizes more non-production code, including migrations, seed data, upgrade steps, release scripts, command-line tools, examples and browser tests. Across 14 applications the High count fell from 3,251 to 507. [#341](https://github.com/getnyx/nyx/pull/341)
 - Flow descriptions name the original parameter when it passes through a project helper. Nyx also recognizes helpers that return a value sanitized for the reported operation. The debug panels display all 24 capability names. [#343](https://github.com/getnyx/nyx/pull/343)
 - Static reports use the physical file for package findings. JavaScript locations point to the expression under review, including in callbacks. [#317](https://github.com/getnyx/nyx/pull/317) · [#320](https://github.com/getnyx/nyx/pull/320) · [#324](https://github.com/getnyx/nyx/pull/324)
 - The new `--model-gaps` report ranks missing function models by distinct callers and files. Custom models can describe which arguments affect a return value in any supported language. Only uncovered calls contribute to the report. [#377](https://github.com/getnyx/nyx/pull/377)
+
+### Advisory and performance checks
+
+- Added opt-in [advisory scans](docs/features/advisory-scans.md) for infrastructure, PostgreSQL, and API compatibility. The PostgreSQL review uses migration history and saved workload statistics. Infrastructure checks use Terraform, Kubernetes, and Docker inputs.
+- Select database, infrastructure, API and performance checks for a single dashboard scan or save defaults in Config. Filter findings and rules by domain and open the selected checks from scan history.
+- Trusted `nyx.toml` files support the same four `[advisory]` fields as `nyx.local`.
+- Default scans now flag direct blocking sleeps in Python coroutines. Automatic suggestions have separate console, dashboard, JSON and SARIF output. They leave CI gates and dashboard health unchanged.
+- Full review traces repeated work across functions in Python, Rust, JavaScript, TypeScript, Go, Java, PHP, Ruby, C and C++. It can also rank functions from saved CPU samples and link them to findings in the same scan.
+- Use `--performance` for full review, including Rust buffer copies and saved Cargo reports, or `--no-performance` to skip it. Existing `[advisory]` boolean settings still select full review or off. Omit `performance` or set it to `"auto"` for the new default. [Performance checks and configuration](docs/features/advisory-scans.md#application-performance)
 
 ### C and C++
 

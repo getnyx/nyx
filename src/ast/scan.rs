@@ -106,7 +106,7 @@ pub fn run_rules_on_bytes(
         out.extend(source.run_ast_queries(cfg, global_summaries, scan_root));
         let parsed = ParsedFile::from_source(source, cfg);
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
-        out.extend(scan_source_advisories(&parsed.source, cfg));
+        out.extend(scan_source_advisories(&parsed, cfg, &[]));
         parsed.source.finalize_diags(&mut out, cfg);
     }
 
@@ -119,7 +119,12 @@ fn run_parsed_cfg_rules(
     global_summaries: Option<&GlobalSummaries>,
     scan_root: Option<&Path>,
 ) -> Vec<Diag> {
-    let mut out = parsed.run_cfg_analyses(cfg, global_summaries, scan_root);
+    let mut summaries = if crate::performance::review_enabled(cfg, parsed.source.lang_slug) {
+        parsed.export_summaries_with_root(scan_root, false, false)
+    } else {
+        Vec::new()
+    };
+    let mut out = parsed.run_cfg_analyses(cfg, global_summaries, scan_root, &mut summaries);
     if cfg.scanner.mode == AnalysisMode::Full {
         // Layer B: suppress AST findings where taint confirmed safety.
         let suppression = TaintSuppressionCtx::build(parsed, &out);
@@ -133,7 +138,7 @@ fn run_parsed_cfg_rules(
         );
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
     }
-    out.extend(scan_source_advisories(&parsed.source, cfg));
+    out.extend(scan_source_advisories(parsed, cfg, &summaries));
     parsed.source.finalize_diags(&mut out, cfg);
     out
 }
@@ -398,11 +403,12 @@ fn analyse_file_fused_impl(
     };
 
     let cfg_nodes = parsed.cfg_graph().node_count();
-    let summaries = parsed.export_summaries_with_root(
+    let mut summaries = parsed.export_summaries_with_root(
         scan_root,
         cfg.advisory.database
             && cfg.scanner.mode != AnalysisMode::Ast
             && global_summaries.is_none(),
+        global_summaries.is_none() && crate::performance::cpu_enabled(cfg),
     );
 
     let mut out = Vec::new();
@@ -430,7 +436,7 @@ fn analyse_file_fused_impl(
         crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
         crate::taint::ssa_transfer::reset_all_validated_spans();
         let (lowered_summaries, lowered_bodies) =
-            parsed.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
+            parsed.lower_with_performance(cfg, global_summaries, scan_root, &mut summaries);
         if report_findings {
             out.extend(parsed.run_cfg_analyses_with_lowered(
                 cfg,
@@ -571,8 +577,17 @@ fn analyse_file_fused_impl(
         }
     }
     if report_findings {
-        out.extend(scan_source_advisories(&parsed.source, cfg));
+        out.extend(scan_source_advisories(&parsed, cfg, &summaries));
         parsed.source.finalize_diags(&mut out, cfg);
+    }
+    if global_summaries.is_some()
+        && crate::performance::review_enabled(cfg, parsed.source.lang_slug)
+    {
+        // Pass 1 owns the snapshots. A refinement only borrows them for
+        // diagnostics and must not replay copies in the pass-2 write log.
+        for summary in &mut summaries {
+            summary.performance = None;
+        }
     }
 
     let cross_package_imports_for_this_file =
@@ -592,14 +607,54 @@ fn analyse_file_fused_impl(
     })
 }
 
-fn scan_source_advisories(source: &ParsedSource<'_>, cfg: &Config) -> Vec<Diag> {
-    crate::advisory::scan_source(
+fn scan_source_advisories(
+    parsed: &ParsedFile<'_>,
+    cfg: &Config,
+    summaries: &[FuncSummary],
+) -> Vec<Diag> {
+    let source = &parsed.source;
+    let mut findings = crate::advisory::scan_source(
         source.tree.root_node(),
         source.bytes,
         source.path,
         source.lang_slug,
         cfg,
-    )
+    );
+    if crate::performance::review_enabled(cfg, source.lang_slug) {
+        crate::performance::review(
+            source.tree.root_node(),
+            source.bytes,
+            source.path,
+            cfg,
+            summaries,
+            &mut findings,
+        );
+    }
+    if !findings.is_empty()
+        && (cfg.advisory.performance != crate::utils::config::PerformanceMode::Off
+            || cfg.advisory.database)
+        && matches!(
+            source.lang_slug,
+            "python"
+                | "rust"
+                | "javascript"
+                | "typescript"
+                | "go"
+                | "java"
+                | "php"
+                | "ruby"
+                | "c"
+                | "cpp"
+        )
+    {
+        crate::performance::identify_sites(
+            &mut findings,
+            &parsed.file_cfg,
+            &source.tree,
+            source.bytes,
+        );
+    }
+    findings
 }
 
 /// Run file-based checks outside the application-language parser pipeline.

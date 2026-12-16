@@ -212,7 +212,7 @@ fn fixed_dict<'tree>(
         })
 }
 
-fn absolute_http_url(url: &str) -> bool {
+pub(super) fn absolute_http_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };

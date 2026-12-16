@@ -10,6 +10,7 @@ import type {
 } from '../types';
 
 export interface FindingsParams {
+  advisory_domain?: string;
   page?: number;
   per_page?: number;
   severity?: string;
@@ -152,9 +153,16 @@ export function fetchFindingDetail(
   return qc.fetchQuery(findingQuery(index, scope, signal));
 }
 
-export function useFindingFilters() {
+export function useFindingFilters(performance = false, enabled = true) {
   return useQuery({
-    queryKey: ['findings', 'filters'],
-    queryFn: ({ signal }) => apiGet<FilterValues>('/findings/filters', signal),
+    enabled,
+    queryKey: ['findings', 'filters', performance],
+    queryFn: ({ signal }) =>
+      apiGet<FilterValues>(
+        performance
+          ? '/findings/filters?category=Performance'
+          : '/findings/filters',
+        signal,
+      ),
   });
 }

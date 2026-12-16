@@ -40,6 +40,7 @@ fn build_rule_list(config: &Config) -> Vec<RuleInfo> {
             let cap = cr.cap.to_cap();
             let enabled = !config.analysis.disabled_rules.contains(&id);
             rules.push(RuleInfo {
+                performance_tier: None,
                 required_setting: None,
                 id,
                 title,
@@ -65,8 +66,7 @@ fn build_rule_list(config: &Config) -> Vec<RuleInfo> {
 async fn list_rules(State(state): State<AppState>) -> Json<Vec<RuleListItem>> {
     let rules = build_rule_list(&state.config.read());
 
-    // Best-effort finding count: read latest findings from job manager
-    let findings = state.job_manager.latest_findings();
+    let findings = super::findings::load_latest_findings(&state);
     let finding_counts = compute_finding_counts(&rules, &findings);
 
     let items: Vec<RuleListItem> = rules
@@ -80,6 +80,8 @@ async fn list_rules(State(state): State<AppState>) -> Json<Vec<RuleListItem>> {
                 0.0
             };
             RuleListItem {
+                advisory_domain: crate::advisory::rule_domain(&r.id),
+                performance_tier: r.performance_tier,
                 required_setting: r.required_setting,
                 id: r.id,
                 title: r.title,
@@ -112,7 +114,7 @@ async fn get_rule(
         .find(|r| r.id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let findings = state.job_manager.latest_findings();
+    let findings = super::findings::load_latest_findings(&state);
     Ok(Json(rule_detail_view(rule, &findings)))
 }
 
@@ -126,6 +128,8 @@ fn rule_detail_view(rule: &RuleInfo, findings: &[crate::commands::scan::Diag]) -
     };
 
     RuleDetailView {
+        advisory_domain: crate::advisory::rule_domain(&rule.id),
+        performance_tier: rule.performance_tier,
         required_setting: rule.required_setting,
         id: rule.id.clone(),
         title: rule.title.clone(),

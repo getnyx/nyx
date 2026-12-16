@@ -368,7 +368,7 @@ impl<'tree> Index<'_, 'tree> {
             .then_some(payload)
     }
 
-    fn httpx_arguments(
+    pub(super) fn httpx_arguments(
         &self,
         call: Node<'tree>,
         top_level: bool,
@@ -412,7 +412,9 @@ impl<'tree> Index<'_, 'tree> {
                 if seen_keyword || matches!(argument.kind(), "list_splat" | "dictionary_splat") {
                     return None;
                 }
-                supplied.push(*positional.get(supplied.len())?);
+                let name = *positional.get(supplied.len())?;
+                supplied.push(name);
+                bound.record(name, argument);
             }
         }
         positional
@@ -509,7 +511,7 @@ impl<'tree> Index<'_, 'tree> {
         }
     }
 
-    fn integer_literal(&self, node: Node<'tree>) -> Option<i64> {
+    pub(super) fn integer_literal(&self, node: Node<'tree>) -> Option<i64> {
         let node = unwrap_parentheses(node)?;
         let (number, negative) = if node.kind() == "unary_operator" {
             let negative = match node.child(0)?.kind() {

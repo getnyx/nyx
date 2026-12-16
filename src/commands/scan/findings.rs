@@ -6,6 +6,16 @@ use crate::utils::config::Config;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Partition in place, keeping the relative order of both sets of results.
+pub fn separate_performance(diags: &mut Vec<Diag>) -> Vec<Diag> {
+    if diags.iter().all(Diag::is_automatic_performance) {
+        return std::mem::take(diags);
+    }
+    diags
+        .extract_if(.., |d| d.is_automatic_performance())
+        .collect()
+}
+
 /// Apply inline suppressions, assign confidence, rank, and truncate
 /// diagnostics.  Shared by every front end (CLI, `serve`, library API).
 pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config, root: &Path) {
@@ -46,9 +56,15 @@ pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config, root: &Pat
             d.confidence = Some(crate::evidence::compute_confidence(d));
         }
     }
-    // 2. Rank (now has access to confidence).
+    // Rank only ordinary findings by exposure. Give them priority under
+    // max_results even when ranking is disabled. Keep automatic suggestions
+    // in canonical file order across all scan entry points.
     if cfg.output.attack_surface_ranking {
-        crate::rank::rank_diags(diags);
+        let regular = diags.partition_point(|d| !d.is_automatic_performance());
+        crate::rank::rank_diags(&mut diags[..regular]);
+    }
+    if cfg.advisory.performance == crate::utils::config::PerformanceMode::Full {
+        crate::performance::group_by_driver(diags);
     }
     if let Some(max) = cfg.output.max_results {
         diags.truncate(max as usize);
@@ -390,8 +406,12 @@ fn sets_header_with_variable_name(text: &str) -> bool {
 /// Total order over findings by location, rule and message, independent of
 /// the order the analysis produced them in.
 fn canonical_diag_order(a: &Diag, b: &Diag) -> std::cmp::Ordering {
-    (&a.path, a.line, a.col, &a.id, a.severity, &a.message)
-        .cmp(&(&b.path, b.line, b.col, &b.id, b.severity, &b.message))
+    a.is_automatic_performance()
+        .cmp(&b.is_automatic_performance())
+        .then_with(|| {
+            (&a.path, a.line, a.col, &a.id, a.severity, &a.message)
+                .cmp(&(&b.path, b.line, b.col, &b.id, b.severity, &b.message))
+        })
 }
 
 /// Drop diagnostics whose engine provenance notes indicate the analysis
@@ -770,8 +790,12 @@ fn apply_low_budgets(
 
     let before = diags.len();
     diags.retain(|d| {
-        // Coverage diagnostics describe files skipped before analysis.
-        if d.severity != Severity::Low || d.id == crate::advisory::ARTIFACT_SIZE_LIMIT {
+        // Showing an ignored site must not evict an active finding or
+        // change --fail-on. Coverage warnings also sit outside LOW budgets.
+        if d.severity != Severity::Low
+            || super::is_inactive_for_cli(d)
+            || d.id == crate::advisory::ARTIFACT_SIZE_LIMIT
+        {
             return true;
         }
 

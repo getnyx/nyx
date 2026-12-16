@@ -1,9 +1,12 @@
 use nyx_scanner::commands::scan::{Diag, scan_with_index_parallel};
 use nyx_scanner::database::index::Indexer;
+use nyx_scanner::labels::enumerate_builtin_rules;
 use nyx_scanner::scan_no_index;
 use nyx_scanner::utils::Config;
-use nyx_scanner::utils::config::AnalysisMode;
+use nyx_scanner::utils::config::{AnalysisMode, PerformanceMode};
+use std::collections::HashSet;
 use std::fs;
+use std::sync::LazyLock;
 
 const QUERY_LOOP: &str = r#"from django.db import models
 
@@ -73,27 +76,55 @@ fn workload_snapshot(captured_at: &str, calls: u64, execution_ms: f64) -> serde_
     })
 }
 
-fn selected(findings: &[Diag]) -> Vec<(&str, &str, usize, usize)> {
-    findings
+// Only the fixture-specific expectations select advisories. Parity covers every finding.
+fn advisories(findings: &[Diag]) -> Vec<&Diag> {
+    static IDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        enumerate_builtin_rules()
+            .into_iter()
+            .filter(|rule| rule.kind == "advisory")
+            .map(|rule| rule.id)
+            .collect()
+    });
+    findings.iter().filter(|d| IDS.contains(&d.id)).collect()
+}
+
+fn advisory_ids(findings: &[Diag]) -> Vec<&str> {
+    let mut ids: Vec<_> = advisories(findings)
+        .into_iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+// Both scans share a fixture root. Normalize only result order, preserving duplicates
+// and all serialized fields, including the order of steps within each evidence trace.
+fn normalized(findings: &[Diag]) -> Vec<String> {
+    let mut records: Vec<_> = findings
         .iter()
-        .filter(|d| {
-            [
-                "postgres.",
-                "perf.django.",
-                "perf.python.",
-                "perf.cargo.",
-                "openapi.",
-                "terraform.",
-                "cloud.aws.",
-                "docker.",
-                "kubernetes.",
-                "perf.rust.",
-            ]
-            .iter()
-            .any(|prefix| d.id.starts_with(prefix))
-        })
-        .map(|d| (d.id.as_str(), d.path.as_str(), d.line, d.col))
-        .collect()
+        .map(|d| serde_json::to_string(d).unwrap())
+        .collect();
+    records.sort_unstable();
+    records
+}
+
+#[test]
+fn parity_preserves_evidence_and_duplicate_findings_for_any_rule() {
+    let original: Diag = serde_json::from_value(serde_json::json!({
+        "id": "uncatalogued", "path": "job.py", "line": 1, "col": 0,
+        "severity": "Low", "category": "Quality",
+        "evidence": {"notes": ["original"]},
+    }))
+    .unwrap();
+    let mut changed = original.clone();
+    changed.evidence.as_mut().unwrap().notes[0] = "changed".into();
+    let one = normalized(std::slice::from_ref(&original));
+    assert_ne!(one, normalized(std::slice::from_ref(&changed)));
+    assert_ne!(one, normalized(&[original.clone(), original.clone()]));
+    assert_eq!(
+        normalized(&[original.clone(), changed.clone()]),
+        normalized(&[changed, original])
+    );
 }
 
 #[test]
@@ -120,12 +151,12 @@ fn detects_dockerfile_variants_even_with_recognized_application_extensions() {
     for mode in [AnalysisMode::Ast, AnalysisMode::Full] {
         cfg.scanner.mode = mode;
         let unindexed = scan_no_index(root.path(), &cfg).unwrap();
-        let actual: Vec<_> = selected(&unindexed)
+        let actual: Vec<_> = advisories(&unindexed)
             .into_iter()
-            .map(|(rule, path, _, _)| {
+            .map(|d| {
                 (
-                    rule,
-                    std::path::Path::new(path)
+                    d.id.as_str(),
+                    std::path::Path::new(&d.path)
                         .file_name()
                         .unwrap()
                         .to_str()
@@ -138,7 +169,7 @@ fn detects_dockerfile_variants_even_with_recognized_application_extensions() {
             let indexed =
                 scan_with_index_parallel("docker-variants", pool.clone(), &cfg, false, root.path())
                     .unwrap();
-            assert_eq!(selected(&indexed), selected(&unindexed));
+            assert_eq!(normalized(&indexed), normalized(&unindexed));
         }
     }
 }
@@ -214,12 +245,17 @@ fn compose_wasi_builds_suppress_runtime_findings_and_refresh_on_compose_edits() 
             let indexed =
                 scan_with_index_parallel("compose-wasi", pool.clone(), &cfg, false, &root).unwrap();
             let unindexed = scan_no_index(&root, &cfg).unwrap();
-            let findings = selected(&unindexed);
-            assert_eq!(selected(&indexed), findings, "{mode:?}");
+            let findings = advisories(&unindexed);
+            assert_eq!(normalized(&indexed), normalized(&unindexed), "{mode:?}");
 
             let mut actual: Vec<_> = findings
                 .into_iter()
-                .map(|(id, path, _, _)| (Path::new(path).strip_prefix(&root).unwrap(), id))
+                .map(|d| {
+                    (
+                        Path::new(&d.path).strip_prefix(&root).unwrap(),
+                        d.id.as_str(),
+                    )
+                })
                 .collect();
             let mut expected = Vec::new();
             for filename in dockerfiles {
@@ -244,9 +280,9 @@ fn compose_wasi_builds_suppress_runtime_findings_and_refresh_on_compose_edits() 
             nyx_scanner::ast::run_rules_on_file(&root.join(dockerfiles[0]), &cfg, None, None)
                 .unwrap();
         assert_eq!(
-            selected(&direct)
+            advisories(&direct)
                 .into_iter()
-                .map(|(id, ..)| id)
+                .map(|d| d.id.as_str())
                 .collect::<Vec<_>>(),
             all_rules,
             "{mode:?}"
@@ -266,7 +302,7 @@ fn compose_wasi_builds_suppress_runtime_findings_and_refresh_on_compose_edits() 
 }
 
 #[test]
-fn domains_are_opt_in_and_indexed_results_match_filesystem_results() {
+fn optional_domains_and_indexed_results_match_filesystem_results() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();
     fs::write(root.join("orders.py"), QUERY_LOOP).unwrap();
@@ -282,52 +318,35 @@ fn domains_are_opt_in_and_indexed_results_match_filesystem_results() {
     // A generic JSON document is outside either artifact convention.
     fs::write(root.join("unrelated.json"), TERRAFORM_PLAN).unwrap();
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    assert_eq!(
+        advisory_ids(&scan_no_index(root, &cfg).unwrap()),
+        ["perf.python.blocking_sleep"]
+    );
 
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
     cfg.advisory.database = true;
     cfg.advisory.infrastructure = true;
-    cfg.advisory.performance = true;
+    cfg.advisory.performance = PerformanceMode::Full;
     for mode in [AnalysisMode::Ast, AnalysisMode::Full] {
         cfg.scanner.mode = mode;
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        let expected = selected(&unindexed);
-        assert_eq!(expected.len(), 6, "{expected:?}");
-        assert!(
-            expected
-                .iter()
-                .any(|entry| entry.0 == "perf.django.query_in_loop")
-        );
-        assert!(
-            expected
-                .iter()
-                .any(|entry| entry.0 == "postgres.plan.sort_spill")
-        );
-        assert!(
-            expected
-                .iter()
-                .any(|entry| entry.0 == "terraform.reliability.stateful_replace")
-        );
-        assert!(
-            expected
-                .iter()
-                .any(|entry| entry.0 == "docker.runtime.root_user")
-        );
-        assert!(
-            expected
-                .iter()
-                .any(|entry| entry.0 == "kubernetes.resources.request_exceeds_limit")
-        );
-        assert!(
-            expected
-                .iter()
-                .any(|entry| entry.0 == "perf.python.blocking_sleep")
+        assert_eq!(
+            advisory_ids(&unindexed),
+            [
+                "docker.runtime.root_user",
+                "kubernetes.resources.request_exceeds_limit",
+                "perf.django.query_in_loop",
+                "perf.python.blocking_sleep",
+                "postgres.plan.sort_spill",
+                "terraform.reliability.stateful_replace",
+            ],
+            "{mode:?}"
         );
         for _ in 0..2 {
             let indexed =
                 scan_with_index_parallel("advisories", pool.clone(), &cfg, false, root).unwrap();
-            assert_eq!(selected(&indexed), expected);
+            assert_eq!(normalized(&indexed), normalized(&unindexed), "{mode:?}");
             let output = serde_json::to_string(&indexed).unwrap();
             assert!(!output.contains("private_export_expression"));
             assert!(!output.contains("private_export_value"));
@@ -335,10 +354,12 @@ fn domains_are_opt_in_and_indexed_results_match_filesystem_results() {
     }
 
     // The previous indexed scan had all domains enabled.
-    cfg.advisory.performance = false;
+    cfg.advisory.performance = PerformanceMode::Off;
     cfg.advisory.database = false;
     let indexed = scan_with_index_parallel("advisories", pool.clone(), &cfg, false, root).unwrap();
-    assert_eq!(selected(&indexed).len(), 3);
+    let unindexed = scan_no_index(root, &cfg).unwrap();
+    assert_eq!(normalized(&indexed), normalized(&unindexed));
+    assert_eq!(advisories(&indexed).len(), 3);
     fs::write(
         root.join("pod.yaml"),
         MANIFEST.replace("cpu: 800m", "cpu: 1"),
@@ -351,15 +372,16 @@ fn domains_are_opt_in_and_indexed_results_match_filesystem_results() {
     .unwrap();
     let indexed = scan_with_index_parallel("advisories", pool.clone(), &cfg, false, root).unwrap();
     let unindexed = scan_no_index(root, &cfg).unwrap();
-    assert_eq!(selected(&indexed), selected(&unindexed));
-    assert_eq!(selected(&indexed).len(), 1);
+    assert_eq!(normalized(&indexed), normalized(&unindexed));
     assert_eq!(
-        selected(&indexed)[0].0,
-        "terraform.reliability.stateful_replace"
+        advisory_ids(&indexed),
+        ["terraform.reliability.stateful_replace"]
     );
     cfg.advisory.infrastructure = false;
     let indexed = scan_with_index_parallel("advisories", pool, &cfg, false, root).unwrap();
-    assert!(selected(&indexed).is_empty());
+    let unindexed = scan_no_index(root, &cfg).unwrap();
+    assert_eq!(normalized(&indexed), normalized(&unindexed));
+    assert!(advisories(&indexed).is_empty());
 }
 
 #[test]
@@ -372,16 +394,19 @@ fn disabled_advisory_rules_are_filtered_even_after_cache_reuse() {
     let mut cfg = Config::default();
     cfg.advisory.database = true;
     let scan = |cfg: &Config| {
-        scan_with_index_parallel("disabled", pool.clone(), cfg, false, root).unwrap()
+        let indexed = scan_with_index_parallel("disabled", pool.clone(), cfg, false, root).unwrap();
+        let unindexed = scan_no_index(root, cfg).unwrap();
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        indexed
     };
-    assert_eq!(selected(&scan(&cfg)).len(), 1);
+    assert_eq!(advisories(&scan(&cfg)).len(), 1);
     cfg.analysis
         .disabled_rules
         .push("postgres.plan.sort_spill".into());
-    assert!(selected(&scan(&cfg)).is_empty());
-    assert!(selected(&scan(&cfg)).is_empty());
+    assert!(advisories(&scan(&cfg)).is_empty());
+    assert!(advisories(&scan(&cfg)).is_empty());
     cfg.analysis.disabled_rules.clear();
-    assert_eq!(selected(&scan(&cfg)).len(), 1);
+    assert_eq!(advisories(&scan(&cfg)).len(), 1);
 }
 
 #[test]
@@ -427,19 +452,14 @@ fn imports_workload_and_index_measurements_and_refreshes_edited_artifacts() {
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &cfg).unwrap()).is_empty());
     cfg.advisory.database = true;
     let check = |expected: &[&str]| {
         let indexed =
             scan_with_index_parallel("metrics-repo", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        let mut actual: Vec<_> = selected(&indexed)
-            .into_iter()
-            .map(|(id, _, _, _)| id)
-            .collect();
-        actual.sort_unstable();
-        assert_eq!(actual, expected);
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisory_ids(&indexed), expected);
         let json = serde_json::to_string(&indexed).unwrap();
         assert!(!json.contains("sensitive statement text"));
         assert!(!json.contains("private-database-node"));
@@ -536,15 +556,15 @@ fn api_comparison_is_opt_in_and_preserves_operation_evidence() {
     };
     write_comparison(&after);
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &cfg).unwrap()).is_empty());
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
     cfg.advisory.apis = true;
     let check = |expected: bool| {
         let indexed = scan_with_index_parallel("api", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        assert_eq!(selected(&indexed).len(), usize::from(expected));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisories(&indexed).len(), usize::from(expected));
         if expected {
             let item = indexed
                 .iter()
@@ -624,7 +644,7 @@ fn api_consumer_findings_track_captured_requests_and_response_expectations() {
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &cfg).unwrap()).is_empty());
     cfg.advisory.apis = true;
     let request = "openapi.consumer.request_incompatible";
     let response = "openapi.consumer.response_incompatible";
@@ -632,10 +652,8 @@ fn api_consumer_findings_track_captured_requests_and_response_expectations() {
         let indexed =
             scan_with_index_parallel("api-consumers", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        let mut ids: Vec<_> = selected(&indexed).into_iter().map(|(id, ..)| id).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, expected);
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisory_ids(&indexed), expected);
         for finding in indexed
             .iter()
             .filter(|finding| expected.contains(&finding.id.as_str()))
@@ -677,7 +695,7 @@ fn known_requests_timeout_changes_update_performance_findings() {
     let root = directory.path();
     let app = root.join("client.py");
     let mut cfg = Config::default();
-    cfg.advisory.performance = true;
+    cfg.advisory.performance = PerformanceMode::Full;
     let db = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&db.path().join("scan.db")).unwrap();
     let check = |argument: &str, expected: bool| {
@@ -689,7 +707,7 @@ fn known_requests_timeout_changes_update_performance_findings() {
         ).unwrap();
         let indexed = scan_with_index_parallel("client", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
         assert_eq!(
             indexed
                 .iter()
@@ -741,20 +759,18 @@ def run(keys, endpoint, payload):
         return client.post(endpoint, json=payload)
 "#;
     fs::write(&app, bad).unwrap();
-    assert!(selected(&scan_no_index(root, &Config::default()).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &Config::default()).unwrap()).is_empty());
 
     let db = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&db.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    cfg.advisory.performance = true;
+    cfg.advisory.performance = PerformanceMode::Full;
     let check = |expected: &[&str]| {
         let indexed =
             scan_with_index_parallel("python-work", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        let mut ids: Vec<_> = selected(&indexed).into_iter().map(|(id, ..)| id).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, expected);
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisory_ids(&indexed), expected);
     };
     let rules = [
         "perf.python.eager_dict_default",
@@ -820,15 +836,14 @@ fn accumulate() {
     let db = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&db.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    cfg.advisory.performance = true;
+    assert!(advisory_ids(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    cfg.advisory.performance = PerformanceMode::Full;
     let check = |expected: &[&str]| {
         let indexed =
             scan_with_index_parallel("rust-work", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        let mut ids: Vec<_> = selected(&indexed).into_iter().map(|(id, ..)| id).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, expected, "{indexed:?}");
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisory_ids(&indexed), expected, "{indexed:?}");
     };
     let rules = [
         "perf.rust.await_holding_lock",
@@ -881,7 +896,7 @@ fn cloud_rules_use_observed_metrics_and_refresh_when_samples_change() {
         fs::write(&capture, serde_json::to_vec_pretty(artifact).unwrap()).unwrap();
     };
     write_capture(&artifact);
-    assert!(selected(&scan_no_index(root, &Config::default()).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &Config::default()).unwrap()).is_empty());
     let db = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&db.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
@@ -889,12 +904,12 @@ fn cloud_rules_use_observed_metrics_and_refresh_when_samples_change() {
     let check = |expected: bool| {
         let indexed = scan_with_index_parallel("cloud", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        let findings = selected(&indexed);
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        let findings = advisories(&indexed);
         assert_eq!(findings.len(), usize::from(expected), "{findings:?}");
         if expected {
-            assert_eq!(findings[0].0, "cloud.aws.ec2_idle_candidate");
-            assert!(findings[0].2 > 1);
+            assert_eq!(findings[0].id, "cloud.aws.ec2_idle_candidate");
+            assert!(findings[0].line > 1);
         }
     };
     check(true);
@@ -1006,7 +1021,7 @@ fn nat_routing_and_transfer_advisories_follow_saved_topology_and_evidence() {
     write("network.aws-transfer.json", &transfer);
 
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &cfg).unwrap()).is_empty());
     cfg.advisory.infrastructure = true;
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
@@ -1014,16 +1029,9 @@ fn nat_routing_and_transfer_advisories_follow_saved_topology_and_evidence() {
         let indexed =
             scan_with_index_parallel("nat-paths", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        let mut cached = selected(&indexed);
-        let mut fresh = selected(&unindexed);
-        cached.sort_unstable();
-        fresh.sort_unstable();
-        assert_eq!(cached, fresh);
-        assert_eq!(
-            cached.iter().map(|item| item.0).collect::<Vec<_>>(),
-            expected
-        );
-        assert!(cached.iter().all(|item| item.2 > 1));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisory_ids(&indexed), expected);
+        assert!(advisories(&indexed).iter().all(|d| d.line > 1));
     };
     let expected = [
         "cloud.aws.nat_gateway_endpoint_candidate",
@@ -1105,9 +1113,15 @@ fn cargo_review_traces_reachable_duplicate_versions_without_exporting_local_ids(
     let db = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&db.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    cfg.advisory.performance = true;
+    assert!(advisories(&scan_no_index(root.path(), &cfg).unwrap()).is_empty());
+    cfg.advisory.performance = PerformanceMode::Full;
     let scan = || {
-        scan_with_index_parallel("cargo-review", pool.clone(), &cfg, false, root.path()).unwrap()
+        let indexed =
+            scan_with_index_parallel("cargo-review", pool.clone(), &cfg, false, root.path())
+                .unwrap();
+        let unindexed = scan_no_index(root.path(), &cfg).unwrap();
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        indexed
     };
     for _ in 0..2 {
         let findings = scan();
@@ -1126,7 +1140,7 @@ fn cargo_review_traces_reachable_duplicate_versions_without_exporting_local_ids(
         .unwrap()
         .pop();
     write_metadata(&metadata);
-    assert!(selected(&scan()).is_empty());
+    assert!(advisories(&scan()).is_empty());
 }
 
 #[test]
@@ -1223,22 +1237,15 @@ const CONCURRENCY_DATA = [];
     let db = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&db.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root.path(), &cfg).unwrap()).is_empty());
-    cfg.advisory.performance = true;
+    assert!(advisories(&scan_no_index(root.path(), &cfg).unwrap()).is_empty());
+    cfg.advisory.performance = PerformanceMode::Full;
     let check = |expected: &[&str]| {
         let indexed =
             scan_with_index_parallel("cargo-captures", pool.clone(), &cfg, false, root.path())
                 .unwrap();
         let filesystem = scan_no_index(root.path(), &cfg).unwrap();
-        let mut indexed = selected(&indexed);
-        let mut filesystem = selected(&filesystem);
-        indexed.sort_unstable();
-        filesystem.sort_unstable();
-        assert_eq!(indexed, filesystem);
-        assert_eq!(
-            indexed.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(normalized(&indexed), normalized(&filesystem));
+        assert_eq!(advisory_ids(&indexed), expected);
     };
     let expected = [
         "perf.cargo.build_review.wall_time_regression",
@@ -1321,18 +1328,13 @@ resource "aws_db_instance" "orders" {
     let check = |cfg: &Config, expected| {
         let indexed = scan_with_index_parallel("tf-repo", pool.clone(), cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        let found = selected(&indexed);
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        let found = advisories(&indexed);
         if expected {
-            assert_eq!(
-                found,
-                [(
-                    "terraform.reliability.rds_backups_disabled",
-                    child.to_str().unwrap(),
-                    8,
-                    3,
-                )]
-            );
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].id, "terraform.reliability.rds_backups_disabled");
+            assert_eq!(found[0].path, child.to_str().unwrap());
+            assert_eq!((found[0].line, found[0].col), (8, 3));
         } else {
             assert!(found.is_empty(), "{found:?}");
         }
@@ -1397,7 +1399,7 @@ fn rust_sqlx_call_changes_invalidate_cross_file_migration_impact() {
         let indexed =
             scan_with_index_parallel("sqlx-repo", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
         let issue = indexed
             .iter()
             .find(|d| d.id == "postgres.migration-dropped-column");
@@ -1446,7 +1448,7 @@ fn changing_a_migration_invalidates_advice_on_an_unchanged_query() {
         let indexed =
             scan_with_index_parallel("sql-repo", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
         assert_eq!(
             indexed.iter().any(|d| d.id == "postgres.composite-index"),
             expected,
@@ -1504,7 +1506,7 @@ fn generated_constraint_changes_refresh_index_recommendations() {
         for _ in 0..2 {
             let indexed =
                 scan_with_index_parallel("generated-key", pool.clone(), &cfg, false, root).unwrap();
-            assert_eq!(selected(&indexed), selected(&unindexed));
+            assert_eq!(normalized(&indexed), normalized(&unindexed));
         }
     }
 }
@@ -1536,7 +1538,7 @@ fn postgres_transaction_edits_refresh_schema_and_migration_findings() {
         let indexed =
             scan_with_index_parallel("pg-migration-tx", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
         let mut relevant: Vec<_> = indexed
             .iter()
             .filter(|finding| [candidate, dropped, forbidden].contains(&finding.id.as_str()))
@@ -1603,14 +1605,14 @@ fn postgres_plan_cache_distinguishes_blocking_sort_from_streaming_limit() {
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    assert!(selected(&scan_no_index(root, &cfg).unwrap()).is_empty());
+    assert!(advisories(&scan_no_index(root, &cfg).unwrap()).is_empty());
     cfg.advisory.database = true;
     let check = |estimate_error| {
         let indexed =
             scan_with_index_parallel("pg-limit-plan", pool.clone(), &cfg, false, root).unwrap();
         let unindexed = scan_no_index(root, &cfg).unwrap();
-        assert_eq!(selected(&indexed), selected(&unindexed));
-        assert_eq!(selected(&indexed).len(), usize::from(estimate_error));
+        assert_eq!(normalized(&indexed), normalized(&unindexed));
+        assert_eq!(advisories(&indexed).len(), usize::from(estimate_error));
         if estimate_error {
             let finding = indexed
                 .iter()
@@ -1672,12 +1674,12 @@ fn explicitly_selected_review_appears_in_json_and_sarif() {
         .unwrap();
     assert!(result.status.success());
     let explanation = String::from_utf8(result.stdout).unwrap();
-    for name in [
-        "Database review",
-        "Infrastructure review",
-        "Performance review",
-        "API review",
-    ] {
+    assert!(
+        explanation
+            .lines()
+            .any(|line| line.contains("Performance review") && line.contains("full"))
+    );
+    for name in ["Database review", "Infrastructure review", "API review"] {
         assert!(
             explanation
                 .lines()

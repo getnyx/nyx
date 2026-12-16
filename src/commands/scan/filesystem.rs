@@ -31,7 +31,7 @@ pub(crate) fn scan_filesystem(
     cfg: &Config,
     show_progress: bool,
 ) -> NyxResult<Vec<Diag>> {
-    scan_filesystem_with_observer(root, cfg, show_progress, None, None, None, None, None)
+    scan_filesystem_with_observer(root, cfg, show_progress, None, None, None, None, None, None)
         .map(|(diags, _surface_map)| diags)
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn scan_filesystem_with_surface_map(
     cfg: &Config,
     show_progress: bool,
 ) -> NyxResult<(Vec<Diag>, crate::surface::SurfaceMap)> {
-    scan_filesystem_with_observer(root, cfg, show_progress, None, None, None, None, None)
+    scan_filesystem_with_observer(root, cfg, show_progress, None, None, None, None, None, None)
 }
 
 /// Walk the filesystem and perform a two-pass scan, optionally reporting
@@ -64,6 +64,7 @@ pub(crate) fn scan_filesystem_with_observer(
     logs: Option<&Arc<ScanLogCollector>>,
     preview_tier_seen: Option<&Arc<AtomicBool>>,
     chain_reach_out: Option<&std::sync::OnceLock<crate::callgraph::FileReachMap>>,
+    cpu_out: Option<&std::sync::OnceLock<Vec<crate::performance::CpuProfile>>>,
 ) -> NyxResult<(Vec<Diag>, crate::surface::SurfaceMap)> {
     // Ensure framework context is available (handle sets it, but direct
     // callers like scan_no_index may not).
@@ -196,6 +197,15 @@ pub(crate) fn scan_filesystem_with_observer(
             .collect();
         pb.finish_and_clear();
         crate::advisory::add_project_advisories(&mut diags, &all_paths, cfg, None, None)?;
+        crate::performance::collect_profiles(
+            cpu_out,
+            root,
+            &all_paths,
+            cfg,
+            None,
+            &|_| None,
+            &diags,
+        );
         diags.extend(walk_diags);
 
         if let Some(p) = progress {
@@ -631,6 +641,22 @@ pub(crate) fn scan_filesystem_with_observer(
         .filter_map(|(path, digest)| Some((path.as_path(), digest?)))
         .collect();
     fill_cross_file_trace_hashes(&mut diags, root, |path| trace_hashes.get(path).copied());
+    if crate::performance::project_enabled(cfg) {
+        let repeated = crate::performance::review_project(
+            crate::performance::ProjectScan {
+                root,
+                files: &all_paths,
+                summaries: &gs,
+                graph: &call_graph,
+                analysis: &cg_analysis,
+                file_hash: &|path| trace_hashes.get(path).copied(),
+            },
+            cfg,
+            None,
+            &mut diags,
+        )?;
+        diags.extend(repeated);
+    }
     crate::advisory::add_project_advisories(
         &mut diags,
         &all_paths,
@@ -642,6 +668,16 @@ pub(crate) fn scan_filesystem_with_observer(
         }),
     )?;
     diags.extend(walk_diags);
+
+    crate::performance::collect_profiles(
+        cpu_out,
+        root,
+        &all_paths,
+        cfg,
+        Some(&gs),
+        &|path| trace_hashes.get(path).copied(),
+        &diags,
+    );
 
     // Phase 21: build the SurfaceMap from the post-pass-2 view.
     // No persistence here; the index-backed path persists into the

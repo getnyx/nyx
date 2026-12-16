@@ -1,6 +1,7 @@
-//! Opt-in analysis of database and infrastructure changes.
+//! Source, project and saved-report advisories.
 
 mod application;
+pub(crate) use application::{PythonReadSites, PythonReads};
 mod cargo_build_review;
 mod cargo_dependencies;
 mod cargo_timings;
@@ -17,10 +18,10 @@ mod pg_workload;
 mod postgres;
 #[cfg(test)]
 mod postgres_snapshot_tests;
-mod query_loops;
+pub(crate) mod query_loops;
 mod query_plan;
-mod rust_concurrency;
-mod rust_memory;
+pub(crate) mod rust_concurrency;
+pub(crate) mod rust_memory;
 pub(crate) mod sql_calls;
 mod terraform;
 mod terraform_nat_routing;
@@ -34,469 +35,1161 @@ use crate::labels::RuleInfo;
 use crate::patterns::{FindingCategory, Severity};
 use crate::summary::{GlobalSummaries, PostgresQuerySite};
 use crate::utils::Config;
-use crate::utils::config::AdvisoryConfig;
+use crate::utils::config::{AdvisoryConfig, AnalysisMode, PerformanceMode};
 use std::path::{Path, PathBuf};
 
 pub(crate) const ARTIFACT_SIZE_LIMIT: &str = "advisory.artifact_size_limit";
 
-const RULES: &[(&str, &str, &str)] = &[
+/// A rule's review domain is independent of its language and historical ID.
+/// In particular, the Django query rule remains part of database review.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Review {
+    AnyArtifact,
+    Database,
+    DatabaseCfg,
+    Infrastructure,
+    Apis,
+    AutomaticPerformance,
+    FullPerformance,
+    FullPerformanceCfg,
+}
+
+impl Review {
+    fn setting(self) -> &'static str {
+        match self {
+            Self::AnyArtifact => "advisory",
+            Self::Database | Self::DatabaseCfg => "advisory.database",
+            Self::Infrastructure => "advisory.infrastructure",
+            Self::Apis => "advisory.apis",
+            Self::AutomaticPerformance | Self::FullPerformance | Self::FullPerformanceCfg => {
+                "advisory.performance"
+            }
+        }
+    }
+
+    fn enabled(self, cfg: &AdvisoryConfig) -> bool {
+        match self {
+            Self::AnyArtifact => {
+                cfg.database
+                    || cfg.infrastructure
+                    || cfg.apis
+                    || cfg.performance == PerformanceMode::Full
+            }
+            Self::Database | Self::DatabaseCfg => cfg.database,
+            Self::Infrastructure => cfg.infrastructure,
+            Self::Apis => cfg.apis,
+            Self::AutomaticPerformance => cfg.performance != PerformanceMode::Off,
+            Self::FullPerformance | Self::FullPerformanceCfg => {
+                cfg.performance == PerformanceMode::Full
+            }
+        }
+    }
+
+    fn performance_tier(self) -> Option<&'static str> {
+        match self {
+            Self::AutomaticPerformance => Some("auto"),
+            Self::FullPerformance | Self::FullPerformanceCfg => Some("full"),
+            _ => None,
+        }
+    }
+}
+
+const RULES: &[(&str, &str, &str, Review)] = &[
     (
         ARTIFACT_SIZE_LIMIT,
         "Advisory artifact exceeds the scan size limit",
         "artifact",
+        Review::AnyArtifact,
     ),
     (
         "perf.python.blocking_sleep",
         "Blocking sleep in Python async execution",
         "python",
+        Review::AutomaticPerformance,
     ),
     (
         "perf.python.sync_http_in_async",
         "Synchronous HTTP call in Python async execution",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.http_missing_timeout",
         "Requests HTTP call has no timeout",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.http_client_per_iteration",
         "HTTP client is recreated inside a Python loop",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.http_repeated_request",
         "Python loop repeats an HTTP request with fixed inputs",
         "python",
+        Review::FullPerformance,
+    ),
+    (
+        "perf.python.sequential_await",
+        "Python loop awaits file reads one at a time",
+        "python",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.python.http_request_in_loop",
+        "Python loop issues an HTTP read for each item",
+        "python",
+        Review::FullPerformanceCfg,
     ),
     (
         "perf.python.eager_dict_default",
         "Dictionary default is computed before lookup",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.redundant_dict_lookup",
         "Python loop tests and reads the same dictionary key",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.http_json_double_encode",
         "HTTP client is given an already serialized JSON value",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.cached_deferred_result",
         "Python cache stores a coroutine or generator object",
         "python",
+        Review::FullPerformance,
     ),
     (
         "perf.python.unbounded_cache",
         "Python function cache has no size limit",
         "python",
+        Review::FullPerformance,
+    ),
+    (
+        "perf.python.overlapping_recursion",
+        "Python recursive calls revisit the same arguments",
+        "python",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.python.repeated_linear_search",
+        "Python loop repeatedly scans an unchanged sequence",
+        "python",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.python.invariant_computation",
+        "Python loop repeats a computation with unchanged inputs",
+        "python",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.python.repeated_allocation",
+        "Python loop repeatedly allocates reusable storage",
+        "python",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.python.growing_concatenation",
+        "Python loop repeatedly copies a growing sequence",
+        "python",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.overlapping_recursion",
+        "JavaScript recursive calls revisit the same arguments",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.repeated_linear_search",
+        "JavaScript loop repeatedly scans an unchanged array",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.invariant_computation",
+        "JavaScript loop repeats an array reduction with unchanged inputs",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.repeated_allocation",
+        "JavaScript loop copies an array for a read",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.growing_concatenation",
+        "JavaScript loop repeatedly copies a growing array",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.sequential_await",
+        "JavaScript loop awaits file reads one at a time",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.http_request_in_loop",
+        "JavaScript loop issues an HTTP read for each item",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.blocking_in_async",
+        "JavaScript synchronous file operation can block the event loop",
+        "javascript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.javascript.query_in_loop",
+        "JavaScript loop executes a database read for each item",
+        "javascript",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.typescript.overlapping_recursion",
+        "TypeScript recursive calls revisit the same arguments",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.repeated_linear_search",
+        "TypeScript loop repeatedly scans an unchanged array",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.invariant_computation",
+        "TypeScript loop repeats an array reduction with unchanged inputs",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.repeated_allocation",
+        "TypeScript loop copies an array for a read",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.growing_concatenation",
+        "TypeScript loop repeatedly copies a growing array",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.sequential_await",
+        "TypeScript loop awaits file reads one at a time",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.http_request_in_loop",
+        "TypeScript loop issues an HTTP read for each item",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.blocking_in_async",
+        "TypeScript synchronous file operation can block the event loop",
+        "typescript",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.typescript.query_in_loop",
+        "TypeScript loop executes a database read for each item",
+        "typescript",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.go.repeated_linear_search",
+        "Go loop repeatedly scans an unchanged slice",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.invariant_computation",
+        "Go loop repeats an invariant calculation",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.repeated_allocation",
+        "Go loop clones a slice for a read",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.growing_concatenation",
+        "Go loop rebuilds a growing string",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.overlapping_recursion",
+        "Go recursive calls revisit the same arguments",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.unbounded_goroutines",
+        "Go loop starts one goroutine per item without a visible limit",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.sequential_read",
+        "Go loop processes file reads one at a time",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.http_request_in_loop",
+        "Go loop issues an HTTP read for each item",
+        "go",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.go.query_in_loop",
+        "Go loop executes a database read for each item",
+        "go",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.java.repeated_linear_search",
+        "Java loop repeatedly scans a list or array",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.invariant_computation",
+        "Java loop repeats an invariant calculation",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.repeated_allocation",
+        "Java loop copies an input for a read",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.growing_concatenation",
+        "Java loop rebuilds a growing string",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.overlapping_recursion",
+        "Java recursive calls revisit the same arguments",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.unbounded_tasks",
+        "Java loop submits a task per item without a visible limit",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.sequential_read",
+        "Java loop processes file reads one at a time",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.http_request_in_loop",
+        "Java loop issues an HTTP read for each item",
+        "java",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.java.query_in_loop",
+        "Java loop executes a database read for each item",
+        "java",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.php.repeated_linear_search",
+        "PHP loop repeatedly scans an unchanged array",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.invariant_computation",
+        "PHP loop repeats an array reduction with unchanged inputs",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.repeated_allocation",
+        "PHP loop repeatedly copies an array for a read",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.growing_concatenation",
+        "PHP loop repeatedly rebuilds a growing array",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.overlapping_recursion",
+        "PHP recursive calls revisit the same arguments",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.sequential_read",
+        "PHP loop processes file reads one at a time",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.http_request_in_loop",
+        "PHP loop issues an HTTP read for each item",
+        "php",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.php.query_in_loop",
+        "PHP loop executes a database read for each item",
+        "php",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.ruby.repeated_linear_search",
+        "Ruby loop repeatedly scans an unchanged array",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.invariant_computation",
+        "Ruby loop repeats an array reduction with unchanged inputs",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.repeated_allocation",
+        "Ruby loop repeatedly copies an array for a read",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.growing_concatenation",
+        "Ruby loop repeatedly rebuilds a growing array",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.overlapping_recursion",
+        "Ruby recursive calls revisit the same arguments",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.unbounded_threads",
+        "Ruby loop starts a thread per item without a visible limit",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.sequential_read",
+        "Ruby loop processes file reads one at a time",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.http_request_in_loop",
+        "Ruby loop issues an HTTP read for each item",
+        "ruby",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.ruby.query_in_loop",
+        "Ruby loop executes a database read for each item",
+        "ruby",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.cpp.repeated_linear_search",
+        "C++ loop repeatedly scans an unchanged container",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.invariant_computation",
+        "C++ loop repeats a reduction over unchanged elements",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.repeated_allocation",
+        "C++ loop copies a container for a read-only operation",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.growing_concatenation",
+        "C++ loop rebuilds a growing string",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.unbounded_threads",
+        "C++ loop starts a thread per item without a visible limit",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.overlapping_recursion",
+        "C++ recursive calls revisit the same arguments",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.sequential_read",
+        "C++ loop opens files for reading one at a time",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.http_request_in_loop",
+        "C++ loop performs an HTTP read per item",
+        "cpp",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.cpp.query_in_loop",
+        "C++ loop steps a SQLite lookup per item",
+        "cpp",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.c.repeated_linear_search",
+        "C loop repeatedly scans an unchanged byte sequence",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.invariant_computation",
+        "C loop recomputes an unchanged string length",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.repeated_allocation",
+        "C loop repeatedly allocates temporary storage",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.growing_concatenation",
+        "C loop rescans a growing string on each append",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.overlapping_recursion",
+        "C recursive calls revisit the same arguments",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.unbounded_threads",
+        "C loop attempts to start a thread per item without a visible limit",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.sequential_read",
+        "C loop opens files for reading one at a time",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.http_request_in_loop",
+        "C loop issues an HTTP read for each item",
+        "c",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.c.query_in_loop",
+        "C loop steps a SQLite query for each item",
+        "c",
+        Review::DatabaseCfg,
     ),
     (
         "perf.rust.await_holding_lock",
         "Rust task can suspend while holding a synchronous lock",
         "rust",
+        Review::FullPerformance,
     ),
     (
         "perf.rust.blocking_in_async",
         "Blocking Rust operation runs in async code",
         "rust",
+        Review::FullPerformance,
     ),
     (
         "perf.rust.redundant_buffer_clone",
         "Rust buffer is cloned for a read-only lookup",
         "rust",
+        // Real-project validation produced too few independent sites to promote.
+        Review::FullPerformance,
     ),
     (
         "perf.rust.repeated_buffer_allocation",
         "Rust loop allocates a new scratch buffer",
         "rust",
+        Review::FullPerformance,
     ),
     (
         "perf.rust.unbounded_vec_growth",
         "Rust loop grows a vector without a visible limit",
         "rust",
+        Review::FullPerformance,
+    ),
+    (
+        "perf.rust.overlapping_recursion",
+        "Rust recursive calls revisit the same arguments",
+        "rust",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.rust.repeated_linear_search",
+        "Rust loop repeatedly scans an unchanged sequence",
+        "rust",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.rust.invariant_computation",
+        "Rust loop repeats a computation with unchanged inputs",
+        "rust",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.rust.repeated_allocation",
+        "Rust loop repeatedly allocates reusable storage",
+        "rust",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.rust.growing_concatenation",
+        "Rust loop repeatedly copies a growing string",
+        "rust",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.rust.sequential_await",
+        "Rust loop awaits file reads one at a time",
+        "rust",
+        Review::FullPerformanceCfg,
+    ),
+    (
+        "perf.rust.http_request_in_loop",
+        "Rust loop issues an HTTP read for each item",
+        "rust",
+        Review::FullPerformanceCfg,
     ),
     (
         "perf.cargo.invalid_artifact",
         "Invalid Cargo metadata artifact",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.duplicate_dependency_version",
         "Cargo workspace package resolves multiple versions of a dependency",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.split_dependency_role",
         "Cargo dependency is used in application and build-time roles",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.build_review.invalid_artifact",
         "Invalid paired Cargo build review",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.build_review.wall_time_regression",
         "Paired cold Cargo builds took longer",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.timings.invalid_artifact",
         "Invalid Cargo build timings report",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.timings.duplicate_dependency_compile_time",
         "Multiple Cargo dependency versions incurred compilation time",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.timings.feature_variant_compile_time",
         "Cargo dependency compiled with multiple feature sets",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.timings.build_script_time",
         "Cargo build script consumed compilation or execution time",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.unused_dependency_invalid_artifact",
         "Invalid Cargo unused dependency evidence",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.cargo.unused_dependency",
         "Cargo dependency was unreferenced in observed compilations",
         "cargo",
+        Review::FullPerformance,
     ),
     (
         "perf.django.query_in_loop",
         "Django query executed for each loop item",
         "python",
+        Review::Database,
+    ),
+    (
+        "perf.python.query_in_loop",
+        "Python loop executes a database read for each item",
+        "python",
+        Review::DatabaseCfg,
+    ),
+    (
+        "perf.rust.query_in_loop",
+        "Rust loop executes a database read for each item",
+        "rust",
+        Review::DatabaseCfg,
     ),
     (
         "postgres.duplicate-index",
         "Duplicate PostgreSQL index",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.composite-index",
         "Candidate composite PostgreSQL index",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.migration-lock",
         "PostgreSQL migration may block writes",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.migration-table-rewrite",
         "PostgreSQL migration may rewrite a table",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.migration-dropped-column",
         "PostgreSQL migration drops a column still referenced by a query",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.migration-transaction-statement",
         "PostgreSQL migration statement is forbidden in a transaction block",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.plan.invalid_artifact",
         "Invalid PostgreSQL query plan artifact",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.plan.row_estimate_error",
         "PostgreSQL row estimate differs from execution",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.plan.selective_filter",
         "PostgreSQL scan discards most rows",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.plan.sort_spill",
         "PostgreSQL sort used disk",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.plan.hash_batches",
         "PostgreSQL hash operation ran in multiple batches",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.workload.invalid_artifact",
         "Invalid PostgreSQL workload artifact",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.workload.execution_hotspot",
         "Statement accounts for a large share of observed PostgreSQL execution time",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.workload.temporary_io",
         "Statement writes substantial PostgreSQL temporary data",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.workload.repeated_planning",
         "PostgreSQL statement spends substantial time planning",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.workload.execution_regression",
         "Mean PostgreSQL statement execution time increased",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.index_usage.invalid_artifact",
         "Invalid PostgreSQL index usage artifact",
         "sql",
+        Review::Database,
     ),
     (
         "postgres.index_usage.unused_index",
         "PostgreSQL index had no scans in the observed workload",
         "sql",
+        Review::Database,
     ),
     (
         "terraform.reliability.invalid_plan",
         "Invalid Terraform plan artifact",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.reliability.incomplete_plan",
         "Incomplete Terraform plan",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.reliability.stateful_delete",
         "Terraform plan deletes a stateful resource",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.reliability.stateful_replace",
         "Terraform plan replaces a stateful resource",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.reliability.reduced_protection",
         "Terraform plan reduces data protection",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.cost.capacity_change",
         "Terraform plan changes a resource cost driver",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.reliability.rds_backups_disabled",
         "RDS automated backups are disabled",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.reliability.dynamodb_pitr_disabled",
         "DynamoDB point-in-time recovery is disabled",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "terraform.cost.ebs_gp2",
         "EBS volume is configured to use gp2",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "cloud.aws.invalid_artifact",
         "Invalid AWS utilization artifact",
         "aws",
+        Review::Infrastructure,
     ),
     (
         "cloud.aws.ec2_idle_candidate",
         "EC2 instance shows low observed utilization",
         "aws",
+        Review::Infrastructure,
     ),
     (
         "cloud.aws.ebs_gp3_iops_headroom",
         "EBS volume shows provisioned IOPS headroom",
         "aws",
+        Review::Infrastructure,
     ),
     (
         "cloud.aws.asg_min_capacity_review",
         "EC2 Auto Scaling group stays at its minimum with low CPU utilization",
         "aws",
+        Review::Infrastructure,
     ),
     (
         "cloud.aws.asg_max_capacity_review",
         "EC2 Auto Scaling group sustains high CPU at its maximum",
         "aws",
+        Review::Infrastructure,
     ),
     (
         "cloud.aws.nat_gateway_endpoint_candidate",
         "Observed AWS service traffic can be reviewed for a gateway endpoint route",
         "aws",
+        Review::Infrastructure,
     ),
     (
         "terraform.cost.cross_az_nat_routing",
         "Terraform routes through a different Availability Zone despite a same-zone NAT gateway",
         "terraform",
+        Review::Infrastructure,
     ),
     (
         "kubernetes.deployment.zero_rollout_budget",
         "Deployment rolling update has no rollout budget",
         "kubernetes",
+        Review::Infrastructure,
     ),
     (
         "kubernetes.deployment.invalid_progress_deadline",
         "Deployment progress deadline does not exceed minimum ready time",
         "kubernetes",
+        Review::Infrastructure,
     ),
     (
         "kubernetes.workload.selector_mismatch",
         "Workload selector does not match Pod template labels",
         "kubernetes",
+        Review::Infrastructure,
     ),
     (
         "kubernetes.cronjob.manual_selector",
         "Kubernetes CronJob specifies a manual selector",
         "kubernetes",
+        Review::Infrastructure,
     ),
     (
         "kubernetes.workload.missing_readiness_probe",
         "Workload container with ports has no readiness probe",
         "kubernetes",
+        Review::Infrastructure,
     ),
     (
         "kubernetes.resources.request_exceeds_limit",
         "Kubernetes resource request exceeds limit",
         "kubernetes",
+        Review::Infrastructure,
     ),
     (
         "docker.runtime.root_user",
         "Docker image defaults to the root user",
         "dockerfile",
+        Review::Infrastructure,
     ),
     (
         "docker.runtime.shell_form",
         "Docker startup command uses shell form",
         "dockerfile",
+        Review::Infrastructure,
     ),
     (
         "docker.build.dependency_cache",
         "Docker dependency install follows a full-context copy",
         "dockerfile",
+        Review::Infrastructure,
     ),
     (
         "openapi.compat.invalid_artifact",
         "Invalid OpenAPI contract comparison",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.operation_removed",
         "OpenAPI operation removed",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.request_parameter_required",
         "OpenAPI request parameter became required",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.request_body_required",
         "OpenAPI request body became required",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.request_property_required",
         "OpenAPI request property became required",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.request_media_type_removed",
         "OpenAPI request media type removed",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.request_enum_narrowed",
         "OpenAPI request enum accepts fewer values",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.success_response_removed",
         "OpenAPI success response removed",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.compat.response_media_type_removed",
         "OpenAPI success response media type removed",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.consumer.invalid_case",
         "Invalid OpenAPI consumer case",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.consumer.operation_removed",
         "OpenAPI operation used by a consumer was removed",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.consumer.request_incompatible",
         "Proposed OpenAPI contract rejects a consumer request",
         "openapi",
+        Review::Apis,
     ),
     (
         "openapi.consumer.response_incompatible",
         "Proposed OpenAPI response no longer meets a consumer expectation",
         "openapi",
+        Review::Apis,
     ),
 ];
 
+fn lookup(id: &str) -> Option<(&'static str, Review)> {
+    static BY_ID: std::sync::LazyLock<std::collections::HashMap<&str, (&str, Review)>> =
+        std::sync::LazyLock::new(|| {
+            RULES
+                .iter()
+                .map(|&(id, title, _, review)| (id, (title, review)))
+                .collect()
+        });
+    BY_ID.get(id).copied()
+}
+
+pub(crate) fn rule_domain(id: &str) -> Option<&'static str> {
+    let setting = lookup(id)?.1.setting();
+    Some(setting.strip_prefix("advisory.").unwrap_or(setting))
+}
+
 pub(crate) fn is_domain_rule(id: &str) -> bool {
-    rule_title(id).is_some()
+    lookup(id).is_some()
+}
+
+pub(crate) fn is_performance_rule(id: &str) -> bool {
+    lookup(id).is_some_and(|(_, review)| review.performance_tier().is_some())
 }
 
 pub(crate) fn rule_title(id: &str) -> Option<&'static str> {
-    RULES
-        .iter()
-        .find_map(|&(rule, title, _)| (rule == id).then_some(title))
+    lookup(id).map(|(title, _)| title)
 }
 
-pub(crate) fn rule_setting(id: &str) -> Option<&'static str> {
+pub(crate) fn rule_availability(id: &str, cfg: &Config) -> Option<(bool, &'static str)> {
+    let (_, review) = lookup(id)?;
+    let enabled = review.enabled(&cfg.advisory);
+    if enabled && review != Review::AnyArtifact {
+        if cfg.scanner.mode == AnalysisMode::Ast
+            && matches!(review, Review::FullPerformanceCfg | Review::DatabaseCfg)
+        {
+            return Some((false, "scanner.mode"));
+        }
+        if Severity::Low > cfg.scanner.min_severity {
+            return Some((false, "scanner.min_severity"));
+        }
+    }
+    Some((enabled, review.setting()))
+}
+
+pub(crate) fn automatic_rule_ids() -> impl Iterator<Item = &'static str> {
     RULES
         .iter()
-        .find(|&&(rule, _, _)| rule == id)
-        .map(|&(_, _, language)| {
-            if id == ARTIFACT_SIZE_LIMIT {
-                "advisory"
-            } else if matches!(language, "terraform" | "kubernetes" | "dockerfile" | "aws") {
-                "advisory.infrastructure"
-            } else if id.starts_with("perf.python.")
-                || id.starts_with("perf.rust.")
-                || language == "cargo"
-            {
-                "advisory.performance"
-            } else if language == "openapi" {
-                "advisory.apis"
-            } else {
-                "advisory.database"
-            }
-        })
+        .filter_map(|&(id, _, _, review)| (review == Review::AutomaticPerformance).then_some(id))
+}
+
+pub(crate) fn cfg_performance_rule_ids(lang: &str) -> impl Iterator<Item = &'static str> {
+    RULES.iter().filter_map(move |&(id, _, language, review)| {
+        (review == Review::FullPerformanceCfg && language == lang).then_some(id)
+    })
+}
+
+pub(crate) fn cfg_database_rule_ids() -> impl Iterator<Item = &'static str> {
+    RULES
+        .iter()
+        .filter_map(|&(id, _, _, review)| matches!(review, Review::DatabaseCfg).then_some(id))
 }
 
 pub(crate) fn rule_catalog() -> impl Iterator<Item = RuleInfo> {
-    RULES.iter().map(|&(id, title, language)| RuleInfo {
-        required_setting: rule_setting(id),
+    RULES.iter().map(|&(id, title, language, review)| RuleInfo {
+        required_setting: Some(review.setting()),
+        performance_tier: review.performance_tier(),
         id: id.into(),
         title: title.into(),
         language: language.into(),
@@ -535,15 +1228,25 @@ pub(crate) fn scan_source(
     if cfg.advisory.database {
         findings.extend(query_loops::scan(root, bytes, path, lang));
     }
-    if cfg.advisory.performance {
-        match lang {
-            "python" => findings.extend(application::scan(root, bytes, path, lang)),
-            "rust" => {
-                findings.extend(rust_memory::scan(root, bytes, path, lang));
-                findings.extend(rust_concurrency::scan(root, bytes, path, lang));
+    match (cfg.advisory.performance, lang) {
+        (PerformanceMode::Auto, "python") => {
+            for mut d in application::scan_auto(root, bytes, path, lang) {
+                if d.confidence == Some(Confidence::High)
+                    && matches!(lookup(&d.id), Some((_, Review::AutomaticPerformance)))
+                {
+                    d.category = FindingCategory::Performance;
+                    findings.push(d);
+                }
             }
-            _ => {}
         }
+        (PerformanceMode::Full, "python") => {
+            findings.extend(application::scan(root, bytes, path, lang))
+        }
+        (PerformanceMode::Full, "rust") => {
+            findings.extend(rust_memory::scan(root, bytes, path, lang));
+            findings.extend(rust_concurrency::scan(root, bytes, path, lang));
+        }
+        _ => {}
     }
     enabled_findings(findings, cfg)
 }
@@ -594,7 +1297,7 @@ fn saved_artifact_scanner(file: &str, cfg: &AdvisoryConfig) -> Option<ArtifactSc
             ],
         ),
         (
-            cfg.performance,
+            cfg.performance == PerformanceMode::Full,
             &[
                 (".cargo-metadata.json", cargo_dependencies::scan),
                 (".cargo-build-review.json", cargo_build_review::scan),
@@ -609,6 +1312,10 @@ fn saved_artifact_scanner(file: &str, cfg: &AdvisoryConfig) -> Option<ArtifactSc
         .filter(|(enabled, _)| *enabled)
         .flat_map(|(_, scanners)| *scanners)
         .find_map(|(suffix, scan)| file.ends_with(suffix).then_some(*scan))
+}
+
+pub(crate) fn is_saved_report(path: &str) -> bool {
+    saved_artifact_scanner(path, &AdvisoryConfig::ALL).is_some()
 }
 
 pub(crate) fn artifact_size_limit_diagnostic(
@@ -854,7 +1561,7 @@ fn scan_postgres(
     Ok(enabled_findings(findings, cfg))
 }
 
-fn cached_project_findings(
+pub(crate) fn cached_project_findings(
     index: Option<&Indexer>,
     analyzer: &str,
     fingerprint: &blake3::Hash,
@@ -897,7 +1604,7 @@ fn enabled_findings(mut findings: Vec<Diag>, cfg: &Config) -> Vec<Diag> {
     findings
 }
 
-fn diagnostic(
+pub(crate) fn diagnostic(
     path: &Path,
     line: usize,
     col: usize,

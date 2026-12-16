@@ -121,7 +121,7 @@ pub fn load_baseline(path: &Path) -> crate::errors::NyxResult<Vec<BaselineEntry>
 pub fn diags_to_baseline_entries(diags: &[Diag]) -> Vec<BaselineEntry> {
     diags
         .iter()
-        .filter(|d| d.stable_hash != 0)
+        .filter(|d| d.stable_hash != 0 && !d.is_automatic_performance())
         .map(|d| BaselineEntry {
             stable_hash: d.stable_hash,
             dynamic_verdict: d
@@ -226,7 +226,7 @@ pub fn compute_verdict_diff(baseline: &[BaselineEntry], current: &[Diag]) -> Ver
         baseline.iter().map(|e| (e.stable_hash, e)).collect();
     let current_map: HashMap<u64, &Diag> = current
         .iter()
-        .filter(|d| d.stable_hash != 0)
+        .filter(|d| d.stable_hash != 0 && !d.is_automatic_performance())
         .map(|d| (d.stable_hash, d))
         .collect();
 

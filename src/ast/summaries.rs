@@ -37,7 +37,15 @@ pub fn extract_summaries_from_bytes_with_root(
         return Ok(vec![]);
     };
     let parsed = ParsedFile::from_source(source, cfg);
-    Ok(parsed.export_summaries_with_root(scan_root, cfg.advisory.database))
+    let mut summaries = parsed.export_summaries_with_root(
+        scan_root,
+        cfg.advisory.database,
+        crate::performance::cpu_enabled(cfg),
+    );
+    if crate::performance::enabled(cfg, parsed.source.lang_slug) && !summaries.is_empty() {
+        parsed.lower_with_performance(cfg, None, scan_root, &mut summaries);
+    }
+    Ok(summaries)
 }
 
 /// Convenience wrapper that reads the file then delegates to
@@ -107,9 +115,15 @@ pub(crate) fn extract_summaries_with_cfg_node_count(
     };
     let lang_slug = source.lang_slug;
     let parsed = ParsedFile::from_source(source, cfg);
-    let func_summaries = parsed.export_summaries_with_root(scan_root, cfg.advisory.database);
-    let (ssa_summaries, ssa_bodies) =
-        parsed.extract_ssa_artifacts(None, scan_root, cfg.module_graph.as_deref());
+    let mut func_summaries = parsed.export_summaries_with_root(
+        scan_root,
+        cfg.advisory.database,
+        crate::performance::cpu_enabled(cfg),
+    );
+    let (ssa_summaries, bodies) =
+        parsed.lower_with_performance(cfg, None, scan_root, &mut func_summaries);
+    let ssa_summaries = ssa_summaries.into_iter().collect();
+    let ssa_bodies = crate::taint::build_eligible_bodies(&parsed.file_cfg, bodies);
     // Both auth fact sets come from ONE authorization model: the indexed
     // path has to persist the caller-scope edges and router facts that the
     // fused path folds in memory, or `--index auto` silently loses the

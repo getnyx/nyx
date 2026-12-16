@@ -70,6 +70,7 @@ Only these project settings are accepted. Keep machine settings, output destinat
 | Section | Keys |
 | --- | --- |
 | `scanner` | `mode`, `min_severity`, `include_nonprod`, `max_file_size_mb`, `excluded_extensions`, `excluded_directories`, `excluded_files` |
+| `advisory` | `database`, `infrastructure`, `apis`, `performance` |
 | `performance` | `max_depth` |
 | `analysis.engine` | `parse_timeout_ms` (positive), `max_worklist_iterations` (1–100000) |
 | `analysis.languages.<slug>` | `models` |
@@ -133,13 +134,31 @@ excluded_extensions = ["foo"]
 
 | `[advisory]` key | Type | Default | Effect |
 |---|---|---|---|
-| `database` | bool | `false` | Enable Django query, PostgreSQL schema and migration, and saved plan and workload review |
+| `database` | bool | `false` | Enable per-item database reads, including Django, SQLite, SQLx and rusqlite, PostgreSQL schema and migration analysis, and saved plan and workload review |
 | `infrastructure` | bool | `false` | Enable Terraform, Kubernetes, Dockerfile, and saved AWS utilization and transfer review |
-| `performance` | bool | `false` | Enable application performance and saved Cargo dependency and timing review |
+| `performance` | string or bool | `"auto"` | Use high-confidence source checks. `"full"` or `true` adds the full review, saved Cargo reports and [CPU profiles](features/advisory-scans.md#measured-cpu-profiles). `"off"` or `false` skips performance analysis. |
 | `apis` | bool | `false` | Enable OpenAPI contract and consumer compatibility review |
 
-These settings apply to CLI and browser scans. The CLI also accepts
-`--database`, `--infrastructure`, `--performance`, `--apis`, and `--all-domains`.
+Save local defaults in **Config → Overview → Advisory defaults** or edit `nyx.local` directly.
+The dashboard and CLI use those settings. An explicit [trusted project file](#project-configuration)
+can override individual fields for a CLI scan. For example, a team can enable all four reviews
+in a trusted `nyx.toml` with the following section.
+
+```toml
+[advisory]
+database = true
+infrastructure = true
+apis = true
+performance = "full"
+```
+
+Run `nyx scan . --trust-project-config --explain-config` to inspect the effective choices.
+Existing boolean settings keep their meaning.
+Omit `performance` or set it to `"auto"` to use the new default. The separate
+`[performance]` section controls Nyx’s own resource usage.
+
+The CLI accepts `--database`, `--infrastructure`, `--performance`, `--no-performance`,
+`--apis`, and `--all-domains`. Overrides apply to one scan.
 See [advisory scans](features/advisory-scans.md).
 
 ### `[scanner]`
@@ -149,7 +168,7 @@ See [advisory scans](features/advisory-scans.md).
 | `mode` | `"full"` \| `"ast"` \| `"cfg"` \| `"taint"` | `"full"` | Analysis mode |
 | `min_severity` | `"Low"` \| `"Medium"` \| `"High"` | `"Low"` | Minimum severity to report |
 | `max_file_size_mb` | optional int | 16 | Maximum file size in MiB. Set to `0` for unlimited size |
-| `excluded_extensions` | [string] | `["jpg", "png", "gif", "mp4", ...]` | File extensions to skip |
+| `excluded_extensions` | [string] | `["jpg", "png", "gif", "mp4", ...]` | File extensions to skip, matched without regard to case. `.c` and `.C` are distinct because `.C` selects C++. |
 | `excluded_directories` | [string] | `["node_modules", ".git", "target", ...]` | Directories to skip |
 | `excluded_files` | [string] | `[]` | Specific files to skip |
 | `read_global_ignore` | bool | `false` | Honor global ignore file (RESERVED) |

@@ -344,3 +344,60 @@ fn explicit_config_and_single_file_discovery() {
         assert_eq!(report["findings"], serde_json::json!([]));
     }
 }
+
+#[test]
+fn advisory_defaults_are_overlaid_only_for_trusted_projects_and_cli_wins() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let root = h.join("app");
+    fs::create_dir(&root).unwrap();
+    let path = nyx(h).args(["config", "path"]).assert().success();
+    let dir = Path::new(
+        std::str::from_utf8(&path.get_output().stdout)
+            .unwrap()
+            .trim(),
+    );
+    let local = "[advisory]\ndatabase=true\nperformance=false\n";
+    fs::write(dir.join("nyx.local"), local).unwrap();
+    fs::write(
+        root.join("team.toml"),
+        "[advisory]\nperformance='full'\ninfrastructure=true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("nyx.toml"),
+        "extends=['team.toml']\n[advisory]\nperformance='auto'\napis=true\n",
+    )
+    .unwrap();
+    let (_, plain) = explain(h, &root, &[]);
+    assert_eq!(plain["advisory"]["database"].as_bool(), Some(true));
+    assert_eq!(plain["advisory"]["performance"].as_bool(), Some(false));
+    assert_eq!(plain["advisory"]["apis"].as_bool(), Some(false));
+    let (_, trusted) = explain(h, &root, &["--trust-project-config"]);
+    for key in ["database", "infrastructure", "apis"] {
+        assert_eq!(trusted["advisory"][key].as_bool(), Some(true), "{key}");
+    }
+    assert_eq!(trusted["advisory"]["performance"].as_str(), Some("auto"));
+    let (_, disabled) = explain(
+        h,
+        &root,
+        &[
+            "--trust-project-config",
+            "--all-domains",
+            "--no-performance",
+        ],
+    );
+    assert_eq!(disabled["advisory"]["performance"].as_bool(), Some(false));
+    let (_, full) = explain(h, &root, &["--trust-project-config", "--performance"]);
+    assert_eq!(full["advisory"]["performance"].as_bool(), Some(true));
+    for setting in ["api=true", "performance='sometimes'", "database='yes'"] {
+        fs::write(root.join("nyx.toml"), format!("[advisory]\n{setting}\n")).unwrap();
+        nyx(h)
+            .arg("config")
+            .arg("check")
+            .arg(&root)
+            .assert()
+            .failure();
+    }
+    assert_eq!(fs::read_to_string(dir.join("nyx.local")).unwrap(), local);
+}

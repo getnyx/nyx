@@ -58,11 +58,15 @@ Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any dif
 |------|---------|--------|
 | `--database` | off | Django application code, PostgreSQL `.sql` files, saved query plans, and workload captures |
 | `--infrastructure` | off | Terraform `.tf` source and saved `*.tfplan.json` plans, Kubernetes manifests, Dockerfiles, and saved `*.aws-utilization.json` and `*.aws-transfer.json` captures |
-| `--performance` | off | Application performance and saved Cargo dependency and timing evidence |
+| `--performance` | automatic | Expand high-confidence source checks to a full performance review, including saved Cargo reports and [CPU profiles](#nyx-cpu-profile) |
+| `--no-performance` | off | Skip performance checks and report imports, even with `--all-domains` |
 | `--apis` | off | Saved `*.openapi-review.json` contract comparisons with optional consumer cases |
 | `--all-domains` | off | Enable all advisory domains |
 
-See [advisory scans](features/advisory-scans.md) for rule coverage and artifact formats.
+Use `nyx scan . --explain-engine` to see the resolved mode. Choose one of
+`--performance` or `--no-performance` to override the configured mode.
+`--all` changes output visibility only. See [advisory scans](features/advisory-scans.md)
+for rule coverage and artifact formats.
 
 ### Output
 
@@ -266,6 +270,26 @@ nyx scan . --include-quality --show-instances rs.quality.unwrap
 # Allow more LOW findings
 nyx scan . --max-low 50 --max-low-per-file 5
 ```
+
+---
+
+## `nyx cpu-profile`
+
+Bind existing CPU samples to a source tree. This command writes a manifest
+to standard output. Save it as `*.nyx-cpu.json` under the scan root for
+[full performance review](features/advisory-scans.md#measured-cpu-profiles).
+
+```bash
+nyx cpu-profile <PROFILE.speedscope.json> --workload <LABEL> [OPTIONS]
+```
+
+| Option | Meaning |
+|---|---|
+| `--root <DIR>` | Source tree used for capture. Defaults to the current directory. File arguments are relative to this root. |
+| `--workload <LABEL>` | Required identifier for the fixed inputs and amount of work |
+| `--repeat <FILE>` | Another independent sampled capture of this workload. Supply once per additional run, up to 12 runs in total. |
+| `--environment <LABEL>` | Machine, runtime, build and profiler settings. Required for a comparison on both versions. |
+| `--before <FILE>` | Earlier manifest with matching workload and environment. Keep its referenced captures available. |
 
 ---
 

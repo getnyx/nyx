@@ -224,6 +224,9 @@ pub enum FindingCategory {
     Security,
     Reliability,
     Quality,
+    /// Automatic suggestions are reported separately. Explicit full reviews
+    /// use the existing Quality reporting and CI contract.
+    Performance,
 }
 
 impl std::fmt::Display for FindingCategory {
@@ -232,6 +235,7 @@ impl std::fmt::Display for FindingCategory {
             FindingCategory::Security => write!(f, "Security"),
             FindingCategory::Reliability => write!(f, "Reliability"),
             FindingCategory::Quality => write!(f, "Quality"),
+            FindingCategory::Performance => write!(f, "Performance"),
         }
     }
 }

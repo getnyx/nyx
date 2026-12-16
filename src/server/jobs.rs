@@ -1,5 +1,6 @@
 use crate::commands::scan::{self, Diag};
 use crate::database::index::{Indexer, ScanRecord};
+use crate::performance::CpuProfile;
 use crate::server::app::ServerEvent;
 use crate::server::progress::{ScanMetrics, ScanProgress, TimingBreakdown};
 use crate::server::scan_log::ScanLogCollector;
@@ -10,7 +11,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -49,6 +50,9 @@ pub struct ScanJob {
     pub finished_at: Option<jiff::Timestamp>,
     pub duration_secs: Option<f64>,
     pub findings: Option<Arc<Vec<Diag>>>,
+    pub cpu_profiles: Arc<Vec<CpuProfile>>,
+    pub performance_mode: crate::utils::config::PerformanceMode,
+    pub advisory_domains: Vec<String>,
     pub error: Option<String>,
     pub progress: Option<Arc<ScanProgress>>,
     pub metrics: Option<Arc<ScanMetrics>>,
@@ -115,6 +119,20 @@ impl JobManager {
 
         let engine_version = env!("CARGO_PKG_VERSION").to_string();
 
+        let advisory = config.advisory;
+        let advisory_domains: Vec<_> = [
+            ("database", advisory.database),
+            ("infrastructure", advisory.infrastructure),
+            ("apis", advisory.apis),
+            (
+                "performance",
+                advisory.performance != crate::utils::config::PerformanceMode::Off,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, enabled)| *enabled)
+        .map(|(name, _)| name.to_owned())
+        .collect();
         let job = ScanJob {
             id: job_id.clone(),
             status: JobStatus::Running,
@@ -123,6 +141,9 @@ impl JobManager {
             finished_at: None,
             duration_secs: None,
             findings: None,
+            cpu_profiles: Arc::default(),
+            performance_mode: config.advisory.performance,
+            advisory_domains: advisory_domains.clone(),
             error: None,
             progress: Some(Arc::clone(&progress)),
             metrics: Some(Arc::clone(&metrics)),
@@ -179,6 +200,10 @@ impl JobManager {
                 files_scanned: None,
                 files_skipped: None,
                 finding_count: None,
+                performance_count: None,
+                performance_mode: Some(config.advisory.performance.as_str().into()),
+                cpu_profiles_json: None,
+                advisory_domains: Some(advisory_domains.join(",")),
                 findings_json: None,
                 timing_json: None,
                 error: None,
@@ -233,6 +258,7 @@ impl JobManager {
             let start = Instant::now();
             log_collector.info("Indexed scan started", None);
 
+            let cpu_out = OnceLock::new();
             let result = manager
                 .scan_pool
                 .install(|| -> crate::errors::NyxResult<Vec<Diag>> {
@@ -257,7 +283,7 @@ impl JobManager {
                             Some(Arc::new(crate::resolve::build_ui_module_graph(&scan_root)));
                     }
                     let pool = Indexer::init(&db_path)?;
-                    let mut diags = scan::scan_with_index_parallel_observer(
+                    let mut diags = scan::scan_with_index_parallel_profiles(
                         &project_name,
                         pool,
                         &config,
@@ -268,9 +294,20 @@ impl JobManager {
                         Some(&log_collector),
                         None,
                         None,
+                        Some(&cpu_out),
                     )?;
                     for diag in &mut diags {
                         diag.stable_hash = scan::compute_stable_hash(diag);
+                    }
+                    let mut performance = scan::separate_performance(&mut diags);
+                    if let Some(min) = config.output.min_confidence {
+                        performance.retain(|d| d.confidence.is_none_or(|c| c >= min));
+                    }
+                    if let Some(min) = config.output.min_score {
+                        performance.retain(|d| d.rank_score.unwrap_or_default() >= f64::from(min));
+                    }
+                    if config.output.require_converged {
+                        scan::retain_converged_findings(&mut performance);
                     }
                     #[cfg(feature = "dynamic")]
                     {
@@ -285,6 +322,8 @@ impl JobManager {
                             Some(&progress),
                         );
                     }
+                    // Keep the verified findings first for stable indices and split_snapshot.
+                    diags.append(&mut performance);
                     Ok(diags)
                 });
             #[cfg(feature = "dynamic")]
@@ -307,7 +346,7 @@ impl JobManager {
             let finished_at = jiff::Timestamp::now();
 
             // Prepare the final state outside the lock.
-            let (status, diags, error_str) = match result {
+            let (status, diags, cpu_profiles, error_str) = match result {
                 Ok(mut diags) => {
                     // Compute stable_hash for every finding (§M6.5 cross-commit identity).
                     // The CLI handler does this in commands/scan.rs::handle, but the
@@ -315,6 +354,8 @@ impl JobManager {
                     for d in &mut diags {
                         d.stable_hash = scan::compute_stable_hash(d);
                     }
+                    let mut profiles = cpu_out.into_inner().unwrap_or_default();
+                    crate::performance::link_cpu(&mut profiles, &diags, &scan_root);
                     if config.server.triage_sync
                         && let Some(ref pool) = db_pool
                     {
@@ -338,22 +379,39 @@ impl JobManager {
                             None,
                         );
                     }
-                    log_collector.info(format!("Scan completed: {} findings", diags.len()), None);
-                    (JobStatus::Completed, Some(Arc::new(diags)), None)
+                    let (findings, performance) = crate::server::models::split_snapshot(&diags);
+                    log_collector.info(
+                        format!(
+                            "Scan completed: {} findings, {} performance advisories",
+                            findings.len(),
+                            performance.len()
+                        ),
+                        None,
+                    );
+                    (JobStatus::Completed, Some(Arc::new(diags)), profiles, None)
                 }
                 Err(e) => {
                     let err_str = e.to_string();
                     log_collector.error(&err_str, None, None);
-                    (JobStatus::Failed, None, Some(err_str))
+                    (JobStatus::Failed, None, Vec::new(), Some(err_str))
                 }
             };
 
-            let finding_count = diags.as_ref().map(|d| d.len());
+            let counts = diags.as_ref().map(|d| {
+                let (findings, performance) = crate::server::models::split_snapshot(d);
+                (findings.len() as i64, performance.len() as i64)
+            });
 
             // Pre-serialize findings JSON outside the lock (can be large).
             let findings_json = diags
                 .as_ref()
                 .and_then(|f| serde_json::to_string(f.as_slice()).ok());
+            let cpu_profiles_json = if db_pool.is_some() && !cpu_profiles.is_empty() {
+                serde_json::to_string(&cpu_profiles).ok()
+            } else {
+                None
+            };
+            let cpu_profiles = Arc::new(cpu_profiles);
             let timing_json = serde_json::to_string(&timing).ok();
             let langs_json = serde_json::to_string(&languages).ok();
 
@@ -368,6 +426,7 @@ impl JobManager {
                     job.timing = Some(timing);
                     job.status = status.clone();
                     job.findings = diags.clone();
+                    job.cpu_profiles = cpu_profiles;
                     job.error = error_str.clone();
                 }
             }
@@ -416,16 +475,18 @@ impl JobManager {
                 let finished_str = crate::utils::time::rfc3339(finished_at);
                 let _ = idx.update_scan_with_fingerprints(
                     &jid,
-                    if finding_count.is_some() {
+                    if counts.is_some() {
                         "completed"
                     } else {
                         "failed"
                     },
                     Some(&finished_str),
                     Some(elapsed),
-                    finding_count.map(|c| c as i64),
+                    counts.map(|c| c.0),
+                    counts.map(|c| c.1),
                     findings_json.as_deref(),
                     fingerprints.as_deref(),
+                    cpu_profiles_json.as_deref(),
                     timing_json.as_deref(),
                     error_str.as_deref(),
                     Some(files_scanned as i64),

@@ -1,3 +1,6 @@
+import { performanceLocations } from './performanceLocations';
+import { amount, cpuTime } from './cpuTime';
+import { findingTitle } from './findingPresentation';
 import { previewForFinding } from './sourceLocation';
 import type {
   FindingView,
@@ -8,6 +11,7 @@ import type {
   RelatedFindingView,
 } from '../api/types';
 import { parseNoteText } from './parseNote';
+import { domainName, savedReportName } from './advisory';
 
 function firstLine(s: string): string {
   const nl = s.indexOf('\n');
@@ -117,12 +121,21 @@ function formatRelated(related: RelatedFindingView[]): string {
 
 export function findingToMarkdown(f: FindingView): string {
   const lang = f.language;
-  const heading = firstLine(f.message || '').trim() || f.category;
+  const work = f.evidence?.performance;
+  const report = savedReportName(f.path);
+  const heading = work
+    ? findingTitle(f)
+    : firstLine(f.message || '').trim() || f.category;
   const parts: string[] = [];
 
   parts.push(`## ${f.rule_id} - ${heading}`);
 
   const meta: string[] = [];
+  if (f.advisory_domain)
+    meta.push(`- **Advisory domain**: ${domainName(f.advisory_domain)}`);
+  if (report) meta.push(`- **Saved report**: ${report}`);
+  if (f.lock_origin_line)
+    meta.push(`- **Guard origin**: \`${f.path}:${f.lock_origin_line}\``);
   meta.push(`- **Rule**: \`${f.rule_id}\` (category: \`${f.category}\`)`);
   meta.push(
     `- **Severity**: ${f.severity} | **Confidence**: ${f.confidence ?? 'unknown'}`,
@@ -150,7 +163,25 @@ export function findingToMarkdown(f: FindingView): string {
     }
   }
 
-  const preview = previewForFinding(f);
+  if (work) {
+    const lines = performanceLocations(work, f.path).map(
+      (s) => `- ${s.kind} · \`${s.name}\` · \`${s.path}:${s.line}:${s.col}\``,
+    );
+    parts.push(['### Source evidence', ...lines].join('\n'));
+    if (work.suggestion && !f.message?.includes(work.suggestion)) {
+      parts.push(work.suggestion);
+    }
+  }
+
+  if (f.cpu_measurements?.length) {
+    const lines = f.cpu_measurements.map(
+      (m) =>
+        `- ${m.workload} · #${m.rank} · \`${m.function}\` · \`${m.path}:${m.line}:${m.col}\` · Exclusive ${cpuTime(m.exclusive_ns)} (${amount.format(m.exclusive_percent)}%) · Inclusive ${cpuTime(m.inclusive_ns)} (${amount.format(m.inclusive_percent)}%)`,
+    );
+    parts.push(['### Sampled CPU by function', ...lines].join('\n'));
+  }
+
+  const preview = !report && previewForFinding(f);
   if (preview) {
     parts.push(formatCodeContext(preview.context, preview.saved, lang));
   }

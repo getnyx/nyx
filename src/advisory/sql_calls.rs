@@ -81,6 +81,16 @@ fn query_site(
     let literal = args
         .named_children(&mut args.walk())
         .find(|arg| !arg.is_extra())?;
+    let sql = literal_sql(literal, bytes)?;
+    let point = literal.start_position();
+    Some(PostgresQuerySite {
+        line: point.row + 1,
+        col: point.column + 1,
+        sql: sql.to_owned(),
+    })
+}
+
+pub(crate) fn literal_sql<'a>(literal: tree_sitter::Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
     if !matches!(literal.kind(), "string_literal" | "raw_string_literal") {
         return None;
     }
@@ -90,12 +100,7 @@ fn query_site(
     if sql.len() > 64 * 1024 || (literal.kind() == "string_literal" && sql.contains('\\')) {
         return None;
     }
-    let point = literal.start_position();
-    Some(PostgresQuerySite {
-        line: point.row + 1,
-        col: point.column + 1,
-        sql: sql.to_owned(),
-    })
+    Some(sql)
 }
 
 fn explicit_postgres(callee: &str) -> Option<(&str, &str)> {

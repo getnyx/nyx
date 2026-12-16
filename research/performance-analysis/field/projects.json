@@ -1,0 +1,62 @@
+{
+  "flask": {
+    "repo": "pallets/flask",
+    "revision": "7374c85ddefc3f4b177a698ab9f0cbb6a5c0b392",
+    "scope": ""
+  },
+  "express": {
+    "repo": "expressjs/express",
+    "revision": "6340c1eaaedc0ddcae8be8df2cdb1d2e961cbf2f",
+    "scope": ""
+  },
+  "gin": {
+    "repo": "gin-gonic/gin",
+    "revision": "d3ffc9985281dcf4d3bef604cce4e662b1a327a6",
+    "scope": ""
+  },
+  "django": {
+    "repo": "django/django",
+    "revision": "e84dc8715e91d51364ba6bda2b2fb07e7a8b750e",
+    "scope": "tests/asgi"
+  },
+  "ripgrep": {
+    "repo": "BurntSushi/ripgrep",
+    "revision": "cb66736f146f093497f4dc537b33d0826f9af33c",
+    "scope": ""
+  },
+  "axum": {
+    "repo": "tokio-rs/axum",
+    "revision": "c853e44ffce77b771069b6df6bd5adc1b78f1b2f",
+    "scope": ""
+  },
+  "outline": {
+    "repo": "outline/outline",
+    "revision": "f50bb00b29059a4656a398df9b35562ccdc743af",
+    "scope": "shared"
+  },
+  "openmrs": {
+    "repo": "openmrs/openmrs-core",
+    "revision": "f9c76db207c37f2c728ca3b601ae720b654ab401",
+    "scope": "api/src/main/java/org/openmrs/util"
+  },
+  "redmine": {
+    "repo": "redmine/redmine",
+    "revision": "6c24bcb2e2ad36b0bb4f49849ebc553336a73e32",
+    "scope": "app/models"
+  },
+  "joomla": {
+    "repo": "joomla/joomla-cms",
+    "revision": "7e8527d02d152d789f2fdf04f057eec5d006c40b",
+    "scope": "libraries/src/Form"
+  },
+  "curl": {
+    "repo": "curl/curl",
+    "revision": "a4ce687af2cca02c0add0d89d9a709919f256392",
+    "scope": "lib/curlx"
+  },
+  "bitcoin": {
+    "repo": "bitcoin/bitcoin",
+    "revision": "a7bea426b4a155f4cf29572fcc51caf12b4992df",
+    "scope": "src/util"
+  }
+}

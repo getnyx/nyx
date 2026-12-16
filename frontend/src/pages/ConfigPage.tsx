@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import {
   useConfig,
   useRawConfig,
@@ -21,14 +21,26 @@ import {
   useDeleteProfile,
   useActivateProfile,
   useToggleTriageSync,
+  useSaveAdvisorySettings,
   useSaveRawConfig,
 } from '../api/mutations/config';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
+import {
+  advisoryDomains,
+  advisoryLabels,
+  configuredPerformanceMode,
+  performanceLabels,
+} from '../utils/performanceMode';
 import { useToast } from '../contexts/ToastContext';
 import { useTheme, type ThemePreference } from '../contexts/ThemeContext';
-import type { LabelEntryView, TerminatorView, ProfileView } from '../api/types';
+import type {
+  AdvisorySettings,
+  LabelEntryView,
+  TerminatorView,
+  ProfileView,
+} from '../api/types';
 
 const THEME_OPTIONS: Array<{ value: ThemePreference; label: string }> = [
   { value: 'light', label: 'Light' },
@@ -151,6 +163,94 @@ function SettingsSection({
         </div>
       </div>
     </div>
+  );
+}
+
+function AdvisoryDefaults({
+  settings,
+}: {
+  settings?: Record<string, unknown>;
+}) {
+  const save = useSaveAdvisorySettings();
+  const toast = useToast();
+  const current: AdvisorySettings = {
+    performance: configuredPerformanceMode(settings?.performance),
+    database: settings?.database === true,
+    infrastructure: settings?.infrastructure === true,
+    apis: settings?.apis === true,
+  };
+  const [changes, setChanges] = useState<Partial<AdvisorySettings>>({});
+  const draft = { ...current, ...changes };
+  const dirty = Object.keys(changes).length > 0;
+
+  function edit<K extends keyof AdvisorySettings>(
+    key: K,
+    value: AdvisorySettings[K],
+  ) {
+    const next = { ...changes, [key]: value };
+    if (value === current[key]) delete next[key];
+    setChanges(next);
+    if (save.isError) save.reset();
+  }
+
+  return (
+    <section
+      className="config-section"
+      id="config-advisory"
+      aria-labelledby="advisory-title"
+    >
+      <div className="config-section-header config-section-header-static">
+        <strong id="advisory-title">Advisory defaults</strong>
+      </div>
+      <div className="config-section-body config-advisory-controls">
+        <label className="toggle-inline">
+          Performance checks
+          <select
+            value={draft.performance}
+            disabled={save.isPending}
+            onChange={(e) =>
+              edit('performance', configuredPerformanceMode(e.target.value))
+            }
+          >
+            {Object.entries(performanceLabels).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {advisoryDomains.map((key) => (
+          <label className="toggle-inline" key={key}>
+            <input
+              type="checkbox"
+              checked={draft[key]}
+              disabled={save.isPending}
+              onChange={(e) => edit(key, e.target.checked)}
+            />
+            {advisoryLabels[key]}
+          </label>
+        ))}
+        <button
+          className="btn btn-primary btn-sm"
+          disabled={!dirty || save.isPending}
+          onClick={() =>
+            save.mutate(changes, {
+              onSuccess: () => {
+                setChanges({});
+                toast.success('Advisory defaults saved');
+              },
+            })
+          }
+        >
+          {save.isPending ? 'Saving…' : 'Save defaults'}
+        </button>
+        {save.error && (
+          <div role="alert" className="raw-editor-error">
+            {save.error.message}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -311,19 +411,11 @@ function CustomLabelSection({
 // ── Raw TOML editor ─────────────────────────────────────────────────────────
 
 function RawEditor() {
-  const { data, isLoading, error, refetch } = useRawConfig();
+  const { data, isLoading, error } = useRawConfig();
   const save = useSaveRawConfig();
   const [draft, setDraft] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
-
-  // Seed the editor whenever we load fresh data and have no in-flight edit.
-  useEffect(() => {
-    if (data && draft === null) {
-      setDraft(data.content);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data]);
 
   if (isLoading) return <LoadingState message="Loading nyx.local…" />;
   if (error) return <ErrorState message={error.message} />;
@@ -336,16 +428,15 @@ function RawEditor() {
     setSaveError(null);
     try {
       await save.mutateAsync(draft);
+      setDraft(null);
       setSavedAt(Date.now());
-      // refresh disk view so {data.content} reflects what's on disk
-      await refetch();
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleDiscard = () => {
-    setDraft(data.content);
+    setDraft(null);
     setSaveError(null);
   };
 
@@ -384,9 +475,12 @@ function RawEditor() {
       )}
       <textarea
         className="raw-editor-textarea"
-        value={draft ?? ''}
+        value={draft ?? data.content}
+        readOnly={save.isPending}
         spellCheck={false}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) =>
+          setDraft(e.target.value === data.content ? null : e.target.value)
+        }
         placeholder="# nyx.local - overrides for the default config.&#10;# Anything you set here wins over nyx.conf."
       />
       <p className="config-help">
@@ -446,7 +540,7 @@ function EffectiveOverview({
       },
       {
         key: 'performance',
-        title: 'Performance',
+        title: 'Scanner resources',
         keys: [
           'max_depth',
           'min_depth',
@@ -497,11 +591,6 @@ function EffectiveOverview({
 
   return (
     <>
-      <p className="config-help">
-        The merged result of <code>nyx.conf</code> defaults plus your
-        <code> nyx.local</code> overrides. To change anything, edit fields below
-        or use the <strong>Raw</strong> tab.
-      </p>
       {sections.map((s) => {
         const sec = cfg?.[s.key] as Record<string, unknown> | undefined;
         const entries: Array<[string, React.ReactNode]> = s.keys.map((k) => [
@@ -611,9 +700,7 @@ export function ConfigPage() {
   if (configLoading) return <LoadingState message="Loading configuration..." />;
   if (configError) return <ErrorState message={configError.message} />;
 
-  const cfg = config as Record<string, Record<string, unknown>> | undefined;
-  const server = cfg?.server as Record<string, unknown> | undefined;
-  const triageSyncOn = !!server?.triage_sync;
+  const triageSyncOn = !!config?.server?.triage_sync;
 
   return (
     <div className="config-page page-shell">
@@ -644,7 +731,8 @@ export function ConfigPage() {
               toggleTriageSync.mutate({ enabled })
             }
           />
-          <EffectiveOverview cfg={cfg} />
+          <AdvisoryDefaults settings={config?.advisory} />
+          <EffectiveOverview cfg={config} />
         </>
       )}
 

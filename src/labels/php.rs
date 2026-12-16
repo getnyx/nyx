@@ -857,6 +857,9 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
 
     // structure
     "program"                       => Kind::SourceFile,
+    // A braced namespace owns the declarations inside it. The name
+    // itself is inert in both braced and semicolon declarations.
+    "namespace_definition"          => Kind::Block,
     "compound_statement"            => Kind::Block,
     "else_clause"                   => Kind::Block,
     "else_if_clause"                => Kind::Block,
@@ -899,7 +902,7 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "{"  => Kind::Trivia, "}"  => Kind::Trivia,
     "\n" => Kind::Trivia,
     "php_tag"                       => Kind::Trivia,
-    "namespace_definition"          => Kind::Trivia,
+    "namespace_name"                => Kind::Trivia,
     "namespace_use_declaration"     => Kind::Trivia,
 };
 

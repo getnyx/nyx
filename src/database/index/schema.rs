@@ -152,6 +152,10 @@ pub(super) const SCHEMA: &str = r#"
             files_scanned INTEGER,
             files_skipped INTEGER,
             finding_count INTEGER,
+            performance_count INTEGER,
+            performance_mode TEXT,
+            advisory_domains TEXT,
+            cpu_profiles_json TEXT,
             findings_json TEXT,
             timing_json TEXT,
             error TEXT

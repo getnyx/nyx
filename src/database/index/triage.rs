@@ -1,6 +1,7 @@
 use super::Indexer;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
+use crate::server::models::TriageKeys;
 use rusqlite::{OptionalExtension, params};
 use std::path::Path;
 
@@ -148,22 +149,33 @@ impl Indexer {
         let state = match state {
             Some(stored) => stored,
             None => {
+                let mut pairs = TriageKeys::pairs(finding, scan_root);
+                let (_, portable) = pairs
+                    .find(|(key, _)| key == fingerprint)
+                    .ok_or_else(|| "unknown fingerprint for triage note".to_string())?;
                 tx.execute(
                     "INSERT INTO triage_notes (fingerprint, scan_root, portable_fingerprint, note) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(fingerprint) DO UPDATE SET note = excluded.note",
-                    params![fingerprint, scan_root.to_string_lossy(), crate::server::models::compute_portable_fingerprint(finding, scan_root), note],
+                    params![fingerprint, scan_root.to_string_lossy(), portable, note],
                 )?;
+                let mut inherited = std::collections::HashMap::new();
+                for (key, _) in pairs {
+                    if let Some(decision) = self.get_triage_state(&key)? {
+                        inherited.insert(key, decision);
+                        break;
+                    }
+                }
                 let rules = self.get_suppression_rules()?;
                 crate::server::models::triage_override(
-                    fingerprint,
+                    &TriageKeys::local(finding),
                     &finding.id,
                     &finding.path,
-                    &Default::default(),
+                    &inherited,
                     &rules,
                 )
                 .map_or_else(
                     || crate::server::models::triage_state_for_diag(finding),
-                    |(state, _)| state,
+                    |(state, _, _)| state,
                 )
                 .to_owned()
             }

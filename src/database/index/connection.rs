@@ -42,6 +42,7 @@ fn wipe_analysis_cache(conn: &Connection) -> NyxResult<()> {
          DELETE FROM router_facts;
          DELETE FROM pass2_units;
          DELETE FROM surface_probes;
+         DELETE FROM project_analysis;
          DELETE FROM files;",
     )?;
     Ok(())
@@ -227,6 +228,10 @@ impl Indexer {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             Self::ensure_column(&tx, "scan_metrics", "pass2_units_reused", "INTEGER")?;
             Self::ensure_column(&tx, "scan_metrics", "pass2_units_analyzed", "INTEGER")?;
+            Self::ensure_column(&tx, "scans", "performance_count", "INTEGER")?;
+            Self::ensure_column(&tx, "scans", "performance_mode", "TEXT")?;
+            Self::ensure_column(&tx, "scans", "advisory_domains", "TEXT")?;
+            Self::ensure_column(&tx, "scans", "cpu_profiles_json", "TEXT")?;
             tx.commit()?;
 
             for (table, label) in [

@@ -1796,13 +1796,27 @@ pub(super) fn build_begin_rescue<'a>(
             rf
         };
 
-        // If no param name, wire exception edges to the first rescue body node
+        // A bare rescue can start with a loop. Once SSA separates exception
+        // edges, its header would have only a back edge and no handler entry
+        // to seed the variables live at the failing call.
         if param_name.is_none() {
-            let catch_entry = if catch_first_idx.index() < g.node_count() {
-                catch_first_idx
-            } else {
+            if catch_first_idx.index() >= g.node_count() {
                 continue;
-            };
+            }
+            let mut catch_entry = catch_first_idx;
+            if !exception_sources.is_empty()
+                && g.edges_directed(catch_first_idx, petgraph::Direction::Incoming)
+                    .any(|edge| *edge.weight() != EdgeKind::Exception)
+            {
+                catch_entry = g.add_node(NodeInfo {
+                    ast: AstMeta {
+                        span: (rescue_node.start_byte(), rescue_node.start_byte()),
+                        enclosing_func: enclosing_func.map(str::to_owned),
+                    },
+                    ..Default::default()
+                });
+                g.add_edge(catch_entry, catch_first_idx, EdgeKind::Seq);
+            }
             for &src in &exception_sources {
                 g.add_edge(src, catch_entry, EdgeKind::Exception);
             }

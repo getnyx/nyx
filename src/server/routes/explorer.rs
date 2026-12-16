@@ -1,7 +1,7 @@
 use crate::commands::scan::Diag;
 use crate::database::index::Indexer;
 use crate::server::app::AppState;
-use crate::server::models::{FindingScope, lang_for_finding_path};
+use crate::server::models::{FindingScope, lang_for_finding_path, split_snapshot};
 use crate::server::routes::findings::load_latest_for_root;
 use crate::utils::path::{RepoPathError, ResolvedRepoPath, resolve_repo_dir, resolve_repo_path};
 use crate::utils::project::get_project_info;
@@ -135,7 +135,7 @@ fn file_counts<'a>(
     canonical_root: &Path,
 ) -> HashMap<&'a Path, (usize, Severity)> {
     let mut counts = HashMap::new();
-    for diag in findings {
+    for diag in split_snapshot(findings).0 {
         if let Some(path) = relative_finding_path(&diag.path, root, canonical_root) {
             let entry = counts.entry(path).or_insert((0, diag.severity));
             entry.0 += 1;
@@ -317,7 +317,7 @@ async fn get_symbols(
             .or_insert(Some(0));
     }
     let mut seen = HashSet::new();
-    for d in findings.iter() {
+    for d in split_snapshot(&findings).0 {
         if !is_selected_file(&d.path) {
             continue;
         }
@@ -459,8 +459,8 @@ async fn get_findings(
 
     let snapshot = load_latest_for_root(&state, &scan_root);
 
-    let mut results: Vec<ExplorerFinding> = snapshot
-        .findings
+    let (findings, _) = split_snapshot(&snapshot.findings);
+    let mut results: Vec<ExplorerFinding> = findings
         .iter()
         .enumerate()
         .filter(|(_, d)| {

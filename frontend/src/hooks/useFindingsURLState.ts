@@ -9,6 +9,7 @@ export interface FindingsURLState {
   sort_dir: string;
   severity: string;
   category: string;
+  advisory_domain: string;
   confidence: string;
   language: string;
   rule_id: string;
@@ -24,6 +25,7 @@ const FINDINGS_DEFAULTS: FindingsURLState = {
   sort_dir: 'asc',
   severity: '',
   category: '',
+  advisory_domain: '',
   confidence: '',
   language: '',
   rule_id: '',
@@ -50,6 +52,7 @@ const DEFAULT_PREFS: PersistedFindingsPrefs = {
 const FILTER_KEYS: ReadonlySet<string> = new Set([
   'severity',
   'category',
+  'advisory_domain',
   'confidence',
   'language',
   'rule_id',
@@ -141,7 +144,9 @@ export function useFindingsURLState() {
   const resetFilters = useCallback(() => {
     setSearchParams((prev) => {
       const next = new URLSearchParams();
-      // Preserve per_page but reset everything else
+      // Keep the selected queue when clearing filters.
+      if (prev.get('category')?.toLowerCase() === 'performance')
+        next.set('category', 'Performance');
       const perPage = prev.get('per_page');
       if (perPage && perPage !== FINDINGS_DEFAULTS.per_page) {
         next.set('per_page', perPage);
@@ -153,7 +158,9 @@ export function useFindingsURLState() {
   const hasActiveFilters = useMemo(
     () =>
       Array.from(FILTER_KEYS).some(
-        (k) => state[k as keyof FindingsURLState] !== '',
+        (k) =>
+          state[k as keyof FindingsURLState] !== '' &&
+          !(k === 'category' && state.category.toLowerCase() === 'performance'),
       ),
     [state],
   );

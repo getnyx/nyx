@@ -44,13 +44,37 @@ beforeEach(() => {
         },
       ];
     if (path === '/scans/current')
-      return { id: 'current', status: 'completed' };
+      return {
+        id: 'current',
+        status: 'completed',
+        performance_mode: 'auto',
+        performance_count: 1,
+      };
     if (path === '/triage/suppress') return { rules: [] };
     if (path.startsWith('/triage/audit')) return { entries: [], total: 0 };
     if (url.pathname.endsWith('/findings')) {
       const per_page = Number(url.searchParams.get('per_page'));
+      if (url.searchParams.get('category') === 'Performance') {
+        return {
+          findings: [
+            {
+              ...finding,
+              category: 'Performance',
+              message: 'Avoid copying the buffer',
+              status: 'open',
+            },
+          ],
+          total: 1,
+          finding_count: 55,
+          performance_count: 1,
+          page: 1,
+          per_page,
+        };
+      }
       return {
         findings: [finding],
+        finding_count: 55,
+        performance_count: 1,
         total: per_page === 10000 ? 1 : 55,
         page: Number(url.searchParams.get('page')),
         per_page,
@@ -142,6 +166,87 @@ it('preserves search when opening a row before the debounced request', async () 
     search: 'storage.ts',
   });
 });
+
+it('applies the advisory domain before pagination and preserves it when returning from a finding', async () => {
+  const user = userEvent.setup();
+  const api = vi.mocked(apiGet);
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, signal) => {
+    if (path === '/findings/filters')
+      return {
+        advisory_domains: ['database', 'infrastructure', 'apis', 'performance'],
+      };
+    if (
+      path.startsWith('/findings?') &&
+      path.includes('advisory_domain=apis')
+    ) {
+      return {
+        findings: [
+          {
+            ...finding,
+            advisory_domain: 'apis',
+            message: 'Operation removed',
+            labels: [
+              ['Consumer', 'dashboard'],
+              ['Case', 'list orders'],
+            ],
+          },
+        ],
+        total: 1,
+        page: 1,
+        per_page: 50,
+      };
+    }
+    return normal(path, signal);
+  });
+  const router = open('/findings?page=2&verification=Unverified');
+  await user.click(await screen.findByRole('button', { name: /Filters/ }));
+  await user.selectOptions(
+    await screen.findByRole('combobox', { name: 'Advisory domains' }),
+    'apis',
+  );
+  const advisory = await screen.findByRole('link', {
+    name: 'Operation removed',
+  });
+  expect(router.state.location.search).toBe('?advisory_domain=apis');
+  expect(screen.getByText(/dashboard · list orders/)).toBeVisible();
+  expect(screen.queryByText('Unverified')).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('columnheader', { name: 'Verification' }),
+  ).toBeNull();
+  await user.click(advisory);
+  await user.click(screen.getByRole('link', { name: 'Back to Findings' }));
+  expect(router.state.location.search).toBe('?advisory_domain=apis');
+  await user.click(screen.getByRole('button', { name: 'Clear' }));
+  expect(router.state.location.search).toBe('');
+});
+
+it.each([
+  ['/findings', '/findings?category=Performance', 'link'],
+  ['/scans/current', '/scans/current?tab=performance', 'button'],
+])(
+  'keeps performance advisories in a separate view at %s',
+  async (path, origin, role) => {
+    const router = open(path);
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole(role, { name: 'Performance · 1' }),
+    );
+    const link = await screen.findByRole('link', {
+      name: 'Avoid copying the buffer',
+    });
+    expect(screen.queryByText('Unverified')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('columnheader', { name: 'Verification' }),
+    ).toBeNull();
+    await user.click(link);
+    expect(router.state.location.pathname).toBe(detail);
+    expect(screen.getByRole('link', { name: /Back to/ })).toHaveAttribute(
+      'href',
+      origin,
+    );
+  },
+);
 
 it('returns to the selected scan findings tab and page', async () => {
   open('/scans/current');

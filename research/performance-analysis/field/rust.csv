@@ -1,0 +1,30 @@
+repo,path,revision_or_row,sha256,sites,review
+Flocksserver/social_tournament,src/double/mod.rs,4416,b74a14f87b472053f1f36a6923737763c73a11ab51662ac0159d905547a81b1b,-64,Nested Vec of pairs
+wyhinton/my-fltkrs-examples,fuzzy_search/src/search_table.rs,31090,c6b6495aefa48464e49e99bf35272b63581e535199ed8d646bf890457eb3b72d,+54,Vec<String> parameter in dbg!
+hbiede/AoC-2021,src/day03/solution.rs,90566,eca83b98a58378bda0f12a9d62c741469aae056345c75457ceac274a12b61fdf,-17,Vec<&str> parameter
+lholznagel/rust-blockchain,protocol/src/payload/blocks/block_found.rs,178066,43684d206f2b3611f6bbdf74584dee1c68a8783643eb54f617a9156f35eadbdb,+80,BlockFound.content is String
+SoCal-Software-Labs/SortedSetKV,native/sortedsetkv/src/lib.rs,185903,9b916f4c0c77f4d7db5043144895b647698b7c01dff1a15c77a0a5ab68d536a3,+296 +365 +430,to_be_bytes().to_vec() produces Vec<u8> in three range operations
+thechubbypanda/aoc-2020,day09/src/main.rs,271547,dd6e47c54a28dcf104edaffc12e6c923cc3834c1ed64a53b26f642eace19c3fc,+32,Vec<u64> local collected in part2
+Kuzirashi/sign-server,src/config.rs,274684,20174697b21bb17ceaf5e5e392fce0a5813e876894125fdd647da8576831eb05,+45,Vec<String> local collected from env::args
+stpettersens/clioptions,src/lib.rs,307602,156eb4d2c773efb9f13a618e9368bb19409139f17bd7f934a156667fe91003a1,+25,get_args returns Vec<String>
+svencp/MyBirding,src/library/bird_species_support.rs,361290,a7836facb445579fc61b6f3fc185b1e1adad8bd8b43fd34f81726f4228712f9d,-285,"BTreeMap<String, Species> local"
+nfwvogt/qoqo-quest,roqoqo-quest/tests/integration/interface/measurement_operations.rs,369995,7b477e899e8f45cc4d5ed913715b83ef25d24f5b07f9d8946b86f10f8fd6fd56,+315 +316 +318,Vec<f64> local in three vec! expressions
+jtimberlake/cherrybomb,mapper/src/patterns.rs,420840,2da1e32b6f42f86e7b683ca03b6e038fd0eebfaf4608f94beb3576243b0cb8e3,-62,Iterator from iter().take(10)
+chef-boneyard/rs-chef-api,chef_api/src/macros.rs,471221,50e5dae2a8cf6ce6bf66a9299f4e08fc70f961a8c255f934eb8b6ef2beb7ae97,+224,serde_json::to_string result in a macro body
+ThePerkinrex/pinst,src/main.rs,523312,1d50f1d1cf326e103176e147f7c0cdd13885e848a51014dd25dec3fd0ea6f216,+81 +95 +108 +145 +270 +394 +402 +436,Vec<String> parameters in eight CLI functions
+kmizu/rust_study,parser_combinator.rs,531292,e615d6feed8156934dddd343e3b82d2a2355519e558952eb14907fb7bccd72da,-17,Arc<String> parameter
+NoahBPeterson/rustLox,src/scanner.rs,578254,c79a1828a54cd1336184726e3ec832398c4142fae76fe6761ea369d26341eb29,-323,&String parameter qualifies only in full review
+pcPowerJG/natural-network,src/lib.rs,742531,a2b1d90cf98ca769eb8068ca6239f21007e426702af1b7936be7c64eb47daae5,-1092 +1143,Vec<&str> scripts and Vec<usize> loop_indexs
+StackmateNetwork/stackmate-core,src/key/ec.rs,745420,5c4e2d37841528fde37dfa9d74ffc8f7e079eab531126ae85a70b7019f6ba5dc,-72 -74,&str parameter before shadowing
+jerry-yu/iot_embend,src/main.rs,766193,b65bc15cfd1f795d3240e8ebed986c43c19fd2a06e02dd070f9b89711b428936,+541,Vec<u8> local with glob import
+Achiefs/fim,src/dbfile.rs,6ef6ebeaa7901a5f67b508f1d8467ec63f442959,0f639227c8f7235ebbca521bcb8b59e11509d6082541cec576aae5ab0c6b3b99,-101,File metadata from Path::metadata
+Chleba/netscanner,src/components/interfaces.rs,aa50803e983fe3a549b1e3bdbe2eb227061daafb,20d7b0e7eb26823ed7ffe20ab9ecbbce69bf34054b22b420a4ae3447fcf59ef7,-145,Vec<Line> local
+OkuBrowser/oku,oku-core/src/fuse/methods.rs,dd693d652d76e539149f837613320fc2b716aa79,a9b0b9b6028ce639e305a28d887bf506b937731c06062fe441f6390f4aca5aa4,+190,Vec<u8> parameter with glob import
+SamGinzburg/VectorVisor,src/opencl_writer/fastcalls.rs,300761dd8f6fe1a1a171d813413931490c74d9ee,0753b734881d4fce240f27a04c93cad2da31401bebd11902e3c7603e1f316cf5,-250 -303 -306,HashSet locals for dependencies and called functions
+TraceMachina/nativelink,nativelink-store/tests/redis_store_test.rs,d2ca8d2996f32083565c45079b1187c1463b4632,2885900ceee9af1a95debd7208164ae455bce8b6ddfc6fda9f8dc525637fc41a,-615 -718,Bytes from Bytes::from and BytesMut::freeze
+ZcashFoundation/frost,frost-core/src/keys/refresh.rs,0966bd1529aa062ad3b621af99e277f976b1c0f0,0fd4f72a9e003fe449434e9574f6163c6a4aca8864e91bb946810844862bc3a9,-275,Vec<CoefficientCommitment<C>> local
+candlecorp/wick,crates/wick/wick-oci-utils/src/package/push.rs,ee6f9e3f3bd33cfb6ccda652044b6dc501e0fa04,28e0c1fa295a5853a25ef3f9a6ad9f6de98d67c786544fbc1c7ccd605c7186e3,+61,image_config.data initialized with as_bytes().to_vec()
+database-mesh/pisanix,pisa-proxy/proxy/strategy/src/readwritesplitting/rule_match.rs,03b0f71991f63156d4c3b02417cdfb47fb11a129,d6c90fdcc55ece40648dc8c46493fb3b68095554c2fc6a5b5bb27d76b786d2e8,-69 -70,Vec<ReadWriteSplittingRule> parameter
+githubnext/projections,packages/cli/tests/snapshot.rs,41900d44882d4a67e38ce95e985ce1fc03f69391,6d84f8a0d82b1c55a5acf43450e4f4e48e19654262faf5443398781250e2dcd7,-1096,Range for the snapshot body
+pola-rs/polars,crates/polars-plan/src/plans/conversion/dsl_to_ir/mod.rs,8b8f07fc9db005b5e38e8e2942804f3097723b16,0c6136aa09a863002d6b29239db5086f6c31f16f63cc7cc0f3b5a5c6aee05ae0,-2067,Polars Expr builds a length expression
+tutao/tutanota,tuta-sdk/rust/sdk/src/blobs/blob_facade.rs,063b6b1c44ffa0579b7c243c07c5999874735054,ecc5cee1c6a4bd77a4544421766d0c7cdcef3669820f890abd9d1f8795d2aba5,+1016,Vec<u8> local in a move closure

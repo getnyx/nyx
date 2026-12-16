@@ -1,6 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiPost, apiPut, apiDelete } from '../client';
-import type { LabelEntryView, TerminatorView, ProfileView } from '../types';
+import type {
+  AdvisorySettings,
+  LabelEntryView,
+  TerminatorView,
+  ProfileView,
+} from '../types';
 
 // --- Sources ---
 
@@ -153,18 +158,34 @@ export function useActivateProfile() {
   });
 }
 
-// --- Raw nyx.local TOML ---
+// --- Scan defaults and raw nyx.local ---
+
+function useRefreshConfig() {
+  const qc = useQueryClient();
+  return () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: ['config'] }),
+      qc.invalidateQueries({ queryKey: ['rules'] }),
+    ]);
+}
+
+export function useSaveAdvisorySettings() {
+  const refresh = useRefreshConfig();
+  return useMutation({
+    mutationFn: (changes: Partial<AdvisorySettings>) =>
+      apiPut<void>('/config/advisory', changes),
+    onSuccess: refresh,
+  });
+}
 
 export function useSaveRawConfig() {
-  const qc = useQueryClient();
+  const refresh = useRefreshConfig();
   return useMutation({
     mutationFn: (content: string) =>
       apiPut<{ status: string; path: string; bytes: number }>('/config/raw', {
         content,
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['config'] });
-    },
+    onSuccess: refresh,
   });
 }
 

@@ -1,0 +1,161 @@
+.cpu-profiles {
+  display: grid;
+  gap: var(--space-4);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.cpu-profile {
+  container-type: inline-size;
+  min-width: 0;
+}
+
+.cpu-profile h2,
+.cpu-metrics dd {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+
+.cpu-profile > code,
+.cpu-metrics dt,
+.cpu-source > code,
+.cpu-share span {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.cpu-issue {
+  margin-top: var(--space-2);
+  color: var(--sev-medium);
+}
+
+.cpu-issue strong {
+  text-transform: capitalize;
+}
+
+.cpu-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(7rem, 100%), 1fr));
+  gap: var(--space-3);
+  margin-block: var(--space-4);
+}
+
+.cpu-comparison,
+.cpu-rules {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+}
+
+.cpu-comparison {
+  border-top: 1px solid var(--line);
+  padding-block: var(--space-3);
+}
+
+.cpu-decrease {
+  color: var(--success);
+}
+
+.cpu-increase {
+  color: var(--sev-high);
+}
+
+.cpu-hotspots td {
+  vertical-align: top;
+}
+
+.cpu-hotspots th:first-child {
+  width: 4rem;
+}
+
+.cpu-hotspots th:nth-last-child(-n + 2),
+.cpu-share {
+  text-align: right;
+  width: 22%;
+}
+
+.cpu-share span {
+  margin-left: var(--space-2);
+}
+
+.cpu-share .progress-bar {
+  margin: var(--space-1) 0 0;
+}
+
+.cpu-share .progress-bar-fill {
+  background: var(--muted);
+}
+
+.cpu-label {
+  display: none;
+}
+
+.cpu-rules,
+.cpu-source details {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
+}
+
+.cpu-source code {
+  display: block;
+}
+
+.cpu-source summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.cpu-source ul {
+  padding-left: var(--space-4);
+}
+
+.cpu-source li {
+  margin-top: var(--space-1);
+}
+
+@container (max-width: 34rem) {
+  .cpu-comparison strong:first-child {
+    flex-basis: 100%;
+  }
+
+  .cpu-hotspots thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .cpu-hotspots tr {
+    display: grid;
+    grid-template-columns: 2rem repeat(2, minmax(0, 1fr));
+    padding-block: var(--space-2);
+    border-top: 1px solid var(--line);
+  }
+
+  .cpu-hotspots td {
+    padding: var(--space-1);
+    border: 0;
+    width: auto;
+    text-align: left;
+  }
+
+  .cpu-hotspots td:first-child::before {
+    content: '#';
+  }
+
+  .cpu-source {
+    grid-column: 2 / -1;
+  }
+
+  .cpu-source + .cpu-share {
+    grid-column: 2;
+  }
+
+  .cpu-share span {
+    display: block;
+    margin: 0;
+  }
+}

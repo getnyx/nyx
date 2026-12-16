@@ -9,6 +9,8 @@
 
 use crate::commands::scan::{Diag, is_terminal_triage_state};
 use crate::database::index::Indexer;
+use crate::server::models::{TriageKeys, relative_path};
+#[cfg(test)]
 use crate::server::models::{compute_fingerprint, compute_portable_fingerprint};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -43,7 +45,7 @@ fn default_version() -> u32 {
 /// A single triage decision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriageDecision {
-    /// Portable fingerprint (blake3 of rule_id + relative_path + snippets).
+    /// Portable fingerprint (rule, relative path and site or evidence).
     pub fingerprint: String,
     /// Triage state: open, investigating, false_positive, accepted_risk, suppressed, fixed.
     pub state: String,
@@ -61,7 +63,7 @@ pub struct TriageDecision {
 /// A pattern suppression rule in the sync file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriageSuppressionRule {
-    /// "rule", "file", or "rule_in_file".
+    /// "fingerprint", "rule", "file", or "rule_in_file".
     pub by: String,
     /// The pattern value.
     pub value: String,
@@ -206,6 +208,9 @@ pub fn save_triage_file(scan_root: &Path, file: &TriageFile) -> Result<(), Strin
     }
     let json = serde_json::to_string_pretty(file)
         .map_err(|e| format!("failed to serialize triage file: {e}"))?;
+    if json.len() as u64 > MAX_TRIAGE_FILE_BYTES {
+        return Err(format!("triage file exceeds {MAX_TRIAGE_FILE_BYTES} bytes"));
+    }
     std::fs::write(&path, json).map_err(|e| format!("failed to write triage file: {e}"))?;
     Ok(())
 }
@@ -218,25 +223,8 @@ fn validate_triage_state(state: &str) -> Result<(), String> {
     }
 }
 
-fn diag_relative_path(d: &Diag, scan_root: &Path) -> String {
-    d.path
-        .strip_prefix(scan_root.to_string_lossy().as_ref())
-        .unwrap_or(&d.path)
-        .trim_start_matches('/')
-        .to_string()
-}
-
-fn suppression_rule_matches(
-    rule: &TriageSuppressionRule,
-    d: &Diag,
-    scan_root: &Path,
-    portable_fp: &str,
-) -> bool {
-    let rel_path = diag_relative_path(d, scan_root);
+fn suppression_rule_matches(rule: &TriageSuppressionRule, d: &Diag, rel_path: &str) -> bool {
     match rule.by.as_str() {
-        // Prefer portable fingerprints for committed triage files, but accept
-        // local fingerprints for hand-written files and older exports.
-        "fingerprint" => rule.value == portable_fp || rule.value == compute_fingerprint(d),
         "rule" => rule.value == d.id,
         "file" => rule.value == d.path || rule.value == rel_path,
         "rule_in_file" => {
@@ -262,28 +250,52 @@ pub fn apply_triage_to_diags(
         validate_triage_state(&decision.state)?;
         decisions.insert(decision.fingerprint.as_str(), decision);
     }
+    let mut suppressions = HashMap::new();
     for rule in &file.suppression_rules {
         validate_triage_state(&rule.state)?;
+        if rule.by == "fingerprint" {
+            suppressions.entry(rule.value.as_str()).or_insert(rule);
+        }
     }
 
     let mut summary = TriageApplySummary::default();
     for d in findings {
-        let portable_fp = compute_portable_fingerprint(d, scan_root);
-        if let Some(decision) = decisions.get(portable_fp.as_str()) {
-            d.triage_state = decision.state.clone();
-            d.triage_note = decision.note.clone();
-            summary.decisions_applied += 1;
-        } else if let Some(rule) = file
-            .suppression_rules
-            .iter()
-            .find(|rule| suppression_rule_matches(rule, d, scan_root, &portable_fp))
-        {
-            d.triage_state = rule.state.clone();
-            d.triage_note = rule.note.clone();
-            summary.suppression_rules_applied += 1;
+        let local = (!suppressions.is_empty()).then(|| TriageKeys::local(d));
+        let mut note = None;
+        let review = TriageKeys::portable_read_keys(d, scan_root)
+            .enumerate()
+            .find_map(|(index, (key, windows))| {
+                let key = key.as_str();
+                let windows = windows.as_deref();
+                note = note
+                    .or_else(|| file.notes.get(key))
+                    .or_else(|| file.notes.get(windows?));
+                if let Some(decision) = decisions.get(key).or_else(|| decisions.get(windows?)) {
+                    summary.decisions_applied += 1;
+                    return Some((&decision.state, &decision.note));
+                }
+                // Accept local keys from hand-written files and older exports.
+                let rule = suppressions
+                    .get(key)
+                    .or_else(|| suppressions.get(windows?))
+                    .or_else(|| suppressions.get(local.as_ref()?.iter().nth(index)?))?;
+                summary.suppression_rules_applied += 1;
+                Some((&rule.state, &rule.note))
+            })
+            .or_else(|| {
+                let path = relative_path(d, scan_root);
+                let rule = file
+                    .suppression_rules
+                    .iter()
+                    .find(|rule| suppression_rule_matches(rule, d, &path))?;
+                summary.suppression_rules_applied += 1;
+                Some((&rule.state, &rule.note))
+            });
+        if let Some((state, reason)) = review {
+            d.triage_state.clone_from(state);
+            d.triage_note.clone_from(reason);
         }
-
-        if let Some(note) = file.notes.get(&portable_fp) {
+        if let Some(note) = note {
             d.triage_note.clone_from(note);
         }
         if is_terminal_triage_state(&d.triage_state) {
@@ -334,59 +346,93 @@ pub fn export_triage(
     scan_root: &Path,
 ) -> Result<TriageFile, String> {
     let idx = Indexer::from_pool("_triage", pool).map_err(|e| e.to_string())?;
-    export_triage_from_index(&idx, findings, scan_root)
+    export_triage_from_index(&idx, findings, scan_root, None)
 }
 
-fn export_triage_from_index(
+fn export_triage_from_index<'a>(
     idx: &Indexer,
-    findings: &[Diag],
+    findings: impl IntoIterator<Item = &'a Diag>,
     scan_root: &Path,
+    previous: Option<TriageFile>,
 ) -> Result<TriageFile, String> {
-    let triage_map = idx.get_all_triage_states().map_err(|e| e.to_string())?;
+    let mut triage_map = idx.get_all_triage_states().map_err(|e| e.to_string())?;
     let suppression_rules = idx.get_suppression_rules().map_err(|e| e.to_string())?;
     let notes = idx
         .portable_triage_notes(scan_root)
         .map_err(|e| e.to_string())?;
 
-    // Build local_fingerprint → portable_fingerprint + metadata
-    let mut decisions = Vec::new();
-    for d in findings {
-        let local_fp = crate::server::models::compute_fingerprint(d);
-        if let Some((state, note, _)) = triage_map.get(&local_fp) {
-            // An explicit open decision can reopen a finding or clear a previously
-            // synced note. Keep it so imports also apply those edits.
-            let portable_fp = compute_portable_fingerprint(d, scan_root);
-            let rel_path = d
-                .path
-                .strip_prefix(scan_root.to_string_lossy().as_ref())
-                .unwrap_or(&d.path)
-                .trim_start_matches('/')
-                .to_string();
-            decisions.push(TriageDecision {
-                fingerprint: portable_fp,
-                state: state.clone(),
-                note: note.clone(),
-                rule_id: d.id.clone(),
-                path: rel_path,
-            });
+    // A different review mode or file selection can omit previously reviewed
+    // sites. Keep those decisions until a database entry supersedes them.
+    let mut earlier = BTreeMap::new();
+    let mut earlier_notes = BTreeMap::new();
+    if let Some(file) = previous {
+        for decision in file.decisions {
+            earlier.insert(decision.fingerprint.clone(), decision);
         }
+        earlier_notes = file.notes;
     }
 
-    // Export suppression rules (skip fingerprint-based ones since those are local)
+    // Build local_fingerprint → portable_fingerprint + metadata
+    let mut decisions = Vec::new();
+    let mut portable_suppressions: HashMap<_, _> = suppression_rules
+        .iter()
+        .filter(|rule| rule.suppress_by == "fingerprint")
+        .map(|rule| (&rule.match_value, None))
+        .collect();
+    for d in findings {
+        if triage_map.is_empty() && portable_suppressions.is_empty() {
+            break;
+        }
+        let local = TriageKeys::local(d).into_keys();
+        for (local_fp, (portable_fp, windows)) in
+            local.zip(TriageKeys::portable_read_keys(d, scan_root))
+        {
+            if let Some(value) = portable_suppressions.get_mut(&local_fp)
+                && crate::advisory::is_performance_rule(&d.id)
+            {
+                *value = Some(portable_fp.clone());
+            }
+            // A legacy key may match many sites. Export each decision once.
+            if let Some((state, note, _)) = triage_map.remove(&local_fp) {
+                // An explicit open decision can reopen a finding or clear a previously
+                // synced note. Keep it so imports also apply those edits.
+                for key in std::iter::once(&portable_fp).chain(windows.as_ref()) {
+                    earlier.remove(key);
+                    earlier_notes.remove(key);
+                }
+                decisions.push(TriageDecision {
+                    fingerprint: portable_fp,
+                    state,
+                    note,
+                    rule_id: d.id.clone(),
+                    path: relative_path(d, scan_root).into_owned(),
+                });
+            }
+        }
+    }
+    decisions.extend(earlier.into_values());
+    earlier_notes.extend(notes);
+
+    // Only export fingerprint suppressions with a known portable equivalent.
     let rules = suppression_rules
         .iter()
-        .filter(|r| r.suppress_by != "fingerprint")
-        .map(|r| TriageSuppressionRule {
-            by: r.suppress_by.clone(),
-            value: r.match_value.clone(),
-            state: r.state.clone(),
-            note: r.note.clone(),
+        .filter_map(|r| {
+            Some(TriageSuppressionRule {
+                by: r.suppress_by.clone(),
+                value: if r.suppress_by == "fingerprint" {
+                    portable_suppressions.remove(&r.match_value)??
+                } else {
+                    r.match_value.clone()
+                },
+                state: r.state.clone(),
+                note: r.note.clone(),
+            })
         })
         .collect();
 
     Ok(TriageFile {
         version: 1,
-        notes,
+        notes: earlier_notes,
         decisions,
         suppression_rules: rules,
     })
@@ -407,9 +453,15 @@ pub fn import_triage(
     // Build portable_fingerprint → local_fingerprint map
     let mut portable_to_local = HashMap::new();
     for d in findings {
-        let portable_fp = compute_portable_fingerprint(d, scan_root);
-        let local_fp = crate::server::models::compute_fingerprint(d);
-        portable_to_local.insert(portable_fp, (local_fp, d));
+        let local = TriageKeys::local(d).into_keys();
+        for (local_fp, (portable_fp, windows)) in
+            local.zip(TriageKeys::portable_read_keys(d, scan_root))
+        {
+            if let Some(key) = windows {
+                portable_to_local.insert(key, (local_fp.clone(), d));
+            }
+            portable_to_local.insert(portable_fp, (local_fp, d));
+        }
     }
 
     let mut applied = 0;
@@ -427,7 +479,13 @@ pub fn import_triage(
     // Import suppression rules
     for rule in &file.suppression_rules {
         validate_triage_state(&rule.state)?;
-        idx.add_suppression_rule(&rule.by, &rule.value, &rule.state, &rule.note)
+        let mut value = &rule.value;
+        if rule.by == "fingerprint"
+            && let Some((local_fp, _)) = portable_to_local.get(value)
+        {
+            value = local_fp;
+        }
+        idx.add_suppression_rule(&rule.by, value, &rule.state, &rule.note)
             .map_err(|e| e.to_string())?;
     }
 
@@ -463,16 +521,17 @@ pub fn sync_to_file(
     save_current_triage(pool, findings, scan_root).map(|_| ())
 }
 
-pub(super) fn save_current_triage(
+pub(super) fn save_current_triage<'a>(
     pool: &Pool<SqliteConnectionManager>,
-    findings: &[Diag],
+    findings: impl IntoIterator<Item = &'a Diag>,
     scan_root: &Path,
 ) -> Result<TriageFile, String> {
     let idx = Indexer::from_pool("_triage", pool).map_err(|e| e.to_string())?;
     // Serialize the read and file write with other writers so a slower export
     // cannot overwrite a newer review with an older snapshot.
     let tx = idx.begin_triage_write().map_err(|e| e.to_string())?;
-    let file = export_triage_from_index(&idx, findings, scan_root)?;
+    let previous = load_triage_file_checked(scan_root)?;
+    let file = export_triage_from_index(&idx, findings, scan_root, previous)?;
     save_triage_file(scan_root, &file)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(file)

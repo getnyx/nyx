@@ -21,18 +21,109 @@ pub(super) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec
     if lang != "rust" || !bytes.windows(5).any(|word| word == b"async") {
         return Vec::new();
     }
-    let mut scanner = Scanner {
+    let mut findings = BTreeMap::new();
+    Scanner::run(
+        root,
         bytes,
-        path,
-        scopes: HashMap::new(),
-        findings: BTreeMap::new(),
-        break_targets: Vec::new(),
-        helpers: Vec::new(),
-        returned: None,
+        Output::Direct {
+            path,
+            findings: &mut findings,
+        },
+    );
+    findings.into_values().collect()
+}
+
+/// Only fold configuration predicates with a target-independent answer.
+/// Attributes are siblings of statements and items in the Rust syntax tree.
+/// Keep direct diagnostics and helper edges on the same execution paths.
+pub(crate) fn disabled_by_cfg(mut node: Node<'_>, bytes: &[u8]) -> bool {
+    let compact = |n: Node<'_>| {
+        if n.end_byte() - n.start_byte() > 128 {
+            return String::new();
+        }
+        n.utf8_text(bytes)
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .collect::<String>()
     };
-    scanner.index_scopes(root, 0);
-    scanner.eval(root, &mut State::default(), false, 0);
-    scanner.findings.into_values().collect()
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "block" | "source_file" | "declaration_list") {
+            let mut before = node.prev_named_sibling();
+            while let Some(attr) = before {
+                if attr.kind() == "attribute_item" {
+                    if matches!(
+                        compact(attr).as_str(),
+                        "#[cfg(any())]" | "#[cfg(not(all()))]"
+                    ) {
+                        return true;
+                    }
+                } else if !attr.is_extra() {
+                    break;
+                }
+                before = attr.prev_named_sibling();
+            }
+        }
+        if matches!(parent.kind(), "if_expression" | "while_expression")
+            && let Some(test) = parent.child_by_field_name("condition")
+            && node != test
+        {
+            let then_branch = parent
+                .child_by_field_name("consequence")
+                .or_else(|| parent.child_by_field_name("body"))
+                == Some(node);
+            let disabled = match compact(unparenthesized(test)).as_str() {
+                "cfg!(any())" | "!cfg!(all())" | "cfg!(not(all()))" => then_branch,
+                "cfg!(all())" | "!cfg!(any())" | "cfg!(not(any()))" => !then_branch,
+                _ => false,
+            };
+            if disabled {
+                return true;
+            }
+        }
+        node = parent;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum BlockingKind {
+    File,
+    Http,
+    Sleep,
+    Park,
+    Join,
+    Channel,
+    Lock,
+}
+
+/// Blocking calls executed by synchronous functions on the current syntax tree.
+/// The project pass decides whether an async driver reaches each function.
+#[derive(Default)]
+pub(crate) struct BlockingSites(HashMap<usize, BlockingKind>);
+
+impl BlockingSites {
+    pub(crate) fn collect(root: Node<'_>, bytes: &[u8]) -> Self {
+        let mut sites = Self::default();
+        // Even aliases need the source path or method name somewhere in this file.
+        if std::str::from_utf8(bytes).is_ok_and(|source| {
+            source.contains("thread") || source.contains("fs") || source.contains("blocking")
+        }) {
+            Scanner::run(root, bytes, Output::Helpers(&mut sites));
+        }
+        sites
+    }
+
+    pub(crate) fn get(&self, node: Node<'_>) -> Option<BlockingKind> {
+        self.0.get(&node.id()).copied()
+    }
+}
+
+enum Output<'src> {
+    Direct {
+        path: &'src Path,
+        findings: &'src mut BTreeMap<(usize, &'static str), Diag>,
+    },
+    Helpers(&'src mut BlockingSites),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +183,8 @@ enum Receiver<'tree> {
 enum BlockingReceiver {
     Thread,
     ScopedThread,
+    HttpClient,
+    RequestBuilder,
     OneshotReceiver,
     BoundedSender,
     BoundedReceiver,
@@ -103,6 +196,8 @@ impl BlockingReceiver {
         [
             Self::Thread,
             Self::ScopedThread,
+            Self::HttpClient,
+            Self::RequestBuilder,
             Self::OneshotReceiver,
             Self::BoundedSender,
             Self::BoundedReceiver,
@@ -116,6 +211,8 @@ impl BlockingReceiver {
         match self {
             Self::Thread => "std::thread::JoinHandle",
             Self::ScopedThread => "std::thread::ScopedJoinHandle",
+            Self::HttpClient => "reqwest::blocking::Client",
+            Self::RequestBuilder => "reqwest::blocking::RequestBuilder",
             Self::OneshotReceiver => "tokio::sync::oneshot::Receiver",
             Self::BoundedSender => "tokio::sync::mpsc::Sender",
             Self::BoundedReceiver => "tokio::sync::mpsc::Receiver",
@@ -126,11 +223,30 @@ impl BlockingReceiver {
     fn blocks(self, method: &str) -> bool {
         match self {
             Self::Thread | Self::ScopedThread => method == "join",
+            Self::HttpClient => method == "execute",
+            Self::RequestBuilder => method == "send",
             Self::OneshotReceiver => method == "blocking_recv",
             Self::BoundedSender => method == "blocking_send",
             Self::BoundedReceiver | Self::UnboundedReceiver => {
                 matches!(method, "blocking_recv" | "blocking_recv_many")
             }
+        }
+    }
+
+    // Creating and configuring a request does not perform network I/O.
+    fn result(self, method: &str) -> Option<Self> {
+        match (self, method) {
+            (Self::HttpClient, "new" | "default") => Some(Self::HttpClient),
+            (
+                Self::HttpClient,
+                "request" | "get" | "post" | "put" | "patch" | "delete" | "head",
+            )
+            | (
+                Self::RequestBuilder,
+                "query" | "header" | "headers" | "basic_auth" | "bearer_auth" | "timeout" | "body"
+                | "json" | "form" | "multipart" | "version",
+            ) => Some(Self::RequestBuilder),
+            _ => None,
         }
     }
 }
@@ -1078,22 +1194,52 @@ impl<'src, 'tree> BreakTarget<'src, 'tree> {
 
 struct Scanner<'src, 'tree> {
     bytes: &'src [u8],
-    path: &'src Path,
+    output: Output<'src>,
     scopes: HashMap<usize, Scope<'src, 'tree>>,
-    findings: BTreeMap<(usize, &'static str), Diag>,
     break_targets: Vec<BreakTarget<'src, 'tree>>,
     helpers: Vec<Node<'tree>>,
     returned: Option<ReturnTarget<'src, 'tree>>,
 }
 
 impl<'src, 'tree> Scanner<'src, 'tree> {
+    fn run(root: Node<'tree>, bytes: &'src [u8], output: Output<'src>) {
+        let mut scanner = Self {
+            bytes,
+            output,
+            scopes: HashMap::new(),
+            break_targets: Vec::new(),
+            helpers: Vec::new(),
+            returned: None,
+        };
+        let mut functions = Vec::new();
+        scanner.index_scopes(root, 0, &mut functions);
+        match scanner.output {
+            Output::Direct { .. } => {
+                scanner.eval(root, &mut State::default(), false, 0);
+            }
+            Output::Helpers(_) => {
+                // Visit even local functions declared inside async bodies, but
+                // never attribute a deferred closure or future to its creator.
+                for function in functions {
+                    scanner.eval_body(function, &State::default(), 0);
+                }
+            }
+        }
+    }
+
     fn text(&self, node: Node<'_>) -> &'src str {
         node.utf8_text(self.bytes).unwrap_or_default()
     }
 
-    fn index_scopes(&mut self, node: Node<'tree>, depth: usize) {
+    fn index_scopes(&mut self, node: Node<'tree>, depth: usize, functions: &mut Vec<Node<'tree>>) {
         if depth >= MAX_DEPTH {
             return;
+        }
+        if matches!(self.output, Output::Helpers(_))
+            && node.kind() == "function_item"
+            && !is_async_body(node)
+        {
+            functions.push(node);
         }
         if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
             let mut scope = Scope {
@@ -1101,7 +1247,11 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
                 items: HashMap::new(),
             };
             for child in children(node) {
-                if matches!(
+                if child.kind() == "extern_crate_declaration"
+                    && let Some(alias) = child.child_by_field_name("alias")
+                {
+                    scope.items.insert(self.text(alias), child);
+                } else if matches!(
                     child.kind(),
                     "mod_item"
                         | "struct_item"
@@ -1121,7 +1271,7 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
             }
         }
         for child in children(node) {
-            self.index_scopes(child, depth + 1);
+            self.index_scopes(child, depth + 1, functions);
         }
     }
 
@@ -1193,7 +1343,13 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
             return None;
         }
         if let Some((imported, scope)) = imported {
-            if self.lexical_import(scope, head, imported).is_some() {
+            // A local module or another import can supply a lookalike path
+            // even when its definitions are in a different file.
+            let root = imported.split("::").next()?;
+            let (item, alias) = self.lookup(scope, root);
+            if (item.is_some() || alias.is_some_and(|(name, _)| name != root))
+                && !self.absolute_import(scope, head)
+            {
                 return None;
             }
             return Some(if rest.is_empty() {
@@ -1206,6 +1362,11 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
     }
 
     fn local_item(&self, node: Node<'tree>) -> Option<Node<'tree>> {
+        // Helper sites are local to their function. The project pass handles
+        // all interprocedural propagation, including same-file calls.
+        let Output::Direct { path: file, .. } = &self.output else {
+            return None;
+        };
         let mut path = String::new();
         self.path_segments(node, &mut path, 0)?;
         let mut segments = path.split("::");
@@ -1222,7 +1383,7 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
                 let parent = module.parent()?.parent()?;
                 *self.scopes.get(&parent.id())?.items.get(segments.next()?)?
             }
-            "crate" if matches!(self.path.file_name()?.to_str()?, "lib.rs" | "main.rs") => {
+            "crate" if matches!(file.file_name()?.to_str()?, "lib.rs" | "main.rs") => {
                 let root = std::iter::successors(Some(module), |node| node.parent()).last()?;
                 *self.scopes.get(&root.id())?.items.get(segments.next()?)?
             }
@@ -1254,17 +1415,20 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
     fn lexical_import(&self, scope: Node<'tree>, alias: &str, import: &str) -> Option<Node<'tree>> {
         let (head, path) = import.split_once("::")?;
         let mut item = self.lookup(scope, head).0?;
-        if children(scope)
-            .filter(|node| node.kind() == "use_declaration")
-            .filter_map(|node| node.child_by_field_name("argument"))
-            .any(|node| self.absolute_import_alias(node, alias, None, 0))
-        {
+        if self.absolute_import(scope, alias) {
             return None;
         }
         for name in path.split("::") {
             item = self.module_item(item, name)?;
         }
         Some(item)
+    }
+
+    fn absolute_import(&self, scope: Node<'tree>, alias: &str) -> bool {
+        children(scope)
+            .filter(|node| node.kind() == "use_declaration")
+            .filter_map(|node| node.child_by_field_name("argument"))
+            .any(|node| self.absolute_import_alias(node, alias, None, 0))
     }
 
     fn absolute_import_alias(
@@ -1523,20 +1687,54 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
         value
     }
 
-    fn emit(&mut self, site: Node<'tree>, id: &'static str, message: String) {
+    fn emit(
+        &mut self,
+        site: Node<'tree>,
+        id: &'static str,
+        message: String,
+        lock_origin_line: Option<usize>,
+    ) {
+        let Output::Direct { path, findings } = &mut self.output else {
+            return;
+        };
+        if disabled_by_cfg(site, self.bytes) {
+            return;
+        }
         let point = site.start_position();
-        self.findings
-            .entry((site.start_byte(), id))
-            .or_insert_with(|| {
-                diagnostic(
-                    self.path,
-                    point.row + 1,
-                    point.column + 1,
-                    id,
-                    Confidence::High,
-                    message,
-                )
-            });
+        findings.entry((site.start_byte(), id)).or_insert_with(|| {
+            let mut diag = diagnostic(
+                path,
+                point.row + 1,
+                point.column + 1,
+                id,
+                Confidence::High,
+                message,
+            );
+            if let Some(line) = lock_origin_line {
+                diag.evidence = Some(crate::evidence::Evidence {
+                    lock_origin_line: Some(line),
+                    ..Default::default()
+                });
+            }
+            diag
+        });
+    }
+
+    fn blocking(
+        &mut self,
+        state: &State<'src, 'tree>,
+        call: Node<'tree>,
+        site: Node<'tree>,
+        kind: BlockingKind,
+        message: impl FnOnce() -> String,
+    ) {
+        match &mut self.output {
+            Output::Helpers(sites) => {
+                sites.0.insert(call.id(), kind);
+            }
+            Output::Direct { .. } if state.is_async => self.emit(site, BLOCKING, message(), None),
+            Output::Direct { .. } => {}
+        }
     }
 
     fn field_projection(&self, field: Node<'tree>) -> Projection<'src> {
@@ -1752,7 +1950,9 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
         match node.kind() {
             "block" => self.eval_block(node, state, take, depth),
             "function_item" | "closure_expression" | "async_block" => {
-                self.eval_body(node, state, depth);
+                if matches!(self.output, Output::Direct { .. }) {
+                    self.eval_body(node, state, depth);
+                }
                 Value::default()
             }
             "identifier" | "self" => {
@@ -1887,7 +2087,7 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
                     self.emit(site, HOLDING_LOCK, format!(
                         "A synchronous lock guard from `{}` {origin} line {} can remain live across this await. Release the guard before suspending.",
                         guard.lock_path, guard.site.start_position().row + 1
-                    ));
+                    ), Some(guard.site.start_position().row + 1));
                 }
                 Value::default()
             }
@@ -2092,18 +2292,12 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
 
     fn eval_body(&mut self, node: Node<'tree>, outer: &State<'src, 'tree>, depth: usize) {
         let is_function = node.kind() == "function_item";
-        let is_async = match node.kind() {
-            "async_block" => true,
-            "closure_expression" => child_kind(node, "async").is_some(),
-            _ => child_kind(node, "function_modifiers")
-                .is_some_and(|modifiers| child_kind(modifiers, "async").is_some()),
-        };
         let mut state = if is_function {
             State::default()
         } else {
             outer.clone()
         };
-        state.is_async = is_async;
+        state.is_async = is_async_body(node);
         state.temporaries.clear();
         // An independent future or closure has its own capture and drop scopes.
         // Only copy receiver type facts into it without capture analysis.
@@ -2475,16 +2669,25 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
             }),
         };
         if let Some((receiver, method)) = blocking_method
-            && state.is_async
             && receiver.blocks(method)
         {
-            self.emit(
+            self.blocking(
+                state,
+                node,
                 function.child_by_field_name("field").unwrap_or(function),
-                BLOCKING,
-                format!(
-                    "`{}::{method}` uses synchronous blocking in async execution.",
-                    receiver.path()
-                ),
+                match receiver {
+                    BlockingReceiver::Thread | BlockingReceiver::ScopedThread => BlockingKind::Join,
+                    BlockingReceiver::HttpClient | BlockingReceiver::RequestBuilder => {
+                        BlockingKind::Http
+                    }
+                    _ => BlockingKind::Channel,
+                },
+                || {
+                    format!(
+                        "`{}::{method}` uses synchronous blocking in async execution.",
+                        receiver.path()
+                    )
+                },
             );
         }
         let lock_method = if let (Some(Receiver::Lock(lock)), Some(method)) =
@@ -2496,15 +2699,13 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
                 .and_then(|(owner, method)| LockType::from_path(owner).map(|lock| (lock, method)))
         };
         if let Some((lock, method)) = lock_method {
-            if state.is_async && lock.explicitly_blocks(method) {
-                self.emit(
-                    node,
-                    BLOCKING,
+            if lock.explicitly_blocks(method) {
+                self.blocking(state, node, node, BlockingKind::Lock, || {
                     format!(
                         "`{}::{method}` uses synchronous blocking in async execution.",
                         lock.path()
-                    ),
-                );
+                    )
+                });
             }
             if lock.returns_sync_guard(method) {
                 let guard = Guard {
@@ -2532,12 +2733,12 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
                 };
             }
         }
-        if let Some(path) = resolved.filter(|path| state.is_async && blocking_function(path)) {
-            self.emit(
-                node,
-                BLOCKING,
-                format!("`{path}` can block the thread running this async code."),
-            );
+        if let Some(path) = resolved
+            && let Some(kind) = blocking_function(path)
+        {
+            self.blocking(state, node, node, kind, || {
+                format!("`{path}` can block the thread running this async code.")
+            });
         }
         if has_tracked_argument
             && let Some(local) = local.filter(|item| item.kind() == "struct_item")
@@ -2581,7 +2782,9 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
             _ if method_call && matches!(method_name, Some("clone" | "as_ref" | "borrow")) => {
                 receiver.receiver
             }
-            _ => None,
+            _ => blocking_method
+                .and_then(|(receiver, method)| receiver.result(method))
+                .map(Receiver::Blocking),
         };
         let guards = if let Some((_, value)) = effect {
             value
@@ -2763,11 +2966,7 @@ impl<'src, 'tree> Scanner<'src, 'tree> {
         caller: &mut State<'src, 'tree>,
         depth: usize,
     ) -> Option<Value<'src, 'tree>> {
-        if self.helpers.len() >= 8
-            || self.helpers.contains(&function)
-            || child_kind(function, "function_modifiers")
-                .is_some_and(|modifiers| child_kind(modifiers, "async").is_some())
-        {
+        if self.helpers.len() >= 8 || self.helpers.contains(&function) || is_async_body(function) {
             return None;
         }
         let parameters = function.child_by_field_name("parameters")?;
@@ -3302,6 +3501,15 @@ fn child_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     })
 }
 
+fn is_async_body(node: Node<'_>) -> bool {
+    match node.kind() {
+        "async_block" => true,
+        "closure_expression" => child_kind(node, "async").is_some(),
+        _ => child_kind(node, "function_modifiers")
+            .is_some_and(|modifiers| child_kind(modifiers, "async").is_some()),
+    }
+}
+
 fn first(node: Node<'_>) -> Option<Node<'_>> {
     children(node).find(|child| !child.is_extra())
 }
@@ -3483,28 +3691,28 @@ fn container_method<'src, 'tree>(
     Some((true, value))
 }
 
-fn blocking_function(path: &str) -> bool {
-    matches!(
-        path,
-        "std::thread::sleep"
-            | "std::thread::park"
-            | "std::thread::park_timeout"
-            | "std::fs::read"
-            | "std::fs::read_to_string"
-            | "std::fs::write"
-            | "std::fs::copy"
-            | "std::fs::read_dir"
-            | "std::fs::File::open"
-            | "std::fs::File::create"
-            | "std::fs::File::create_new"
-    )
+fn blocking_function(path: &str) -> Option<BlockingKind> {
+    Some(match path {
+        "std::thread::sleep" => BlockingKind::Sleep,
+        "std::thread::park" | "std::thread::park_timeout" => BlockingKind::Park,
+        "std::fs::read"
+        | "std::fs::read_to_string"
+        | "std::fs::write"
+        | "std::fs::copy"
+        | "std::fs::read_dir"
+        | "std::fs::File::open"
+        | "std::fs::File::create"
+        | "std::fs::File::create_new" => BlockingKind::File,
+        "reqwest::blocking::get" => BlockingKind::Http,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn findings(src: &str) -> Vec<Diag> {
+    fn parse(src: &str) -> tree_sitter::Tree {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -3515,12 +3723,33 @@ mod tests {
             "{}",
             tree.root_node().to_sexp()
         );
+        tree
+    }
+
+    fn findings(src: &str) -> Vec<Diag> {
+        let tree = parse(src);
         scan(
             tree.root_node(),
             src.as_bytes(),
             Path::new("src/lib.rs"),
             "rust",
         )
+    }
+
+    fn helper_calls(src: &str) -> Vec<&str> {
+        let tree = parse(src);
+        let sites = BlockingSites::collect(tree.root_node(), src.as_bytes());
+        let mut nodes = vec![tree.root_node()];
+        let mut calls = Vec::new();
+        while let Some(node) = nodes.pop() {
+            nodes.extend(children(node));
+            if sites.get(node).is_some() {
+                assert_eq!(node.kind(), "call_expression");
+                calls.push(&src[node.byte_range()]);
+            }
+        }
+        calls.reverse();
+        calls
     }
 
     fn assert_marked(src: &str) {
@@ -3567,6 +3796,7 @@ impl Shared {
         assert_marked(src);
         let first = &findings(src)[0];
         assert_eq!(first.col, 17);
+        assert_eq!(first.evidence.as_ref().unwrap().lock_origin_line, Some(5));
         assert!(
             first
                 .message
@@ -5049,6 +5279,127 @@ async fn run(lock: &Mutex<u32>) {
 }
 "#,
         );
+    }
+
+    #[test]
+    fn helper_sites_keep_exact_blocking_calls_in_synchronous_files() {
+        let src = r#"
+use std::{fs as disk, thread::{self, sleep as pause}};
+fn load(path: &str, lock: &tokio::sync::Mutex<()>) {
+    pause(duration());
+    disk::read_to_string(path).unwrap();
+    thread::spawn(|| pause(duration())).join().unwrap();
+    let (_, mut rx) = tokio::sync::mpsc::channel::<u8>(1);
+    rx.blocking_recv().unwrap();
+    lock.blocking_lock();
+    if false { disk::read(path); }
+    return;
+    thread::park();
+}
+"#;
+        assert_eq!(
+            helper_calls(src),
+            [
+                "pause(duration())",
+                "disk::read_to_string(path)",
+                "thread::spawn(|| pause(duration())).join()",
+                "rx.blocking_recv()",
+                "lock.blocking_lock()",
+            ]
+        );
+        assert_marked(src);
+    }
+
+    #[test]
+    fn helper_sites_exclude_shadowed_calls_and_independent_execution_contexts() {
+        let src = r#"
+use std::thread::sleep;
+fn helper() {
+    let deferred = || sleep(duration());
+    let future = async { sleep(duration()); }; // blocking
+    tokio::task::spawn_blocking(move || std::fs::read(path));
+    tokio::task::block_in_place(|| sleep(duration()));
+    let sleep = other;
+    sleep(duration());
+}
+fn shadow(sleep: fn(Duration)) {
+    sleep(duration());
+    mod std { pub mod fs { pub fn read(_: &str) {} } }
+    std::fs::read(path);
+    ::std::fs::read(path);
+}
+async fn driver() {
+    fn local() { std::thread::park(); }
+    sleep(duration()); // blocking
+    tokio::time::sleep(duration()).await;
+    local();
+}
+"#;
+        assert_eq!(
+            helper_calls(src),
+            ["::std::fs::read(path)", "std::thread::park()"]
+        );
+        assert_marked(src);
+    }
+
+    #[test]
+    fn distinguishes_shadowed_crate_imports_from_absolute_imports() {
+        let src = r#"
+use crate::fake as reqwest;
+use reqwest::blocking::get as mock;
+use ::reqwest::blocking::get as real;
+fn load() {
+    mock(url);
+    real(url);
+}
+mod adapters {
+    extern crate mock_http as reqwest;
+    fn download() { reqwest::blocking::get(url); }
+}
+async fn driver() {
+    mock(url);
+    real(url); // blocking
+}
+"#;
+        assert_eq!(helper_calls(src), ["real(url)"]);
+        assert_marked(src);
+    }
+
+    #[test]
+    fn blocking_http_requires_a_resolved_executed_request() {
+        let src = r#"
+use reqwest::blocking::{get as fetch, Client as Http};
+fn download(client: &Http, url: &str) {
+    fetch(url).unwrap();
+    let request = client.get(url).query(&params);
+    request.header("name", "value").send().unwrap();
+    Http::new().post(url).body(payload).send();
+    client.execute(req);
+    client.get(url).build();
+    reqwest::Client::new().get(url).send();
+    let client = custom();
+    client.get(url).send();
+    { use crate::fake as reqwest; reqwest::blocking::get(url); }
+}
+async fn driver(url: &str) {
+    reqwest::blocking::get(url); // blocking
+    Http::default().get(url).send(); // blocking
+    Http::default().get(url);
+    reqwest::get(url).await;
+    reqwest::Client::new().get(url).send().await;
+    tokio::task::spawn_blocking(|| fetch(url)).await;
+}
+"#;
+        assert_eq!(
+            helper_calls(src),
+            [
+                "fetch(url)",
+                r#"request.header("name", "value").send()"#,
+                "Http::new().post(url).body(payload).send()",
+                "client.execute(req)",
+            ]
+        );
+        assert_marked(src);
     }
 
     #[test]

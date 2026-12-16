@@ -402,6 +402,19 @@ pub struct FuncSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub postgres_queries: Vec<PostgresQuerySite>,
 
+    /// Definition byte range retained for sampled CPU profiles, including
+    /// functions with no structural performance findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_span: Option<(u32, u32)>,
+
+    /// Pass-1 performance facts, absent when extraction was skipped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::performance::storage"
+    )]
+    pub performance: Option<std::sync::Arc<crate::performance::FunctionFacts>>,
+
     // ── Identity discriminators ──────────────────────────────────────────
     /// Enclosing container path (class / impl / module / outer function),
     /// segments joined with `::`.  Empty for free top-level functions.
@@ -418,14 +431,13 @@ pub struct FuncSummary {
     #[serde(default)]
     pub kind: FuncKind,
 
-    // ── Rust-specific module-resolution metadata ────────────────────────
-    /// Crate-relative module path for this function's defining file
-    /// (e.g. `"auth::token"` for `src/auth/token.rs`). Only populated
-    /// when `lang == "rust"`. Used by the call graph to resolve
-    /// `use`-imported callees to their fully-qualified module.
-    ///
-    /// `None` for non-Rust files and for Rust files outside a recognised
-    /// `src/` tree (tests, examples, build scripts).
+    // ── Module-resolution metadata ──────────────────────────────────────
+    /// Rust's crate-relative module path for resolving imported callees
+    /// (e.g. `"auth::token"` for `src/auth/token.rs`). During Java
+    /// performance and database review, the declared package distinguishes
+    /// same-named classes, including those with only trivial methods.
+    /// PHP review records the namespace active at each declaration.
+    /// C and C++ review mark definitions with internal linkage as static.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_path: Option<String>,
 
@@ -588,6 +600,19 @@ pub struct FuncSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub postgres_queries: Vec<PostgresQuerySite>,
 
+    /// Definition byte range retained for sampled CPU profiles, including
+    /// functions with no structural performance findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_span: Option<(u32, u32)>,
+
+    /// Pass-1 performance facts, absent when extraction was skipped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::performance::storage"
+    )]
+    pub performance: Option<std::sync::Arc<crate::performance::FunctionFacts>>,
+
     // ── Identity discriminators ──────────────────────────────────────────
     /// Enclosing container path (class / impl / module / outer function),
     /// segments joined with `::`.  Empty for free top-level functions.
@@ -604,14 +629,13 @@ pub struct FuncSummary {
     #[serde(default)]
     pub kind: FuncKind,
 
-    // ── Rust-specific module-resolution metadata ────────────────────────
-    /// Crate-relative module path for this function's defining file
-    /// (e.g. `"auth::token"` for `src/auth/token.rs`). Only populated
-    /// when `lang == "rust"`. Used by the call graph to resolve
-    /// `use`-imported callees to their fully-qualified module.
-    ///
-    /// `None` for non-Rust files and for Rust files outside a recognised
-    /// `src/` tree (tests, examples, build scripts).
+    // ── Module-resolution metadata ──────────────────────────────────────
+    /// Rust's crate-relative module path for resolving imported callees
+    /// (e.g. `"auth::token"` for `src/auth/token.rs`). During Java
+    /// performance and database review, the declared package distinguishes
+    /// same-named classes, including those with only trivial methods.
+    /// PHP review records the namespace active at each declaration.
+    /// C and C++ review mark definitions with internal linkage as static.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_path: Option<String>,
 
@@ -1723,7 +1747,7 @@ impl GlobalSummaries {
         self.insert_reconciled(key, summary);
     }
 
-    fn insert_reconciled(&mut self, key: FuncKey, summary: FuncSummary) {
+    fn insert_reconciled(&mut self, key: FuncKey, mut summary: FuncSummary) {
         let lang = key.lang;
         let name = key.name.clone();
         let qualified = key.qualified_name();
@@ -1732,41 +1756,6 @@ impl GlobalSummaries {
         } else {
             None
         };
-
-        #[cfg(feature = "dynamic")]
-        self.by_key
-            .entry(key.clone())
-            .and_modify(|stored| {
-                let existing = stored.get_mut();
-                existing.source_caps |= summary.source_caps;
-                existing.sanitizer_caps |= summary.sanitizer_caps;
-                existing.sink_caps |= summary.sink_caps;
-                existing.propagates_taint |= summary.propagates_taint;
-                for &idx in &summary.propagating_params {
-                    if !existing.propagating_params.contains(&idx) {
-                        existing.propagating_params.push(idx);
-                    }
-                }
-                for &idx in &summary.tainted_sink_params {
-                    if !existing.tainted_sink_params.contains(&idx) {
-                        existing.tainted_sink_params.push(idx);
-                    }
-                }
-                union_param_sink_sites(&mut existing.param_to_sink, &summary.param_to_sink);
-                lifetime::merge_into(&mut existing.param_lifetimes, &summary.param_lifetimes);
-                for c in &summary.callees {
-                    if !existing.callees.iter().any(|e| {
-                        e.name == c.name
-                            && e.arity == c.arity
-                            && e.receiver == c.receiver
-                            && e.qualifier == c.qualifier
-                            && e.ordinal == c.ordinal
-                    }) {
-                        existing.callees.push(c.clone());
-                    }
-                }
-            })
-            .or_insert_with(|| Stored::new(summary));
 
         #[cfg(not(feature = "dynamic"))]
         for leaf in &summary.input_call_leaves {
@@ -1778,11 +1767,20 @@ impl GlobalSummaries {
         #[cfg(not(feature = "dynamic"))]
         self.record_leaf_callers(lang, &summary);
 
-        #[cfg(not(feature = "dynamic"))]
+        summary.performance = summary.performance.filter(|facts| facts.is_current());
         self.by_key
             .entry(key.clone())
             .and_modify(|stored| {
                 let existing = stored.get_mut();
+                // Each extraction is a complete snapshot. A later taint-only
+                // refinement has no snapshot and must leave pass 1 intact.
+                if let Some(span) = summary.cpu_span {
+                    existing.cpu_span = Some(span);
+                }
+                if let Some(facts) = summary.performance.take() {
+                    existing.performance = Some(facts);
+                }
+                #[cfg(not(feature = "dynamic"))]
                 for leaf in &summary.input_call_leaves {
                     if let Err(at) = existing.input_call_leaves.binary_search(leaf) {
                         existing.input_call_leaves.insert(at, leaf.clone());
@@ -3983,10 +3981,9 @@ impl std::fmt::Debug for GlobalSummaries {
 /// * **`param_names`**, agree when both sides are populated.  Legacy
 ///   summaries may persist with empty names; treating empty as "unknown"
 ///   avoids gratuitous splits while still catching real divergence.
-/// * **`module_path`**, Rust-only.  Agreed when both sides are `Some`.
+/// * **`module_path`** agrees when both sides are `Some`.
 ///   A missing module path on one side is legacy-compatible; two *distinct*
-///   `Some` values mean the two summaries belong to different crates'
-///   module trees.
+///   `Some` values identify different Rust modules or Java packages.
 pub(crate) fn summaries_compatible(a: &FuncSummary, b: &FuncSummary) -> bool {
     if a.param_count != b.param_count {
         return false;

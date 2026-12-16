@@ -91,6 +91,77 @@ fn engine_explanation_distinguishes_on_and_off_with_color_and_text() {
 }
 
 #[test]
+fn engine_explanation_resolves_performance_flags_and_eligible_checks() {
+    let home = tempfile::tempdir().unwrap();
+    let explain = |args: &[&str], expected: &str| {
+        let result = nyx(home.path())
+            .args(["scan", "--explain-engine"])
+            .args(args)
+            .env("CLICOLOR_FORCE", "0")
+            .assert()
+            .success()
+            .stderr("");
+        let output = String::from_utf8(result.get_output().stdout.clone()).unwrap();
+        assert!(
+            output.contains(&format!("{:<24} {expected}", "Performance review:")),
+            "{output}"
+        );
+        output
+    };
+
+    let auto = explain(&["--all", "--mode", "ast"], "auto");
+    assert!(auto.contains("perf.python.blocking_sleep"));
+    assert!(!auto.contains("perf.rust.redundant_buffer_clone"));
+    assert!(!auto.contains("perf.python.sync_http_in_async"));
+    assert!(!auto.contains("Cargo"));
+    assert!(!explain(&["--profile", "ci"], "auto").contains("perf."));
+
+    let output = nyx(home.path()).args(["config", "path"]).output().unwrap();
+    assert!(output.status.success());
+    let local =
+        Path::new(std::str::from_utf8(&output.stdout).unwrap().trim_end()).join("nyx.local");
+    fs::write(
+        &local,
+        "[analysis]\ndisabled_rules = [\"perf.python.blocking_sleep\"]\n",
+    )
+    .unwrap();
+    let filtered = explain(&[], "auto");
+    assert!(!filtered.contains("perf.python.blocking_sleep"));
+    assert!(!filtered.contains("perf.rust.redundant_buffer_clone"));
+
+    fs::write(&local, "[advisory]\nperformance = false\n").unwrap();
+    assert!(!explain(&["--all", "--profile", "full"], "off").contains("perf."));
+    assert!(explain(&["--performance"], "full").contains("Cargo"));
+    assert!(explain(&["--all-domains"], "full").contains("Cargo"));
+
+    fs::write(&local, "[advisory]\nperformance = true\n").unwrap();
+    assert!(!explain(&["--no-performance"], "off").contains("Cargo"));
+    let other_domains = explain(&["--no-performance", "--all-domains"], "off");
+    for label in ["Database review:", "Infrastructure review:", "API review:"] {
+        assert!(other_domains.contains(&format!("{label:<24} on")));
+    }
+    explain(&[], "full");
+}
+
+#[test]
+fn conflicting_performance_flags_are_rejected_in_either_order() {
+    let home = tempfile::tempdir().unwrap();
+    for flags in [
+        ["--performance", "--no-performance"],
+        ["--no-performance", "--performance"],
+    ] {
+        nyx(home.path())
+            .args(["scan", "--explain-engine"])
+            .args(flags)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("--performance"))
+            .stderr(predicate::str::contains("--no-performance"));
+    }
+}
+
+#[test]
 fn adaptive_summaries_are_enabled_and_cli_flags_override_config() {
     let home = tempfile::tempdir().unwrap();
     let check = |args: &[&str], expected: &str| {

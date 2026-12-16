@@ -17,6 +17,13 @@ pub struct ScanRecord {
     pub files_scanned: Option<i64>,
     pub files_skipped: Option<i64>,
     pub finding_count: Option<i64>,
+    /// Automatic advisories share the snapshot's index space but have their own count.
+    pub performance_count: Option<i64>,
+    pub performance_mode: Option<String>,
+    /// Comma-separated domain keys. Empty means explicitly off, NULL is legacy.
+    pub advisory_domains: Option<String>,
+    /// Compact measurements for scan detail only. Lists and legacy scans omit them.
+    pub cpu_profiles_json: Option<String>,
     pub findings_json: Option<String>,
     pub timing_json: Option<String>,
     pub error: Option<String>,
@@ -39,6 +46,10 @@ impl ScanRecord {
             findings_json: row.get(11)?,
             timing_json: row.get(12)?,
             error: row.get(13)?,
+            performance_count: row.get(14)?,
+            performance_mode: row.get(15)?,
+            cpu_profiles_json: row.get(16)?,
+            advisory_domains: row.get(17)?,
         })
     }
 }
@@ -49,8 +60,9 @@ impl Indexer {
         self.c().execute(
             "INSERT OR REPLACE INTO scans (id, status, scan_root, started_at, finished_at,
              duration_secs, engine_version, languages, files_scanned, files_skipped,
-             finding_count, findings_json, timing_json, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             finding_count, findings_json, timing_json, error, performance_count, performance_mode,
+             cpu_profiles_json, advisory_domains)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 record.id,
                 record.status,
@@ -66,6 +78,10 @@ impl Indexer {
                 record.findings_json,
                 record.timing_json,
                 record.error,
+                record.performance_count,
+                record.performance_mode,
+                record.cpu_profiles_json,
+                record.advisory_domains,
             ],
         )?;
         Ok(())
@@ -92,7 +108,9 @@ impl Indexer {
             finished_at,
             duration_secs,
             finding_count,
+            None,
             findings_json,
+            None,
             None,
             timing_json,
             error,
@@ -109,8 +127,10 @@ impl Indexer {
         finished_at: Option<&str>,
         duration_secs: Option<f64>,
         finding_count: Option<i64>,
+        performance_count: Option<i64>,
         findings_json: Option<&str>,
         fingerprints: Option<&[String]>,
+        cpu_profiles_json: Option<&str>,
         timing_json: Option<&str>,
         error: Option<&str>,
         files_scanned: Option<i64>,
@@ -121,7 +141,8 @@ impl Indexer {
         tx.execute(
             "UPDATE scans SET status = ?2, finished_at = ?3, duration_secs = ?4,
              finding_count = ?5, findings_json = ?6, timing_json = ?7, error = ?8,
-             files_scanned = ?9, files_skipped = ?10, languages = ?11
+             files_scanned = ?9, files_skipped = ?10, languages = ?11, performance_count = ?12,
+             cpu_profiles_json = ?13
              WHERE id = ?1",
             params![
                 id,
@@ -135,6 +156,8 @@ impl Indexer {
                 files_scanned,
                 files_skipped,
                 languages,
+                performance_count,
+                cpu_profiles_json,
             ],
         )?;
         tx.execute(
@@ -146,10 +169,9 @@ impl Indexer {
                 "INSERT INTO scan_finding_fingerprints(scan_id, finding_index, fingerprint)
                  VALUES (?1, ?2, ?3)",
             )?;
-            if fingerprints.is_empty() {
-                // Distinguish an indexed clean scan from a pre-index snapshot.
-                insert.execute(params![id, -1, ""])?;
-            }
+            // A negative position cannot be a finding. Mark site-aware indexes,
+            // including clean scans, without rewriting older snapshots.
+            insert.execute(params![id, -1, ""])?;
             for (index, fingerprint) in fingerprints.iter().enumerate() {
                 insert.execute(params![id, index as i64, fingerprint])?;
             }
@@ -165,13 +187,24 @@ impl Indexer {
             .query_row(
                 "SELECT id, status, scan_root, started_at, finished_at, duration_secs,
                  engine_version, languages, files_scanned, files_skipped, finding_count,
-                 findings_json, timing_json, error
+                 findings_json, timing_json, error, performance_count, performance_mode, cpu_profiles_json, advisory_domains
                  FROM scans WHERE id = ?1",
                 params![id],
                 ScanRecord::from_row,
             )
             .optional()?;
         Ok(result)
+    }
+
+    /// Read only aggregates for the exact historical snapshot. Finding detail
+    /// must not re-read the scanner's potentially large diagnostic array.
+    #[cfg(feature = "serve")]
+    pub(crate) fn cpu_profiles_for_scan(&self, root: &Path, id: &str) -> NyxResult<Option<String>> {
+        Ok(self.c().query_row(
+            "SELECT cpu_profiles_json FROM scans WHERE id = ?1 AND scan_root = ?2 AND status = 'completed'",
+            params![id, root.to_string_lossy()],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten())
     }
 
     /// Triage and suppression rows in a legacy database have no project column.
@@ -239,7 +272,8 @@ impl Indexer {
         let mut stmt = self.c().prepare(
             "SELECT id, status, scan_root, started_at, finished_at, duration_secs,
              engine_version, languages, files_scanned, files_skipped, finding_count,
-             CASE WHEN ?4 THEN findings_json END, timing_json, error
+             CASE WHEN ?4 THEN findings_json END, timing_json, error, performance_count, performance_mode,
+             NULL AS cpu_profiles_json, advisory_domains
              FROM scans WHERE (?2 IS NULL OR scan_root = ?2) AND (?3 IS NULL OR status = ?3)
              ORDER BY started_at DESC, rowid DESC LIMIT ?1",
         )?;

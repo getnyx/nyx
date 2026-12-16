@@ -45,6 +45,8 @@ nyx scan . --no-verify
 
 This runs the static checks and prints findings with their locations. The `--no-verify` flag skips runtime verification for this scan.
 
+Nyx flags direct blocking sleeps in Python async functions by default. These suggestions appear under **Performance** and leave CI thresholds unchanged. Use `nyx scan . --performance` for the [full review](docs/features/advisory-scans.md#application-performance), including repeated work across helpers, Rust buffer copies, saved Cargo reports and [sampled CPU profiles](docs/features/advisory-scans.md#measured-cpu-profiles). Use `--no-performance` to skip performance checks.
+
 ### Browser
 
 ```sh

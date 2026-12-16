@@ -23,7 +23,7 @@ input[type='checkbox'] {
 }
 
 .scans-table {
-  min-width: 940px;
+  min-width: 1076px;
   table-layout: fixed;
 }
 
@@ -42,6 +42,9 @@ input[type='checkbox'] {
 .scans-table .scan-duration-col,
 .scans-table .scan-findings-col {
   width: 108px;
+}
+.scans-table .scan-performance-col {
+  width: 136px;
 }
 
 .scans-table .scan-languages-col {

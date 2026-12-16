@@ -136,6 +136,9 @@ fn aggregate_findings(findings: &[Diag], root: &Path) -> WeightedAggregate {
     let mut high_units = 0.0;
     let mut weight_units = 0.0;
     for f in findings {
+        if f.category == FindingCategory::Performance {
+            continue;
+        }
         if f.category == FindingCategory::Quality
             || f.id.contains(".quality.")
             || f.id.starts_with("quality.")

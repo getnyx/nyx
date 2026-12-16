@@ -11,21 +11,94 @@ use tree_sitter::Node;
 const RULE: &str = "perf.django.query_in_loop";
 
 pub(crate) fn scan(root: Node<'_>, bytes: &[u8], path: &Path, lang: &str) -> Vec<Diag> {
-    if lang != "python"
-        || !bytes
-            .windows(7)
-            .any(|word| matches!(word, b"objects" | b"manager"))
-    {
+    if lang != "python" || !has_manager(bytes) {
         return Vec::new();
     }
 
-    let mut scan = Scan {
+    let mut findings = Vec::new();
+    Scan {
         bytes,
-        path,
-        findings: Vec::new(),
-    };
-    scan.visit(root, &mut Bindings::new(), 0);
-    scan.findings
+        output: Output::Diagnostics(path, &mut findings),
+    }
+    .visit(root, &mut Bindings::new(), 0);
+    findings
+}
+
+fn has_manager(bytes: &[u8]) -> bool {
+    bytes
+        .windows(7)
+        .any(|word| matches!(word, b"objects" | b"manager"))
+}
+
+/// QuerySet construction and execution can occur in different statements.
+/// Keep one link per operation, even when many aliases share a long chain.
+#[derive(Default)]
+pub(crate) struct ReadSites {
+    links: HashMap<usize, QueryLink>,
+}
+
+struct QueryLink {
+    span: std::ops::Range<usize>,
+    previous: Option<usize>,
+    executed: bool,
+}
+
+impl ReadSites {
+    pub(crate) fn collect(site: Node<'_>, bytes: &[u8]) -> Self {
+        let mut sites = Self::default();
+        if has_manager(bytes) && bytes.windows(6).any(|s| matches!(s, b"models" | b"django")) {
+            let mut root = site;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            Scan {
+                bytes,
+                output: Output::Reads(&mut sites),
+            }
+            .visit(root, &mut Bindings::new(), 0);
+        }
+        sites
+    }
+
+    fn record(&mut self, node: Node<'_>, previous: Option<usize>, executed: bool) {
+        if previous == Some(node.id()) {
+            // Direct iteration or a truth test evaluates the call itself.
+            if let Some(link) = self.links.get_mut(&node.id()) {
+                link.executed = true;
+            }
+        } else if self.links.len() < 4096 {
+            self.links.insert(
+                node.id(),
+                QueryLink {
+                    span: node.byte_range(),
+                    previous,
+                    executed,
+                },
+            );
+        }
+    }
+
+    /// Return the execution site followed by its QuerySet constructors.
+    /// Do not bind predicates from a different scope to this helper's formals.
+    pub(crate) fn chain<'t>(&self, function: Node<'t>, site: Node<'t>) -> Option<Vec<Node<'t>>> {
+        let mut link = self.links.get(&site.id())?;
+        if !link.executed {
+            return None;
+        }
+        let mut calls = vec![site];
+        while let Some(id) = link.previous {
+            if calls.len() >= 48 {
+                return None;
+            }
+            link = self.links.get(&id)?;
+            let node = function.named_descendant_for_byte_range(link.span.start, link.span.end)?;
+            if node.id() != id {
+                return None;
+            }
+            calls.push(node);
+        }
+        Some(calls)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -154,8 +227,12 @@ impl<'src> Condition<'src> {
 
 struct Scan<'src> {
     bytes: &'src [u8],
-    path: &'src Path,
-    findings: Vec<Diag>,
+    output: Output<'src>,
+}
+
+enum Output<'a> {
+    Diagnostics(&'a Path, &'a mut Vec<Diag>),
+    Reads(&'a mut ReadSites),
 }
 
 impl<'src> Scan<'src> {
@@ -948,6 +1025,7 @@ impl<'src> Scan<'src> {
             result.queryset_site = Some(node.id());
         } else if matches!(method, "iterator" | "aiterator") {
             result.kind = Kind::QueryIterator(confidence);
+            result.queryset_site = Some(node.id());
         } else if query_method(method)
             && (!is_async_method(method) || directly_awaited(node))
             && !(matches!(receiver.kind, Kind::CachedQuerySet(_))
@@ -956,7 +1034,12 @@ impl<'src> Scan<'src> {
                     "count" | "acount" | "exists" | "aexists" | "contains" | "acontains"
                 ))
         {
-            self.report(node, confidence, dependence, method);
+            self.report(node, confidence, dependence, method, receiver);
+        }
+        if result.queryset_site.is_some()
+            && let Output::Reads(sites) = &mut self.output
+        {
+            sites.record(node, receiver.queryset_site, false);
         }
         result
     }
@@ -997,14 +1080,17 @@ impl<'src> Scan<'src> {
                 }
                 if step.is_some_and(|step| self.literal_truth(step) != Some(false)) {
                     if !start.zip(stop).is_some_and(|(start, stop)| stop <= start) {
-                        self.report(node, confidence, result.loop_origin, "indexing");
+                        self.report(node, confidence, result.loop_origin, "indexing", receiver);
                     }
                 } else {
                     result.kind = receiver.kind;
                     result.queryset_site = Some(node.id());
+                    if let Output::Reads(sites) = &mut self.output {
+                        sites.record(node, receiver.queryset_site, false);
+                    }
                 }
             } else if self.is_query_integer_index(index) {
-                self.report(node, confidence, result.loop_origin, "indexing");
+                self.report(node, confidence, result.loop_origin, "indexing", receiver);
             }
         }
         result
@@ -1020,7 +1106,7 @@ impl<'src> Scan<'src> {
     ) {
         match value.kind {
             Kind::QuerySet(confidence) if operation != "next" => {
-                self.report(node, confidence, value.loop_origin, operation);
+                self.report(node, confidence, value.loop_origin, operation, value);
                 if let Some(site) = value.queryset_site {
                     for alias in bindings
                         .values_mut()
@@ -1060,7 +1146,7 @@ impl<'src> Scan<'src> {
                         | "sum"
                 ) =>
             {
-                self.report(node, confidence, value.loop_origin, operation);
+                self.report(node, confidence, value.loop_origin, operation, value);
             }
             _ => {}
         }
@@ -1072,14 +1158,34 @@ impl<'src> Scan<'src> {
         confidence: Confidence,
         loop_origin: Option<LoopOrigin>,
         operation: &str,
+        receiver: Value,
     ) {
-        let Some(loop_origin) = loop_origin.filter(|_| !node.has_error()) else {
+        if node.has_error() {
+            return;
+        }
+        let (path, findings) = match &mut self.output {
+            Output::Reads(sites) => {
+                let site = if node.kind() == "subscript" && operation == "indexing" {
+                    node.child_by_field_name("value")
+                        .map(unparenthesized)
+                        .unwrap_or(node)
+                } else {
+                    node
+                };
+                if site.kind() == "call" && (!query_method(operation) || read_method(operation)) {
+                    sites.record(site, receiver.queryset_site, true);
+                }
+                return;
+            }
+            Output::Diagnostics(path, findings) => (path, findings),
+        };
+        let Some(loop_origin) = loop_origin else {
             return;
         };
         let line = loop_origin.line;
         let point = node.start_position();
-        self.findings.push(diagnostic(
-            self.path,
+        findings.push(diagnostic(
+            path,
             point.row + 1,
             point.column + 1,
             RULE,
@@ -1296,7 +1402,7 @@ fn is_async_method(method: &str) -> bool {
     method.starts_with('a') && method != "aggregate"
 }
 
-fn query_method(method: &str) -> bool {
+fn read_method(method: &str) -> bool {
     matches!(
         method,
         "get"
@@ -1317,23 +1423,30 @@ fn query_method(method: &str) -> bool {
             | "afirst"
             | "last"
             | "alast"
-            | "in_bulk"
-            | "ain_bulk"
-            | "create"
-            | "acreate"
-            | "get_or_create"
-            | "aget_or_create"
-            | "update_or_create"
-            | "aupdate_or_create"
-            | "update"
-            | "aupdate"
-            | "delete"
-            | "adelete"
-            | "bulk_create"
-            | "abulk_create"
-            | "bulk_update"
-            | "abulk_update"
     )
+}
+
+fn query_method(method: &str) -> bool {
+    read_method(method)
+        || matches!(
+            method,
+            "in_bulk"
+                | "ain_bulk"
+                | "create"
+                | "acreate"
+                | "get_or_create"
+                | "aget_or_create"
+                | "update_or_create"
+                | "aupdate_or_create"
+                | "update"
+                | "aupdate"
+                | "delete"
+                | "adelete"
+                | "bulk_create"
+                | "abulk_create"
+                | "bulk_update"
+                | "abulk_update"
+        )
 }
 
 fn queryset_chain(method: &str) -> bool {

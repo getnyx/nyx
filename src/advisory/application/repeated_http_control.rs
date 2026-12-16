@@ -194,7 +194,6 @@ fn evaluated_each_time(parent: Node<'_>, child: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Scope, ScopeKind};
     use super::*;
 
     fn repeating_loops(source: &str) -> Vec<(usize, Option<usize>)> {
@@ -205,16 +204,7 @@ mod tests {
         let tree = parser.parse(source, None).unwrap();
         let root = tree.root_node();
         assert!(!root.has_error(), "invalid test fixture");
-        let mut index = Index {
-            bytes: source.as_bytes(),
-            scopes: vec![Scope::new(None, ScopeKind::Module)],
-            scope_ids: Default::default(),
-            mutations: Vec::new(),
-            http_client_references: Default::default(),
-            http_namespace_mutations: 0,
-        };
-        index.index(root, 0, true, 0);
-        index.invalidate_mutations();
+        let index = Index::build(root, source.as_bytes(), false);
         let mut calls = Vec::new();
         let mut pending = vec![(root, 0)];
         while let Some((node, scope)) = pending.pop() {

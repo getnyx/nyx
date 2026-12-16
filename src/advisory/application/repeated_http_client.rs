@@ -81,7 +81,9 @@ impl<'src, 'tree> Index<'src, 'tree> {
         let (Some(value), Some(name)) = (value, name) else {
             return false;
         };
-        if zero_arg_call(value).is_none() {
+        // The repeated-client checks require a default client at the use
+        // site. Retain other calls too for configured clients and databases.
+        if !unwrap_parentheses(value).is_some_and(|value| value.kind() == "call") {
             return false;
         }
         self.bind_target(
@@ -180,7 +182,7 @@ impl<'src, 'tree> Index<'src, 'tree> {
         if !client.call_matches(call, repeated) || !contains(body, anchor) {
             return None;
         }
-        let declaration = client_declaration(value, anchor, client)?;
+        let declaration = client_declaration(value, anchor, client.is_async())?;
         let references = self
             .http_client_references
             .get_or_init(|| self.reference_index(root));
@@ -325,6 +327,17 @@ impl<'src, 'tree> Index<'src, 'tree> {
         }
     }
 
+    pub(super) fn http_namespace_patched(&self, site: Node<'tree>, owner: &str) -> bool {
+        let namespace = http_namespace(owner);
+        self.http_namespace_mutations & namespace != 0
+            || self
+                .http_client_references
+                .get_or_init(|| self.reference_index(outermost(site)))
+                .patched_namespaces
+                & namespace
+                != 0
+    }
+
     pub(super) fn direct_http_call_is_patched(
         &self,
         site: Node<'tree>,
@@ -338,12 +351,12 @@ impl<'src, 'tree> Index<'src, 'tree> {
         {
             return false;
         }
-        self.lexical_http_patch_matches(site, |target| {
+        self.lexical_patch_matches(site, |target| {
             target == qualified || self.accesses_http_namespace(site, scope, target)
         })
     }
 
-    pub(super) fn lexical_http_patch_matches(
+    pub(super) fn lexical_patch_matches(
         &self,
         site: Node<'tree>,
         matches: impl Fn(&str) -> bool,
@@ -388,12 +401,21 @@ impl<'src, 'tree> Index<'src, 'tree> {
         let (method, replacement) = match qualified.as_str() {
             "unittest.mock.patch" | "mock.patch" => ("patch", 1),
             "unittest.mock.patch.object" | "mock.patch.object" => ("object", 2),
+            "unittest.mock.patch.multiple" | "mock.patch.multiple" => {
+                return self
+                    .patches_multiple_sleeps(context, scope)
+                    .then(|| "time.sleep".to_owned());
+            }
+            "unittest.mock.patch.dict" | "mock.patch.dict" => {
+                return self
+                    .patches_time_dict(context, scope)
+                    .then(|| "time.sleep".to_owned());
+            }
             _ => return None,
         };
         let patch = self.patch_target(context, method)?;
         let target = if method == "patch" {
-            self.literal_string(self.literal_binding_value(patch.target, scope)?)?
-                .to_owned()
+            self.patch_name(patch.target, scope)?.to_owned()
         } else {
             let Resolved::Qualified(target) = self.resolve(patch.target, scope, 0)? else {
                 return None;
@@ -437,6 +459,136 @@ impl<'src, 'tree> Index<'src, 'tree> {
             current = Some(object);
         }
         false
+    }
+
+    pub(super) fn sleep_patched(&self, site: Node<'tree>) -> bool {
+        let site = unwrap_parentheses(site).unwrap_or(site);
+        let owner = site.child_by_field_name("object").unwrap_or(site);
+        let local = self.text(owner);
+        self.sleep_uncertain
+            || self.lexical_patch_matches(site, |target| {
+                if target == "time.sleep" {
+                    // Replacing a module member leaves a previously imported
+                    // function object intact. Patching the local name does not.
+                    return site.kind() != "identifier";
+                }
+                target.rsplit('.').next() == Some(local) || target.ends_with(".time.sleep")
+            })
+    }
+
+    fn patches_multiple_sleeps(&self, call: Node<'tree>, scope: usize) -> bool {
+        let Some(patch) = self.patch_target(call, "multiple") else {
+            return false;
+        };
+        let target = self
+            .literal_binding_value(patch.target, scope)
+            .and_then(|n| self.literal_string(n));
+        let time = target == Some("time")
+            || self.text(patch.target) == "time"
+            || matches!(self.resolve(patch.target,scope,0), Some(Resolved::Qualified(name)) if name=="time");
+        time && call.child_by_field_name("arguments").is_some_and(|args| {
+            children(args).any(|arg| {
+                arg.kind() == "dictionary_splat"
+                    || arg
+                        .child_by_field_name("name")
+                        .is_some_and(|n| self.text(n) == "sleep")
+            })
+        })
+    }
+
+    fn patch_name(&self, target: Node<'tree>, scope: usize) -> Option<&'src str> {
+        let value = self.literal_binding_value(target, scope)?;
+        self.literal_string(value).or_else(|| {
+            // patch(f"{__name__}.time") has a dynamic module prefix but
+            // still replaces the statically named member in that module.
+            let mut parts = children(value);
+            let end = parts.find(|n| n.kind() == "interpolation")?;
+            let suffix = end.next_named_sibling()?;
+            (value.kind() == "string"
+                && suffix.kind() == "string_content"
+                && self.text(suffix).starts_with('.')
+                && suffix
+                    .next_named_sibling()
+                    .is_some_and(|n| n.kind() == "string_end"))
+            .then(|| self.text(suffix))
+        })
+    }
+
+    fn patches_time_dict(&self, call: Node<'tree>, scope: usize) -> bool {
+        let Some(patch) = self.patch_target(call, "dict") else {
+            return false;
+        };
+        self.patch_name(patch.target, scope) == Some("time.__dict__")
+            || matches!(self.resolve(patch.target, scope, 0), Some(Resolved::Qualified(name)) if name == "time.__dict__")
+    }
+
+    pub(super) fn may_patch_sleep(&self, call: Node<'tree>, scope: usize) -> bool {
+        let Some(function) = call
+            .child_by_field_name("function")
+            .and_then(unwrap_parentheses)
+        else {
+            return false;
+        };
+        let name = self.text(
+            function
+                .child_by_field_name("attribute")
+                .unwrap_or(function),
+        );
+        let method = match name {
+            "patch_all" | "monkey_patch" | "patch_time" => return true,
+            "dict"
+                if function.kind() == "attribute"
+                    && matches!(self.resolve(function, scope, 0), Some(Resolved::Qualified(q)) if matches!(q.as_str(), "unittest.mock.patch.dict" | "mock.patch.dict")) =>
+            {
+                name
+            }
+            "setattr" | "delattr" | "patch" | "object" | "multiple" => name,
+            _ if function.kind() == "identifier"
+                && matches!(
+                    self.binding(scope, name, function.start_byte())
+                        .map(|(_, binding)| binding.origin),
+                    Some(Origin::Import {
+                        module: "mock" | "unittest.mock",
+                        item: Some("patch")
+                    })
+                ) =>
+            {
+                "patch"
+            }
+            _ => return false,
+        };
+        // A resolved context manager only replaces the API inside its with
+        // statement. Check individual sites with lexical_patch_matches.
+        if matches!(method, "patch" | "object" | "multiple" | "dict")
+            && let Some((_, parent)) = parent_expression(call)
+        {
+            let item = if parent.kind() == "as_pattern" {
+                parent_expression(parent).map(|(_, item)| item)
+            } else {
+                Some(parent)
+            };
+            if item.is_some_and(|item| {
+                item.kind() == "with_item" && self.lexical_patch_target(item).is_some()
+            }) {
+                return false;
+            }
+        }
+        if method == "multiple" {
+            return self.patches_multiple_sleeps(call, scope);
+        }
+        if method == "dict" {
+            return self.patches_time_dict(call, scope);
+        }
+        let literal = |value| {
+            self.literal_binding_value(value, scope)
+                .and_then(|v| self.literal_string(v))
+        };
+        self.patch_target(call, method).is_some_and(|patch| {
+            self.patch_name(patch.target, scope)
+                .is_some_and(|target| target.ends_with(".sleep") || target.ends_with(".time"))
+                || self.text(patch.target) == "time"
+                || patch.member.and_then(literal) == Some("sleep")
+        })
     }
 
     fn patched_http_namespace(&self, call: Node<'tree>) -> u8 {
@@ -548,10 +700,10 @@ impl<'src, 'tree> Index<'src, 'tree> {
     }
 }
 
-fn client_declaration<'tree>(
+pub(super) fn client_declaration<'tree>(
     value: Node<'tree>,
     use_site: Node<'tree>,
-    client: ClientKind,
+    async_client: bool,
 ) -> Option<Node<'tree>> {
     let parent = value.parent()?;
     match parent.kind() {
@@ -576,7 +728,7 @@ fn client_declaration<'tree>(
                 .child(0)
                 .is_some_and(|child| child.kind() == "async");
             let body = statement.child_by_field_name("body")?;
-            if is_async != client.is_async() || !contains(body, use_site) {
+            if is_async != async_client || !contains(body, use_site) {
                 return None;
             }
             context_alias(parent.child_by_field_name("alias")?)
@@ -639,7 +791,7 @@ fn parent_expression(mut node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     }
 }
 
-fn is_awaited(call: Node<'_>) -> bool {
+pub(super) fn is_awaited(call: Node<'_>) -> bool {
     parent_expression(call).is_some_and(|(_, node)| node.kind() == "await")
 }
 

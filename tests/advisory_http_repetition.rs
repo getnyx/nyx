@@ -2,7 +2,7 @@ use nyx_scanner::commands::scan::{Diag, scan_with_index_parallel};
 use nyx_scanner::database::index::Indexer;
 use nyx_scanner::scan_no_index;
 use nyx_scanner::utils::Config;
-use nyx_scanner::utils::config::AnalysisMode;
+use nyx_scanner::utils::config::{AnalysisMode, PerformanceMode};
 use std::fs;
 use std::path::Path;
 
@@ -70,7 +70,7 @@ fn context_managed_requests_follow_timeout_and_reachability_edits() {
     let index = tempfile::tempdir().unwrap();
     let pool = Indexer::init(&index.path().join("scan.db")).unwrap();
     let mut cfg = Config::default();
-    cfg.advisory.performance = true;
+    cfg.advisory.performance = PerformanceMode::Full;
     let initial = r#"import requests
 
 async def check(url):
@@ -157,16 +157,22 @@ fn repeated_http_requests_follow_source_edits_in_warm_indexes() {
         };
 
         check(&cfg, &[]);
-        cfg.advisory.performance = true;
+        cfg.advisory.performance = PerformanceMode::Full;
         check(&cfg, &with_repeated);
         check(&cfg, &with_repeated);
+        // A change from a fixed request to a per-item URL or query
+        // parameter moves it to the structural rule in full scans.
+        let mut with_per_item = stable.to_vec();
+        if mode == AnalysisMode::Full {
+            with_per_item.push(("edited.py", 7, "perf.python.http_request_in_loop"));
+        }
 
         fs::write(
             &edited,
             IN_LOOP.replace(r#""https://example.test/private_url_marker""#, "url"),
         )
         .unwrap();
-        check(&cfg, &stable);
+        check(&cfg, &with_per_item);
         fs::write(&edited, IN_LOOP).unwrap();
         check(&cfg, &with_repeated);
 
@@ -175,14 +181,14 @@ fn repeated_http_requests_follow_source_edits_in_warm_indexes() {
             IN_LOOP.replace(r#""private_argument_marker""#, "url"),
         )
         .unwrap();
-        check(&cfg, &stable);
+        check(&cfg, &with_per_item);
         fs::write(&edited, IN_LOOP).unwrap();
         check(&cfg, &with_repeated);
 
         fs::write(&edited, HOISTED).unwrap();
         check(&cfg, &stable);
 
-        cfg.advisory.performance = false;
+        cfg.advisory.performance = PerformanceMode::Off;
         check(&cfg, &[]);
     }
 }

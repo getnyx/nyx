@@ -1,0 +1,57 @@
+{
+  "platform": "Darwin",
+  "architecture": "arm64",
+  "binary_sha256": "209a46eb889fafd8abc315346a30935bca31d12d2680ce7548cc06006ce68be2",
+  "samples": 10,
+  "copies": 32,
+  "medians": {
+    "default/unindexed": {
+      "elapsed_ns": 176887187.0,
+      "peak_rss_bytes": 37920768.0,
+      "index_bytes": 0.0,
+      "findings": 0.0
+    },
+    "default/cold": {
+      "elapsed_ns": 227976916.5,
+      "peak_rss_bytes": 43302912.0,
+      "index_bytes": 1652736.0,
+      "findings": 0.0
+    },
+    "default/warm": {
+      "elapsed_ns": 41218542.0,
+      "peak_rss_bytes": 22528000.0,
+      "index_bytes": 1652736.0,
+      "findings": 0.0
+    },
+    "default/edit": {
+      "elapsed_ns": 122383833.5,
+      "peak_rss_bytes": 29286400.0,
+      "index_bytes": 1652736.0,
+      "findings": 0.0
+    },
+    "full/unindexed": {
+      "elapsed_ns": 179892062.0,
+      "peak_rss_bytes": 38387712.0,
+      "index_bytes": 0.0,
+      "findings": 20.0
+    },
+    "full/cold": {
+      "elapsed_ns": 231185833.5,
+      "peak_rss_bytes": 46637056.0,
+      "index_bytes": 1667072.0,
+      "findings": 20.0
+    },
+    "full/warm": {
+      "elapsed_ns": 43002646.0,
+      "peak_rss_bytes": 23207936.0,
+      "index_bytes": 1667072.0,
+      "findings": 20.0
+    },
+    "full/edit": {
+      "elapsed_ns": 123156583.5,
+      "peak_rss_bytes": 30203904.0,
+      "index_bytes": 1667072.0,
+      "findings": 20.0
+    }
+  }
+}

@@ -25,7 +25,9 @@ pub(crate) struct HistoryCell {
 struct HistoryScan {
     id: String,
     started_at: Option<String>,
-    indexed: bool,
+    // No rows means a pre-index snapshot. Nonempty older indexes start at
+    // zero, while site-aware indexes include the -1 sentinel.
+    first_index: Option<i64>,
 }
 
 impl HistoryScan {
@@ -63,7 +65,7 @@ impl Indexer {
         let header = tx
             .query_row(
                 "SELECT rowid, started_at, status,
-                    EXISTS(SELECT 1 FROM scan_finding_fingerprints WHERE scan_id = scans.id)
+                    (SELECT MIN(finding_index) FROM scan_finding_fingerprints WHERE scan_id = scans.id)
              FROM scans WHERE id = ?1 AND scan_root = ?2",
                 params![scan_id, root],
                 |r| {
@@ -71,22 +73,22 @@ impl Indexer {
                         r.get::<_, i64>(0)?,
                         r.get(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, bool>(3)?,
+                        r.get::<_, Option<i64>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let (row_id, started_at, indexed) = match header {
-            Some((row, at, status, indexed)) if status == "completed" => (row, at, indexed),
+        let (row_id, started_at, first_index) = match header {
+            Some((row, at, status, first)) if status == "completed" => (row, at, first),
             db => match &live {
-                Some((at, _)) => (db.map_or(i64::MAX, |r| r.0), at.clone(), false),
+                Some((at, _)) => (db.map_or(i64::MAX, |r| r.0), at.clone(), None),
                 None => return Ok(None),
             },
         };
         let anchor = HistoryScan {
             id: scan_id.to_owned(),
             started_at,
-            indexed,
+            first_index,
         };
         // Split timestamp ties from earlier timestamps so both ranges seek
         // directly into the index, including when viewing a very old run.
@@ -101,7 +103,7 @@ impl Indexer {
                   AND id <> ?4 ORDER BY IFNULL(started_at, '') DESC, rowid DESC LIMIT ?5
              )
              SELECT id, started_at,
-                    EXISTS(SELECT 1 FROM scan_finding_fingerprints WHERE scan_id = recent.id)
+                    (SELECT MIN(finding_index) FROM scan_finding_fingerprints WHERE scan_id = recent.id)
              FROM (SELECT * FROM tied UNION ALL SELECT * FROM earlier) AS recent
              ORDER BY IFNULL(started_at, '') DESC, seq DESC LIMIT ?5",
         )?;
@@ -117,22 +119,25 @@ impl Indexer {
                 Ok(HistoryScan {
                     id: row.get(0)?,
                     started_at: row.get(1)?,
-                    indexed: row.get(2)?,
+                    first_index: row.get(2)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Old snapshots have no fingerprint index. Only those comparisons need
-        // the viewed rule and path to filter the raw JSON candidates.
+        // Older snapshots either have no index or group all performance sites
+        // in a file. Only those comparisons need the viewed diagnostic.
         let live_diags = live.map(|(_, diags)| diags);
-        let saved_diag = if live_diags.is_none() && (!indexed || prior.iter().any(|s| !s.indexed)) {
+        let saved_diag = if live_diags.is_none()
+            && (first_index != Some(-1) || prior.iter().any(|s| s.first_index != Some(-1)))
+        {
             let (size, count, json): (Option<i64>, Option<i64>, Option<String>) = tx.query_row(
-                "SELECT octet_length(findings_json), finding_count, CASE WHEN octet_length(findings_json) <= ?3
+                "SELECT octet_length(findings_json), finding_count + COALESCE(performance_count, 0),
+                 CASE WHEN octet_length(findings_json) <= ?3
                  THEN json_extract(findings_json, ?2) END FROM scans WHERE id = ?1",
                 params![scan_id, format!("$[{index}]"), LEGACY_SNAPSHOT_BYTES],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            if !indexed && size.is_some_and(|size| size > LEGACY_SNAPSHOT_BYTES) {
+            if first_index.is_none() && size.is_some_and(|size| size > LEGACY_SNAPSHOT_BYTES) {
                 if count.is_some_and(|count| sql_index >= count) {
                     return Ok(None);
                 }
@@ -152,7 +157,7 @@ impl Indexer {
             .or(saved_diag.as_ref());
         let fingerprint = if let Some(diag) = diag {
             compute_fingerprint(diag)
-        } else if indexed {
+        } else if first_index.is_some() {
             let saved_key = tx
                 .query_row(
                     "SELECT fingerprint FROM scan_finding_fingerprints
@@ -172,22 +177,29 @@ impl Indexer {
         prior.reverse();
         let mut cells = Vec::with_capacity(prior.len() + 1);
         for scan in prior.into_iter().chain([anchor]) {
-            let matches = if scan.indexed {
-                Some(tx.query_row(
-                    "SELECT COUNT(*), MIN(finding_index) FROM scan_finding_fingerprints
+            let needs_site = scan.first_index == Some(0)
+                && diag.is_some_and(|d| crate::advisory::is_performance_rule(&d.id));
+            let matches =
+                if diag.is_none() && (scan.first_index == Some(0) || first_index == Some(0)) {
+                    // Without the viewed diagnostic we cannot tell if an older
+                    // indexed key represents a whole file or this specific site.
+                    None
+                } else if scan.first_index.is_some() && !needs_site {
+                    Some(tx.query_row(
+                        "SELECT COUNT(*), MIN(finding_index) FROM scan_finding_fingerprints
                      WHERE scan_id = ?1 AND fingerprint = ?2",
-                    params![scan.id, fingerprint],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            } else if let Some(diags) = live_diags.filter(|_| scan.id == scan_id) {
-                let count = diags
-                    .iter()
-                    .filter(|d| compute_fingerprint(d) == fingerprint)
-                    .count();
-                Some((count as i64, Some(sql_index)))
-            } else {
-                legacy_matches(&tx, &scan.id, diag, &fingerprint)?
-            };
+                        params![scan.id, fingerprint],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                } else if let Some(diags) = live_diags.filter(|_| scan.id == scan_id) {
+                    let count = diags
+                        .iter()
+                        .filter(|d| compute_fingerprint(d) == fingerprint)
+                        .count();
+                    Some((count as i64, Some(sql_index)))
+                } else {
+                    legacy_matches(&tx, &scan.id, diag, &fingerprint)?
+                };
             cells.push(scan.cell(matches));
         }
         // If the viewed scan itself has duplicates, a prior occurrence cannot
@@ -213,7 +225,7 @@ fn legacy_matches(
     let valid: bool = conn.query_row(
         "SELECT CASE WHEN octet_length(findings_json) <= ?2 THEN
            CASE WHEN json_valid(findings_json) THEN json_type(findings_json) = 'array' AND
-                (finding_count IS NULL OR finding_count = json_array_length(findings_json))
+                (finding_count IS NULL OR finding_count + COALESCE(performance_count, 0) = json_array_length(findings_json))
            ELSE 0 END
          ELSE 0 END FROM scans WHERE id = ?1",
         params![scan_id, LEGACY_SNAPSHOT_BYTES],
@@ -243,7 +255,17 @@ fn legacy_matches(
         let Ok(diag) = serde_json::from_str::<Diag>(raw) else {
             return Ok(None);
         };
-        if compute_fingerprint(&diag) == fingerprint {
+        // A pre-site snapshot cannot describe the enclosing function. Only
+        // link an occurrence if its rule, path and exact source position match.
+        let same_location = needle.is_some_and(|d| {
+            diag.finding_id.is_empty()
+                && d.id == diag.id
+                && d.path == diag.path
+                && d.line == diag.line
+                && d.col == diag.col
+                && crate::advisory::is_performance_rule(&d.id)
+        });
+        if same_location || compute_fingerprint(&diag) == fingerprint {
             count += 1;
             position = Some(row.get(0)?);
         }

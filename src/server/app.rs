@@ -61,6 +61,7 @@ pub struct CachedFindings {
     pub views: Arc<Vec<FindingView>>,
     pub summary: Arc<FindingSummary>,
     pub filters: Arc<FilterValues>,
+    pub performance_filters: Arc<FilterValues>,
 }
 
 /// Shared application state accessible to all route handlers.
@@ -632,6 +633,7 @@ mod tests {
         diags: &[Diag],
     ) {
         let idx = Indexer::from_pool("_scans", &state.db_pool_for(root).unwrap()).unwrap();
+        let (findings, performance) = crate::server::models::split_snapshot(diags);
         idx.insert_scan(&ScanRecord {
             id: id.into(),
             status: "completed".into(),
@@ -643,7 +645,11 @@ mod tests {
             languages: None,
             files_scanned: None,
             files_skipped: None,
-            finding_count: Some(diags.len() as i64),
+            finding_count: Some(findings.len() as i64),
+            performance_count: Some(performance.len() as i64),
+            performance_mode: Some("auto".into()),
+            cpu_profiles_json: None,
+            advisory_domains: None,
             findings_json: Some(serde_json::to_string(diags).unwrap()),
             timing_json: None,
             error: None,
@@ -718,8 +724,10 @@ mod tests {
                 None,
                 None,
                 Some(diags.len() as i64),
+                Some(0),
                 Some(&serde_json::to_string(&diags).unwrap()),
                 Some(&fingerprints),
+                None,
                 None,
                 None,
                 None,
@@ -1001,6 +1009,575 @@ mod tests {
                     .all(|r| r.get("trace_baseline_index").is_none())
             );
         }
+    }
+
+    async fn wait_for_saved_scan(idx: &Indexer, id: &str) -> ScanRecord {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(scan) = idx.get_scan(id).unwrap()
+                    && scan.status != "running"
+                {
+                    break scan;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dashboard_advisory_domains_apply_once_and_survive_history() {
+        use crate::utils::config::PerformanceMode;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        std::fs::write(
+            root.join("worker.py"),
+            "import time\nasync def job():\n    time.sleep(1)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Dockerfile.worker"),
+            "FROM scratch\nUSER 0\nCMD [\"/app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("orders.pg-plan.json"),
+            r#"[{"Plan":{
+            "Node Type":"Sort","Actual Loops":1,"Sort Space Type":"Disk","Sort Space Used":1024
+        }}]"#,
+        )
+        .unwrap();
+        let before = json!({"openapi":"3.1.0","info":{"title":"Orders","version":"1.0.0"},
+            "paths":{"/orders":{"get":{"responses":{"200":{"description":"Success"}}}}}});
+        let mut after = before.clone();
+        after["paths"] = json!({});
+        std::fs::write(
+            root.join("service.openapi-review.json"),
+            json!({"version":1,"before":before,"after":after}).to_string(),
+        )
+        .unwrap();
+        let state = test_state(root.clone(), 9700);
+        state.config.write().advisory.database = true;
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let idx = Indexer::from_pool("_scans", &state.db_pool_for(&root).unwrap()).unwrap();
+        let mut all_id = String::new();
+        for (body, enabled, visible, mode, automatic) in [
+            (
+                json!({"all_domains":true}),
+                json!(["database", "infrastructure", "apis", "performance"]),
+                json!(["apis", "database", "infrastructure", "performance"]),
+                "full",
+                0,
+            ),
+            (
+                json!({"all_domains":true,"database":false,"performance":"off"}),
+                json!(["infrastructure", "apis"]),
+                json!(["apis", "infrastructure"]),
+                "off",
+                0,
+            ),
+            (
+                json!({"database":false,"infrastructure":true,"apis":false}),
+                json!(["infrastructure", "performance"]),
+                json!(["infrastructure"]),
+                "auto",
+                1,
+            ),
+            (
+                json!({"database":false,"apis":true,"performance":"off"}),
+                json!(["apis"]),
+                json!(["apis"]),
+                "off",
+                0,
+            ),
+            (
+                json!({}),
+                json!(["database", "performance"]),
+                json!(["database"]),
+                "auto",
+                1,
+            ),
+        ] {
+            let mut request = body;
+            request["verify"] = false.into();
+            assert_eq!(
+                post_json(&app, &token, "/api/scans", request).await,
+                StatusCode::ACCEPTED
+            );
+            let id = state.job_manager.list_jobs()[0].id.clone();
+            let saved = wait_for_saved_scan(&idx, &id).await;
+            assert_eq!(saved.status, "completed", "{:?}", saved.error);
+            assert_eq!(saved.performance_count, Some(automatic));
+            let (_, scan) = get_json(&app, &format!("/api/scans/{id}")).await;
+            assert_eq!(scan["advisory_domains"], enabled);
+            assert_eq!(scan["performance_mode"], mode);
+            let (_, filters) = get_json(&app, "/api/findings/filters").await;
+            assert_eq!(filters["advisory_domains"], visible, "{filters}");
+            if mode == "full" {
+                all_id = id;
+                for (domain, rule) in [
+                    ("database", "postgres.plan.sort_spill"),
+                    ("infrastructure", "docker.runtime.root_user"),
+                    ("apis", "openapi.compat.operation_removed"),
+                    ("performance", "perf.python.blocking_sleep"),
+                ] {
+                    let (_, page) =
+                        get_json(&app, &format!("/api/findings?advisory_domain={domain}")).await;
+                    assert_eq!(page["total"], 1, "{page}");
+                    assert_eq!(page["findings"][0]["rule_id"], rule);
+                    assert_eq!(page["findings"][0]["advisory_domain"], domain);
+                    let index = &page["findings"][0]["index"];
+                    let (status, detail) = get_json(&app, &format!("/api/findings/{index}")).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(detail["rule_id"], rule);
+                    assert_eq!(
+                        detail.get("code_context").is_some(),
+                        matches!(domain, "infrastructure" | "performance")
+                    );
+                    let (_, info) = get_json(&app, &format!("/api/rules/{rule}")).await;
+                    assert_eq!(info["advisory_domain"], domain, "{info}");
+                    assert_eq!(info["finding_count"], 1);
+                }
+            }
+        }
+        assert!(state.config.read().advisory.database);
+        assert!(!state.config.read().advisory.infrastructure);
+        assert!(!state.config.read().advisory.apis);
+        assert_eq!(
+            state.config.read().advisory.performance,
+            PerformanceMode::Auto
+        );
+        let restarted = build_router(test_state(root, 9700));
+        let (_, saved) = get_json(&restarted, &format!("/api/scans/{all_id}")).await;
+        assert_eq!(
+            saved["advisory_domains"],
+            json!(["database", "infrastructure", "apis", "performance"])
+        );
+        let (_, page) = get_json(
+            &restarted,
+            &format!("/api/scans/{all_id}/findings?advisory_domain=apis&search=orders"),
+        )
+        .await;
+        assert_eq!(page["total"], 1, "{page}");
+        assert_eq!(page["findings"][0]["advisory_domain"], "apis");
+        assert!(page["findings"][0].get("code_context").is_none());
+    }
+
+    #[tokio::test]
+    async fn dashboard_scans_inherit_or_override_performance_without_changing_the_project() {
+        use crate::utils::config::PerformanceMode;
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        std::fs::write(
+            root.join("worker.py"),
+            "import time\nasync def job():\n    time.sleep(1)\n",
+        )
+        .unwrap();
+        let state = test_state(root.clone(), 9700);
+        state.config.write().advisory.performance = PerformanceMode::Off;
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let idx = Indexer::from_pool("_scans", &state.db_pool_for(&root).unwrap()).unwrap();
+        for (mode, expected, normal, automatic) in [
+            (Some("auto"), "auto", 0, 1),
+            (Some("full"), "full", 1, 0),
+            (None, "off", 0, 0),
+        ] {
+            let mut body = serde_json::json!({"verify": false});
+            if let Some(mode) = mode {
+                body["performance"] = mode.into();
+            }
+            assert_eq!(
+                post_json(&app, &token, "/api/scans", body).await,
+                StatusCode::ACCEPTED
+            );
+            let id = state.job_manager.list_jobs()[0].id.clone();
+            let saved = wait_for_saved_scan(&idx, &id).await;
+            assert_eq!(saved.status, "completed", "{:?}", saved.error);
+            assert_eq!(saved.performance_mode.as_deref(), Some(expected));
+            assert_eq!(saved.finding_count, Some(normal));
+            assert_eq!(saved.performance_count, Some(automatic));
+            assert!(saved.cpu_profiles_json.is_none());
+            let (_, scan) = get_json(&app, &format!("/api/scans/{id}")).await;
+            assert_eq!(scan["performance_mode"], expected);
+            assert_eq!(scan["finding_count"], normal);
+            assert_eq!(scan["performance_count"], automatic);
+            assert!(scan.get("cpu_profiles").is_none());
+            assert_eq!(
+                state.config.read().advisory.performance,
+                PerformanceMode::Off
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_cpu_profiles_are_detail_only_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let source = b"def burn(n):\n    return n + 1\n";
+        let capture = serde_json::json!({
+            "$schema": "https://www.speedscope.app/file-format-schema.json",
+            "shared": {"frames": [{"name": "burn", "file": "app.py", "line": 2}]},
+            "profiles": [{
+                "name": "sample", "type": "sampled", "unit": "milliseconds",
+                "startValue": 0, "endValue": 10, "samples": [[0]], "weights": [10]
+            }]
+        })
+        .to_string();
+        let manifest = serde_json::json!({
+            "version": 1, "workload": "burn", "metric": "cpu_time",
+            "profile": "burn.speedscope.json",
+            "profile_blake3": blake3::hash(capture.as_bytes()).to_hex().to_string(),
+            "sources": {"app.py": blake3::hash(source).to_hex().to_string()}
+        });
+        std::fs::write(root.join("app.py"), source).unwrap();
+        std::fs::write(root.join("burn.speedscope.json"), capture).unwrap();
+        std::fs::write(root.join("burn.nyx-cpu.json"), manifest.to_string()).unwrap();
+
+        let state = test_state(root.clone(), 9700);
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let body = serde_json::json!({"verify": false, "performance": "full"});
+        assert_eq!(
+            post_json(&app, &token, "/api/scans", body).await,
+            StatusCode::ACCEPTED
+        );
+        let id = state.job_manager.list_jobs()[0].id.clone();
+        let idx = Indexer::from_pool("_scans", &state.db_pool_for(&root).unwrap()).unwrap();
+        let saved = wait_for_saved_scan(&idx, &id).await;
+        assert_eq!(saved.status, "completed", "{:?}", saved.error);
+        assert_eq!(saved.findings_json.as_deref(), Some("[]"));
+        let json = saved.cpu_profiles_json.as_deref().unwrap();
+        assert!(!json.contains("\"samples\":["));
+        assert!(!json.contains("\"weights\":["));
+        let profiles: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(profiles[0]["status"], "ready", "{profiles}");
+        assert_eq!(profiles[0]["total_ns"], 10_000_000);
+        assert_eq!(profiles[0]["hotspots"][0]["function"], "burn");
+        assert!(
+            idx.list_scan_metadata_for_root(&root, 1).unwrap()[0]
+                .cpu_profiles_json
+                .is_none()
+        );
+
+        let restarted = build_router(test_state(root, 9700));
+        for router in [&app, &restarted] {
+            let (status, detail) = get_json(router, &format!("/api/scans/{id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(detail["cpu_profiles"], profiles);
+            assert_eq!(detail["finding_count"], 0);
+            assert_eq!(detail["performance_count"], 0);
+            let (_, list) = get_json(router, "/api/scans").await;
+            assert_eq!(list[0]["id"], id);
+            assert!(list[0].get("cpu_profiles").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_cpu_links_match_the_exact_historical_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let source = b"def missing(rows: list[int], keys: list[int]):\n    for row in rows:\n        if row not in keys:\n            pass\n";
+        let capture = serde_json::json!({
+            "$schema":"https://www.speedscope.app/file-format-schema.json",
+            "shared":{"frames":[{"name":"missing","file":"x.py","line":3}]},
+            "profiles":[{"name":"sample","type":"sampled","unit":"milliseconds",
+                "startValue":0,"endValue":7,"samples":[[0]],"weights":[7]}]
+        })
+        .to_string();
+        let hash = blake3::hash(source).to_hex().to_string();
+        let manifest = serde_json::json!({
+            "version":1,"workload":"lookup","metric":"cpu_time",
+            "profile":"x.speedscope.json",
+            "profile_blake3":blake3::hash(capture.as_bytes()).to_hex().to_string(),
+            "sources":{"x.py":hash,"y.py":hash}
+        });
+        for path in ["x.py", "y.py"] {
+            std::fs::write(root.join(path), source).unwrap();
+        }
+        std::fs::write(root.join("x.speedscope.json"), capture).unwrap();
+        std::fs::write(root.join("x.nyx-cpu.json"), manifest.to_string()).unwrap();
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let body = serde_json::json!({"verify": false,"performance":"full"});
+        assert_eq!(
+            post_json(&app, &token, "/api/scans", body).await,
+            StatusCode::ACCEPTED
+        );
+        let id = state.job_manager.list_jobs()[0].id.clone();
+        let idx = Indexer::from_pool("_scans", &state.db_pool_for(&root).unwrap()).unwrap();
+        let saved = wait_for_saved_scan(&idx, &id).await;
+        assert_eq!(saved.finding_count, Some(2), "{saved:?}");
+        let restarted = build_router(test_state(root.clone(), 9700));
+        for router in [&app, &restarted] {
+            let (_, detail) = get_json(router, &format!("/api/scans/{id}")).await;
+            assert_eq!(detail["target_id"], target.id);
+            let site = &detail["cpu_profiles"][0]["hotspots"][0]["sites"][0];
+            assert_eq!(site["path"], "x.py", "{detail}");
+            let i = site["index"].as_u64().unwrap();
+            let url = format!("/api/targets/{}/scans/{id}/findings", target.id);
+            for path in [format!("{url}/{i}"), format!("/api/findings/{i}")] {
+                let (status, view) = get_json(router, &path).await;
+                assert_eq!(status, StatusCode::OK, "{view}");
+                assert_eq!(view["cpu_measurements"][0]["exclusive_ns"], 7_000_000);
+                assert_eq!(view["cpu_measurements"][0]["workload"], "lookup");
+                assert_eq!(view["evidence"]["performance"]["function"], "missing");
+            }
+            let (_, other) = get_json(router, &format!("{url}/{}", 1 - i)).await;
+            assert!(other["path"].as_str().unwrap().ends_with("y.py"));
+            assert!(other.get("cpu_measurements").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_performance_has_its_own_queue_and_preserves_history_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let security = finding("security", "ordinary LOW");
+        let advisory = Diag {
+            category: crate::patterns::FindingCategory::Performance,
+            ..finding("perf.python.blocking_sleep", "automatic")
+        };
+        let ignored = Diag {
+            suppressed: true,
+            path: "other.py".into(),
+            ..advisory.clone()
+        };
+        store_snapshot(
+            &state,
+            &root,
+            "before",
+            "2025-01-01",
+            std::slice::from_ref(&security),
+        );
+        store_snapshot(
+            &state,
+            &root,
+            "after",
+            "2025-02-01",
+            &[security, advisory, ignored],
+        );
+        let (_, overview) = get_json(&app, "/api/overview").await;
+        assert_eq!(overview["performance_count"], 2);
+        let (_, rule) = get_json(&app, "/api/rules/perf.python.blocking_sleep").await;
+        assert_eq!(rule["performance_tier"], "auto");
+        assert_eq!(rule["enabled"], true);
+        assert_eq!(rule["suppression_rate"], 0.5);
+        assert_eq!(overview["open_performance_count"], 1);
+        assert_eq!(overview["total_findings"], 1);
+        assert_eq!(overview["by_severity"]["LOW"], 1);
+        assert_eq!(overview["new_since_last"], 0);
+        assert_eq!(overview["recent_scans"][0]["finding_count"], 1);
+        let (_, diff) = get_json(&app, "/api/scans/compare?left=before&right=after").await;
+        assert_eq!(diff["summary"]["new_count"], 0);
+        assert_eq!(diff["summary"]["unchanged_count"], 1);
+        let (_, summary) = get_json(&app, "/api/findings/summary").await;
+        assert_eq!(summary["total"], 1);
+        assert_eq!(summary["performance_count"], 2);
+        let (_, queue) = get_json(&app, "/api/findings?verification=Unverified").await;
+        assert_eq!(queue["total"], 1);
+        let (_, queue) = get_json(&app, "/api/findings?category=Performance&status=open").await;
+        assert_eq!(queue["total"], 1);
+        let row = &queue["findings"][0];
+        assert_eq!(row["index"], 1);
+        assert_eq!(row["scan_id"], "after");
+        let body = serde_json::json!({
+            "target_id": target.id, "scan_id": "after", "fingerprints": [row["fingerprint"]],
+            "state": "suppressed"
+        });
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", body).await,
+            StatusCode::OK
+        );
+        let (_, reviewed) = get_json(&app, "/api/overview").await;
+        assert_eq!(reviewed["open_performance_count"], 0);
+        assert_eq!(reviewed["triage_coverage"], overview["triage_coverage"]);
+        let (_, saved) = get_json(&app, "/api/scans/after/findings?category=Performance").await;
+        assert_eq!(saved["total"], 2);
+        assert_eq!(saved["findings"][0]["status"], "suppressed");
+        let uri = format!("/api/targets/{}/scans/after/findings/1/history", target.id);
+        let (_, history) = get_json(&app, &uri).await;
+        assert_eq!(history[0]["status"], "absent");
+        assert_eq!(history[1]["finding_index"], 1);
+    }
+
+    #[tokio::test]
+    async fn performance_suppression_note_takes_priority_over_legacy_notes_on_read_and_edit() {
+        use crate::server::models::{compute_fingerprint, legacy_performance_fingerprint};
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let current = Diag {
+            category: crate::patterns::FindingCategory::Performance,
+            finding_id: "perf-first".into(),
+            ..finding("perf.python.blocking_sleep", "")
+        };
+        store_snapshot(
+            &state,
+            &root,
+            "current",
+            "1",
+            std::slice::from_ref(&current),
+        );
+        let pool = state.db_pool_for(&root).unwrap();
+        let idx = Indexer::from_pool("_triage", &pool).unwrap();
+        let old = legacy_performance_fingerprint(&current.id, &current.path).unwrap();
+        let key = compute_fingerprint(&current);
+        idx.set_triage_note(&old, &current, &root, "legacy", "import_note")
+            .unwrap();
+        idx.add_suppression_rule("fingerprint", &key, "suppressed", "site")
+            .unwrap();
+        let (_, queue) = get_json(&app, "/api/findings?category=Performance").await;
+        assert_eq!(queue["findings"][0]["triage_note"], "site");
+        let body = serde_json::json!({
+            "scan_id": "current", "fingerprints": [key], "state": "open"
+        });
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", body).await,
+            StatusCode::OK
+        );
+        assert_eq!(idx.get_triage_state(&key).unwrap().unwrap().1, "site");
+    }
+
+    #[tokio::test]
+    async fn performance_triage_and_history_resolve_sites_in_legacy_and_current_indexes() {
+        use crate::patterns::FindingCategory::{Performance, Quality};
+        use crate::server::models::{compute_fingerprint, legacy_performance_fingerprint};
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+        let pool = state.db_pool_for(&root).unwrap();
+        let idx = Indexer::from_pool("_triage", &pool).unwrap();
+        let first = Diag {
+            category: Quality,
+            ..finding("perf.rust.redundant_buffer_clone", "")
+        };
+        let second = Diag {
+            line: 8,
+            ..first.clone()
+        };
+        let old = legacy_performance_fingerprint(&first.id, &first.path).unwrap();
+        let position = compute_fingerprint(&first);
+        store_snapshot(
+            &state,
+            &root,
+            "legacy",
+            "1",
+            &[second.clone(), first.clone()],
+        );
+        for i in 0..2 {
+            pool.get()
+                .unwrap()
+                .execute(
+                    "INSERT INTO scan_finding_fingerprints(scan_id, finding_index, fingerprint)
+                 VALUES ('legacy', ?1, ?2)",
+                    rusqlite::params![i, old],
+                )
+                .unwrap();
+        }
+        let current = [
+            Diag {
+                category: Performance,
+                finding_id: "perf-first".into(),
+                ..first
+            },
+            Diag {
+                category: Performance,
+                finding_id: "perf-second".into(),
+                ..second
+            },
+        ];
+        store_snapshot(&state, &root, "current", "2", &current);
+        let keys = current.each_ref().map(compute_fingerprint);
+        idx.update_scan_with_fingerprints(
+            "current",
+            "completed",
+            None,
+            None,
+            Some(0),
+            Some(2),
+            Some(&serde_json::to_string(&current).unwrap()),
+            Some(&keys),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        idx.set_triage_state(&old, "accepted_risk", "legacy note", "import")
+            .unwrap();
+        let body = serde_json::json!({
+            "target_id": target.id, "scan_id": "legacy", "fingerprints": [position],
+            "state": "investigating", "note": "position note"
+        });
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", body).await,
+            StatusCode::OK
+        );
+        let (_, queue) = get_json(
+            &app,
+            "/api/findings?category=Performance&status=investigating",
+        )
+        .await;
+        assert_eq!(queue["total"], 1);
+        assert_eq!(queue["findings"][0]["fingerprint"], keys[0]);
+        let (_, overview) = get_json(&app, "/api/overview").await;
+        assert_eq!(overview["open_performance_count"], 0);
+        let body = serde_json::json!({
+            "target_id": target.id, "scan_id": "current", "fingerprints": [keys[0]],
+            "state": "open"
+        });
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", body).await,
+            StatusCode::OK
+        );
+        let (_, overview) = get_json(&app, "/api/overview").await;
+        assert_eq!(overview["open_performance_count"], 1);
+        let (_, queue) = get_json(&app, "/api/findings?category=Performance&status=open").await;
+        assert_eq!(queue["total"], 1);
+        assert_eq!(queue["findings"][0]["fingerprint"], keys[0]);
+        assert_eq!(queue["findings"][0]["triage_note"], "position note");
+        let uri = format!(
+            "/api/targets/{}/scans/current/findings/0/history",
+            target.id
+        );
+        let (_, history) = get_json(&app, &uri).await;
+        assert_eq!(history[0]["finding_index"], 1);
+        assert_eq!(history[1]["finding_index"], 0);
+        let uri = format!("/api/targets/{}/scans/legacy/findings/0/history", target.id);
+        let (_, history) = get_json(&app, &uri).await;
+        assert_eq!(history[0]["match_count"], 1);
+        assert_eq!(history[0]["finding_index"], 0);
+
+        // The viewed site's indexed key alone cannot identify a position
+        // inside a file-wide index if the evidence exceeds the read budget.
+        pool.get().unwrap().execute(
+            "UPDATE scans SET findings_json = findings_json || printf('%*s', 8388608, '') WHERE id = 'current'",
+            [],
+        ).unwrap();
+        let uri = format!(
+            "/api/targets/{}/scans/current/findings/0/history",
+            target.id
+        );
+        let (_, history) = get_json(&app, &uri).await;
+        assert_eq!(history[0]["status"], "unavailable");
+        assert_eq!(history[1]["finding_index"], 0);
     }
 
     #[tokio::test]
@@ -1286,6 +1863,91 @@ mod tests {
         assert_eq!(edit.action, "edit_note");
         assert_eq!(edit.previous_state, "accepted_risk");
         assert_eq!(edit.new_state, "accepted_risk");
+    }
+
+    #[tokio::test]
+    async fn historical_performance_triage_survives_mode_switches_and_reopening() {
+        use crate::patterns::FindingCategory;
+        use crate::server::models::compute_fingerprint;
+        use crate::server::triage_sync::{apply_triage_to_diags, load_triage_file_checked};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let app = build_router(state.clone());
+        let token = session_token(&state).await;
+        let site = |id: &str, line: usize, category| Diag {
+            path: root.join("work.py").to_string_lossy().into_owned(),
+            finding_id: format!("perf-{line}"),
+            line,
+            category,
+            ..finding(id, "")
+        };
+        let earlier = site(
+            "perf.python.http_missing_timeout",
+            3,
+            FindingCategory::Quality,
+        );
+        let old = site("perf.python.blocking_sleep", 5, FindingCategory::Quality);
+        let current = site(
+            "perf.python.blocking_sleep",
+            7,
+            FindingCategory::Performance,
+        );
+        let decision = |scan: &str, d: &Diag, status: &str, note: &str| {
+            serde_json::json!({
+                "target_id": target.id, "scan_id": scan, "fingerprints": [compute_fingerprint(d)],
+                "state": status, "note": note,
+            })
+        };
+        store_snapshot(&state, &root, "first", "1", std::slice::from_ref(&earlier));
+        let body = decision("first", &earlier, "fixed", "previous review");
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", body).await,
+            StatusCode::OK
+        );
+        store_snapshot(&state, &root, "full", "2", std::slice::from_ref(&old));
+        store_snapshot(&state, &root, "auto", "3", std::slice::from_ref(&current));
+        for body in [
+            decision("auto", &current, "investigating", "current review"),
+            decision("full", &old, "accepted_risk", "historical review"),
+            serde_json::json!({
+                "target_id": target.id, "scan_id": "full",
+                "fingerprints": [compute_fingerprint(&old)], "note": "updated",
+            }),
+        ] {
+            assert_eq!(
+                post_json(&app, &token, "/api/triage", body).await,
+                StatusCode::OK
+            );
+        }
+        let check_file = |expected: &str, note: &str| {
+            let file = load_triage_file_checked(&root).unwrap().unwrap();
+            assert_eq!(file.decisions.len(), 3);
+            let mut diags = [earlier.clone(), old.clone(), current.clone()];
+            let applied = apply_triage_to_diags(&mut diags, &root, &file).unwrap();
+            assert_eq!(applied.decisions_applied, 3);
+            assert_eq!(diags[0].triage_state, "fixed");
+            assert_eq!(diags[0].triage_note, "previous review");
+            assert_eq!(diags[1].triage_state, expected);
+            assert_eq!(diags[1].triage_note, note);
+            assert_eq!(diags[2].triage_state, "investigating");
+            assert_eq!(diags[2].triage_note, "current review");
+        };
+        check_file("accepted_risk", "updated");
+        let body = decision("full", &old, "open", "");
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", body).await,
+            StatusCode::OK
+        );
+        check_file("open", "");
+        store_snapshot(&state, &root, "off", "4", &[]);
+        assert_eq!(
+            post_json(&app, &token, "/api/triage/export", serde_json::json!({})).await,
+            StatusCode::OK
+        );
+        check_file("open", "");
     }
 
     #[tokio::test]

@@ -37,6 +37,15 @@ struct StartScanRequest {
     mode: Option<String>,
     /// Engine-depth profile: "fast" | "balanced" | "deep".
     engine_profile: Option<String>,
+    // Omit individual switches to inherit project defaults. The shortcuts
+    // are resolved on this job's copy so a later scan can inherit again.
+    database: Option<bool>,
+    infrastructure: Option<bool>,
+    apis: Option<bool>,
+    #[serde(default)]
+    all_domains: bool,
+    /// Omit to inherit the project's performance review mode.
+    performance: Option<crate::utils::config::PerformanceMode>,
     /// Override dynamic verification for this scan.
     ///
     /// `true`  - force on even if config says off.
@@ -175,6 +184,21 @@ async fn start_scan(
     if let Some(ref profile) = req.engine_profile {
         apply_engine_profile(&mut config, profile)?;
     }
+    if req.all_domains {
+        config.advisory = crate::utils::config::AdvisoryConfig::ALL;
+    }
+    if let Some(on) = req.database {
+        config.advisory.database = on;
+    }
+    if let Some(on) = req.infrastructure {
+        config.advisory.infrastructure = on;
+    }
+    if let Some(on) = req.apis {
+        config.advisory.apis = on;
+    }
+    if let Some(mode) = req.performance {
+        config.advisory.performance = mode;
+    }
 
     match req.verify {
         Some(true) => {
@@ -311,15 +335,28 @@ async fn active_scan(State(state): State<AppState>) -> Result<Json<ScanView>, St
     Ok(Json(job_to_view(&job)))
 }
 
+#[derive(serde::Serialize)]
+struct ScanDetail {
+    target_id: String,
+    #[serde(flatten)]
+    scan: ScanView,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cpu_profiles: Vec<crate::performance::CpuProfile>,
+}
+
 async fn get_scan(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<ScanView>, StatusCode> {
+) -> Result<Json<ScanDetail>, StatusCode> {
     let scan_root = state.active_scan_root();
     // Check in-memory first
     if let Some(job) = state.job_manager.get_job(&id) {
         if job.scan_root == scan_root {
-            return Ok(Json(job_to_view(&job)));
+            return Ok(Json(ScanDetail {
+                target_id: crate::utils::targets::target_id_for_path(&scan_root),
+                scan: job_to_view(&job),
+                cpu_profiles: Arc::unwrap_or_clone(job.cpu_profiles),
+            }));
         }
     }
 
@@ -334,7 +371,16 @@ async fn get_scan(
                 if let Ok(Some(metrics)) = idx.get_scan_metrics(&id) {
                     view.metrics = Some(metrics);
                 }
-                return Ok(Json(view));
+                let cpu_profiles = record
+                    .cpu_profiles_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str(json).ok())
+                    .unwrap_or_default();
+                return Ok(Json(ScanDetail {
+                    target_id: crate::utils::targets::target_id_for_path(&scan_root),
+                    scan: view,
+                    cpu_profiles,
+                }));
             }
         }
     }
@@ -373,6 +419,7 @@ struct FindingsQuery {
     per_page: Option<usize>,
     severity: Option<String>,
     category: Option<String>,
+    advisory_domain: Option<String>,
     search: Option<String>,
 }
 
@@ -390,7 +437,7 @@ pub(super) fn load_scan_snapshot(
             id: job.id,
             status: format!("{:?}", job.status).to_ascii_lowercase(),
             started_at: job.started_at.map(crate::utils::time::rfc3339),
-            finding_count: findings.len(),
+            finding_count: models::split_snapshot(&findings).0.len(),
         };
         return Ok((info, findings));
     }
@@ -417,7 +464,7 @@ pub(super) fn load_scan_snapshot(
         finding_count: record
             .finding_count
             .map(|count| count as usize)
-            .unwrap_or(findings.len()),
+            .unwrap_or_else(|| models::split_snapshot(&findings).0.len()),
     };
     Ok((info, Arc::new(findings)))
 }
@@ -440,18 +487,27 @@ async fn get_scan_findings(
     let scope = FindingScope::new(&scan_root, &id);
 
     // Apply filters
-    let mut filtered: Vec<_> = findings.iter().enumerate().collect();
+    let mut filtered: Vec<_> = findings
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| super::findings::matches_category(d.category, query.category.as_deref()))
+        .filter(|(_, d)| {
+            query
+                .advisory_domain
+                .as_deref()
+                .is_none_or(|domain| crate::advisory::rule_domain(&d.id) == Some(domain))
+        })
+        .collect();
     if let Some(ref sev) = query.severity {
         filtered.retain(|(_, d)| d.severity.as_db_str().eq_ignore_ascii_case(sev));
-    }
-    if let Some(ref cat) = query.category {
-        filtered.retain(|(_, d)| d.category.to_string().eq_ignore_ascii_case(cat));
     }
     if let Some(ref search) = query.search {
         let s = search.to_ascii_lowercase();
         filtered.retain(|(_, d)| {
             d.path.to_ascii_lowercase().contains(&s)
                 || d.id.to_ascii_lowercase().contains(&s)
+                || (crate::advisory::is_domain_rule(&d.id)
+                    && super::findings::matches_advisory_labels(&d.labels, &s))
                 || d.message
                     .as_deref()
                     .map(|m| m.to_ascii_lowercase().contains(&s))
@@ -464,7 +520,7 @@ async fn get_scan_findings(
     let per_page = query.per_page.unwrap_or(50).clamp(1, 200);
     let start = (page - 1).saturating_mul(per_page);
 
-    let page_findings: Vec<FindingView> = filtered
+    let mut page_findings: Vec<FindingView> = filtered
         .into_iter()
         .skip(start)
         .take(per_page)
@@ -475,6 +531,7 @@ async fn get_scan_findings(
         })
         .collect();
 
+    super::findings::apply_triage_overlay(&state, &scan_root, &mut page_findings);
     Ok(Json(serde_json::json!({
         "findings": page_findings,
         "total": total,
@@ -534,6 +591,8 @@ async fn compare_scans(
     let scan_root = state.active_scan_root();
     let (left_info, left_findings) = load_scan_snapshot(&state, &scan_root, &query.left)?;
     let (right_info, right_findings) = load_scan_snapshot(&state, &scan_root, &query.right)?;
+    let (left_findings, _) = models::split_snapshot(&left_findings);
+    let (right_findings, _) = models::split_snapshot(&right_findings);
     let left_scope = FindingScope::new(&scan_root, &query.left);
     let right_scope = FindingScope::new(&scan_root, &query.right);
     let scoped_view = |index, diag: &Diag, scope: &FindingScope| {
@@ -550,8 +609,8 @@ async fn compare_scans(
         && right_info.status == "completed"
         && left_info.id != right_info.id;
     visit_finding_groups(
-        &fingerprint_index(&left_findings),
-        &fingerprint_index(&right_findings),
+        &fingerprint_index(left_findings),
+        &fingerprint_index(right_findings),
         |fp, left, right, matched| {
             for (&li, &ri) in left.iter().zip(right) {
                 // Duplicate fingerprints still contribute to the existing counts, but
@@ -630,17 +689,13 @@ async fn compare_scans(
     };
 
     // Build verdict diff from left (baseline) → right (current) using stable_hash.
-    let left_baseline = crate::baseline::diags_to_baseline_entries(&left_findings);
-    let verdict_diff_result =
-        crate::baseline::compute_verdict_diff(&left_baseline, &right_findings);
+    let left_baseline = crate::baseline::diags_to_baseline_entries(left_findings);
+    let verdict_diff_result = crate::baseline::compute_verdict_diff(&left_baseline, right_findings);
 
     // The diff uses the last diagnostic per stable hash, preferring the
     // current side whenever it exists. Preserve that exact array position.
     let mut verdict_locations = HashMap::new();
-    for (findings, scope) in [
-        (&left_findings, &left_scope),
-        (&right_findings, &right_scope),
-    ] {
+    for (findings, scope) in [(left_findings, &left_scope), (right_findings, &right_scope)] {
         for (index, diag) in findings
             .iter()
             .enumerate()
@@ -806,6 +861,7 @@ async fn get_scan_metrics(
 }
 
 fn job_to_view(job: &crate::server::jobs::ScanJob) -> ScanView {
+    let results = job.findings.as_ref().map(|d| models::split_snapshot(d));
     let (timing, metrics_snap) = if let Some(ref progress) = job.progress {
         let snap = progress.snapshot();
         (
@@ -823,7 +879,10 @@ fn job_to_view(job: &crate::server::jobs::ScanJob) -> ScanView {
         started_at: job.started_at.map(crate::utils::time::rfc3339),
         finished_at: job.finished_at.map(crate::utils::time::rfc3339),
         duration_secs: job.duration_secs,
-        finding_count: job.findings.as_ref().map(|f| f.len()),
+        finding_count: results.map(|(f, _)| f.len()),
+        performance_count: results.map(|(_, p)| p.len()),
+        performance_mode: Some(job.performance_mode.as_str().into()),
+        advisory_domains: Some(job.advisory_domains.clone()),
         error: job.error.clone(),
         engine_version: job.engine_version.clone(),
         languages: job.languages.clone(),
@@ -852,6 +911,15 @@ fn scan_record_to_view(record: &ScanRecord) -> ScanView {
         finished_at: record.finished_at.clone(),
         duration_secs: record.duration_secs,
         finding_count: record.finding_count.map(|c| c as usize),
+        performance_count: record.performance_count.map(|c| c as usize),
+        performance_mode: record.performance_mode.clone(),
+        advisory_domains: record.advisory_domains.as_deref().map(|names| {
+            names
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }),
         error: record.error.clone(),
         engine_version: record.engine_version.clone(),
         languages,

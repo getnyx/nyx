@@ -25,6 +25,72 @@ pub enum AnalysisMode {
     Taint,
 }
 
+/// Scope of performance advisories, independent of the scanner's resource limits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PerformanceMode {
+    /// Run qualified source checks only.
+    #[default]
+    Auto,
+    /// Run all performance checks and import saved Cargo evidence.
+    Full,
+    /// Skip performance analysis and imports.
+    Off,
+}
+
+impl PerformanceMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Full => "full",
+            Self::Off => "off",
+        }
+    }
+}
+
+// Keep explicit opt-ins and opt-outs compatible with existing TOML and API clients.
+impl Serialize for PerformanceMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str(self.as_str()),
+            Self::Full => serializer.serialize_bool(true),
+            Self::Off => serializer.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PerformanceMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModeVisitor;
+
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = PerformanceMode;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(r#""auto", "full", "off", true or false"#)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    PerformanceMode::Full
+                } else {
+                    PerformanceMode::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "auto" => Ok(PerformanceMode::Auto),
+                    "full" => Ok(PerformanceMode::Full),
+                    "off" => Ok(PerformanceMode::Off),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(value), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvisoryConfig {
@@ -33,9 +99,18 @@ pub struct AdvisoryConfig {
     /// Infrastructure change and configuration review.
     pub infrastructure: bool,
     /// Application performance review.
-    pub performance: bool,
+    pub performance: PerformanceMode,
     /// API contract comparison.
     pub apis: bool,
+}
+
+impl AdvisoryConfig {
+    pub(crate) const ALL: Self = Self {
+        database: true,
+        infrastructure: true,
+        performance: PerformanceMode::Full,
+        apis: true,
+    };
 }
 
 /// The kind of a custom label rule: source, sanitizer, or sink.
@@ -989,6 +1064,7 @@ fn builtin_profile(name: &str) -> Option<ScanProfile> {
 ///   to enable, severity floor
 /// - [`output`](Config::output): format, ranking, LOW-finding budgets
 /// - [`analysis`](Config::analysis): per-language rules, engine-pass toggles
+/// - [`advisory`](Config::advisory): review domains and performance mode
 /// - [`performance`](Config::performance): thread count, depth limit, batch
 ///   size
 /// - [`database`](Config::database): incremental index settings
@@ -1106,6 +1182,7 @@ impl Config {
             "engine": crate::utils::analysis_options::current(),
             "detectors": &self.detectors,
             "advisory": &self.advisory,
+            "performance_model": crate::performance::MODEL_VERSION,
             "mode": self.scanner.mode,
             "min_severity": self.scanner.min_severity,
             "include_nonprod": self.scanner.include_nonprod,
@@ -1611,6 +1688,54 @@ fn merge_configs_dedupes_and_keeps_order() {
         merged.scanner.excluded_extensions,
         vec!["jpg", "rs", "toml"]
     );
+}
+
+#[test]
+fn performance_mode_defaults_and_legacy_values_round_trip() {
+    use PerformanceMode::{Auto, Full, Off};
+
+    assert_eq!(Config::default().advisory.performance, Auto);
+    for contents in ["", "[advisory]\ndatabase = true", DEFAULT_CONFIG_TOML] {
+        let cfg: Config = toml::from_str(contents).unwrap();
+        assert_eq!(cfg.advisory.performance, Auto);
+    }
+    for (input, mode, canonical) in [
+        (r#""auto""#, Auto, r#""auto""#),
+        ("true", Full, "true"),
+        ("false", Off, "false"),
+        (r#""full""#, Full, "true"),
+        (r#""off""#, Off, "false"),
+    ] {
+        let cfg: Config = toml::from_str(&format!("[advisory]\nperformance = {input}")).unwrap();
+        assert_eq!(cfg.advisory.performance, mode);
+        assert_eq!(serde_json::to_string(&mode).unwrap(), canonical);
+        assert_eq!(
+            serde_json::from_str::<PerformanceMode>(input).unwrap(),
+            mode
+        );
+        let saved = toml::to_string(&cfg.advisory).unwrap();
+        assert!(
+            saved
+                .lines()
+                .any(|line| line == format!("performance = {canonical}"))
+        );
+    }
+    for invalid in ["1", r#""false""#, r#""sometimes""#] {
+        assert!(toml::from_str::<Config>(&format!("[advisory]\nperformance = {invalid}")).is_err());
+    }
+}
+
+#[test]
+fn performance_modes_use_distinct_analysis_cache_keys() {
+    let mut cfg = Config::default();
+    let auto = cfg.analysis_cache_key();
+    cfg.advisory.performance = PerformanceMode::Full;
+    let full = cfg.analysis_cache_key();
+    cfg.advisory.performance = PerformanceMode::Off;
+    let off = cfg.analysis_cache_key();
+    assert_ne!(auto, full);
+    assert_ne!(auto, off);
+    assert_ne!(full, off);
 }
 
 #[test]

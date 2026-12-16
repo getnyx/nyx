@@ -1,0 +1,64 @@
+{
+  "rule": "perf.python.blocking_sleep",
+  "binary_sha256": "7c446440e42b02aabac22048e262ab9e61aa9f19852fe07c0d2f6d39d9d67e89",
+  "labels_sha256": "ce4d273e37e2a153d0dca74c722777fb8f85a0e63ef943948c0ed25d2a1ff99a",
+  "sources_sha256": "3cf4147636252421200d76e423bd97f1818bbb15ebeb7ac30d9ea747f1a65e98",
+  "packages": 39,
+  "positives": 71,
+  "negatives": 117,
+  "automatic": 69,
+  "true_positives": 69,
+  "matched_functions": 53,
+  "groups": {
+    "sample": {
+      "positives": 3,
+      "negatives": 1,
+      "automatic": 3,
+      "true_positives": 3,
+      "matched_functions": 3
+    },
+    "source": {
+      "positives": 41,
+      "negatives": 81,
+      "automatic": 40,
+      "true_positives": 40,
+      "matched_functions": 27
+    },
+    "test": {
+      "positives": 27,
+      "negatives": 35,
+      "automatic": 26,
+      "true_positives": 26,
+      "matched_functions": 23
+    }
+  },
+  "projects_reporting": 32,
+  "precision": 1.0,
+  "recall": 0.971830985915493,
+  "direct_including_dynamic": 80,
+  "recall_including_dynamic": 0.8625,
+  "misses": [
+    "azure-cosmos/tests/test_excluded_locations_async.py:71",
+    "chia-blockchain/chia/simulator/setup_services.py:324"
+  ],
+  "false_positives": [],
+  "full": 83,
+  "full_only": [
+    "TikTokApi/TikTokApi/tiktok.py:192",
+    "azure-cosmos/tests/test_excluded_locations_async.py:71",
+    "chia-blockchain/chia/simulator/setup_services.py:324",
+    "distributed/distributed/nanny.py:953",
+    "ipykernel/ipykernel/kernelbase.py:908",
+    "jupyter-server/tests/services/kernels/test_execution_state.py:136",
+    "mcp-server-wechat/mcp_server_wechat_Streamable_HTTP/WechatClient.py:207",
+    "mcp-server-wechat/mcp_server_wechat_Streamable_HTTP/WechatClient.py:268",
+    "selenium-mcp-server/src/selenium_mcp_server/selenium_mcp_server.py:1147",
+    "seleniumbase/seleniumbase/undetected/cdp_driver/cdp_util.py:602",
+    "seleniumbase/seleniumbase/undetected/cdp_driver/cdp_util.py:735",
+    "seleniumbase/seleniumbase/undetected/cdp_driver/cdp_util.py:770",
+    "twint/twint/run.py:98",
+    "xinference/xinference/deploy/utils.py:165"
+  ],
+  "absent_from_full": [],
+  "duplicates_in_full": []
+}
