@@ -43,6 +43,7 @@ fn wipe_analysis_cache(conn: &Connection) -> NyxResult<()> {
          DELETE FROM pass2_units;
          DELETE FROM surface_probes;
          DELETE FROM project_analysis;
+         DELETE FROM infrastructure_issues;
          DELETE FROM files;",
     )?;
     Ok(())
@@ -226,6 +227,7 @@ impl Indexer {
             Self::ensure_column(&conn, "function_summaries", "entry_kind", "TEXT")?;
             Self::ensure_column(&conn, "ssa_function_summaries", "entry_kind", "TEXT")?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            Self::ensure_column(&tx, "issues", "category", "TEXT")?;
             Self::ensure_column(&tx, "scan_metrics", "pass2_units_reused", "INTEGER")?;
             Self::ensure_column(&tx, "scan_metrics", "pass2_units_analyzed", "INTEGER")?;
             Self::ensure_column(&tx, "scans", "performance_count", "INTEGER")?;
@@ -571,6 +573,7 @@ impl Indexer {
     DROP TABLE IF EXISTS pass2_units;
     DROP TABLE IF EXISTS surface_probes;
     DROP TABLE IF EXISTS project_analysis;
+    DROP TABLE IF EXISTS infrastructure_issues;
 
     PRAGMA foreign_keys = ON;
     VACUUM;

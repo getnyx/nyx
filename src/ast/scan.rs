@@ -83,7 +83,7 @@ pub fn run_rules_on_bytes(
         // Not a recognized tree-sitter language, try text-based patterns,
         // but first surface a parse-timeout synthetic diag if that's what
         // caused try_new to return None.
-        let mut out = scan_text_based_patterns(bytes, path, cfg);
+        let mut out = scan_text_based_patterns(bytes, path, cfg, scan_root);
         if let Some(timeout_ms) = take_last_parse_timeout_ms() {
             out.push(parse_timeout_diag(path, timeout_ms));
         }
@@ -384,7 +384,7 @@ fn analyse_file_fused_impl(
         let parse_timeout = take_last_parse_timeout_ms();
         let mut diags = Vec::new();
         if report_findings {
-            diags = scan_text_based_patterns(bytes, path, cfg);
+            diags = scan_text_based_patterns(bytes, path, cfg, scan_root);
             if let Some(timeout_ms) = parse_timeout {
                 diags.push(parse_timeout_diag(path, timeout_ms));
             }
@@ -405,9 +405,7 @@ fn analyse_file_fused_impl(
     let cfg_nodes = parsed.cfg_graph().node_count();
     let mut summaries = parsed.export_summaries_with_root(
         scan_root,
-        cfg.advisory.database
-            && cfg.scanner.mode != AnalysisMode::Ast
-            && global_summaries.is_none(),
+        crate::advisory::postgres_review_enabled(cfg) && global_summaries.is_none(),
         global_summaries.is_none() && crate::performance::cpu_enabled(cfg),
     );
 
@@ -658,8 +656,14 @@ fn scan_source_advisories(
 }
 
 /// Run file-based checks outside the application-language parser pipeline.
-fn scan_text_based_patterns(bytes: &[u8], path: &Path, cfg: &Config) -> Vec<Diag> {
+fn scan_text_based_patterns(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    scan_root: Option<&Path>,
+) -> Vec<Diag> {
     let mut diags = crate::advisory::scan_artifact(path, bytes, cfg);
+    super::diagnostics::apply_artifact_severity(&mut diags, cfg, scan_root);
     if lowercase_ext(path) == Some("ejs") {
         let mut template = crate::patterns::ejs::scan_ejs_file(path, bytes);
         template.retain(|d| d.severity <= cfg.scanner.min_severity);

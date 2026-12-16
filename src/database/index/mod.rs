@@ -21,7 +21,7 @@ pub use bodies::{SsaBodyLoadRow, SsaBodyRow, encode_ssa_body_rows};
 pub use connection::ENGINE_VERSION;
 pub(crate) use connection::UI_RESOLVER_SOURCES;
 pub use files::IssueRow;
-pub(crate) use files::Pass2File;
+pub(crate) use files::{Pass2File, ScanIssue};
 pub use scans::ScanRecord;
 pub use schema::SCHEMA_VERSION;
 pub(crate) use triage::TriageSite;

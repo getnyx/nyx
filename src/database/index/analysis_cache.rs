@@ -1,9 +1,64 @@
 use super::{Indexer, Pass2File};
 use crate::errors::{NyxError, NyxResult};
 use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl Indexer {
+    pub(crate) fn replace_infrastructure_issues(
+        &self,
+        findings: &[crate::commands::scan::Diag],
+    ) -> NyxResult<()> {
+        let mut by_file = BTreeMap::<_, Vec<_>>::new();
+        for finding in findings {
+            by_file
+                .entry(finding.path.as_str())
+                .or_default()
+                .push(finding);
+        }
+        let tx = self.c().unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM infrastructure_issues WHERE project = ?1",
+            [&self.project],
+        )?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO infrastructure_issues (project, path, payload) VALUES (?1, ?2, ?3)",
+            )?;
+            for (path, findings) in by_file {
+                let payload = rmp_serde::to_vec_named(&findings).map_err(|error| {
+                    NyxError::Msg(format!("serialize infrastructure issues: {error}"))
+                })?;
+                insert.execute(params![self.project, path, payload])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn infrastructure_issues(
+        &self,
+        path: &Path,
+    ) -> NyxResult<Vec<crate::commands::scan::Diag>> {
+        let data: Option<Vec<u8>> = self
+            .c()
+            .query_row(
+                "SELECT payload FROM infrastructure_issues WHERE project = ?1 AND path = ?2",
+                params![self.project, path.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map_or_else(
+            || Ok(Vec::new()),
+            |data| {
+                rmp_serde::from_slice(&data).map_err(|error| {
+                    NyxError::Msg(format!("deserialize infrastructure issues: {error}"))
+                })
+            },
+        )
+    }
+
     pub(crate) fn load_project_analysis(
         &self,
         analyzer: &str,

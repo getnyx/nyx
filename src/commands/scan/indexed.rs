@@ -9,7 +9,7 @@ use super::{
     recover_or_propagate, run_rules_on_bytes, run_rules_on_file,
 };
 use crate::commands::incremental::{self, Pass2Cache};
-use crate::database::index::{IndexWriteQueue, Indexer, IssueRow, Pass2File};
+use crate::database::index::{IndexWriteQueue, Indexer, Pass2File, ScanIssue};
 use crate::errors::NyxResult;
 use crate::server::progress::{ScanMetrics, ScanProgress, ScanStage};
 use crate::server::scan_log::ScanLogCollector;
@@ -146,6 +146,10 @@ pub(crate) fn scan_with_index_parallel_profiles(
             );
         }
     }
+    let advisory_cfg = cfg;
+    let source_cfg = crate::advisory::source_config(cfg);
+    let cfg = source_cfg.as_ref();
+
     if let Some(flag) = preview_tier_seen {
         if files.iter().any(|p| is_preview_tier_path(p)) {
             flag.store(true, Ordering::Relaxed);
@@ -759,17 +763,7 @@ pub(crate) fn scan_with_index_parallel_profiles(
                     .unwrap_or_default();
 
                 if changed {
-                    let issue_rows: Vec<(String, String, i64, i64)> = diags
-                        .iter()
-                        .map(|d| {
-                            (
-                                d.id.clone(),
-                                d.severity.as_db_str().to_string(),
-                                d.line as i64,
-                                d.col as i64,
-                            )
-                        })
-                        .collect();
+                    let issue_rows: Vec<_> = diags.iter().map(ScanIssue::from).collect();
                     let path_for_write = path.clone();
                     let path_label = path.display().to_string();
                     let hash_for_write = hash;
@@ -778,17 +772,7 @@ pub(crate) fn scan_with_index_parallel_profiles(
                             Some(h) => writer_idx.upsert_file_with_hash(&path_for_write, h),
                             None => writer_idx.upsert_file(&path_for_write),
                         }?;
-                        writer_idx.replace_issues(
-                            file_id,
-                            issue_rows
-                                .iter()
-                                .map(|(rule_id, severity, line, col)| IssueRow {
-                                    rule_id: rule_id.as_str(),
-                                    severity: severity.as_str(),
-                                    line: *line,
-                                    col: *col,
-                                }),
-                        )?;
+                        writer_idx.replace_scan_issues(file_id, &issue_rows)?;
                         Ok(())
                     }) {
                         record_persist_error(
@@ -826,8 +810,9 @@ pub(crate) fn scan_with_index_parallel_profiles(
         let mut diags: Vec<Diag> = diag_map.into_iter().flat_map(|(_, v)| v).collect();
         crate::advisory::add_project_advisories(
             &mut diags,
+            scan_root,
             &files,
-            cfg,
+            advisory_cfg,
             Some(&Indexer::from_pool(project, &pool)?),
             None,
         )?;
@@ -1082,8 +1067,9 @@ pub(crate) fn scan_with_index_parallel_profiles(
     }
     crate::advisory::add_project_advisories(
         &mut diags,
+        scan_root,
         &files,
-        cfg,
+        advisory_cfg,
         Some(&Indexer::from_pool(project, &pool)?),
         Some(crate::advisory::PostgresSummarySnapshot {
             summaries: &global_summaries,

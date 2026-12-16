@@ -26,6 +26,28 @@ pub(super) fn scan(path: &Path, bytes: &[u8]) -> Vec<Diag> {
         .unwrap_or_default()
 }
 
+/// Standalone Dockerfile comments outside instructions and heredoc bodies.
+pub(crate) fn comment_lines(source: &str) -> Vec<(usize, &str)> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let Some(mut parser) = Parser::new(source) else {
+        return Vec::new();
+    };
+    let lines: Vec<_> = source.lines().collect();
+    let mut after_instruction = 0;
+    let mut comments = Vec::new();
+    while let Ok(next) = parser.next() {
+        let end = next.as_ref().map_or(lines.len(), |i| i.location.line - 1);
+        for (offset, text) in lines[after_instruction..end].iter().enumerate() {
+            if let Some(comment) = text.trim_start().strip_prefix('#') {
+                comments.push((after_instruction + offset + 1, comment));
+            }
+        }
+        let Some(_) = next else { break };
+        after_instruction = parser.lines.peek().map_or(lines.len(), |(line, _)| *line);
+    }
+    comments
+}
+
 pub(super) fn apply_compose_builds(
     findings: &mut Vec<Diag>,
     paths: &[PathBuf],
@@ -100,23 +122,29 @@ enum User {
 }
 
 impl User {
-    fn parse(args: &str, location: Location) -> Option<Self> {
+    fn parse(args: &str, location: Location, env: &HashMap<String, String>) -> Option<Self> {
         let mut words = args.split_ascii_whitespace();
         let value = words.next()?;
         if words.next().is_some() || value.starts_with("--") {
             return None;
         }
-        let value = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .or_else(|| {
-                value
-                    .strip_prefix('\'')
-                    .and_then(|value| value.strip_suffix('\''))
-            })
-            .unwrap_or(value);
+        let Some(value) = expand_env(value, env).or_else(|| {
+            let (user, group) = unquote(value, '"').unwrap_or(value).split_once(':')?;
+            Some(format!(
+                "{}:{}",
+                expand_env(user, env)?,
+                expand_env(group, env)?
+            ))
+        }) else {
+            return Some(Self::Unknown);
+        };
+        let value = value.as_str();
         let (user, group) = value.split_once(':').unwrap_or((value, ""));
-        if user.is_empty() || value.contains(['$', '\'', '"', '\\', '`']) || group.contains(':') {
+        if user.is_empty()
+            || value.contains(char::is_whitespace)
+            || value.contains(['$', '\'', '"', '\\', '`'])
+            || group.contains(':')
+        {
             return Some(Self::Unknown);
         }
         Some(match user.parse::<u32>() {
@@ -126,6 +154,34 @@ impl User {
             Err(_) => Self::Unknown,
         })
     }
+}
+
+fn unquote(value: &str, quote: char) -> Option<&str> {
+    value.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+fn expand_env(value: &str, env: &HashMap<String, String>) -> Option<String> {
+    let literal = unquote(value, '\'');
+    let value = literal.or_else(|| unquote(value, '"')).unwrap_or(value);
+    if value.contains(['\'', '"', '\\', '`']) {
+        return None;
+    }
+    if literal.is_none() && value.contains('$') {
+        let key = value.strip_prefix('$')?;
+        let key = key
+            .strip_prefix('{')
+            .and_then(|key| key.strip_suffix('}'))
+            .unwrap_or(key);
+        if !key.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+            || !key
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+        {
+            return None;
+        }
+        return env.get(key).cloned();
+    }
+    Some(value.to_owned())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -183,17 +239,51 @@ struct Stage {
     start: Location,
     alias: Option<String>,
     facts: Facts,
+    env: HashMap<String, String>,
     onbuild: Vec<Instruction>,
     local_cmd: bool,
 }
 
 impl Stage {
-    fn parse(instruction: &Instruction, bases: &HashMap<String, Stage>) -> Option<Self> {
+    fn parse(
+        instruction: &Instruction,
+        bases: &HashMap<String, Stage>,
+        labs: bool,
+    ) -> Option<Self> {
         let mut args = instruction.args.as_str();
         let mut platform = None;
-        if args.starts_with("--") {
+        let mut reset = HashSet::new();
+        while args.starts_with("--") {
             let (flag, rest) = split_head(args);
-            platform = Some(flag.strip_prefix("--platform=")?.trim_matches(['\'', '"']));
+            match flag.split_once('=')? {
+                ("--platform", value) if platform.is_none() => {
+                    platform = Some(value.trim_matches(['\'', '"']));
+                }
+                ("--reset", value) if labs => {
+                    for field in value.trim_matches(['\'', '"']).split(',') {
+                        if !matches!(
+                            field,
+                            "all"
+                                | "cmd"
+                                | "entrypoint"
+                                | "env"
+                                | "expose"
+                                | "healthcheck"
+                                | "label"
+                                | "onbuild"
+                                | "shell"
+                                | "stopsignal"
+                                | "user"
+                                | "volume"
+                                | "workdir"
+                        ) {
+                            return None;
+                        }
+                        reset.insert(field);
+                    }
+                }
+                _ => return None,
+            }
             args = rest;
         }
         let (image, rest) = split_head(args);
@@ -235,14 +325,30 @@ impl Stage {
             .and_then(|platform| platform.split_once('/'))
             .is_some_and(|(os, _)| os.eq_ignore_ascii_case("windows"))
             || image.starts_with("mcr.microsoft.com/windows/");
+        let resets = |field| reset.contains(field) || reset.contains("all");
+        if resets("cmd") {
+            facts.cmd = Startup::Absent;
+        }
+        if resets("entrypoint") {
+            facts.entrypoint = Startup::Absent;
+        }
+        if resets("shell") {
+            facts.custom_shell = false;
+        }
+        if resets("user") {
+            facts.user = User::Root(start);
+        }
         let mut stage = Self {
             start,
             alias,
             facts,
+            env: base
+                .filter(|_| !resets("env"))
+                .map_or_else(HashMap::new, |base| base.env.clone()),
             onbuild: Vec::new(),
             local_cmd: false,
         };
-        if let Some(base) = base {
+        if let Some(base) = base.filter(|_| !resets("onbuild")) {
             // Triggers run in the child stage before its own instructions.
             for trigger in &base.onbuild {
                 stage.apply_configuration(trigger)?;
@@ -255,7 +361,18 @@ impl Stage {
         let facts = &mut self.facts;
         let args = i.args.as_str();
         match i.name.as_str() {
-            "USER" => facts.user = User::parse(args, i.location)?,
+            "USER" => facts.user = User::parse(args, i.location, &self.env)?,
+            "ENV" => self.apply_env(args),
+            "ARG" => {
+                if let Ok(words) = raw_words(args) {
+                    for word in words {
+                        let key = word.split_once('=').map_or(word, |(key, _)| key);
+                        self.env.remove(key.trim_matches(['\'', '"']));
+                    }
+                } else {
+                    self.env.clear();
+                }
+            }
             "SHELL" => {
                 let shell = serde_json::from_str::<Vec<String>>(args).ok()?;
                 if shell.is_empty() {
@@ -283,6 +400,43 @@ impl Stage {
         Some(())
     }
 
+    fn apply_env(&mut self, args: &str) {
+        let (first, rest) = split_head(args);
+        if first == "--unset" {
+            for key in rest.split_ascii_whitespace() {
+                self.env.remove(key.trim_matches(['\'', '"']));
+            }
+            return;
+        }
+        let pairs = if !first.contains('=') {
+            Some(vec![(first, rest)])
+        } else {
+            raw_words(args)
+                .ok()
+                .and_then(|words| words.into_iter().map(|word| word.split_once('=')).collect())
+        };
+        let Some(pairs) = pairs else {
+            self.env.clear();
+            return;
+        };
+        // Assignments in the same instruction all expand against the previous environment.
+        let values: Vec<_> = pairs
+            .into_iter()
+            .map(|(key, value)| (expand_env(key, &self.env), expand_env(value, &self.env)))
+            .collect();
+        for (key, value) in values {
+            match (key, value) {
+                (Some(key), Some(value)) => {
+                    self.env.insert(key, value);
+                }
+                (Some(key), None) => {
+                    self.env.remove(&key);
+                }
+                (None, _) => self.env.clear(),
+            }
+        }
+    }
+
     fn apply(
         &mut self,
         path: &Path,
@@ -298,7 +452,7 @@ impl Stage {
                 let name = name.to_ascii_uppercase();
                 if matches!(
                     name.as_str(),
-                    "USER" | "CMD" | "ENTRYPOINT" | "SHELL" | "COPY"
+                    "USER" | "CMD" | "ENTRYPOINT" | "SHELL" | "COPY" | "ARG" | "ENV"
                 ) {
                     self.onbuild.push(Instruction {
                         name,
@@ -325,8 +479,8 @@ impl Stage {
                     findings.push(finding);
                 }
             }
-            "ADD" | "ARG" | "ENV" | "EXPOSE" | "HEALTHCHECK" | "LABEL" | "MAINTAINER" | "RUN"
-            | "STOPSIGNAL" | "VOLUME" | "WORKDIR" => {}
+            "ADD" | "EXPOSE" | "HEALTHCHECK" | "LABEL" | "MAINTAINER" | "RUN" | "STOPSIGNAL"
+            | "VOLUME" | "WORKDIR" => {}
             _ => self.apply_configuration(i)?,
         }
         Some(())
@@ -432,9 +586,16 @@ fn review(path: &Path, source: &str, selection: Selection<'_>) -> Option<Vec<Dia
             }
     );
     let mut stage_number = 0;
+    let mut secret_declarations = HashMap::new();
     while let Some(instruction) = parser.next().ok()? {
         if include_build_checks {
-            review_secret_variables(path, &instruction, stage_number, &mut findings);
+            review_secret_variables(
+                path,
+                &instruction,
+                stage_number,
+                &mut secret_declarations,
+                &mut findings,
+            );
         }
         if instruction.name == "FROM" {
             if let Some(stage) = current.take()
@@ -442,7 +603,7 @@ fn review(path: &Path, source: &str, selection: Selection<'_>) -> Option<Vec<Dia
             {
                 stages.insert(alias.clone(), stage);
             }
-            current = Some(Stage::parse(&instruction, &stages)?);
+            current = Some(Stage::parse(&instruction, &stages, parser.labs)?);
             stage_number += 1;
         } else if let Some(stage) = &mut current {
             stage.apply(path, &instruction, &mut findings, include_build_checks)?;
@@ -483,6 +644,7 @@ fn review_secret_variables(
     path: &Path,
     instruction: &Instruction,
     stage: usize,
+    declarations: &mut HashMap<String, usize>,
     findings: &mut Vec<Diag>,
 ) {
     let (name, args) = if instruction.name == "ONBUILD" {
@@ -498,6 +660,9 @@ fn review_secret_variables(
     } else {
         return;
     };
+    if name == "ENV" && split_head(args).0 == "--unset" {
+        return;
+    }
     let Ok(mut words) = raw_words(args) else {
         return;
     };
@@ -526,7 +691,14 @@ fn review_secret_variables(
         Confidence::High,
         "This instruction declares a secret-bearing variable. Its value can be retained in image or build metadata.",
     );
-    hit.finding_id = format!("stage/{stage}/{name}/{}", keys.join(","));
+    let id = format!("stage/{stage}/{name}/{}", keys.join(","));
+    let count = declarations.entry(id.clone()).or_default();
+    *count += 1;
+    hit.finding_id = if *count == 1 {
+        id
+    } else {
+        format!("{id}/{count}")
+    };
     hit.labels.push(("Variables".into(), keys.join(", ")));
     hit.labels.push(("Review".into(),
         "Pass build-time credentials through BuildKit secret mounts and supply runtime credentials through the deployment secret store.".into()));
@@ -645,6 +817,7 @@ struct Parser<'a> {
     lines: std::iter::Peekable<std::iter::Enumerate<std::str::Lines<'a>>>,
     escape: char,
     review_shell: bool,
+    labs: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -654,6 +827,7 @@ impl<'a> Parser<'a> {
             lines: source.lines().enumerate().peekable(),
             escape: '\\',
             review_shell: true,
+            labs: false,
         };
         let mut directives = Vec::new();
         while let Some((_, line)) = parser.lines.peek()
@@ -691,6 +865,10 @@ impl<'a> Parser<'a> {
                     ) {
                         return None;
                     }
+                    parser.labs = frontend
+                        .split('@')
+                        .next()
+                        .is_some_and(|reference| reference.ends_with("-labs"));
                 }
                 "check" => {
                     parser.review_shell = !value

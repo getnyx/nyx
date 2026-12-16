@@ -105,6 +105,10 @@ pub(crate) fn scan_filesystem_with_observer(
     let owned_cfg_with_resources = super::with_java_resources(&all_paths, cfg);
     let cfg = owned_cfg_with_resources.as_ref().unwrap_or(cfg);
 
+    let advisory_cfg = cfg;
+    let source_cfg = crate::advisory::source_config(cfg);
+    let cfg = source_cfg.as_ref();
+
     if let Some(flag) = preview_tier_seen {
         if all_paths.iter().any(|p| is_preview_tier_path(p)) {
             flag.store(true, Ordering::Relaxed);
@@ -196,7 +200,14 @@ pub(crate) fn scan_filesystem_with_observer(
             })
             .collect();
         pb.finish_and_clear();
-        crate::advisory::add_project_advisories(&mut diags, &all_paths, cfg, None, None)?;
+        crate::advisory::add_project_advisories(
+            &mut diags,
+            root,
+            &all_paths,
+            advisory_cfg,
+            None,
+            None,
+        )?;
         crate::performance::collect_profiles(
             cpu_out,
             root,
@@ -659,8 +670,9 @@ pub(crate) fn scan_filesystem_with_observer(
     }
     crate::advisory::add_project_advisories(
         &mut diags,
+        root,
         &all_paths,
-        cfg,
+        advisory_cfg,
         None,
         Some(crate::advisory::PostgresSummarySnapshot {
             summaries: &gs,

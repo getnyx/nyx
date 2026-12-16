@@ -232,10 +232,24 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
     let rules: Vec<Value> = rule_ids
         .iter()
         .map(|id| {
-            json!({
+            let mut rule = json!({
                 "id": id,
                 "shortDescription": { "text": rule_description(id) },
-            })
+            });
+            if let Some(severity) = crate::advisory::security_rule_severity(id) {
+                // Use GitHub's severity band boundaries. Nyx assigns a
+                // categorical rule severity rather than a CVSS score.
+                let band = match severity {
+                    Severity::High => "7.0",
+                    Severity::Medium => "4.0",
+                    Severity::Low => "0.1",
+                };
+                rule["properties"] = json!({
+                    "tags": ["security"],
+                    "security-severity": band,
+                });
+            }
+            rule
         })
         .collect();
 

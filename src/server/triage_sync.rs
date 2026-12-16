@@ -9,9 +9,9 @@
 
 use crate::commands::scan::{Diag, is_terminal_triage_state};
 use crate::database::index::{Indexer, TriageSite};
-use crate::server::models::{TriageKeys, relative_path};
 #[cfg(test)]
-use crate::server::models::{compute_fingerprint, compute_portable_fingerprint};
+use crate::server::models::compute_fingerprint;
+use crate::server::models::{TriageKeys, compute_portable_fingerprint, relative_path};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use serde::{Deserialize, Serialize};
@@ -262,35 +262,62 @@ pub fn apply_triage_to_diags(
     for d in findings {
         let local = (!suppressions.is_empty()).then(|| TriageKeys::local(d));
         let mut note = None;
-        let review = TriageKeys::portable_read_keys(d, scan_root)
-            .enumerate()
-            .find_map(|(index, (key, windows))| {
-                let key = key.as_str();
-                let windows = windows.as_deref();
-                note = note
-                    .or_else(|| file.notes.get(key))
-                    .or_else(|| file.notes.get(windows?));
-                if let Some(decision) = decisions.get(key).or_else(|| decisions.get(windows?)) {
-                    summary.decisions_applied += 1;
-                    return Some((&decision.state, &decision.note));
-                }
-                // Accept local keys from hand-written files and older exports.
-                let rule = suppressions
-                    .get(key)
-                    .or_else(|| suppressions.get(windows?))
-                    .or_else(|| suppressions.get(local.as_ref()?.iter().nth(index)?))?;
-                summary.suppression_rules_applied += 1;
-                Some((&rule.state, &rule.note))
-            })
-            .or_else(|| {
+        let review = if !crate::advisory::is_domain_rule(&d.id) {
+            let portable = compute_portable_fingerprint(d, scan_root);
+            note = file.notes.get(&portable);
+            if let Some(decision) = decisions.get(portable.as_str()) {
+                summary.decisions_applied += 1;
+                Some((&decision.state, &decision.note))
+            } else {
                 let path = relative_path(d, scan_root);
-                let rule = file
-                    .suppression_rules
+                file.suppression_rules
                     .iter()
-                    .find(|rule| suppression_rule_matches(rule, d, &path))?;
-                summary.suppression_rules_applied += 1;
-                Some((&rule.state, &rule.note))
-            });
+                    .find(|rule| {
+                        if rule.by == "fingerprint" {
+                            rule.value == portable
+                                || local
+                                    .as_ref()
+                                    .is_some_and(|keys| keys.primary == rule.value)
+                        } else {
+                            suppression_rule_matches(rule, d, &path)
+                        }
+                    })
+                    .map(|rule| {
+                        summary.suppression_rules_applied += 1;
+                        (&rule.state, &rule.note)
+                    })
+            }
+        } else {
+            TriageKeys::portable_read_keys(d, scan_root)
+                .enumerate()
+                .find_map(|(index, (key, windows))| {
+                    let key = key.as_str();
+                    let windows = windows.as_deref();
+                    note = note
+                        .or_else(|| file.notes.get(key))
+                        .or_else(|| file.notes.get(windows?));
+                    if let Some(decision) = decisions.get(key).or_else(|| decisions.get(windows?)) {
+                        summary.decisions_applied += 1;
+                        return Some((&decision.state, &decision.note));
+                    }
+                    // Accept local keys from hand-written files and older exports.
+                    let rule = suppressions
+                        .get(key)
+                        .or_else(|| suppressions.get(windows?))
+                        .or_else(|| suppressions.get(local.as_ref()?.iter().nth(index)?))?;
+                    summary.suppression_rules_applied += 1;
+                    Some((&rule.state, &rule.note))
+                })
+                .or_else(|| {
+                    let path = relative_path(d, scan_root);
+                    let rule = file
+                        .suppression_rules
+                        .iter()
+                        .find(|rule| suppression_rule_matches(rule, d, &path))?;
+                    summary.suppression_rules_applied += 1;
+                    Some((&rule.state, &rule.note))
+                })
+        };
         if let Some((state, reason)) = review {
             d.triage_state.clone_from(state);
             d.triage_note.clone_from(reason);
@@ -956,6 +983,25 @@ mod tests {
         assert_eq!(findings[0].triage_state, "suppressed");
         assert_eq!(findings[0].triage_note, "test-only shim");
         assert_eq!(findings[1].triage_state, "open");
+    }
+
+    #[test]
+    fn advisory_site_rules_keep_precedence_over_ordered_broad_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let mut finding = test_diag(root.path(), "Dockerfile", "docker.runtime.root_user");
+        finding.finding_id = "stage/named/image".into();
+        let file: TriageFile = serde_json::from_value(serde_json::json!({
+            "suppression_rules": [
+                {"by": "file", "value": "Dockerfile", "state": "investigating"},
+                {"by": "fingerprint", "value": compute_portable_fingerprint(&finding, root.path())}
+            ]
+        }))
+        .unwrap();
+
+        let summary =
+            apply_triage_to_diags(std::slice::from_mut(&mut finding), root.path(), &file).unwrap();
+        assert_eq!(summary.inactive_findings, 1);
+        assert_eq!(finding.triage_state, "suppressed");
     }
 
     #[test]

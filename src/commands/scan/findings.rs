@@ -566,16 +566,31 @@ const ROLLUP_RULES: &[&str] = &[
     "rs.quality.panic_macro",
 ];
 
-/// Apply category filtering, rollup grouping, and LOW budgets to reduce noise.
+/// Keep the categories selected for both reporting and CI checks.
+pub(super) fn filter_categories(
+    diags: &mut Vec<Diag>,
+    config: &crate::utils::config::OutputConfig,
+) -> usize {
+    let before = diags.len();
+    if !config.show_all && !config.include_quality {
+        diags.retain(|d| {
+            d.category != FindingCategory::Quality || crate::advisory::is_domain_rule(&d.id)
+        });
+    }
+    before - diags.len()
+}
+
+/// Apply rollup grouping and output budgets to reduce noise.
 ///
 /// Modifies `diags` in place and returns suppression statistics for the footer.
-pub(crate) fn prioritize(
+pub(super) fn prioritize(
     diags: &mut Vec<Diag>,
     config: &crate::utils::config::OutputConfig,
     show_instances: Option<&str>,
+    quality_dropped: usize,
 ) -> SuppressionStats {
     let mut stats = SuppressionStats {
-        quality_dropped: 0,
+        quality_dropped,
         low_budget_dropped: 0,
         max_results_dropped: 0,
         include_quality: config.include_quality,
@@ -592,15 +607,6 @@ pub(crate) fn prioritize(
             stats.max_results_dropped = before - diags.len();
         }
         return stats;
-    }
-
-    // Enabled advisory domains are visible alongside the default categories.
-    if !config.include_quality {
-        let before = diags.len();
-        diags.retain(|d| {
-            d.category != FindingCategory::Quality || crate::advisory::is_domain_rule(&d.id)
-        });
-        stats.quality_dropped = before - diags.len();
     }
 
     // ── 2. Rollup: group high-frequency LOW Quality findings ──────────
@@ -847,11 +853,18 @@ fn apply_suppressions(diags: &mut [Diag]) {
             continue;
         };
         let file_path = Path::new(path.as_str());
-        let index = crate::suppress::parse_inline_suppressions(file_path, &source);
-        if index.is_empty() {
-            continue;
-        }
+        let source_rules = crate::suppress::parse_inline_suppressions(file_path, &source);
+        let docker_rules = std::cell::OnceCell::new();
+        let yaml_rules = std::cell::OnceCell::new();
         for &i in indices {
+            let id = diags[i].id.as_str();
+            let index = if id.starts_with("docker.") && crate::advisory::is_domain_rule(id) {
+                docker_rules.get_or_init(|| crate::suppress::docker_inline_suppressions(&source))
+            } else if id.starts_with("github.actions.") && crate::advisory::is_domain_rule(id) {
+                yaml_rules.get_or_init(|| crate::suppress::yaml_inline_suppressions(&source))
+            } else {
+                &source_rules
+            };
             if let Some(meta) = index.check(diags[i].line, &diags[i].id) {
                 diags[i].suppressed = true;
                 diags[i].suppression = Some(meta);

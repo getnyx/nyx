@@ -9,9 +9,10 @@ mod cargo_unused;
 mod cloud_transfer;
 mod cloud_utilization;
 mod compose;
-mod dockerfile;
+pub(crate) mod dockerfile;
 pub(crate) mod github_workflow;
 mod index_usage;
+pub(crate) mod infrastructure;
 mod json_location;
 mod kubernetes;
 mod mysql_analyze;
@@ -42,6 +43,7 @@ use crate::patterns::{FindingCategory, Severity};
 use crate::summary::{GlobalSummaries, PostgresQuerySite};
 use crate::utils::Config;
 use crate::utils::config::{AdvisoryConfig, AnalysisMode, PerformanceMode};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub(crate) const ARTIFACT_SIZE_LIMIT: &str = "advisory.artifact_size_limit";
@@ -1360,17 +1362,30 @@ pub(crate) fn scan_source(
     enabled_findings(findings, cfg)
 }
 
+/// Infrastructure inputs are reviewed independently from the source analysis
+/// cache. Direct single-file analysis can still run all the configured checks.
+pub(crate) fn source_config(cfg: &Config) -> Cow<'_, Config> {
+    if cfg.advisory.infrastructure {
+        let mut source = cfg.clone();
+        source.advisory.infrastructure = false;
+        Cow::Owned(source)
+    } else {
+        Cow::Borrowed(cfg)
+    }
+}
+
+pub(crate) fn postgres_review_enabled(cfg: &Config) -> bool {
+    cfg.advisory.database
+        && cfg.scanner.mode != AnalysisMode::Ast
+        && Severity::Low <= cfg.scanner.min_severity
+}
+
 pub(crate) fn scan_artifact(path: &Path, bytes: &[u8], cfg: &Config) -> Vec<Diag> {
     let Some(file) = path.file_name().and_then(|file| file.to_str()) else {
         return Vec::new();
     };
-    if cfg.advisory.infrastructure {
-        if github_workflow::is_workflow(path) {
-            return enabled_findings(github_workflow::scan(path, bytes), cfg);
-        }
-        if Severity::Medium <= cfg.scanner.min_severity && is_dockerfile(file) {
-            return enabled_findings(dockerfile::scan(path, bytes), cfg);
-        }
+    if let Some(scan) = infrastructure::scanner(path, cfg) {
+        return enabled_findings(scan(path, bytes), cfg);
     }
     if Severity::Low > cfg.scanner.min_severity {
         return Vec::new();
@@ -1383,15 +1398,6 @@ pub(crate) fn scan_artifact(path: &Path, bytes: &[u8], cfg: &Config) -> Vec<Diag
     {
         return enabled_findings(sql_queries::scan(path, engine, bytes), cfg);
     }
-    if cfg.advisory.infrastructure
-        && path.extension().is_some_and(|ext| {
-            ["yaml", "yml", "json"]
-                .iter()
-                .any(|kind| ext.eq_ignore_ascii_case(kind))
-        })
-    {
-        return enabled_findings(kubernetes::scan(path, bytes), cfg);
-    }
     Vec::new()
 }
 
@@ -1399,14 +1405,7 @@ type ArtifactScanner = fn(&Path, &[u8]) -> Vec<Diag>;
 
 fn saved_artifact_scanner(file: &str, cfg: &AdvisoryConfig) -> Option<ArtifactScanner> {
     let domains: &[(bool, &[(&str, ArtifactScanner)])] = &[
-        (
-            cfg.infrastructure,
-            &[
-                (".tfplan.json", terraform::scan),
-                (".aws-utilization.json", cloud_utilization::scan),
-                (".aws-transfer.json", cloud_transfer::scan),
-            ],
-        ),
+        (cfg.infrastructure, infrastructure::SAVED_REPORTS),
         (
             cfg.database,
             &[
@@ -1465,7 +1464,7 @@ pub(crate) fn artifact_size_limit_diagnostic(
     ))
 }
 
-fn is_dockerfile(filename: &str) -> bool {
+pub(crate) fn is_dockerfile(filename: &str) -> bool {
     let filename = filename.to_ascii_lowercase();
     filename == "dockerfile"
         || filename == "containerfile"
@@ -1493,23 +1492,14 @@ impl PostgresSummarySnapshot<'_> {
 
 pub(crate) fn add_project_advisories(
     findings: &mut Vec<Diag>,
+    root: &Path,
     files: &[PathBuf],
     cfg: &Config,
     index: Option<&Indexer>,
     snapshot: Option<PostgresSummarySnapshot<'_>>,
 ) -> NyxResult<()> {
     findings.extend(scan_postgres(files, cfg, index, snapshot)?);
-    if cfg.advisory.infrastructure {
-        if Severity::Low <= cfg.scanner.min_severity {
-            findings.extend(enabled_findings(scan_terraform_source(files, index)?, cfg));
-        }
-        if Severity::Medium <= cfg.scanner.min_severity {
-            // Compose selections and dependency locks can change without
-            // changing the cached Dockerfile or workflow.
-            dockerfile::apply_compose_builds(findings, files, cfg);
-            github_workflow::apply_dependency_locks(findings, files);
-        }
-    }
+    findings.extend(infrastructure::scan_project(root, files, cfg, index)?);
     Ok(())
 }
 
@@ -1737,6 +1727,11 @@ fn rule_severity(id: &str) -> Severity {
         | github_workflow::MUTABLE_REFERENCE => Severity::Medium,
         _ => Severity::Low,
     }
+}
+
+pub(crate) fn security_rule_severity(id: &str) -> Option<Severity> {
+    let severity = rule_severity(id);
+    (severity != Severity::Low).then_some(severity)
 }
 
 pub(crate) fn diagnostic(

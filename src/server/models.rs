@@ -664,6 +664,24 @@ fn location_fingerprint(rule: &str, path: &str, line: usize, col: usize) -> Stri
         .to_string()
 }
 
+/// Identity for advisories that can be tracked independently of source lines.
+pub(crate) fn advisory_site_fingerprint(d: &Diag, path: &str) -> Option<blake3::Hash> {
+    if !crate::advisory::is_domain_rule(&d.id) {
+        return None;
+    }
+    if !d.finding_id.is_empty() {
+        let input = format!("{}\0{path}\0site\0{}", d.id, d.finding_id);
+        return Some(blake3::hash(input.as_bytes()));
+    }
+    if !crate::advisory::is_performance_rule(&d.id)
+        && let Some((_, pointer)) = d.labels.iter().find(|(key, _)| key == "JSON pointer")
+    {
+        let input = format!("{}\0{path}\0pointer\0{pointer}", d.id);
+        return Some(blake3::hash(input.as_bytes()));
+    }
+    None
+}
+
 /// Review a site first, then the exact position used when reviewing a
 /// pre-site snapshot, then the original file-wide decision. These aliases
 /// are never used to merge findings or to assign a new fingerprint.
@@ -760,15 +778,8 @@ fn fingerprint_at_path(d: &Diag, path: &str) -> String {
     // Rule metadata keeps the same site key across review modes. JSON pointers
     // distinguish findings in structured artifacts even after reformatting.
     if crate::advisory::is_domain_rule(&d.id) {
-        if !d.finding_id.is_empty() {
-            let input = format!("{}\0{path}\0site\0{}", d.id, d.finding_id);
-            return blake3::hash(input.as_bytes()).to_hex().to_string();
-        }
-        if !crate::advisory::is_performance_rule(&d.id)
-            && let Some((_, pointer)) = d.labels.iter().find(|(key, _)| key == "JSON pointer")
-        {
-            let input = format!("{}\0{path}\0pointer\0{pointer}", d.id);
-            return blake3::hash(input.as_bytes()).to_hex().to_string();
+        if let Some(site) = advisory_site_fingerprint(d, path) {
+            return site.to_hex().to_string();
         }
         return location_fingerprint(&d.id, path, d.line, d.col);
     }
@@ -800,7 +811,8 @@ fn fingerprint_at_path(d: &Diag, path: &str) -> String {
 /// Overlay triage states from the database onto a slice of FindingViews.
 ///
 /// For each finding, first checks for an explicit triage state by fingerprint.
-/// If none, checks suppression rules in order: fingerprint → rule → rule_in_file → file.
+/// Advisories check site-specific rules before broader rules. Other findings
+/// use the first matching suppression rule in the stored order.
 pub fn overlay_triage_states(
     views: &mut [FindingView],
     triage_map: &std::collections::HashMap<String, (String, String, String)>,
@@ -837,17 +849,19 @@ pub(crate) fn triage_override<'a>(
     triage_map: &'a std::collections::HashMap<String, (String, String, String)>,
     rules: &'a [SuppressionRule],
 ) -> Option<(&'a str, &'a str, &'a str)> {
+    let advisory = crate::advisory::is_domain_rule(rule_id);
     for key in keys.iter() {
         if let Some((state, note, _)) = triage_map.get(key) {
             return Some((state, note, "fingerprint"));
         }
-        if let Some(rule) = fingerprint_suppression(key, rules) {
+        if advisory && let Some(rule) = fingerprint_suppression(key, rules) {
             return Some((&rule.state, &rule.note, "fingerprint"));
         }
     }
     rules
         .iter()
         .find(|rule| match rule.suppress_by.as_str() {
+            "fingerprint" => !advisory && keys.primary == rule.match_value,
             "rule" => rule_id == rule.match_value,
             "rule_in_file" => {
                 rule.match_value

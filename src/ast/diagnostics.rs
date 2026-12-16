@@ -980,6 +980,23 @@ fn source_kind_label(sk: crate::labels::SourceKind) -> &'static str {
 }
 
 /// Downgrade severity by one tier: High→Medium, Medium→Low, Low→Low.
+pub(crate) fn apply_artifact_severity(
+    findings: &mut [Diag],
+    cfg: &Config,
+    scan_root: Option<&Path>,
+) {
+    if !cfg.scanner.include_nonprod {
+        for finding in findings {
+            if is_nonprod_path(super::paths::scan_relative_path(
+                Path::new(&finding.path),
+                scan_root,
+            )) {
+                finding.severity = downgrade_severity(finding.severity);
+            }
+        }
+    }
+}
+
 fn downgrade_severity(s: Severity) -> Severity {
     match s {
         Severity::High => Severity::Medium,

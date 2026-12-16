@@ -18,6 +18,7 @@ pub(super) const SCHEMA: &str = r#"
             severity TEXT NOT NULL,
             line INTEGER NOT NULL,
             col INTEGER NOT NULL,
+            category TEXT,
             PRIMARY KEY (file_id, rule_id, line, col));
 
         CREATE TABLE IF NOT EXISTS function_summaries (
@@ -312,6 +313,15 @@ pub(super) const SCHEMA: &str = r#"
             payload BLOB NOT NULL,
             PRIMARY KEY (project, analyzer)
         );
+
+        -- Latest per-file infrastructure findings. These do not invalidate
+        -- source summaries or share their location-only issue keys.
+        CREATE TABLE IF NOT EXISTS infrastructure_issues (
+            project TEXT NOT NULL,
+            path TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (project, path)
+        ) WITHOUT ROWID;
 
         -- Indexes on (project, file_path) for the per-file replace_* paths.
         -- Without these, every DELETE WHERE project=? AND file_path=? does a

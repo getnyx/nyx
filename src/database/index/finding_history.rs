@@ -128,19 +128,25 @@ impl Indexer {
         // Comparisons with an older index may need the viewed diagnostic to
         // recover its site rather than relying on the saved file-wide key.
         let live_diags = live.map(|(_, diags)| diags);
+        let mut indexed_rule = None;
         let saved_diag = if live_diags.is_none()
             && (first_index != Some(ADVISORY_SITE_INDEX)
                 || prior
                     .iter()
                     .any(|s| s.first_index != Some(ADVISORY_SITE_INDEX)))
         {
-            let (size, count, json): (Option<i64>, Option<i64>, Option<String>) = tx.query_row(
+            let (size, count, json, rule): (Option<i64>, Option<i64>, Option<String>, Option<String>) = tx.query_row(
                 "SELECT octet_length(findings_json), finding_count + COALESCE(performance_count, 0),
                  CASE WHEN octet_length(findings_json) <= ?3
-                 THEN json_extract(findings_json, ?2) END FROM scans WHERE id = ?1",
-                params![scan_id, format!("$[{index}]"), LEGACY_SNAPSHOT_BYTES],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                 THEN json_extract(findings_json, ?2) END,
+                 CASE WHEN ?4 AND octet_length(findings_json) > ?3 AND json_valid(findings_json)
+                 THEN CASE WHEN json_type(findings_json, ?5) = 'text'
+                      THEN json_extract(findings_json, ?5) END END FROM scans WHERE id = ?1",
+                params![scan_id, format!("$[{index}]"), LEGACY_SNAPSHOT_BYTES,
+                    first_index.is_some(), format!("$[{index}].id")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
+            indexed_rule = rule;
             if first_index.is_none() && size.is_some_and(|size| size > LEGACY_SNAPSHOT_BYTES) {
                 if count.is_some_and(|count| sql_index >= count) {
                     return Ok(None);
@@ -179,6 +185,7 @@ impl Indexer {
         };
 
         prior.reverse();
+        let ordinary = indexed_rule.is_some_and(|rule| !crate::advisory::is_domain_rule(&rule));
         let mut cells = Vec::with_capacity(prior.len() + 1);
         for scan in prior.into_iter().chain([anchor]) {
             let needs_site = diag.is_some_and(|d| match scan.first_index {
@@ -190,6 +197,7 @@ impl Indexer {
                 _ => false,
             });
             let matches = if diag.is_none()
+                && !ordinary
                 && (matches!(scan.first_index, Some(0 | -1)) || matches!(first_index, Some(0 | -1)))
             {
                 // Without the viewed diagnostic we cannot tell if an older
@@ -222,6 +230,58 @@ impl Indexer {
         }
         Ok(Some(cells))
     }
+}
+
+#[test]
+fn large_legacy_indexed_scans_keep_ordinary_finding_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("history.sqlite");
+    let pool = Indexer::init_for_test(&db).unwrap();
+    let idx = Indexer::from_pool("history", &pool).unwrap();
+    let root = tmp.path().to_string_lossy();
+    let diag = Diag {
+        id: "state-resource-leak".into(),
+        path: tmp.path().join("source.py").to_string_lossy().into_owned(),
+        ..Diag::default()
+    };
+    let fingerprint = compute_fingerprint(&diag);
+    for (id, index_marker, large) in [("previous", 0, false), ("current", -1, true)] {
+        let mut json = serde_json::to_string(&[&diag]).unwrap();
+        if large {
+            json.push_str(&" ".repeat(LEGACY_SNAPSHOT_BYTES as usize));
+        }
+        idx.c()
+            .execute(
+                "INSERT INTO scans (id, status, scan_root, finding_count, findings_json)
+                 VALUES (?1, 'completed', ?2, 1, ?3)",
+                params![id, root, json],
+            )
+            .unwrap();
+        idx.c()
+            .execute(
+                "INSERT INTO scan_finding_fingerprints VALUES (?1, 0, ?2)",
+                params![id, fingerprint],
+            )
+            .unwrap();
+        if index_marker < 0 {
+            idx.c()
+                .execute(
+                    "INSERT INTO scan_finding_fingerprints VALUES (?1, ?2, '')",
+                    params![id, index_marker],
+                )
+                .unwrap();
+        }
+    }
+    let cells = idx
+        .finding_history(tmp.path(), "current", 0, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cells.len(), 2);
+    assert!(
+        cells
+            .iter()
+            .all(|cell| cell.status == "seen" && cell.finding_index == Some(0))
+    );
 }
 
 /// Older releases stored only the diagnostic JSON. SQLite streams just the

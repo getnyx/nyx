@@ -49,10 +49,17 @@ pub(super) fn scan(path: &Path, bytes: &[u8]) -> Vec<Diag> {
     let mut findings = Vec::new();
     check_permissions(path, &root, "workflow", &mut findings);
     for (name, job) in jobs {
-        let site = format!("job/{name}");
-        check_permissions(path, job, &site, &mut findings);
-        check_reference(path, job, &site, true, &mut findings);
+        let job_site = format!("job/{name}");
+        check_permissions(path, job, &job_site, &mut findings);
+        check_reference(
+            path,
+            job,
+            |reference| dependency_site(&job_site, reference),
+            true,
+            &mut findings,
+        );
 
+        let mut occurrences = HashMap::new();
         for (index, step) in job
             .get("steps")
             .into_iter()
@@ -61,10 +68,27 @@ pub(super) fn scan(path: &Path, bytes: &[u8]) -> Vec<Diag> {
         {
             let step_id = step.get("id").and_then(Node::text);
             let site = match step_id {
-                Some(id) => format!("{site}/step/id/{id}"),
-                None => format!("{site}/step/position/{index}"),
+                Some(id) => format!("{job_site}/step/id/{id}"),
+                None => format!("{job_site}/step/position/{index}"),
             };
-            check_reference(path, step, &site, false, &mut findings);
+            check_reference(
+                path,
+                step,
+                |reference| {
+                    if step_id.is_some() {
+                        return dependency_site(&site, reference);
+                    }
+                    // Unnamed steps are distinguished by their YAML values.
+                    // Only otherwise identical steps need a sequence number.
+                    let digest = step.data.digest;
+                    let occurrence = occurrences.entry(digest).or_insert(0);
+                    let site = format!("{job_site}/step/action/{digest}/{occurrence}");
+                    *occurrence += 1;
+                    site
+                },
+                false,
+                &mut findings,
+            );
             if let Some(run) = step.get("run")
                 && run
                     .text()
@@ -72,7 +96,7 @@ pub(super) fn scan(path: &Path, bytes: &[u8]) -> Vec<Diag> {
             {
                 let mut hit = finding(
                     path,
-                    run,
+                    step.location_of(run),
                     UNTRUSTED_SCRIPT,
                     &site,
                     "This shell step interpolates data controlled by the workflow event.",
@@ -107,7 +131,7 @@ pub(super) fn scan(path: &Path, bytes: &[u8]) -> Vec<Diag> {
                 if let Some(value) = checkout {
                     let mut hit = finding(
                         path,
-                        value,
+                        step.location_of(options.location_of(value)),
                         UNTRUSTED_CHECKOUT,
                         &site,
                         "This privileged workflow can check out code from an untrusted repository or revision.",
@@ -134,7 +158,7 @@ fn check_permissions(path: &Path, body: &Node, site: &str, findings: &mut Vec<Di
     {
         let mut hit = finding(
             path,
-            permissions,
+            body.location_of(permissions),
             WRITE_ALL,
             site,
             "GitHub grants write access to every supported token scope here.",
@@ -145,7 +169,17 @@ fn check_permissions(path: &Path, body: &Node, site: &str, findings: &mut Vec<Di
     }
 }
 
-fn check_reference(path: &Path, body: &Node, site: &str, reusable: bool, findings: &mut Vec<Diag>) {
+fn dependency_site(site: &str, reference: &str) -> String {
+    format!("{site}/uses/{}", blake3::hash(reference.as_bytes()))
+}
+
+fn check_reference(
+    path: &Path,
+    body: &Node,
+    site: impl FnOnce(&str) -> String,
+    reusable: bool,
+    findings: &mut Vec<Diag>,
+) {
     let Some(uses) = body.get("uses") else { return };
     let Some(reference) = uses.text() else { return };
     if !reusable && let Some(image) = reference.strip_prefix("docker://") {
@@ -159,9 +193,9 @@ fn check_reference(path: &Path, body: &Node, site: &str, reusable: bool, finding
         {
             let mut hit = finding(
                 path,
-                uses,
+                body.location_of(uses),
                 MUTABLE_REFERENCE,
-                site,
+                &site(reference),
                 "This Docker image action uses a mutable image reference.",
             );
             hit.labels.push((
@@ -187,7 +221,13 @@ fn check_reference(path: &Path, body: &Node, site: &str, reusable: bool, finding
     } else {
         "This external action uses a mutable reference."
     };
-    let mut hit = finding(path, uses, MUTABLE_REFERENCE, site, message);
+    let mut hit = finding(
+        path,
+        body.location_of(uses),
+        MUTABLE_REFERENCE,
+        &site(reference),
+        message,
+    );
     if !reusable {
         hit.labels
             .push(("Action reference".into(), reference.into()));
@@ -364,7 +404,7 @@ fn untrusted_ref(path: &[String]) -> bool {
     matches!(
         parts.as_slice(),
         ["head_ref", ..]
-            | ["event", "pull_request", "head", ..]
+            | ["event", "pull_request", "head" | "merge_commit_sha", ..]
             | ["event", "workflow_run", "head_branch" | "head_sha", ..]
     )
 }
@@ -392,48 +432,237 @@ fn has_context(mut text: &str, matches: fn(&[String]) -> bool) -> bool {
         let Some(tail) = end.strip_prefix("}}") else {
             return false;
         };
-        let mut value = expression[..expression.len() - end.len()].trim();
-        while let Some(inner) = value
-            .strip_prefix('(')
-            .and_then(|part| part.strip_suffix(')'))
+        let mut parser = ExpressionParser {
+            remaining: &expression[..expression.len() - end.len()],
+            matches,
+        };
+        if parser.read(0, 0).is_some_and(|value| value.untrusted)
+            && parser.remaining.trim().is_empty()
         {
-            value = inner.trim();
-        }
-        if let Some((root, rest)) = identifier(value)
-            && root.eq_ignore_ascii_case("github")
-        {
-            let mut rest = rest;
-            let mut keys = Vec::new();
-            while let Some((key, next)) = context_property(rest) {
-                keys.push(key.to_ascii_lowercase());
-                rest = next;
-            }
-            // Comparison and predicate results are not the original text.
-            if rest.trim().is_empty() && matches(&keys) {
-                return true;
-            }
+            return true;
         }
         text = tail;
     }
     false
 }
 
-fn context_property(text: &str) -> Option<(&str, &str)> {
-    let text = text.trim_start();
-    if let Some(tail) = text.strip_prefix('.') {
-        let tail = tail.trim_start();
-        return tail
-            .strip_prefix('*')
-            .map(|rest| ("*", rest))
-            .or_else(|| identifier(tail));
+struct ExpressionValue<'a> {
+    untrusted: bool,
+    may_be_truthy: bool,
+    may_be_falsy: bool,
+    context: Option<Vec<String>>,
+    literal: Option<&'a str>,
+}
+
+impl ExpressionValue<'_> {
+    fn unknown(untrusted: bool) -> Self {
+        Self {
+            untrusted,
+            may_be_truthy: true,
+            may_be_falsy: true,
+            context: None,
+            literal: None,
+        }
     }
-    let bracket = text.strip_prefix('[')?.trim_start();
-    if let Some((key, rest)) = quoted(bracket) {
-        return Some((key, rest.trim_start().strip_prefix(']')?));
+
+    fn constant(truthy: bool) -> Self {
+        Self {
+            may_be_truthy: truthy,
+            may_be_falsy: !truthy,
+            ..Self::unknown(false)
+        }
     }
-    // Array indices like commits[0] designate the same data type as a filter.
-    let length = bracket.bytes().take_while(u8::is_ascii_digit).count();
-    (length > 0).then_some(("*", bracket[length..].trim_start().strip_prefix(']')?))
+}
+
+struct ExpressionParser<'a> {
+    remaining: &'a str,
+    matches: fn(&[String]) -> bool,
+}
+
+impl<'a> ExpressionParser<'a> {
+    fn read(&mut self, precedence: u8, depth: usize) -> Option<ExpressionValue<'a>> {
+        if depth > 64 {
+            return None;
+        }
+        let mut left = self.term(depth)?;
+        while let Some((op, priority)) = [
+            ("||", 1),
+            ("&&", 2),
+            ("==", 3),
+            ("!=", 3),
+            ("<=", 4),
+            (">=", 4),
+            ("<", 4),
+            (">", 4),
+        ]
+        .into_iter()
+        .find(|(op, priority)| {
+            *priority >= precedence && self.remaining.trim_start().starts_with(op)
+        }) {
+            self.eat(op);
+            let right = self.read(priority + 1, depth + 1)?;
+            // GitHub Actions returns an operand from logical operators. A
+            // falsy left operand of && cannot carry the original text.
+            left = match op {
+                "||" => ExpressionValue {
+                    may_be_truthy: left.may_be_truthy || right.may_be_truthy,
+                    may_be_falsy: left.may_be_falsy && right.may_be_falsy,
+                    ..ExpressionValue::unknown(
+                        left.untrusted || (left.may_be_falsy && right.untrusted),
+                    )
+                },
+                "&&" => ExpressionValue {
+                    may_be_truthy: left.may_be_truthy && right.may_be_truthy,
+                    may_be_falsy: left.may_be_falsy || right.may_be_falsy,
+                    ..ExpressionValue::unknown(left.may_be_truthy && right.untrusted)
+                },
+                _ => ExpressionValue::unknown(false),
+            };
+        }
+        Some(left)
+    }
+
+    fn term(&mut self, depth: usize) -> Option<ExpressionValue<'a>> {
+        if depth > 64 {
+            return None;
+        }
+        if self.eat("!") {
+            let operand = self.term(depth + 1)?;
+            return Some(ExpressionValue {
+                may_be_truthy: operand.may_be_falsy,
+                may_be_falsy: operand.may_be_truthy,
+                ..ExpressionValue::unknown(false)
+            });
+        }
+
+        let mut value = if self.eat("(") {
+            let value = self.read(0, depth + 1)?;
+            self.eat(")").then_some(value)?
+        } else if let Some((literal, rest)) = quoted(self.remaining.trim_start()) {
+            self.remaining = rest;
+            ExpressionValue {
+                literal: Some(literal),
+                ..ExpressionValue::constant(!literal.is_empty())
+            }
+        } else if let Some((number, rest)) = number(self.remaining.trim_start()) {
+            self.remaining = rest;
+            ExpressionValue::constant(number != 0.0)
+        } else {
+            let (name, rest) = identifier(self.remaining.trim_start())?;
+            self.remaining = rest;
+            if self.eat("(") {
+                self.function(name, depth)?
+            } else {
+                match name.to_ascii_lowercase().as_str() {
+                    "false" | "null" => ExpressionValue::constant(false),
+                    "true" => ExpressionValue::constant(true),
+                    "github" => ExpressionValue {
+                        context: Some(Vec::new()),
+                        ..ExpressionValue::unknown(false)
+                    },
+                    _ => ExpressionValue::unknown(false),
+                }
+            }
+        };
+
+        loop {
+            let key = if self.eat(".") {
+                if self.eat("*") {
+                    "*"
+                } else {
+                    let (key, rest) = identifier(self.remaining.trim_start())?;
+                    self.remaining = rest;
+                    key
+                }
+            } else if self.eat("[") {
+                let index = self.read(0, depth + 1)?;
+                self.eat("]").then_some(index.literal.unwrap_or("*"))?
+            } else {
+                break;
+            };
+            if let Some(keys) = &mut value.context {
+                keys.push(key.to_ascii_lowercase());
+                value.untrusted = (self.matches)(keys);
+            }
+            value.literal = None;
+        }
+        Some(value)
+    }
+
+    fn function(&mut self, name: &str, depth: usize) -> Option<ExpressionValue<'a>> {
+        let mut args = Vec::new();
+        if !self.eat(")") {
+            loop {
+                args.push(self.read(0, depth + 1)?);
+                if self.eat(")") {
+                    break;
+                }
+                self.eat(",").then_some(())?;
+            }
+        }
+        let untrusted = match name.to_ascii_lowercase().as_str() {
+            "format" => args.split_first().is_some_and(|(template, values)| {
+                template.untrusted
+                    || values.iter().enumerate().any(|(index, value)| {
+                        value.untrusted
+                            && template
+                                .literal
+                                .is_none_or(|literal| format_uses(literal, index))
+                    })
+            }),
+            "join" | "tojson" | "fromjson" => args.iter().any(|arg| arg.untrusted),
+            "case" => args
+                .iter()
+                .enumerate()
+                .any(|(index, arg)| (index % 2 == 1 || index + 1 == args.len()) && arg.untrusted),
+            // Boolean predicates and hashes do not return their arguments.
+            _ => false,
+        };
+        Some(ExpressionValue::unknown(untrusted))
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        if let Some(rest) = self.remaining.trim_start().strip_prefix(token) {
+            self.remaining = rest;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn format_uses(mut template: &str, index: usize) -> bool {
+    while let Some((_, rest)) = template.split_once('{') {
+        if let Some(rest) = rest.strip_prefix('{') {
+            template = rest;
+            continue;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if rest[..digits].parse() == Ok(index) && rest[digits..].starts_with(['}', ':']) {
+            return true;
+        }
+        template = rest;
+    }
+    false
+}
+
+fn number(text: &str) -> Option<(f64, &str)> {
+    if !matches!(text.as_bytes().first(), Some(b'0'..=b'9' | b'-')) {
+        return None;
+    }
+    let length = text
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || b".+-".contains(c))
+        .count();
+    let (number, rest) = text.split_at(length);
+    let value = if let Some(hex) = number.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).ok()? as f64
+    } else if let Some(octal) = number.strip_prefix("0o") {
+        u64::from_str_radix(octal, 8).ok()? as f64
+    } else {
+        number.parse().ok()?
+    };
+    Some((value, rest))
 }
 
 fn identifier(text: &str) -> Option<(&str, &str)> {
@@ -460,7 +689,13 @@ fn quoted(text: &str) -> Option<(&str, &str)> {
 
 struct Node {
     at: Marker,
-    data: Rc<Value>,
+    alias: bool,
+    data: Rc<NodeData>,
+}
+
+struct NodeData {
+    value: Value,
+    digest: blake3::Hash,
 }
 
 enum Value {
@@ -470,8 +705,12 @@ enum Value {
 }
 
 impl Node {
+    fn location_of<'a>(&'a self, child: &'a Self) -> &'a Self {
+        if self.alias { self } else { child }
+    }
+
     fn text(&self) -> Option<&str> {
-        if let Value::Scalar(value) = self.data.as_ref() {
+        if let Value::Scalar(value) = &self.data.value {
             Some(value)
         } else {
             None
@@ -479,7 +718,7 @@ impl Node {
     }
 
     fn fields(&self) -> Option<&BTreeMap<String, Node>> {
-        if let Value::Map(fields) = self.data.as_ref() {
+        if let Value::Map(fields) = &self.data.value {
             Some(fields)
         } else {
             None
@@ -491,11 +730,38 @@ impl Node {
     }
 
     fn items(&self) -> &[Self] {
-        if let Value::Sequence(items) = self.data.as_ref() {
+        if let Value::Sequence(items) = &self.data.value {
             items
         } else {
             &[]
         }
+    }
+}
+
+impl Value {
+    fn digest(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        match self {
+            Self::Scalar(text) => {
+                hash.update(b"scalar\0");
+                hash.update(text.as_bytes());
+            }
+            Self::Map(fields) => {
+                hash.update(b"map\0");
+                for (key, child) in fields {
+                    hash.update(&(key.len() as u64).to_le_bytes());
+                    hash.update(key.as_bytes());
+                    hash.update(child.data.digest.as_bytes());
+                }
+            }
+            Self::Sequence(items) => {
+                hash.update(b"sequence\0");
+                for child in items {
+                    hash.update(child.data.digest.as_bytes());
+                }
+            }
+        }
+        hash.finalize()
     }
 }
 
@@ -514,7 +780,7 @@ fn document(source: &str) -> Option<Node> {
 
 fn read_node(
     parser: &mut Parser<impl Iterator<Item = char>>,
-    anchors: &mut HashMap<usize, Rc<Value>>,
+    anchors: &mut HashMap<usize, Rc<NodeData>>,
     depth: usize,
 ) -> Option<Node> {
     if depth > 64 {
@@ -525,6 +791,7 @@ fn read_node(
         Event::Alias(anchor) => {
             return Some(Node {
                 at,
+                alias: true,
                 data: Rc::clone(anchors.get(&anchor)?),
             });
         }
@@ -551,9 +818,16 @@ fn read_node(
         }
         _ => return None,
     };
-    let data = Rc::new(value);
+    let data = Rc::new(NodeData {
+        digest: value.digest(),
+        value,
+    });
     if anchor != 0 {
         anchors.insert(anchor, Rc::clone(&data));
     }
-    Some(Node { at, data })
+    Some(Node {
+        at,
+        alias: false,
+        data,
+    })
 }

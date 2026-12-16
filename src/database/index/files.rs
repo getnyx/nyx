@@ -1,7 +1,7 @@
 use super::Indexer;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
-use crate::patterns::Severity;
+use crate::patterns::{FindingCategory, Severity};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,27 @@ pub struct IssueRow<'a> {
     pub severity: &'a str,
     pub line: i64,
     pub col: i64,
+}
+
+/// Owned indexed finding coordinates and classification for the writer queue.
+pub(crate) struct ScanIssue {
+    id: String,
+    severity: Severity,
+    category: FindingCategory,
+    line: i64,
+    col: i64,
+}
+
+impl From<&Diag> for ScanIssue {
+    fn from(diag: &Diag) -> Self {
+        Self {
+            id: diag.id.clone(),
+            severity: diag.severity,
+            category: diag.category,
+            line: diag.line as i64,
+            col: diag.col as i64,
+        }
+    }
 }
 
 /// A pass-2 update. Collect metadata before acquiring SQLite's writer lock.
@@ -52,11 +73,16 @@ impl<'a> Pass2File<'a> {
         Indexer::replace_issue_rows(
             tx,
             file_id,
-            self.issues.iter().map(|d| IssueRow {
-                rule_id: &d.id,
-                severity: d.severity.as_db_str(),
-                line: d.line as i64,
-                col: d.col as i64,
+            self.issues.iter().map(|d| {
+                (
+                    IssueRow {
+                        rule_id: &d.id,
+                        severity: d.severity.as_db_str(),
+                        line: d.line as i64,
+                        col: d.col as i64,
+                    },
+                    Some(d.category),
+                )
             }),
         )
     }
@@ -174,7 +200,32 @@ impl Indexer {
         issues: impl IntoIterator<Item = IssueRow<'a>>,
     ) -> NyxResult<()> {
         let tx = self.conn.transaction()?;
-        Self::replace_issue_rows(&tx, file_id, issues)?;
+        Self::replace_issue_rows(&tx, file_id, issues.into_iter().map(|row| (row, None)))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn replace_scan_issues(
+        &mut self,
+        file_id: i64,
+        issues: &[ScanIssue],
+    ) -> NyxResult<()> {
+        let tx = self.conn.transaction()?;
+        Self::replace_issue_rows(
+            &tx,
+            file_id,
+            issues.iter().map(|d| {
+                (
+                    IssueRow {
+                        rule_id: &d.id,
+                        severity: d.severity.as_db_str(),
+                        line: d.line,
+                        col: d.col,
+                    },
+                    Some(d.category),
+                )
+            }),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -182,16 +233,16 @@ impl Indexer {
     fn replace_issue_rows<'a>(
         conn: &Connection,
         file_id: i64,
-        issues: impl IntoIterator<Item = IssueRow<'a>>,
+        issues: impl IntoIterator<Item = (IssueRow<'a>, Option<FindingCategory>)>,
     ) -> NyxResult<()> {
         conn.prepare_cached("DELETE FROM issues WHERE file_id = ?")?
             .execute(params![file_id])?;
         let mut stmt = conn.prepare_cached(
-            "INSERT INTO issues (file_id, rule_id, severity, line, col)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO issues (file_id, rule_id, severity, line, col, category)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         let mut seen = std::collections::HashSet::new();
-        for iss in issues {
+        for (iss, category) in issues {
             if !seen.insert((iss.rule_id, iss.line, iss.col)) {
                 continue;
             }
@@ -200,7 +251,8 @@ impl Indexer {
                 iss.rule_id,
                 iss.severity,
                 iss.line,
-                iss.col
+                iss.col,
+                category.map(|category| category.to_string())
             ])?;
         }
         Ok(())
@@ -209,9 +261,8 @@ impl Indexer {
     /// Recompute a finding's [`crate::patterns::FindingCategory`] from
     /// its rule id alone.
     ///
-    /// The `issues` table persists only `(rule_id, severity, line, col)`,
-    /// not the category, so cached rows served by
-    /// [`Self::get_issues_from_file`] must reconstruct it.  Hardcoding
+    /// Legacy rows and caller-supplied issue rows may omit the category.
+    /// Only those rows need to reconstruct it.  Hardcoding
     /// `Security` here resurrects quality findings (e.g.
     /// `rs.quality.unwrap`) past the `include_quality` filter and the
     /// quality-rollup, producing cold/warm non-determinism for unchanged
@@ -280,7 +331,7 @@ impl Indexer {
         )?;
 
         let mut stmt = self.c().prepare(
-            "SELECT rule_id, severity, line, col
+            "SELECT rule_id, severity, line, col, category
      FROM issues
      WHERE file_id = ?1",
         )?;
@@ -295,7 +346,14 @@ impl Indexer {
                 Severity::Medium
             });
             let rule_id: String = row.get::<_, String>(0)?;
-            let category = Self::category_for_rule_id(&rule_id);
+            let category: Option<String> = row.get(4)?;
+            let category = match category.as_deref() {
+                Some("Security") => FindingCategory::Security,
+                Some("Reliability") => FindingCategory::Reliability,
+                Some("Quality") => FindingCategory::Quality,
+                Some("Performance") => FindingCategory::Performance,
+                _ => Self::category_for_rule_id(&rule_id),
+            };
             Ok(Diag {
                 path: path.to_string_lossy().to_string(),
                 id: rule_id, // rule_id
@@ -323,7 +381,9 @@ impl Indexer {
             })
         })?;
 
-        Ok(issue_iter.filter_map(Result::ok).collect())
+        let mut issues: Vec<_> = issue_iter.filter_map(Result::ok).collect();
+        issues.extend(self.infrastructure_issues(path)?);
+        Ok(issues)
     }
 
     /// Remove a file and all derived persisted state for this project.
@@ -381,6 +441,10 @@ impl Indexer {
         )?;
         tx.execute(
             "DELETE FROM surface_probes WHERE project = ?1 AND file_path = ?2",
+            params![self.project, path_str.as_ref()],
+        )?;
+        tx.execute(
+            "DELETE FROM infrastructure_issues WHERE project = ?1 AND path = ?2",
             params![self.project, path_str.as_ref()],
         )?;
 

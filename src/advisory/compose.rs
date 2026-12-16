@@ -1,11 +1,13 @@
 //! Static deployment evidence for Dockerfile runtime checks.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::yaml::Hash;
 
 #[derive(Default)]
 pub(super) struct Builds {
@@ -17,8 +19,14 @@ pub(super) struct Builds {
 
 pub(super) fn resolve_builds(paths: &[PathBuf]) -> Builds {
     let mut projects: HashMap<PathBuf, Vec<(&Path, FileKind)>> = HashMap::new();
+    let mut standalone = HashMap::new();
     for path in paths {
         let Some(kind) = FileKind::classify(path) else {
+            if let Some(document) = standalone_document(path)
+                && let Ok(path) = path.canonicalize()
+            {
+                standalone.insert(path, document);
+            }
             continue;
         };
         let directory = path
@@ -35,38 +43,48 @@ pub(super) fn resolve_builds(paths: &[PathBuf]) -> Builds {
     let mut references = Vec::new();
     let mut targets = HashMap::<PathBuf, HashSet<String>>::new();
     for (directory, mut files) in projects {
-        files.sort_unstable();
+        files.sort_unstable_by_key(|(path, kind)| (*kind, *path));
         files.dedup();
         let mut review = Review::default();
-        let docs: Vec<_> = files
-            .iter()
-            .filter_map(|(path, kind)| match load(path) {
-                Some(doc) => Some((*kind, doc)),
-                None => {
-                    review.unresolved = true;
-                    None
-                }
-            })
-            .collect();
-        if let [(FileKind::Base, base), (FileKind::Override, overlay)]
-        | [(FileKind::Override, overlay), (FileKind::Base, base)] = docs.as_slice()
+        let mut docs = Vec::new();
+        let mut base = None;
+        let mut overlay = None;
+        for (path, kind) in &files {
+            match kind {
+                FileKind::Base(_) if base.is_none() => base = Some(docs.len()),
+                FileKind::Override(_) if overlay.is_none() => overlay = Some(docs.len()),
+                _ => {}
+            }
+            let document = load(path);
+            review.unresolved |= document.is_none();
+            docs.push(document);
+        }
+        for ((_, kind), document) in files.iter().zip(&docs) {
+            if !matches!(kind, FileKind::Override(_))
+                && let Some(document) = document
+            {
+                review.inspect_layers(&directory, &[document]);
+            }
+        }
+        if let (Some(base), Some(overlay)) = (base, overlay)
+            && let (Some(base), Some(overlay)) = (&docs[base], &docs[overlay])
         {
-            review.inspect(&directory, base, &Yaml::BadValue);
-            review.inspect(&directory, base, overlay);
-            // An explicit file list can apply the conventional override first.
-            review.inspect(&directory, overlay, base);
-        } else {
-            for (_, doc) in &docs {
-                review.inspect(&directory, doc, &Yaml::BadValue);
+            review.inspect_layers(&directory, &[base, overlay]);
+            // Explicit file lists can apply the conventional override first.
+            review.inspect_layers(&directory, &[overlay, base]);
+        }
+        if files.len() > 1 && !(files.len() == 2 && base.is_some() && overlay.is_some()) {
+            let layers: Vec<_> = docs.iter().flatten().collect();
+            review.veto_alternate_layers(&directory, &layers);
+            // Additional layers may be composed with a different order or base directory.
+            review.unresolved = true;
+        } else if let ([(_, FileKind::Override(_))], [document]) =
+            (files.as_slice(), docs.as_slice())
+        {
+            if let Some(document) = document {
+                review.inspect_layers(&directory, &[document]);
             }
-            if docs.len() > 1 {
-                let layers: Vec<_> = docs.iter().map(|(_, doc)| doc).collect();
-                review.veto_alternate_layers(&directory, &layers);
-            }
-            if docs.len() > 1 || matches!(docs.as_slice(), [(FileKind::Override, _)]) {
-                // Additional layers may be composed with a different order or base directory.
-                review.unresolved = true;
-            }
+            review.unresolved = true;
         }
         for (dockerfile, wasi_only) in review.builds {
             let proven = wasi_only && !review.unresolved;
@@ -81,15 +99,41 @@ pub(super) fn resolve_builds(paths: &[PathBuf]) -> Builds {
         merge_targets(&mut targets, review.targets);
         references.extend(review.references);
     }
-    if !references.is_empty() {
-        resolve_references(
-            paths,
-            references,
-            &mut builds,
-            &mut unresolved,
-            &mut targets,
-        );
+    let referenced = resolve_references(
+        paths,
+        references,
+        &mut builds,
+        &mut unresolved,
+        &mut targets,
+    );
+    let mut references = Vec::new();
+    for (path, document) in standalone {
+        // Referenced fragments use the importing project's service selection
+        // and context. Other Compose files can be selected explicitly via -f.
+        if referenced.contains(&path) {
+            continue;
+        }
+        let Some(directory) = path.parent() else {
+            continue;
+        };
+        let mut review = Review::default();
+        review.inspect_layers(directory, &[&document]);
+        for path in review.builds.into_keys() {
+            builds.insert(path, false);
+        }
+        if review.unresolved {
+            unresolved.push(directory.to_path_buf());
+        }
+        merge_targets(&mut targets, review.targets);
+        references.extend(review.references);
     }
+    resolve_references(
+        paths,
+        references,
+        &mut builds,
+        &mut unresolved,
+        &mut targets,
+    );
     let wasi_only = builds
         .into_iter()
         .filter(|(path, wasi_only)| {
@@ -109,6 +153,23 @@ pub(super) fn resolve_builds(paths: &[PathBuf]) -> Builds {
     Builds { wasi_only, targets }
 }
 
+fn standalone_document(path: &Path) -> Option<Yaml> {
+    if !matches!(path.extension()?.to_str()?, "yaml" | "yml" | "json") {
+        return None;
+    }
+    let source = fs::read_to_string(path).ok()?;
+    if !(source.contains("services") && source.contains("build")) {
+        return None;
+    }
+    let document = parse_yaml(&source)?;
+    let model = merge_layers(&[&document]);
+    model["services"]
+        .as_hash()?
+        .values()
+        .any(|service| !absent(&service["build"]))
+        .then_some(document)
+}
+
 fn merge_targets(
     existing: &mut HashMap<PathBuf, HashSet<String>>,
     incoming: HashMap<PathBuf, HashSet<String>>,
@@ -124,7 +185,11 @@ fn resolve_references(
     builds: &mut HashMap<PathBuf, bool>,
     unresolved: &mut Vec<PathBuf>,
     targets: &mut HashMap<PathBuf, HashSet<String>>,
-) {
+) -> HashSet<PathBuf> {
+    let mut referenced = HashSet::new();
+    if references.is_empty() {
+        return referenced;
+    }
     let inventory: HashSet<_> = paths
         .iter()
         .filter_map(|path| path.canonicalize().ok())
@@ -147,6 +212,7 @@ fn resolve_references(
                     .filter(|path| inventory.contains(path))
             })
             .collect();
+        referenced.extend(files.iter().flatten().cloned());
         if !visited.insert((
             files.clone(),
             directory.clone(),
@@ -167,24 +233,22 @@ fn resolve_references(
             .collect();
         if let Some(build) = build {
             if let [doc] = docs.as_slice() {
+                let doc = merge_layers(&[doc]);
                 if let Some(name) = service.as_deref() {
-                    review.extended_service(&directory, doc, name, build);
+                    review.extended_service(&directory, &doc, name, build);
                 } else {
-                    review.unknown_extended_service(&directory, doc, &build);
+                    review.unknown_extended_service(&directory, &doc, &build);
                 }
             } else {
                 review.veto_extended_build(&build);
             }
         } else {
-            for doc in &docs {
-                review.inspect(&directory, doc, &Yaml::BadValue);
-            }
-            if let [base, overlay] = docs.as_slice() {
-                review.inspect(&directory, base, overlay);
-            }
-            if docs.len() > 2 {
-                let layers: Vec<_> = docs.iter().collect();
-                review.veto_layered_builds(&directory, &layers);
+            let layers: Vec<_> = docs.iter().collect();
+            review.inspect_layers(&directory, &layers);
+            if review.unresolved || incomplete || files.len() != docs.len() {
+                for doc in &docs {
+                    review.inspect_layers(&directory, &[doc]);
+                }
             }
         }
         for path in review.builds.keys() {
@@ -200,6 +264,7 @@ fn resolve_references(
         merge_targets(targets, review.targets);
         references.extend(review.references);
     }
+    referenced
 }
 
 struct Reference {
@@ -263,13 +328,32 @@ impl ExtendedBuild {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum FileKind {
-    Base,
-    Override,
+    Base(usize),
+    Override(usize),
     Variant,
 }
 
 impl FileKind {
     fn classify(path: &Path) -> Option<Self> {
+        const BASES: &[&str] = &[
+            "compose.yaml",
+            "compose.yml",
+            "docker-compose.yml",
+            "docker-compose.yaml",
+        ];
+        const OVERRIDES: &[&str] = &[
+            "compose.override.yml",
+            "compose.override.yaml",
+            "docker-compose.override.yml",
+            "docker-compose.override.yaml",
+        ];
+        let filename = path.file_name()?.to_str()?;
+        if let Some(rank) = BASES.iter().position(|base| *base == filename) {
+            return Some(Self::Base(rank));
+        }
+        if let Some(rank) = OVERRIDES.iter().position(|overlay| *overlay == filename) {
+            return Some(Self::Override(rank));
+        }
         if !matches!(path.extension()?.to_str()?, "yaml" | "yml" | "json") {
             return None;
         }
@@ -277,208 +361,247 @@ impl FileKind {
         let suffix = name
             .strip_prefix("docker-compose")
             .or_else(|| name.strip_prefix("compose"))?;
-        match suffix {
-            "" => Some(Self::Base),
-            ".override" => Some(Self::Override),
-            suffix if suffix.starts_with(['.', '-', '_']) => Some(Self::Variant),
-            _ => None,
-        }
+        (suffix.is_empty() || suffix.starts_with(['.', '-', '_'])).then_some(Self::Variant)
     }
 }
-
-const MERGE_KEY: &str = "__nyx_compose_yaml_merge_key__";
 
 fn load(path: &Path) -> Option<Yaml> {
-    let source = fs::read_to_string(path).ok()?;
-    let merge_marks = check_yaml_budget(&source)?;
-    let has_merges = !merge_marks.is_empty();
-    let rewritten;
-    let input = if has_merges {
-        // The loader erases scalar style. Give plain merge keys a distinct
-        // value so quoted keys named "<<" still reach the reviewer unchanged.
-        rewritten = mark_yaml_merges(&source, merge_marks)?;
-        rewritten.as_str()
-    } else {
-        source.as_str()
+    parse_yaml(&fs::read_to_string(path).ok()?)
+}
+
+fn parse_yaml(source: &str) -> Option<Yaml> {
+    let mut reader = YamlReader {
+        parser: Parser::new_from_str(source),
+        anchors: HashMap::new(),
+        remaining_expansion_bytes: 16 * 1024 * 1024,
     };
-    let mut documents = YamlLoader::load_from_str(input).ok()?;
-    if documents.len() != 1 || documents[0].as_hash().is_none() {
+    if reader.next()? != Event::StreamStart || reader.next()? != Event::DocumentStart {
         return None;
     }
-    let mut document = documents.pop()?;
-    if has_merges {
-        expand_yaml_merges(&mut document, &Yaml::String(MERGE_KEY.into()))?;
+    let first = reader.next()?;
+    let root = reader.node(first, 0, false)?.value;
+    if untag(&root).as_hash().is_none()
+        || reader.next()? != Event::DocumentEnd
+        || reader.next()? != Event::StreamEnd
+    {
+        return None;
     }
-    Some(document)
+    Some(root)
 }
 
-fn mark_yaml_merges(source: &str, marks: Vec<(usize, usize)>) -> Option<String> {
-    let mut rewritten = String::with_capacity(source.len());
-    let mut chars = source.char_indices().peekable();
-    let (mut line, mut column) = (1, 0);
-    let mut end = 0;
-    for (key_line, key_column) in marks {
-        // The scanner's global offset can count UTF-8 bytes inside block scalars.
-        while line < key_line {
-            let (_, newline) = chars.find(|&(_, ch)| matches!(ch, '\r' | '\n'))?;
-            if newline == '\r' {
-                chars.next_if(|&(_, ch)| ch == '\n');
-            }
-            line += 1;
-            column = 0;
-        }
-        let (start, _) = chars.nth(key_column.checked_sub(column)?)?;
-        column = key_column + 1;
-        if !source.get(start..)?.starts_with("<<") {
-            return None;
-        }
-        rewritten.push_str(source.get(end..start)?);
-        rewritten.push_str(MERGE_KEY);
-        end = start + 2;
+// BadValue cannot be read from the source. Use it to preserve Compose tags in
+// YAML values and to distinguish a plain merge key from a quoted `<<` key.
+fn untag(value: &Yaml) -> &Yaml {
+    match value.as_vec().map(Vec::as_slice) {
+        Some([Yaml::BadValue, value]) => value,
+        _ => value,
     }
-    rewritten.push_str(source.get(end..)?);
-    Some(rewritten)
 }
 
-fn expand_yaml_merges(value: &mut Yaml, merge_key: &Yaml) -> Option<()> {
-    match value {
-        Yaml::Array(items) => {
-            for item in items {
-                expand_yaml_merges(item, merge_key)?;
-            }
-        }
-        Yaml::Hash(fields) => {
-            for field in fields.values_mut() {
-                expand_yaml_merges(field, merge_key)?;
-            }
-            let Some(defaults) = fields.remove(merge_key) else {
-                return Some(());
-            };
-            if fields.contains_key(&Yaml::String("<<".into())) {
-                return None;
-            }
-            let defaults = match defaults {
-                Yaml::Hash(_) => vec![defaults],
-                Yaml::Array(defaults) => defaults,
-                _ => return None,
-            };
-            // Explicit values and earlier mappings take precedence.
-            for mapping in defaults {
-                let Yaml::Hash(entries) = mapping else {
-                    return None;
-                };
-                for (key, value) in entries {
-                    fields.entry(key).or_insert(value);
-                }
-            }
-        }
-        _ => {}
-    }
-    Some(())
-}
-
-#[derive(Clone, Copy)]
-struct YamlSize {
+#[derive(Clone)]
+struct YamlNode {
+    value: Yaml,
     bytes: usize,
     depth: usize,
 }
 
-struct YamlParent {
-    anchor: usize,
-    size: YamlSize,
-    mapping_key: Option<bool>,
+struct YamlReader<'a> {
+    parser: Parser<std::str::Chars<'a>>,
+    anchors: HashMap<usize, YamlNode>,
+    remaining_expansion_bytes: usize,
 }
 
-fn check_yaml_budget(source: &str) -> Option<Vec<(usize, usize)>> {
-    const MAX_DEPTH: usize = 64;
-    const NODE_BYTES: usize = std::mem::size_of::<Yaml>();
-    const MAX_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
-    let mut remaining_expansion_bytes = MAX_EXPANSION_BYTES;
-    let mut parser = Parser::new_from_str(source);
-    let mut parents: Vec<YamlParent> = Vec::new();
-    let mut anchors: HashMap<usize, YamlSize> = HashMap::new();
-    let mut merge_marks = Vec::new();
-    let mut seen_document = false;
-    let mut seen_reserved_scalar = false;
-    loop {
-        let (event, mark) = parser.next_token().ok()?;
-        let (anchor, size) = match event {
-            Event::StreamEnd => {
-                return (!seen_reserved_scalar || merge_marks.is_empty()).then_some(merge_marks);
+impl YamlReader<'_> {
+    fn next(&mut self) -> Option<Event> {
+        self.parser.next_token().ok().map(|(event, _)| event)
+    }
+
+    fn node(&mut self, event: Event, depth: usize, mapping_key: bool) -> Option<YamlNode> {
+        const MAX_DEPTH: usize = 64;
+        const NODE_BYTES: usize = std::mem::size_of::<Yaml>();
+        let mut bytes = NODE_BYTES;
+        let mut nesting = 0;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let (value, anchor, tag) = match event {
+            Event::Alias(anchor) => {
+                let node = self.anchors.get(&anchor)?;
+                self.remaining_expansion_bytes =
+                    self.remaining_expansion_bytes.checked_sub(node.bytes)?;
+                return (depth + node.depth <= MAX_DEPTH).then(|| node.clone());
             }
-            Event::DocumentStart if seen_document => return None,
-            Event::DocumentStart => {
-                seen_document = true;
-                continue;
-            }
-            Event::MappingStart(anchor, None) | Event::SequenceStart(anchor, None) => {
-                if parents.len() == MAX_DEPTH {
-                    return None;
-                }
-                parents.push(YamlParent {
-                    anchor,
-                    size: YamlSize {
-                        bytes: NODE_BYTES,
-                        depth: 1,
-                    },
-                    mapping_key: matches!(event, Event::MappingStart(..)).then_some(true),
-                });
-                continue;
-            }
-            Event::MappingEnd | Event::SequenceEnd => {
-                let parent = parents.pop()?;
-                (parent.anchor, parent.size)
-            }
-            Event::Scalar(value, style, anchor, None) => {
-                seen_reserved_scalar |= value == MERGE_KEY;
-                let mut len = value.len();
-                if value == "<<"
-                    && style == TScalarStyle::Plain
-                    && parents
-                        .last()
-                        .is_some_and(|parent| parent.mapping_key == Some(true))
-                {
-                    // A key with its own anchor could later be reused as a
-                    // literal scalar by an alias. Leave such input unresolved.
+            Event::Scalar(value, style, anchor, tag) => {
+                bytes += value.len();
+                let value = if style != TScalarStyle::Plain {
+                    Yaml::String(value)
+                } else if value == "<<" && mapping_key && tag.is_none() {
                     if anchor != 0 {
                         return None;
                     }
-                    remaining_expansion_bytes = remaining_expansion_bytes.checked_sub(
-                        MERGE_KEY.len() - len + std::mem::size_of::<(usize, usize)>(),
-                    )?;
-                    merge_marks.push((mark.line(), mark.col()));
-                    len = MERGE_KEY.len();
+                    Yaml::BadValue
+                } else {
+                    Yaml::from_str(&value)
+                };
+                (value, anchor, tag)
+            }
+            Event::SequenceStart(anchor, tag) => {
+                let mut values = Vec::new();
+                loop {
+                    let event = self.next()?;
+                    if event == Event::SequenceEnd {
+                        break;
+                    }
+                    let item = self.node(event, depth + 1, false)?;
+                    bytes = bytes.saturating_add(item.bytes);
+                    nesting = nesting.max(item.depth + 1);
+                    values.push(item.value);
                 }
-                (
-                    anchor,
-                    YamlSize {
-                        bytes: NODE_BYTES.saturating_add(len),
-                        depth: 0,
-                    },
-                )
+                (Yaml::Array(values), anchor, tag)
             }
-            Event::Alias(anchor) => {
-                // Only completed anchors can be cloned by the loader.
-                let size = *anchors.get(&anchor)?;
-                remaining_expansion_bytes = remaining_expansion_bytes.checked_sub(size.bytes)?;
-                (0, size)
+            Event::MappingStart(anchor, tag) => {
+                let mut fields = Hash::new();
+                loop {
+                    let event = self.next()?;
+                    if event == Event::MappingEnd {
+                        break;
+                    }
+                    let key = self.node(event, depth + 1, true)?;
+                    let event = self.next()?;
+                    let value = self.node(event, depth + 1, false)?;
+                    bytes = bytes.saturating_add(key.bytes).saturating_add(value.bytes);
+                    nesting = nesting.max(key.depth.max(value.depth) + 1);
+                    if fields.insert(key.value, value.value).is_some() {
+                        return None;
+                    }
+                }
+                if let Some(defaults) = fields.remove(&Yaml::BadValue) {
+                    if fields.contains_key(&Yaml::String("<<".into())) {
+                        return None;
+                    }
+                    let defaults = match defaults {
+                        Yaml::Hash(_) => vec![defaults],
+                        Yaml::Array(defaults) => defaults,
+                        _ => return None,
+                    };
+                    for mapping in defaults {
+                        let Yaml::Hash(entries) = mapping else {
+                            return None;
+                        };
+                        for (key, value) in entries {
+                            fields.entry(key).or_insert(value);
+                        }
+                    }
+                }
+                (Yaml::Hash(fields), anchor, tag)
             }
-            Event::Scalar(..) | Event::MappingStart(..) | Event::SequenceStart(..) => return None,
-            _ => continue,
+            _ => return None,
         };
-        if parents.len() + size.depth > MAX_DEPTH {
-            return None;
-        }
-        // The loader also clones each anchor into its lookup table.
+        let value = if let Some(tag) = tag {
+            if mapping_key || tag.handle != "!" {
+                return None;
+            }
+            bytes = bytes.saturating_add(2 * NODE_BYTES);
+            match tag.suffix.as_str() {
+                "reset" => Yaml::Array(vec![Yaml::BadValue]),
+                "override" => Yaml::Array(vec![Yaml::BadValue, value]),
+                _ => return None,
+            }
+        } else {
+            value
+        };
+        let node = YamlNode {
+            value,
+            bytes,
+            depth: nesting,
+        };
         if anchor != 0 {
-            remaining_expansion_bytes = remaining_expansion_bytes.checked_sub(size.bytes)?;
-            anchors.insert(anchor, size);
+            self.remaining_expansion_bytes = self.remaining_expansion_bytes.checked_sub(bytes)?;
+            self.anchors.insert(anchor, node.clone());
         }
-        if let Some(parent) = parents.last_mut() {
-            parent.size.bytes = parent.size.bytes.saturating_add(size.bytes);
-            parent.size.depth = parent.size.depth.max(size.depth + 1);
-            parent.mapping_key = parent.mapping_key.map(|key| !key);
+        Some(node)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MergeScope {
+    Document,
+    Services,
+    Service,
+    Build,
+    Other,
+}
+
+impl MergeScope {
+    fn child(self, key: &Yaml) -> Self {
+        match (self, key.as_str()) {
+            (Self::Document, Some("services")) => Self::Services,
+            (Self::Services, _) => Self::Service,
+            (Self::Service, Some("build")) => Self::Build,
+            _ => Self::Other,
         }
+    }
+}
+
+fn merge_layers(documents: &[&Yaml]) -> Yaml {
+    let mut model = Yaml::BadValue;
+    for document in documents {
+        merge_value(&mut model, document, MergeScope::Document);
+    }
+    model
+}
+
+fn merge_value(base: &mut Yaml, mut layer: &Yaml, scope: MergeScope) {
+    if let Some([Yaml::BadValue]) = layer.as_vec().map(Vec::as_slice) {
+        *base = Yaml::BadValue;
+        return;
+    }
+    let value = untag(layer);
+    if !std::ptr::eq(value, layer) {
+        *base = Yaml::BadValue;
+        layer = value;
+    }
+    match layer {
+        Yaml::BadValue => {}
+        Yaml::Null if !base.is_badvalue() => {}
+        Yaml::String(_) if matches!(scope, MergeScope::Build) => {
+            let short = Yaml::Hash(Hash::from_iter([(
+                Yaml::String("context".into()),
+                layer.clone(),
+            )]));
+            merge_value(base, &short, scope);
+        }
+        Yaml::Hash(fields) => {
+            if base.as_hash().is_none() {
+                *base = Yaml::Hash(Hash::new());
+            }
+            let Yaml::Hash(base) = base else {
+                unreachable!()
+            };
+            for (key, field) in fields {
+                let entry = base.entry(key.clone()).or_insert(Yaml::BadValue);
+                merge_value(entry, field, scope.child(key));
+                if entry.is_badvalue() {
+                    base.remove(key);
+                }
+            }
+        }
+        Yaml::Array(values) => {
+            if base.as_vec().is_none() {
+                *base = Yaml::Array(Vec::new());
+            }
+            let Yaml::Array(base) = base else {
+                unreachable!()
+            };
+            for value in values {
+                let mut item = Yaml::BadValue;
+                merge_value(&mut item, value, MergeScope::Other);
+                if !item.is_badvalue() {
+                    base.push(item);
+                }
+            }
+        }
+        _ => *base = layer.clone(),
     }
 }
 
@@ -491,28 +614,27 @@ struct Review {
 }
 
 impl Review {
-    fn inspect(&mut self, directory: &Path, base: &Yaml, overlay: &Yaml) {
-        for document in [base, overlay].into_iter().filter(|doc| !doc.is_badvalue()) {
-            self.includes(directory, &document["include"]);
-            if !document["<<"].is_badvalue()
-                || (!document["services"].is_badvalue() && document["services"].as_hash().is_none())
-            {
-                self.unresolved = true;
-            }
+    fn inspect_layers(&mut self, directory: &Path, layers: &[&Yaml]) {
+        self.inspect(directory, &merge_layers(layers));
+    }
+
+    fn inspect(&mut self, directory: &Path, document: &Yaml) {
+        self.includes(directory, &document["include"]);
+        if !document["<<"].is_badvalue()
+            || (!document["services"].is_badvalue() && document["services"].as_hash().is_none())
+        {
+            self.unresolved = true;
         }
-        let base_services = base["services"].as_hash();
-        let overlay_services = overlay["services"].as_hash();
-        let services: HashSet<_> = [base_services, overlay_services]
+        for name in document["services"]
+            .as_hash()
             .into_iter()
-            .flatten()
             .flat_map(|services| services.keys())
-            .collect();
-        for name in services {
+        {
             let Some(name) = name.as_str().filter(|name| *name != "<<") else {
                 self.unresolved = true;
                 continue;
             };
-            self.service(directory, &[base, overlay], name);
+            self.service(directory, document, &document["services"][name]);
         }
     }
 
@@ -580,12 +702,12 @@ impl Review {
         }
         self.includes(directory, &doc["include"]);
         build.inherit(directory, service);
-        self.veto_inherited_service(directory, &[doc], extends, build);
+        self.veto_inherited_service(directory, doc, extends, build);
     }
 
     fn unknown_extended_service(&mut self, directory: &Path, doc: &Yaml, build: &ExtendedBuild) {
         self.unresolved = true;
-        self.inspect(directory, doc, &Yaml::BadValue);
+        self.inspect(directory, doc);
         for service in doc["services"]
             .as_hash()
             .into_iter()
@@ -619,9 +741,9 @@ impl Review {
     }
 
     fn veto_alternate_layers(&mut self, directory: &Path, documents: &[&Yaml]) {
-        self.veto_layered_builds(directory, documents);
+        self.inspect_layers(directory, documents);
         let reverse: Vec<_> = documents.iter().rev().copied().collect();
-        self.veto_layered_builds(directory, &reverse);
+        self.inspect_layers(directory, &reverse);
         if documents.len() <= 2 {
             return;
         }
@@ -655,51 +777,24 @@ impl Review {
         }
     }
 
-    fn veto_layered_builds(&mut self, directory: &Path, documents: &[&Yaml]) {
-        let mut paths = HashMap::new();
-        for doc in documents.iter().rev() {
-            for (name, service) in doc["services"].as_hash().into_iter().flatten() {
-                let (build, extends) = paths
-                    .entry(name)
-                    .or_insert_with(|| (ExtendedBuild::new(directory), &Yaml::BadValue));
-                build.inherit(directory, service);
-                *extends = prefer(&service["extends"], extends);
-            }
+    fn service(&mut self, directory: &Path, document: &Yaml, service: &Yaml) {
+        let extends = &service["extends"];
+        if service.as_hash().is_none() || !absent(extends) || !service["<<"].is_badvalue() {
+            self.unresolved = true;
         }
-        for (build, extends) in paths.into_values() {
-            self.veto_inherited_service(directory, documents, extends, build);
-        }
-    }
-
-    fn service(&mut self, directory: &Path, documents: &[&Yaml; 2], name: &str) {
-        let [base, overlay] = documents.map(|doc| &doc["services"][name]);
-        let mut inherited_build = false;
-        for service in [base, overlay]
-            .into_iter()
-            .filter(|service| !service.is_badvalue())
-        {
-            let extends = &service["extends"];
-            if service.as_hash().is_none() || !absent(extends) || !service["<<"].is_badvalue() {
-                self.unresolved = true;
-            }
-            if absent(extends) {
-                continue;
-            }
+        if absent(extends) {
+            self.build(directory, service);
+        } else {
             let mut build = ExtendedBuild::new(directory);
-            build.inherit(directory, overlay);
-            build.inherit(directory, base);
-            self.veto_inherited_service(directory, documents, extends, build);
-            inherited_build = true;
-        }
-        if !inherited_build {
-            self.build(directory, base, overlay);
+            build.inherit(directory, service);
+            self.veto_inherited_service(directory, document, extends, build);
         }
     }
 
     fn veto_inherited_service<'a>(
         &mut self,
         directory: &Path,
-        documents: &[&'a Yaml],
+        document: &'a Yaml,
         mut extends: &'a Yaml,
         mut build: ExtendedBuild,
     ) {
@@ -710,51 +805,37 @@ impl Review {
                 self.references.push(reference);
                 return;
             }
-            let Some(name) = extended_service_name(extends)
-                .filter(|name| absent(&extends["file"]) && visited.insert(*name))
-            else {
+            let Some(name) = extended_service_name(extends) else {
                 break;
             };
-            let mut parent = &Yaml::BadValue;
-            for doc in documents.iter().rev() {
-                let service = &doc["services"][name];
-                build.inherit(directory, service);
-                parent = prefer(&service["extends"], parent);
+            if !absent(&extends["file"]) || !visited.insert(name.clone()) {
+                break;
             }
-            extends = parent;
+            let service = &document["services"][name.as_ref()];
+            build.inherit(directory, service);
+            extends = &service["extends"];
         }
         self.veto_extended_build(&build);
     }
 
-    fn build(&mut self, directory: &Path, base: &Yaml, overlay: &Yaml) {
-        let primary = &base["build"];
-        let secondary = &overlay["build"];
-        if absent(primary) && absent(secondary) {
+    fn build(&mut self, directory: &Path, service: &Yaml) {
+        let build = &service["build"];
+        if absent(build) {
             return;
         }
-        for build in [primary, secondary]
-            .into_iter()
-            .filter(|build| !absent(build))
-        {
-            if (build.as_hash().is_none() && build.as_str().is_none()) || !build["<<"].is_badvalue()
-            {
-                self.unresolved = true;
-                return;
-            }
+        if (build.as_hash().is_none() && build.as_str().is_none()) || !build["<<"].is_badvalue() {
+            self.unresolved = true;
+            return;
         }
-        let context = prefer(context_field(primary), context_field(secondary));
-        let dockerfile = prefer(&primary["dockerfile"], &secondary["dockerfile"]);
-        let inline = prefer(
-            &primary["dockerfile_inline"],
-            &secondary["dockerfile_inline"],
-        );
-        let Some(dockerfile) = self.dockerfile_path(directory, context, dockerfile, inline) else {
+        let context = context_field(build);
+        let inline = &build["dockerfile_inline"];
+        let Some(dockerfile) =
+            self.dockerfile_path(directory, context, &build["dockerfile"], inline)
+        else {
             return;
         };
-        let target = prefer(&primary["target"], &secondary["target"]);
-        let platform = prefer(&base["platform"], &overlay["platform"]);
-        let wasi_platform =
-            wasi_platforms(platform, [&primary["platforms"], &secondary["platforms"]]);
+        let target = &build["target"];
+        let wasi_platform = wasi_platforms(&service["platform"], [&build["platforms"]]);
         let wasi_only =
             absent(inline) && literal_or_default(target, "") == Some("") && wasi_platform;
         self.builds
@@ -767,7 +848,7 @@ impl Review {
     fn record_build_target(&mut self, dockerfile: PathBuf, target: &Yaml, wasi_only: bool) {
         if !wasi_only {
             let targets = self.targets.entry(dockerfile).or_default();
-            if let Some(name) = literal_or_default(target, "") {
+            if let Some(name) = fallback_or_default(target, "") {
                 targets.insert(name.to_ascii_lowercase());
             }
         } else if dockerfile
@@ -790,7 +871,9 @@ impl Review {
         if absent(dockerfile) && inline.as_str().is_some() {
             return None;
         }
-        let Some(context) = literal_or_default(context, ".") else {
+        self.unresolved |= literal_or_default(context, ".").is_none()
+            || literal_or_default(dockerfile, "Dockerfile").is_none();
+        let Some(context) = fallback_or_default(context, ".") else {
             self.unresolved = true;
             return None;
         };
@@ -801,16 +884,15 @@ impl Review {
             self.unresolved = true;
             return None;
         }
-        let Some(dockerfile) = literal_or_default(dockerfile, "Dockerfile") else {
-            self.unresolved = true;
+        let Some(dockerfile) = fallback_or_default(dockerfile, "Dockerfile") else {
             return None;
         };
         let dockerfile = if dockerfile.is_empty() {
             "Dockerfile"
         } else {
-            dockerfile
+            &dockerfile
         };
-        let path = normalized_join(&normalized_join(directory, context), dockerfile);
+        let path = normalized_join(&normalized_join(directory, &context), dockerfile);
         let dockerfile = match path.canonicalize() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
@@ -827,7 +909,7 @@ impl Review {
 fn extends_reference(directory: &Path, extends: &Yaml) -> Option<Reference> {
     let file = local_reference(directory, &extends["file"])?;
     let directory = file.parent()?.to_path_buf();
-    let service = extended_service_name(extends).map(str::to_owned);
+    let service = extended_service_name(extends).map(Cow::into_owned);
     Some(Reference {
         files: vec![file],
         directory,
@@ -837,22 +919,22 @@ fn extends_reference(directory: &Path, extends: &Yaml) -> Option<Reference> {
     })
 }
 
-fn extended_service_name(extends: &Yaml) -> Option<&str> {
+fn extended_service_name(extends: &Yaml) -> Option<Cow<'_, str>> {
     let name = if extends.as_str().is_some() {
         extends
     } else {
         &extends["service"]
     };
-    literal_or_default(name, "").filter(|name| !name.is_empty() && *name != "<<")
+    fallback_or_default(name, "").filter(|name| !name.is_empty() && *name != "<<")
 }
 
 fn local_reference(directory: &Path, path: &Yaml) -> Option<PathBuf> {
-    let path = literal_or_default(path, "")?;
+    let path = fallback_or_default(path, "")?;
     (!path.is_empty()
         && !path.starts_with(['~', '-'])
         && !path.contains("://")
         && !path.starts_with("git@"))
-    .then(|| normalized_join(directory, path))
+    .then(|| normalized_join(directory, &path))
 }
 
 fn normalized_join(base: &Path, path: &str) -> PathBuf {
@@ -880,15 +962,83 @@ fn context_field(build: &Yaml) -> &Yaml {
     }
 }
 
-fn prefer<'a>(base: &'a Yaml, overlay: &'a Yaml) -> &'a Yaml {
-    if absent(overlay) { base } else { overlay }
-}
-
 fn literal_or_default<'a>(value: &'a Yaml, default: &'a str) -> Option<&'a str> {
     if absent(value) {
         return Some(default);
     }
     value.as_str().filter(|text| !text.contains('$'))
+}
+
+fn fallback_or_default<'a>(value: &'a Yaml, default: &'a str) -> Option<Cow<'a, str>> {
+    if absent(value) {
+        return Some(Cow::Borrowed(default));
+    }
+    interpolation_fallback(value.as_str()?, 0)
+}
+
+// Evaluate the configuration possible with an unset interpolation environment.
+// Its paths and stages are candidates, while WASI suppression needs literal evidence.
+fn interpolation_fallback(mut input: &str, depth: usize) -> Option<Cow<'_, str>> {
+    if !input.contains('$') {
+        return Some(Cow::Borrowed(input));
+    }
+    if depth == 16 {
+        return None;
+    }
+    let mut result = String::with_capacity(input.len());
+    while let Some((literal, rest)) = input.split_once('$') {
+        result.push_str(literal);
+        if let Some(rest) = rest.strip_prefix('$') {
+            result.push('$');
+            input = rest;
+        } else if let Some(expression) = rest.strip_prefix('{') {
+            let mut braces = 1;
+            let end = expression.char_indices().find_map(|(index, ch)| {
+                match ch {
+                    '{' => braces += 1,
+                    '}' => braces -= 1,
+                    _ => {}
+                }
+                (braces == 0).then_some(index)
+            })?;
+            let expression = &expression[..end];
+            let length = variable_len(expression);
+            if length == 0 {
+                return None;
+            }
+            let operator = &expression[length..];
+            if let Some(default) = operator
+                .strip_prefix(":-")
+                .or_else(|| operator.strip_prefix('-'))
+            {
+                result.push_str(&interpolation_fallback(default, depth + 1)?);
+            } else if !operator.is_empty()
+                && !operator.starts_with(":+")
+                && !operator.starts_with('+')
+            {
+                return None;
+            }
+            input = &rest[end + 2..];
+        } else {
+            let length = variable_len(rest);
+            if length == 0 {
+                result.push('$');
+            }
+            input = &rest[length..];
+        }
+    }
+    result.push_str(input);
+    Some(Cow::Owned(result))
+}
+
+fn variable_len(input: &str) -> usize {
+    if !input.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') {
+        return 0;
+    }
+    input
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count()
 }
 
 fn wasi_platforms<'a>(platform: &Yaml, builds: impl IntoIterator<Item = &'a Yaml>) -> bool {
@@ -991,13 +1141,11 @@ mod tests {
                 "x-node-{level}: &a{level} [{previous}, {previous}, {previous}, {previous}]\n"
             ));
         }
-        assert!(check_yaml_budget(&exponential).is_none());
+        assert!(parse_yaml(&exponential).is_none());
 
         let payload = "x".repeat(65_536);
         let aliases = "*leaf, ".repeat(300);
-        assert!(
-            check_yaml_budget(&format!("x-leaf: &leaf {payload}\nx-many: [{aliases}]\n")).is_none()
-        );
+        assert!(parse_yaml(&format!("x-leaf: &leaf {payload}\nx-many: [{aliases}]\n")).is_none());
     }
 
     #[test]
@@ -1006,9 +1154,9 @@ mod tests {
         for level in 1..70 {
             deep.push_str(&format!("x-node-{level}: &a{level} [*a{}]\n", level - 1));
         }
-        assert!(check_yaml_budget(&deep).is_none());
-        assert!(check_yaml_budget("x-cycle: &a [*a]\n").is_none());
-        assert!(check_yaml_budget("a: b\n---\na: c\n").is_none());
+        assert!(parse_yaml(&deep).is_none());
+        assert!(parse_yaml("x-cycle: &a [*a]\n").is_none());
+        assert!(parse_yaml("a: b\n---\na: c\n").is_none());
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub fn extract_summaries_from_bytes_with_root(
     let parsed = ParsedFile::from_source(source, cfg);
     let mut summaries = parsed.export_summaries_with_root(
         scan_root,
-        cfg.advisory.database,
+        crate::advisory::postgres_review_enabled(cfg),
         crate::performance::cpu_enabled(cfg),
     );
     if crate::performance::enabled(cfg, parsed.source.lang_slug) && !summaries.is_empty() {
@@ -117,7 +117,7 @@ pub(crate) fn extract_summaries_with_cfg_node_count(
     let parsed = ParsedFile::from_source(source, cfg);
     let mut func_summaries = parsed.export_summaries_with_root(
         scan_root,
-        cfg.advisory.database,
+        crate::advisory::postgres_review_enabled(cfg),
         crate::performance::cpu_enabled(cfg),
     );
     let (ssa_summaries, bodies) =

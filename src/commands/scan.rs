@@ -14,7 +14,8 @@ mod topo;
 pub(crate) use filesystem::{
     scan_filesystem, scan_filesystem_with_observer, scan_filesystem_with_surface_map,
 };
-pub(crate) use findings::{deduplicate_taint_flows, post_process_diags, prioritize};
+pub(crate) use findings::{deduplicate_taint_flows, post_process_diags};
+use findings::{filter_categories, prioritize};
 pub use findings::{retain_converged_findings, separate_performance};
 pub(crate) use indexed::scan_with_index_parallel_profiles;
 pub use indexed::{scan_with_index_parallel, scan_with_index_parallel_observer};
@@ -195,8 +196,8 @@ pub struct Diag {
     /// no alternative paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternative_finding_ids: Vec<String>,
-    /// Blake3 hash of `(rule_id, path, line, col, sink_caps)` truncated to
-    /// 64 bits.  Stable across scans for the same sink location and rule.
+    /// Blake3 hash of the advisory site or finding location, truncated to
+    /// 64 bits.
     /// Always present (no feature gate); enables M6.5 baseline diffing.
     /// Zero until the post-pass in `scan::handle` computes it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -257,9 +258,23 @@ impl Default for Diag {
     }
 }
 
-/// Blake3 of the rule and source location, sink capabilities, and the
-/// cause identity for project performance traces, truncated to 64 bits.
+/// Advisory sites use the same identity as triage when available. Other
+/// findings keep their location-based hashes.
 pub fn compute_stable_hash(diag: &Diag) -> u64 {
+    advisory_stable_hash(diag).unwrap_or_else(|| location_stable_hash(diag))
+}
+
+pub(crate) fn advisory_stable_hash(diag: &Diag) -> Option<u64> {
+    // Preserve the existing baseline identities of performance checks,
+    // including AST findings that acquire project traces on a later scan.
+    if crate::advisory::is_performance_rule(&diag.id) {
+        return None;
+    }
+    let hash = crate::server::models::advisory_site_fingerprint(diag, &diag.path)?;
+    Some(u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()))
+}
+
+pub(crate) fn location_stable_hash(diag: &Diag) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(diag.id.as_bytes());
     h.update(b"\0");
@@ -366,8 +381,8 @@ pub fn format_dynamic_verification_summary(summary: &DynamicVerificationSummary)
 /// context.
 #[cfg(feature = "dynamic")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_findings_for_scan(
-    diags: &mut [Diag],
+pub(crate) fn verify_findings_for_scan<'a>(
+    diags: impl IntoIterator<Item = &'a mut Diag>,
     project_name: &str,
     db_path: &Path,
     scan_path: &Path,
@@ -380,6 +395,7 @@ pub(crate) fn verify_findings_for_scan(
         return None;
     }
 
+    let diags: Vec<_> = diags.into_iter().collect();
     if let Some(p) = progress {
         p.start_dynamic_verification(diags.len() as u64);
     }
@@ -430,7 +446,7 @@ pub(crate) fn verify_findings_for_scan(
         let lane_trace =
             verbose.then(|| std::sync::Arc::new(crate::dynamic::trace::VerifyTrace::new()));
         let out = crate::dynamic::runner::WorkerPool::run_in_lanes(
-            &*diags,
+            &diags,
             lane_trace.as_ref(),
             |d| {
                 crate::labels::Cap::from_bits_truncate(
@@ -463,7 +479,7 @@ pub(crate) fn verify_findings_for_scan(
         p.record_dynamic_verify_ms(verify_start.elapsed().as_millis() as u64);
     }
 
-    for (diag, mut result) in diags.iter_mut().zip(results) {
+    for (diag, mut result) in diags.into_iter().zip(results) {
         if result.status == crate::dynamic::report::VerifyStatus::Confirmed
             && let Some(ref log_path) = telemetry_log
         {
@@ -922,28 +938,33 @@ pub fn handle(
     // Inline suppressions were applied in `post_process_diags`.  A
     // single-file scan reads the triage file of the enclosing project.
     let triage_root = crate::server::triage_sync::triage_root_for_scan_path(&scan_path);
+    let triage_summary =
+        crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
+            .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
     if !show_suppressed {
-        let triage_summary =
-            crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
-                .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
         let count = triage_summary.decisions_applied + triage_summary.suppression_rules_applied;
         if !suppress_status && count > 0 {
             let noun = if count == 1 { "decision" } else { "decisions" };
             eprintln!("Applied {count} triage {noun} from .nyx/triage.json");
         }
         diags.retain(|d| !is_inactive_for_cli(d));
-    } else {
-        crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
-            .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
     }
 
     // Automatic suggestions share visibility and triage filters above, but
     // never enter LOW budgets, verification, baselines, chains or CI gates.
     let mut performance = separate_performance(&mut diags);
-    // ── Prioritization: category filter, rollup, LOW budgets ─────────
-    let mut stats = prioritize(&mut diags, &config.output, show_instances);
+    let quality_dropped = filter_categories(&mut diags, &config.output);
+    let fail_on_breached = fail_on.is_some_and(|threshold| {
+        diags
+            .iter()
+            .any(|d| !is_inactive_for_cli(d) && d.severity <= threshold)
+    });
 
-    tracing::debug!("Emitting {:?} issues (post-filter).", diags.len());
+    // Baselines need verdicts for every active finding in the selected
+    // categories. Other scans keep verification bounded by the output limits.
+    let needs_baseline = baseline.is_some() || baseline_write.is_some();
+    let stats = (!needs_baseline)
+        .then(|| prioritize(&mut diags, &config.output, show_instances, quality_dropped));
 
     // ── Compute stable_hash for every surviving finding ──────────────────
     for diag in diags.iter_mut().chain(&mut performance) {
@@ -957,7 +978,7 @@ pub fn handle(
     // a second SQLite round-trip.
     #[cfg(feature = "dynamic")]
     let verify_opts: Option<crate::dynamic::verify::VerifyOptions> = verify_findings_for_scan(
-        &mut diags,
+        diags.iter_mut().filter(|d| !is_inactive_for_cli(d)),
         &project_name,
         &db_path,
         &scan_path,
@@ -1021,6 +1042,15 @@ pub fn handle(
     } else {
         None
     };
+
+    let mut stats = stats.unwrap_or_else(|| {
+        let stats = prioritize(&mut diags, &config.output, show_instances, quality_dropped);
+        for diag in diags.iter_mut().filter(|d| d.rollup.is_some()) {
+            diag.stable_hash = compute_stable_hash(diag);
+        }
+        stats
+    });
+    tracing::debug!("Emitting {:?} issues (post-filter).", diags.len());
 
     // ── Phase 25: compose exploit chains from findings + SurfaceMap ────
     // When the inner scan populated the call-graph reach map, pass it
@@ -1189,14 +1219,8 @@ pub fn handle(
     }
 
     // ── --fail-on: exit non-zero if threshold breached ──────────────────
-    // Suppressed findings do not count toward the threshold.
-    if let Some(threshold) = fail_on {
-        let breached = diags
-            .iter()
-            .any(|d| !is_inactive_for_cli(d) && d.severity <= threshold);
-        if breached {
-            std::process::exit(1);
-        }
+    if fail_on_breached {
+        std::process::exit(1);
     }
 
     Ok(())
@@ -1908,6 +1932,15 @@ fn severity_filter_applied_at_output_stage() {
 mod prioritize_tests {
     use super::*;
     use crate::utils::config::OutputConfig;
+
+    fn prioritize(
+        diags: &mut Vec<Diag>,
+        config: &OutputConfig,
+        show_instances: Option<&str>,
+    ) -> SuppressionStats {
+        let quality_dropped = filter_categories(diags, config);
+        super::prioritize(diags, config, show_instances, quality_dropped)
+    }
 
     fn make_diag(
         path: &str,

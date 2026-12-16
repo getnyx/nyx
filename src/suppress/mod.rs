@@ -31,7 +31,7 @@ pub struct SuppressionMeta {
 //  Internal types
 
 /// A single rule matcher, either exact or wildcard-suffix (`foo.*`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum RuleMatcher {
     Exact(String),
     /// `prefix` stores everything before the trailing `.*`.
@@ -52,7 +52,7 @@ impl RuleMatcher {
 }
 
 /// A parsed directive from a single comment.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct LineDirective {
     kind: SuppressionKind,
     /// 1-indexed line where the directive comment appears.
@@ -251,6 +251,97 @@ pub fn parse_inline_suppressions(path: &std::path::Path, source: &str) -> Suppre
     }
 
     SuppressionIndex { directives: index }
+}
+
+pub(crate) fn docker_inline_suppressions(source: &str) -> SuppressionIndex {
+    let mut index = SuppressionIndex {
+        directives: HashMap::new(),
+    };
+    if source.contains("nyx:ignore") {
+        let total = source.lines().count();
+        for (line, comment) in crate::advisory::dockerfile::comment_lines(source) {
+            if let Some(dir) = try_parse_directive(comment, line)
+                && let Some(target) = target_line(&dir, line, total)
+            {
+                index.directives.entry(target).or_default().push(dir);
+            }
+        }
+    }
+    index
+}
+
+/// YAML scalars can contain shell scripts and comment-looking data. Confirm
+/// directives against the YAML token stream so only real comments can suppress.
+pub(crate) fn yaml_inline_suppressions(source: &str) -> SuppressionIndex {
+    let mut index = SuppressionIndex {
+        directives: HashMap::new(),
+    };
+    if !source.contains("nyx:ignore") {
+        return index;
+    }
+    let mut candidates = Vec::new();
+    let mut offset = 0;
+    let total = source.lines().count();
+    for (line, text) in source.split_inclusive('\n').enumerate() {
+        let number = line + 1;
+        let content = text.trim_end_matches(['\r', '\n']);
+        for (start, _) in content.match_indices('#') {
+            if let Some(dir) = try_parse_directive(&content[start + 1..], number)
+                && let Some(target) = target_line(&dir, number, total)
+            {
+                candidates.push((offset + start + 1..offset + content.len(), target, dir));
+            }
+        }
+        offset += text.len();
+    }
+    if !candidates.is_empty()
+        && let Some(tokens) = yaml_tokens(source)
+    {
+        add_yaml_comments(source, &tokens, &candidates, &mut index);
+    }
+    index
+}
+
+fn yaml_tokens(source: &str) -> Option<Vec<yaml_rust2::scanner::TokenType>> {
+    use yaml_rust2::scanner::{Scanner, Token};
+    let mut scanner = Scanner::new(source.chars());
+    let mut tokens = Vec::new();
+    while let Some(Token(_, kind)) = scanner.next_token().ok()? {
+        tokens.push(kind);
+    }
+    Some(tokens)
+}
+
+fn add_yaml_comments(
+    source: &str,
+    tokens: &[yaml_rust2::scanner::TokenType],
+    candidates: &[(std::ops::Range<usize>, usize, LineDirective)],
+    index: &mut SuppressionIndex,
+) {
+    let mut masked = source.as_bytes().to_vec();
+    for (range, _, _) in candidates {
+        // Keep the comment marker. Blanking an entire comment line can
+        // otherwise turn it into a blank line inside a preceding block scalar.
+        masked[range.clone()].fill(b'x');
+    }
+    if std::str::from_utf8(&masked)
+        .ok()
+        .and_then(yaml_tokens)
+        .as_deref()
+        == Some(tokens)
+    {
+        for (_, target, dir) in candidates {
+            index
+                .directives
+                .entry(*target)
+                .or_default()
+                .push(dir.clone());
+        }
+    } else if candidates.len() > 1 {
+        let (first, last) = candidates.split_at(candidates.len() / 2);
+        add_yaml_comments(source, tokens, first, index);
+        add_yaml_comments(source, tokens, last, index);
+    }
 }
 
 /// Compute the target line for a directive. Returns `None` if the directive
@@ -809,5 +900,46 @@ mod tests {
         let src = "fn f(x: &'a str) { let s = \"// nyx:ignore rule.a\"; }\n";
         let idx = parse_inline_suppressions(rust_path(), src);
         assert!(idx.check(1, "rule.a").is_none());
+    }
+}
+
+#[cfg(test)]
+mod artifact_comment_tests {
+    use super::*;
+
+    #[test]
+    fn yaml_directives_must_be_comments_in_the_yaml_nesting() {
+        let source = concat!(
+            "name: Test\n",
+            "description: 'sample # nyx:ignore-next-line rule.inside_string'\n",
+            "contents: |\n",
+            "  # nyx:ignore-next-line rule.inside_script\n",
+            "  echo test\n",
+            "# nyx:ignore-next-line rule.next\n",
+            "permissions: write-all # nyx:ignore rule.inline\n",
+        );
+        let index = yaml_inline_suppressions(source);
+        assert!(index.check(7, "rule.next").is_some());
+        assert!(index.check(7, "rule.inline").is_some());
+        assert!(index.check(3, "rule.inside_string").is_none());
+        assert!(index.check(5, "rule.inside_script").is_none());
+    }
+
+    #[test]
+    fn docker_directives_ignore_payloads_and_inline_hashes() {
+        let source = concat!(
+            "FROM alpine:3.22\n",
+            "RUN <<'PAYLOAD'\n",
+            "# nyx:ignore-next-line rule.inside_payload\n",
+            "echo test\n",
+            "PAYLOAD\n",
+            "RUN echo example # nyx:ignore rule.inline_literal\n",
+            "# nyx:ignore-next-line rule.next\n",
+            "USER 0\n",
+        );
+        let index = docker_inline_suppressions(source);
+        assert!(index.check(8, "rule.next").is_some());
+        assert!(index.check(4, "rule.inside_payload").is_none());
+        assert!(index.check(6, "rule.inline_literal").is_none());
     }
 }

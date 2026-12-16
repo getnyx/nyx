@@ -1181,7 +1181,11 @@ impl Config {
             "rules": &self.analysis,
             "engine": crate::utils::analysis_options::current(),
             "detectors": &self.detectors,
-            "advisory": &self.advisory,
+            "advisory": {
+                "database": self.advisory.database,
+                "apis": self.advisory.apis,
+                "performance": self.advisory.performance,
+            },
             "performance_model": crate::performance::MODEL_VERSION,
             "mode": self.scanner.mode,
             "min_severity": self.scanner.min_severity,

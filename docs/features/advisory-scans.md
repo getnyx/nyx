@@ -838,8 +838,10 @@ documents, built-in workload types, and saved API collections such as
 `DeploymentList`. Resource request and limit comparisons apply Kubernetes
 quantity rounding. Dockerfile review uses the instructions and the local
 stage graph. A project scan evaluates named stages selected by local Compose
-builds, including Dockerfiles with custom filenames. Runtime user and startup
-recommendations are omitted for builds proven to target WASI exclusively.
+builds, including Dockerfiles with custom filenames. Review uses checked-in
+Compose layers and known interpolation defaults. Deployment-specific file lists
+and environment values require that context in the scanned inputs. Runtime user
+and startup recommendations are omitted for builds proven to target WASI exclusively.
 External base image settings require image metadata. Root-user and secret-variable
 findings are MEDIUM and appear with the `ci` profile.
 
@@ -848,9 +850,9 @@ findings are MEDIUM and appear with the `ci` profile.
 With `--infrastructure`, Nyx discovers `.github/workflows/*.yml` and
 `.github/workflows/*.yaml` with the default hidden-file setting. It reports
 `permissions: write-all`, mutable remote action and reusable-workflow
-references, direct interpolation of recognized untrusted event fields in
-`run` scripts, and supported explicit checkout of untrusted revisions in
-`pull_request_target` or `workflow_run` jobs. Project scans also recognize
+references, interpolation of recognized untrusted event fields through direct
+expressions and supported wrappers in `run` scripts, and explicit checkout of
+untrusted revisions in `pull_request_target` or `workflow_run` jobs. Project scans also recognize
 action references covered by the workflow's local `actions.lock`. Remote
 reusable-workflow references still require a full commit SHA.
 
