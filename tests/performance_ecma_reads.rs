@@ -130,6 +130,104 @@ async function paced(rows) {
 }
 
 #[test]
+fn mysql_promises_require_a_consumed_select_and_exact_question_mark_binds() {
+    let app = Project::new(
+        "jobs.js",
+        r#"const mysql = require("mysql2/promise");
+const pool = mysql.createPool(config);
+const other = require("mysql2");
+const callbacks = other.createPool(config);
+/** @param {number[]} ids */
+async function users(ids, owner) {
+    const db = await mysql.createConnection(config);
+    const pending = mysql.createConnection(config);
+    for (const id of ids) {
+        await pool.query("SELECT private_column FROM t WHERE owner=? AND id=?", [owner, id]);
+        await db.execute("SELECT '?' FROM t WHERE id=? LIMIT 1", [id]);
+        await pool.query("SELECT '?' FROM t WHERE id=?", [id]);
+        await pool.query("SELECT name FROM t WHERE id=?", [owner, id]);
+        await pool.query("SELECT name FROM t WHERE id=?", [owner]);
+        await pool.query("SELECT name FROM t WHERE id=$1", [id]);
+        await pool.query("SELECT name FROM t WHERE id=??", [id, id]);
+        await pool.execute("SELECT name FROM t WHERE id=?", [...id]);
+        await pool.execute("SELECT name FROM t WHERE id=?", [id], callback);
+        await pool.execute("SELECT name FROM t WHERE id IN (?)", [id]);
+        await pool.execute("DELETE FROM t WHERE id=?", [id]);
+        await pool.execute("SELECT name FROM t WHERE id=? FOR UPDATE", [id]);
+        await callbacks.query("SELECT name FROM t WHERE id=?", [id]);
+        await pending.execute("SELECT name FROM t WHERE id=?", [id]);
+        pool.query("SELECT name FROM t WHERE id=?", [id]);
+    }
+}
+async function shadow(ids, pool) {
+    for (const id of ids) await pool.execute("SELECT name FROM t WHERE id=?", [id]);
+}
+"#,
+    );
+    let sites = [(QUERY, 10), (QUERY, 11)];
+    let reads = app.scan("off", DATABASE, &sites);
+    assert_eq!(app.scan("auto", BOTH, &sites), reads);
+    app.scan("auto", FULL, &[]);
+    for read in reads {
+        assert_eq!(work(&read)["work_unit"], "query executions");
+        assert!(!read.to_string().contains("private_column"));
+    }
+}
+
+#[test]
+fn mysql_types_and_returned_helper_promises_preserve_database_evidence() {
+    let app = Project::new(
+        "jobs.ts",
+        r#"import type { Pool as Db } from "mysql2/promise";
+import { load } from "./helpers";
+async function users(ids: number[], db: Db) {
+    for (const id of ids) {
+        await db.execute("SELECT name FROM t WHERE id=?", [id]);
+        await load(id);
+        load(id);
+    }
+    const conn = await db.getConnection();
+    for (const id of ids) await conn.query("SELECT name FROM t WHERE id=?", [id]);
+    conn.release();
+}
+async function other<Db>(ids: number[], db: Db) {
+    for (const id of ids) await db.execute("SELECT name FROM t WHERE id=?", [id]);
+}
+"#,
+    );
+    let helper = r#"import { createPool as pool } from "mysql2/promise";
+const client = pool(config);
+export function load(key: number) {
+    return client.query("SELECT name FROM t WHERE id=?", [key]);
+}
+"#;
+    app.write("helpers.ts", helper);
+    let sites = [(TS_QUERY, 5), (TS_QUERY, 6), (TS_QUERY, 10)];
+    let reads = app.scan("off", DATABASE, &sites);
+    assert_eq!(app.scan("auto", DATABASE, &sites), reads);
+    assert_eq!(work(&reads[1])["trace"].as_array().unwrap().len(), 2);
+    app.write("helpers.ts", &helper.replace("mysql2/promise", "mysql2"));
+    app.scan("auto", DATABASE, &[sites[0], sites[2]]);
+}
+
+#[test]
+fn type_parameters_shadow_client_annotations_but_leave_constructor_values_visible() {
+    let app = Project::new(
+        "jobs.ts",
+        r#"import { Pool } from "pg";
+async function users<Pool>(ids: number[], unknown: Pool) {
+    const db = new Pool();
+    for (const id of ids) {
+        await db.query("SELECT name FROM t WHERE id=$1", [id]);
+        await unknown.query("SELECT name FROM t WHERE id=$1", [id]);
+    }
+}
+"#,
+    );
+    app.scan("off", DATABASE, &[(TS_QUERY, 5)]);
+}
+
+#[test]
 fn typed_receivers_aliased_imports_and_fresh_results_are_supported() {
     let app = Project::new(
         "jobs.ts",

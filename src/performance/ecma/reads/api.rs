@@ -15,6 +15,14 @@ pub(super) enum Api {
     Pg,
     PgConstructor,
     PgClient,
+    Mysql,
+    MysqlPoolFactory,
+    MysqlConnectionFactory,
+    MysqlPending,
+    MysqlPoolType,
+    MysqlConnectionType,
+    MysqlPool,
+    MysqlConnection,
 }
 
 impl Api {
@@ -22,6 +30,10 @@ impl Api {
         Some(match (self, name) {
             (Self::Global | Self::Undici, "fetch") => Self::Fetch,
             (Self::Pg, "Client" | "Pool") => Self::PgConstructor,
+            (Self::Mysql, "createPool") => Self::MysqlPoolFactory,
+            (Self::Mysql, "createConnection") => Self::MysqlConnectionFactory,
+            (Self::Mysql, "Pool") => Self::MysqlPoolType,
+            (Self::Mysql, "Connection" | "PoolConnection") => Self::MysqlConnectionType,
             (Self::Fs, "promises") => Self::Promises,
             (
                 Self::Promises,
@@ -48,6 +60,7 @@ impl Api {
             "fs" | "node:fs" => Self::Fs,
             "fs/promises" | "node:fs/promises" => Self::Promises,
             "pg" => Self::Pg,
+            "mysql2/promise" => Self::Mysql,
             "undici" => Self::Undici,
             "node-fetch" if export == "default" => return Some(Self::Fetch),
             _ => return None,
@@ -75,6 +88,23 @@ pub(super) fn resolve(names: &EcmaBindings, node: Node<'_>, bytes: &[u8]) -> Opt
             "new_expression" => (next(node.child_by_field_name("constructor")?)?
                 == Api::PgConstructor)
                 .then_some(Api::PgClient),
+            "call_expression" => {
+                let site = positional(node, bytes)?;
+                if site.leaf == "getConnection" && children(site.args).next().is_none() {
+                    return (next(site.receiver?)? == Api::MysqlPool).then_some(Api::MysqlPending);
+                }
+                only(site.args)?;
+                match next(site.function)? {
+                    Api::MysqlPoolFactory => Some(Api::MysqlPool),
+                    Api::MysqlConnectionFactory => Some(Api::MysqlPending),
+                    _ => None,
+                }
+            }
+            "await_expression" => match next(only(node)?)? {
+                Api::MysqlPending => Some(Api::MysqlConnection),
+                Api::MysqlPool => Some(Api::MysqlPool),
+                _ => None,
+            },
             "identifier" | "type_identifier" => {
                 let name = text(node, bytes);
                 if !names.unchanged(node, name) {
@@ -97,7 +127,12 @@ pub(super) fn resolve(names: &EcmaBindings, node: Node<'_>, bytes: &[u8]) -> Opt
                     "variable_declarator" => next(declaration.child_by_field_name("value")?),
                     "required_parameter" => {
                         let ty = only(declaration.child_by_field_name("type")?)?;
-                        (next(ty)? == Api::PgConstructor).then_some(Api::PgClient)
+                        match next(ty)? {
+                            Api::PgConstructor => Some(Api::PgClient),
+                            Api::MysqlPoolType => Some(Api::MysqlPool),
+                            Api::MysqlConnectionType => Some(Api::MysqlConnection),
+                            _ => None,
+                        }
                     }
                     _ => None,
                 }
@@ -199,17 +234,27 @@ pub(super) fn target(
     args.next().is_none().then_some(())
 }
 
-// Accept an executed pg SELECT with exactly the positional binds it consumes.
-// The shared SQL tokenizer also supports SQLite's '?' bind syntax. A pg
-// placeholder must be numbered, so conservatively skip '?' even in literals.
-pub(super) fn query(args: Node<'_>, bytes: &[u8]) -> Option<()> {
-    let mut args = children(args);
+// Require the driver's own placeholder convention and exactly the values
+// consumed by the lookup. mysql2's query() formats the SQL client-side,
+// so a question mark in a comment or literal can shift the bind positions.
+pub(super) fn query<'t>(receiver: Api, site: &Call<'_, 't>, bytes: &[u8]) -> Option<Node<'t>> {
+    let mut args = children(site.args);
     let sql = literal(args.next()?, bytes)?;
     let binds = peel(args.next()?);
-    if args.next().is_some() || binds.kind() != "array" || sql.contains('?') {
+    if args.next().is_some() || binds.kind() != "array" {
         return None;
     }
-    let count = io::sql::pg_lookup(sql)?;
+    let count = match (receiver, site.leaf) {
+        (Api::PgClient, "query") if !sql.contains('?') => io::sql::pg_lookup(sql)?,
+        (Api::MysqlPool | Api::MysqlConnection, "query" | "execute") => {
+            let count = io::sql::mysql_lookup(sql)?;
+            if site.leaf == "query" && sql.matches('?').count() != count {
+                return None;
+            }
+            count
+        }
+        _ => return None,
+    };
     // Holes shift the positions of later values. A trailing comma does not.
     let mut values = 0;
     let mut empty = true;
@@ -224,5 +269,5 @@ pub(super) fn query(args: Node<'_>, bytes: &[u8]) -> Option<()> {
             }
         }
     }
-    (values == count).then_some(())
+    (values == count).then_some(binds)
 }

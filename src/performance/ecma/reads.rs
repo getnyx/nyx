@@ -51,13 +51,18 @@ pub(super) fn operation(
     let site = positional(node, bytes)?;
     let names = bindings.names;
     let consumed = || async_work::awaited(node) || returned(node);
-    if site.leaf == "query"
+    if matches!(site.leaf, "query" | "execute")
         && let Some(receiver) = site.receiver
     {
-        if !consumed() || api::resolve(names, receiver, bytes) != Some(Api::PgClient) {
+        if !consumed()
+            || !matches!(
+                (api::resolve(names, receiver, bytes)?, site.leaf),
+                (Api::PgClient, "query")
+                    | (Api::MysqlPool | Api::MysqlConnection, "query" | "execute")
+            )
+        {
             return None;
         }
-        api::query(site.args, bytes)?;
     } else {
         match api::resolve(names, site.function, bytes)? {
             Api::SyncFile(minimum) => {
@@ -304,13 +309,17 @@ pub(super) fn capture(
             }
             continue;
         }
-        // Only API calls validated by operation() reach this branch. For
-        // query() the second argument is an exact array of SELECT binds.
-        let (kind, input) = if site.leaf == "query" && site.receiver.is_some() {
+        // The cost walk recognizes executed I/O regardless of review mode.
+        // Tokenize SQL and validate its SELECT binds only for database review.
+        let (kind, input) = if matches!(site.leaf, "query" | "execute") && site.receiver.is_some() {
             if !database {
                 continue;
             }
-            let Some(binds) = children(site.args).nth(1).map(peel) else {
+            let Some(binds) = site
+                .receiver
+                .and_then(|receiver| api::resolve(names, receiver, bytes))
+                .and_then(|receiver| api::query(receiver, &site, bytes))
+            else {
                 continue;
             };
             let mut input = Input::default();

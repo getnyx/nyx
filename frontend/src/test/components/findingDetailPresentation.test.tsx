@@ -84,6 +84,38 @@ it('offers an async alternative without a runtime verification prompt for automa
 it.each([
   [
     'database',
+    'sqlite.plan.automatic_index',
+    'sqlite-plan.json',
+    'SQLite query plan',
+    'Plan node',
+    '41',
+  ],
+  [
+    'database',
+    'mysql.plan.selective_full_scan',
+    'mysql-plan.json',
+    'MySQL query plan',
+    'JSON pointer',
+    '/query_block/table',
+  ],
+  [
+    'database',
+    'mysql.plan.lost_index_access',
+    'mysql-plan-review.json',
+    'MySQL plan comparison',
+    'JSON pointer',
+    '/after/query_block/table',
+  ],
+  [
+    'database',
+    'mysql.analyze.slow_table_scan',
+    'mysql-analyze.txt',
+    'MySQL execution timings',
+    'Scan time per loop',
+    '350 ms',
+  ],
+  [
+    'database',
     'postgres.plan.sort_spill',
     'pg-plan.json',
     'PostgreSQL query plan',

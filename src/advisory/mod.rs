@@ -1,7 +1,7 @@
 //! Source, project and saved-report advisories.
 
 mod application;
-pub(crate) use application::{PythonReadSites, PythonReads};
+pub(crate) use application::{PythonDatabase, PythonReadSites, PythonReads};
 mod cargo_build_review;
 mod cargo_dependencies;
 mod cargo_timings;
@@ -13,6 +13,9 @@ mod dockerfile;
 mod index_usage;
 mod json_location;
 mod kubernetes;
+mod mysql_analyze;
+mod mysql_compare;
+mod mysql_plan;
 mod openapi;
 mod pg_workload;
 mod postgres;
@@ -23,6 +26,8 @@ mod query_plan;
 pub(crate) mod rust_concurrency;
 pub(crate) mod rust_memory;
 pub(crate) mod sql_calls;
+mod sql_queries;
+mod sqlite_plan;
 mod terraform;
 mod terraform_nat_routing;
 mod terraform_source;
@@ -823,6 +828,78 @@ const RULES: &[(&str, &str, &str, Review)] = &[
         Review::Database,
     ),
     (
+        sql_queries::OFFSET,
+        "SQL pagination skips a large number of rows",
+        "sql",
+        Review::Database,
+    ),
+    (
+        sql_queries::RANDOM,
+        "SQL query orders rows randomly before limiting the result",
+        "sql",
+        Review::Database,
+    ),
+    (
+        sqlite_plan::INVALID,
+        "Invalid SQLite query plan artifact",
+        "sql",
+        Review::Database,
+    ),
+    (
+        sqlite_plan::SORT,
+        "SQLite plans a temporary B-tree",
+        "sql",
+        Review::Database,
+    ),
+    (
+        sqlite_plan::AUTO_INDEX,
+        "SQLite plans a statement-local automatic index",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_analyze::INVALID,
+        "Invalid MySQL execution timing report",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_analyze::SLOW_SCAN,
+        "Measured MySQL table scan time",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_compare::INVALID,
+        "Invalid MySQL query plan comparison",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_compare::LOST,
+        "MySQL switched from indexed access to a large full scan",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_plan::CANDIDATE,
+        "MySQL lists candidate indexes but plans a selective full scan",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_plan::INVALID,
+        "Invalid MySQL query plan artifact",
+        "sql",
+        Review::Database,
+    ),
+    (
+        mysql_plan::FULL_SCAN,
+        "MySQL estimates that few rows pass a full table scan",
+        "sql",
+        Review::Database,
+    ),
+    (
         "postgres.plan.invalid_artifact",
         "Invalid PostgreSQL query plan artifact",
         "sql",
@@ -1261,6 +1338,11 @@ pub(crate) fn scan_artifact(path: &Path, bytes: &[u8], cfg: &Config) -> Vec<Diag
     if let Some(scan) = saved_artifact_scanner(file, &cfg.advisory) {
         return enabled_findings(scan(path, bytes), cfg);
     }
+    if cfg.advisory.database
+        && let Some(engine) = sql_queries::Engine::for_path(path)
+    {
+        return enabled_findings(sql_queries::scan(path, engine, bytes), cfg);
+    }
     if cfg.advisory.infrastructure && is_dockerfile(file) {
         return enabled_findings(dockerfile::scan(path, bytes), cfg);
     }
@@ -1292,6 +1374,10 @@ fn saved_artifact_scanner(file: &str, cfg: &AdvisoryConfig) -> Option<ArtifactSc
             cfg.database,
             &[
                 (".pg-plan.json", query_plan::scan),
+                (".mysql-plan.json", mysql_plan::scan),
+                (".mysql-plan-review.json", mysql_compare::scan),
+                (".mysql-analyze.txt", mysql_analyze::scan),
+                (".sqlite-plan.json", sqlite_plan::scan),
                 (".pg-workload.json", pg_workload::scan),
                 (".pg-index-stats.json", index_usage::scan),
             ],
@@ -1454,8 +1540,7 @@ fn scan_postgres(
     let mut paths: Vec<_> = files
         .iter()
         .filter(|path| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+            sql_queries::Engine::for_path(path) == Some(sql_queries::Engine::Unspecified)
         })
         .collect();
     paths.sort_unstable();

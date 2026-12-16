@@ -134,7 +134,7 @@ excluded_extensions = ["foo"]
 
 | `[advisory]` key | Type | Default | Effect |
 |---|---|---|---|
-| `database` | bool | `false` | Enable per-item database reads, including Django, SQLite, SQLx and rusqlite, PostgreSQL schema and migration analysis, and saved plan and workload review |
+| `database` | bool | `false` | Review per-item reads across all ten languages, SQL pagination, PostgreSQL migrations and workloads, and [saved PostgreSQL, MySQL and SQLite plans](features/advisory-scans.md#database) |
 | `infrastructure` | bool | `false` | Enable Terraform, Kubernetes, Dockerfile, and saved AWS utilization and transfer review |
 | `performance` | string or bool | `"auto"` | Use high-confidence source checks. `"full"` or `true` adds the full review, saved Cargo reports and [CPU profiles](features/advisory-scans.md#measured-cpu-profiles). `"off"` or `false` skips performance analysis. |
 | `apis` | bool | `false` | Enable OpenAPI contract and consumer compatibility review |

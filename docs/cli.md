@@ -56,7 +56,7 @@ Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any dif
 
 | Flag | Default | Inputs |
 |------|---------|--------|
-| `--database` | off | Django application code, PostgreSQL `.sql` files, saved query plans, and workload captures |
+| `--database` | off | [Database review](features/advisory-scans.md#database) across all ten languages, SQL files, PostgreSQL migrations, saved query plans and workloads |
 | `--infrastructure` | off | Terraform `.tf` source and saved `*.tfplan.json` plans, Kubernetes manifests, Dockerfiles, and saved `*.aws-utilization.json` and `*.aws-transfer.json` captures |
 | `--performance` | automatic | Expand high-confidence source checks to a full performance review, including saved Cargo reports and [CPU profiles](#nyx-cpu-profile) |
 | `--no-performance` | off | Skip performance checks and report imports, even with `--all-domains` |

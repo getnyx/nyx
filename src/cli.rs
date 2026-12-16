@@ -383,7 +383,7 @@ pub enum Commands {
         #[arg(long, help_heading = "Output")]
         include_quality: bool,
 
-        /// Review database queries, migrations, saved query plans, and workload captures
+        /// Review per-item database calls, SQL, migrations, saved plans and workload captures
         #[arg(long, help_heading = "Analysis")]
         database: bool,
 

@@ -16,6 +16,7 @@ const subjectLabels = new Set([
   'Resource',
   'Resource ID',
   'Query ID',
+  'Plan node',
   'Statement',
   'Consumer',
   'Case',
@@ -33,6 +34,10 @@ export function advisorySubject(labels: [string, string][]) {
 // File names accepted by the advisory scanners. A report may be a single
 // JSON line, so a working-tree preview could include the entire capture.
 const reports = new Map([
+  ['.sqlite-plan.json', 'SQLite query plan'],
+  ['.mysql-plan.json', 'MySQL query plan'],
+  ['.mysql-plan-review.json', 'MySQL plan comparison'],
+  ['.mysql-analyze.txt', 'MySQL execution timings'],
   ['.pg-plan.json', 'PostgreSQL query plan'],
   ['.pg-workload.json', 'PostgreSQL workload'],
   ['.pg-index-stats.json', 'PostgreSQL index usage'],

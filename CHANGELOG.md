@@ -23,6 +23,8 @@ Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0
 
 ### Advisory and performance checks
 
+- Database review now recognizes MySQL lookups in JavaScript and TypeScript and Psycopg lookups in Python. [Database checks](docs/features/advisory-scans.md#database) cover per-item queries in all ten supported languages.
+- Compare saved MySQL plans to spot lost index access and review measured scan times. Nyx also reviews SQLite plans, deep pagination and random ordering in SQL files.
 - Added opt-in [advisory scans](docs/features/advisory-scans.md) for infrastructure, PostgreSQL, and API compatibility. The PostgreSQL review uses migration history and saved workload statistics. Infrastructure checks use Terraform, Kubernetes, and Docker inputs.
 - Select database, infrastructure, API and performance checks for a single dashboard scan or save defaults in Config. Filter findings and rules by domain and open the selected checks from scan history.
 - Trusted `nyx.toml` files support the same four `[advisory]` fields as `nyx.local`.

@@ -762,6 +762,17 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         }
     };
     if config.advisory.database {
+        if Severity::Low <= scanner.min_severity {
+            row_plain(
+                "SQL queries",
+                "Pagination and random ordering in .sql files",
+            );
+            row_plain("Saved query plans", "PostgreSQL, MySQL and SQLite");
+            row_plain(
+                "MySQL optimizer",
+                "Saved plan comparisons and EXPLAIN ANALYZE timings",
+            );
+        }
         if pipeline_on && Severity::Low <= scanner.min_severity {
             show_checks(
                 "Per-item database reads",

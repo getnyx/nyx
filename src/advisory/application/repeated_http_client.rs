@@ -83,7 +83,9 @@ impl<'src, 'tree> Index<'src, 'tree> {
         };
         // The repeated-client checks require a default client at the use
         // site. Retain other calls too for configured clients and databases.
-        if !unwrap_parentheses(value).is_some_and(|value| value.kind() == "call") {
+        if !unwrap_parentheses(value).is_some_and(|value| value.kind() == "call")
+            && self.awaited_connect(value).is_none()
+        {
             return false;
         }
         self.bind_target(
@@ -705,6 +707,15 @@ pub(super) fn client_declaration<'tree>(
     use_site: Node<'tree>,
     async_client: bool,
 ) -> Option<Node<'tree>> {
+    initializer_declaration(value, use_site, async_client, false)
+}
+
+pub(super) fn initializer_declaration<'tree>(
+    value: Node<'tree>,
+    use_site: Node<'tree>,
+    async_client: bool,
+    connection: bool,
+) -> Option<Node<'tree>> {
     let parent = value.parent()?;
     match parent.kind() {
         "assignment" if parent.child_by_field_name("right") == Some(value) => {
@@ -728,7 +739,13 @@ pub(super) fn client_declaration<'tree>(
                 .child(0)
                 .is_some_and(|child| child.kind() == "async");
             let body = statement.child_by_field_name("body")?;
-            if is_async != async_client || !contains(body, use_site) {
+            // A connection can supply a cursor to a later item of the same
+            // with statement, before entry into the shared body.
+            let later_item = connection
+                && parent.end_byte() <= use_site.start_byte()
+                && use_site.end_byte() <= body.start_byte()
+                && contains(statement, use_site);
+            if is_async != async_client || !(contains(body, use_site) || later_item) {
                 return None;
             }
             context_alias(parent.child_by_field_name("alias")?)

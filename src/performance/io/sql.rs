@@ -2,7 +2,7 @@
 //! identifiers, string literals and comments that resemble bind markers.
 
 use sqlparser::{
-    dialect::{PostgreSqlDialect, SQLiteDialect},
+    dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect},
     keywords::Keyword,
     tokenizer::{Token, Tokenizer},
 };
@@ -26,6 +26,83 @@ pub(in crate::performance) fn pg_lookup(sql: &str) -> Option<usize> {
     }
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
     lookup(tokens, '$')
+}
+
+/// Psycopg formats placeholders before PostgreSQL parses the statement.
+/// Number each occurrence separately, including repeated names. A marker
+/// hidden in a comment or literal then leaves a gap or a missing final bind.
+pub(super) fn psycopg_lookup(sql: &str) -> Option<Parameters> {
+    if sql.len() > 64 * 1024 || !sql.contains('%') || sql.contains(['$', '?']) {
+        return None;
+    }
+    let mut remaining = sql;
+    let mut query = String::with_capacity(sql.len());
+    let mut names = HashSet::new();
+    let mut count = 0;
+    while let Some((prefix, part)) = remaining.split_once('%') {
+        query.push_str(prefix);
+        if let Some(rest) = part.strip_prefix('%') {
+            query.push('%');
+            remaining = rest;
+            continue;
+        }
+        if count == 32 {
+            return None;
+        }
+        let rest = if let Some(named) = part.strip_prefix('(') {
+            let (key, rest) = named.split_once(")s")?;
+            if count > 0 && names.is_empty()
+                || key.is_empty()
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            names.insert(key.to_owned());
+            rest
+        } else {
+            if !names.is_empty() {
+                return None;
+            }
+            part.strip_prefix('s')?
+        };
+        count += 1;
+        query.push('$');
+        query.push_str(&count.to_string());
+        remaining = rest;
+    }
+    query.push_str(remaining);
+    if count == 0 || pg_lookup(&query)? != count {
+        return None;
+    }
+    Some(if names.is_empty() {
+        Parameters::Positional(count)
+    } else {
+        Parameters::Named(names)
+    })
+}
+
+/// mysql2 uses unnumbered question marks. Skip user variables and MySQL's
+/// executable comments, which can change the statement seen by the server.
+pub(in crate::performance) fn mysql_lookup(sql: &str) -> Option<usize> {
+    if sql.len() > 64 * 1024
+        || !sql.contains('?')
+        || sql.contains(['$', '@'])
+        || sql.contains("/*!")
+        || sql.contains("/*M!")
+    {
+        return None;
+    }
+    let tokens = Tokenizer::new(&MySqlDialect {}, sql).tokenize().ok()?;
+    let mut equality = false;
+    for token in &tokens {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::Placeholder(p) if p != "?" || !equality => return None,
+            Token::Word(w) if w.keyword == Keyword::SQL_CALC_FOUND_ROWS => return None,
+            _ => equality = *token == Token::Eq,
+        }
+    }
+    lookup(tokens, '?')
 }
 
 /// Different database/sql drivers use different positional markers. Require
@@ -230,6 +307,58 @@ fn parse_parameters(tokens: Vec<Token>) -> Option<Parameters> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psycopg_lookups_consume_one_convention_in_where_only() {
+        assert!(matches!(
+            psycopg_lookup("SELECT x FROM t WHERE a=%s AND b=%s LIMIT 1"),
+            Some(Parameters::Positional(2))
+        ));
+        assert!(matches!(
+            psycopg_lookup("SELECT x FROM t WHERE a=%s AND label LIKE 'A%%'"),
+            Some(Parameters::Positional(1))
+        ));
+        assert!(matches!(
+            psycopg_lookup("SELECT x FROM t WHERE a=%(key)s OR b=%(key)s"),
+            Some(Parameters::Named(keys)) if keys.len() == 1 && keys.contains("key")
+        ));
+        for sql in [
+            "SELECT x FROM t WHERE a=%s AND b=%(key)s",
+            "SELECT x FROM t WHERE a=%(key)s AND b=%s",
+            "SELECT x FROM t WHERE a=%s AND b=$1",
+            "SELECT '%s' FROM t WHERE a=%s",
+            "SELECT x FROM t WHERE a=%s -- %s",
+            "SELECT x FROM t WHERE a=1 LIMIT %s",
+            "SELECT x FROM t WHERE a=ANY(%s)",
+            "SELECT x FROM t WHERE a=%s FOR SHARE",
+            "SELECT x FROM t WHERE a=%s; DELETE FROM t",
+            "UPDATE t SET x=1 WHERE a=%s",
+        ] {
+            assert!(psycopg_lookup(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_lookup_counts_only_plain_predicate_binds() {
+        assert_eq!(
+            mysql_lookup("SELECT '?' FROM t WHERE a=? AND b=? LIMIT 1"),
+            Some(2)
+        );
+        for sql in [
+            "SELECT x FROM t WHERE a=?1",
+            "SELECT x FROM t WHERE a=??",
+            "SELECT x FROM t WHERE a=? AND b=$1",
+            "SELECT x FROM t WHERE a=? AND b=:key",
+            "SELECT x FROM t WHERE a=1 LIMIT ?",
+            "SELECT x FROM t WHERE a=? LOCK IN SHARE MODE",
+            "SELECT x FROM t WHERE a=? /*! FOR UPDATE */",
+            "SELECT SQL_CALC_FOUND_ROWS x FROM t WHERE a=? LIMIT 1",
+            "SELECT @x:=name FROM t WHERE a=?",
+            "SELECT x FROM t WHERE a=1 /* ? */",
+        ] {
+            assert_eq!(mysql_lookup(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn pdo_matches_one_convention_of_equality_binds() {

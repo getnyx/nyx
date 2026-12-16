@@ -123,6 +123,107 @@ async def statuses(keys: list[int]):
 }
 
 #[test]
+fn psycopg_reads_follow_typed_and_constructed_clients_and_used_keys() {
+    let app = Project::new(
+        r#"import psycopg as pg
+from psycopg2 import connect as open_db
+from repository import lookup
+
+async def report(keys: list[int], db: pg.AsyncConnection, owner, dsn):
+    with pg.connect(dsn) as conn:
+        for key in keys:
+            conn.execute("SELECT private_column FROM t WHERE id = %s", (key,))
+            await db.execute("SELECT name FROM t WHERE id = %s", [key])
+            db.execute("SELECT name FROM t WHERE id = %s", [key])
+            lookup(conn, key, owner)
+            lookup(conn, owner, key)
+
+def legacy(keys: list[int], dsn):
+    cur = open_db(dsn).cursor()
+    for key in keys:
+        cur.execute("SELECT name FROM t WHERE id = %s", (key,))
+"#,
+    );
+    let helper = r#"from psycopg import Connection as Database
+
+def lookup(conn: Database, key, note):
+    with conn.cursor() as cur:
+        cur.execute("SELECT name FROM t WHERE id = %(id)s", {"id": key, "note": note})
+        return cur.fetchone()
+"#;
+    app.write("repository.py", helper);
+    let flags = &["--database", "--no-performance"];
+    let clean = app.scan("off", flags);
+    assert_eq!(
+        sites(&clean),
+        [(QUERY, 8), (QUERY, 9), (QUERY, 11), (QUERY, 17)],
+        "{clean:?}"
+    );
+    assert_eq!(
+        clean[2]["evidence"]["performance"]["operation_span"]["line"],
+        5
+    );
+    for finding in &clean {
+        assert_eq!(
+            finding["evidence"]["performance"]["work_unit"],
+            "query executions"
+        );
+        assert!(!finding.to_string().contains("private_column"));
+    }
+    assert_eq!(app.scan("auto", flags), clean);
+    app.write(
+        "repository.py",
+        &helper.replace("from psycopg", "from other"),
+    );
+    assert_eq!(
+        sites(&app.scan("auto", flags)),
+        [(QUERY, 8), (QUERY, 9), (QUERY, 17)]
+    );
+    assert!(app.scan("auto", &["--performance"]).is_empty());
+}
+
+#[test]
+fn async_psycopg_requires_awaited_connections_and_executions() {
+    let app = Project::new(
+        r#"from psycopg import AsyncConnection as Db
+import psycopg
+
+async def run(keys: list[int], dsn):
+    conn = await Db.connect(dsn)
+    pending = Db.connect(dsn)
+    async with await psycopg.AsyncConnection.connect(dsn) as managed:
+        for key in keys:
+            await conn.execute("SELECT name FROM t WHERE id = %s", (key,))
+            await managed.execute("SELECT name FROM t WHERE id = %s", (key,))
+            await pending.execute("SELECT name FROM t WHERE id = %s", (key,))
+            managed.execute("SELECT name FROM t WHERE id = %s", (key,))
+    for key in keys:
+        await managed.execute("SELECT name FROM t WHERE id = %s", (key,))
+    async with Db.connect(dsn) as unawaited:
+        for key in keys:
+            await unawaited.execute("SELECT name FROM t WHERE id = %s", (key,))
+
+def combined(keys: list[int], dsn):
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        for key in keys:
+            cur.execute("SELECT name FROM t WHERE id = %s", (key,))
+
+async def custom(keys: list[int], dsn):
+    conn = await Db.connect(dsn, cursor_factory=custom_cursor)
+    for key in keys:
+        await conn.execute("SELECT name FROM t WHERE id = %s", (key,))
+"#,
+    );
+    let clean = app.scan("off", BOTH);
+    assert_eq!(
+        sites(&clean),
+        [(QUERY, 9), (QUERY, 10), (QUERY, 22)],
+        "{clean:?}"
+    );
+    assert_eq!(app.scan("auto", BOTH), clean);
+}
+
+#[test]
 fn cross_file_reads_trace_only_the_key_and_awaited_helper() {
     let app = Project::new(
         r#"from repository import lookup, remote as load

@@ -10,7 +10,7 @@ mod requests_validation;
 mod work_patterns;
 
 use super::{Confidence, Diag, diagnostic};
-pub(crate) use reads::{PythonReadSites, PythonReads};
+pub(crate) use reads::{PythonDatabase, PythonReadSites, PythonReads};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -630,10 +630,18 @@ impl<'src, 'tree> Index<'src, 'tree> {
             } else {
                 let package = name.split('.').next().unwrap_or(name);
                 let origin = match name {
-                    "pathlib" | "asyncio.threads" if !self.auto => Origin::Import {
-                        module: if alias.is_some() { name } else { package },
-                        item: None,
-                    },
+                    "pathlib"
+                    | "asyncio.threads"
+                    | "psycopg"
+                    | "psycopg2"
+                    | "psycopg2.extensions"
+                        if !self.auto =>
+                    {
+                        Origin::Import {
+                            module: if alias.is_some() { name } else { package },
+                            item: None,
+                        }
+                    }
                     "functools" | "json" | "time" | "requests" | "requests.api"
                     | "requests.sessions" | "httpx" | "sqlite3" | "sqlite3.dbapi2"
                     | "urllib.request" | "asyncio" | "mock" | "unittest" | "unittest.mock"

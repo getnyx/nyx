@@ -94,7 +94,7 @@ impl<'de> Deserialize<'de> for PerformanceMode {
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvisoryConfig {
-    /// PostgreSQL SQL and query plans, plus supported application query checks.
+    /// Per-item reads, SQL queries, migrations and saved database plans.
     pub database: bool,
     /// Infrastructure change and configuration review.
     pub infrastructure: bool,

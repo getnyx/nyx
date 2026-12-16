@@ -1,0 +1,2 @@
+-> Filter: (orders.customer = 42)  (cost=88132 rows=9.06) (actual time=0.0273..121 rows=9 loops=1)
+    -> Table scan on orders  (cost=88132 rows=859281) (actual time=0.0234..104 rows=810000 loops=1)

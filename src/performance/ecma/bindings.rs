@@ -36,8 +36,9 @@ fn annotated(param: Node<'_>, bytes: &[u8], names: &project::EcmaBindings) -> Op
     let item = match ty.kind() {
         "array_type" => children(ty).next()?,
         "generic_type" => {
-            let name = text(ty.child_by_field_name("name")?, bytes);
-            if !matches!(name, "Array" | "ReadonlyArray") || !names.unbound(param, bytes, name) {
+            let ident = ty.child_by_field_name("name")?;
+            let name = text(ident, bytes);
+            if !matches!(name, "Array" | "ReadonlyArray") || !names.unbound(ident, bytes, name) {
                 return None;
             }
             children(ty.child_by_field_name("type_arguments")?).next()?

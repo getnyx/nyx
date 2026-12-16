@@ -233,11 +233,8 @@ impl<'t> Collector<'_, 't> {
                 }
             }
             "type_parameter" => {
-                if let Some(name) = node.child_by_field_name("name")
-                    && matches!(text(name, self.bytes), "Array" | "ReadonlyArray")
-                {
-                    let owner = node.parent()?.parent()?;
-                    self.bind(owner, name, Binding::Unknown)?;
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.bind(node.parent()?, name, Binding::Unknown)?;
                 }
             }
             "class" => {
@@ -283,14 +280,13 @@ impl<'t> Collector<'_, 't> {
             }
             let mut add = |local, export: &str, type_only: bool| {
                 let binding = if let Some(module) = source
-                    && !type_only
-                    && !type_statement
                     && export.len() <= 256
                 {
                     Binding::Import {
                         module: module.into(),
                         exported: export.into(),
                         common_js: false,
+                        type_only: type_statement || type_only,
                     }
                 } else {
                     Binding::Unknown
@@ -324,6 +320,7 @@ impl<'t> Collector<'_, 't> {
             module: module.into(),
             exported: name.into(),
             common_js: true,
+            type_only: false,
         };
         if pattern.kind() == "identifier" {
             return self.bind(scope, pattern, binding("*"));

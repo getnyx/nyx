@@ -13,6 +13,7 @@ enum Binding {
         module: String,
         exported: String,
         common_js: bool,
+        type_only: bool,
     },
     Unknown,
 }
@@ -40,6 +41,13 @@ pub(in crate::performance::project) fn ecma_exports(
 }
 
 impl EcmaBindings {
+    fn type_position(at: Node<'_>) -> bool {
+        at.kind() == "type_identifier"
+            || at
+                .parent()
+                .is_some_and(|p| p.kind() == "nested_type_identifier")
+    }
+
     pub(in crate::performance) fn get<'a>(
         imports: &'a Imports<'_>,
         at: Node<'_>,
@@ -54,7 +62,16 @@ impl EcmaBindings {
     }
 
     fn lookup<'t>(&self, at: Node<'t>, name: &str) -> Option<(Node<'t>, &Binding)> {
+        let type_position = Self::type_position(at);
         std::iter::successors(Some(at), Node::parent).find_map(|scope| {
+            // Type parameters shadow annotations, but leave runtime imports
+            // available to expressions such as new Pool().
+            if type_position
+                && let Some(types) = scope.child_by_field_name("type_parameters")
+                && let Some(binding) = self.scopes.get(&types.id()).and_then(|map| map.get(name))
+            {
+                return Some((types, binding));
+            }
             let binding = self.scopes.get(&scope.id())?.get(name)?;
             Some((scope, binding))
         })
@@ -86,12 +103,18 @@ impl EcmaBindings {
                 module,
                 exported,
                 common_js,
+                type_only,
             },
         ) = self.lookup(at, name)?
         else {
             return None;
         };
         if *common_js && !self.unbound(scope, bytes, "require") {
+            return None;
+        }
+        // Type-only imports identify annotated receivers, never factories
+        // or callable helpers in the emitted program.
+        if *type_only && !Self::type_position(at) {
             return None;
         }
         Some((module, exported))
@@ -177,6 +200,7 @@ impl EcmaBindings {
             module,
             exported,
             common_js: false,
+            type_only: false,
         } = binding
         {
             if !(module.starts_with("./") || module.starts_with("../")) {

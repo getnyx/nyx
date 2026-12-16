@@ -1,11 +1,16 @@
 //! Resolve the inputs to Python reads using the application scanner's
 //! lexical bindings. Keep the index and source expressions local to the file.
 
-use super::repeated_http_client::{client_declaration, is_awaited};
+use super::repeated_http_client::{initializer_declaration, is_awaited};
 use super::{Index, MAX_DEPTH, Origin, Resolved, ScopeKind, children, unwrap_parentheses};
 use tree_sitter::Node;
 
 pub(crate) struct PythonReads<'src, 'tree>(Index<'src, 'tree>);
+
+pub(crate) enum PythonDatabase {
+    Sqlite,
+    Psycopg,
+}
 
 impl<'src, 'tree> PythonReads<'src, 'tree> {
     pub(crate) fn new(root: Node<'tree>, bytes: &'src [u8]) -> Self {
@@ -17,7 +22,7 @@ pub(crate) trait PythonReadSites<'tree> {
     fn blocking(&self, call: Node<'tree>) -> Option<&'static str>;
     fn async_file_read(&self, call: Node<'tree>) -> Option<Node<'tree>>;
     fn request(&self, call: Node<'tree>) -> Option<Vec<Node<'tree>>>;
-    fn sqlite_execute(&self, call: Node<'tree>) -> Option<(&str, Node<'tree>)>;
+    fn execute(&self, call: Node<'tree>) -> Option<(PythonDatabase, &str, Node<'tree>)>;
     fn literal(&self, node: Node<'tree>) -> Option<&str>;
 }
 
@@ -77,24 +82,24 @@ impl<'tree> PythonReadSites<'tree> for PythonReads<'_, 'tree> {
         Some(inputs)
     }
 
-    fn sqlite_execute(&self, call: Node<'tree>) -> Option<(&str, Node<'tree>)> {
+    fn execute(&self, call: Node<'tree>) -> Option<(PythonDatabase, &str, Node<'tree>)> {
         let index = &self.0;
         let site = unwrap_parentheses(call.child_by_field_name("function")?)?;
-        if index.text(site.child_by_field_name("attribute")?) != "execute" || is_awaited(call) {
+        if index.text(site.child_by_field_name("attribute")?) != "execute" {
             return None;
         }
         let scope = index.read_scope(call)?;
         let receiver = site.child_by_field_name("object")?;
-        if !matches!(
-            index.receiver_type(receiver, scope, 0)?,
-            "sqlite3.Connection" | "sqlite3.Cursor"
-        ) {
-            return None;
-        }
+        let driver = match (index.receiver_type(receiver, scope, 0)?, is_awaited(call)) {
+            ("sqlite3.Connection" | "sqlite3.Cursor", false) => PythonDatabase::Sqlite,
+            ("psycopg.Connection" | "psycopg.Cursor" | "psycopg2.extensions.cursor", false)
+            | ("psycopg.AsyncConnection" | "psycopg.AsyncCursor", true) => PythonDatabase::Psycopg,
+            _ => return None,
+        };
         let mut args = children(call.child_by_field_name("arguments")?).filter(|n| !n.is_extra());
         let sql = index.literal_string(index.literal_binding_value(args.next()?, scope)?)?;
         let binds = unwrap_parentheses(args.next()?)?;
-        args.next().is_none().then_some((sql, binds))
+        args.next().is_none().then_some((driver, sql, binds))
     }
 
     fn literal(&self, node: Node<'tree>) -> Option<&str> {
@@ -150,8 +155,20 @@ impl<'tree> Index<'_, 'tree> {
         None
     }
 
+    // Retain the outer await in the binding so a context manager can be
+    // checked at the use site. Resolve the factory after indexing all writes.
+    pub(super) fn awaited_connect(&self, value: Node<'tree>) -> Option<Node<'tree>> {
+        let value = unwrap_parentheses(value)?;
+        if value.kind() != "await" {
+            return None;
+        }
+        let call = unwrap_parentheses(children(value).find(|n| !n.is_extra())?)?;
+        let function = unwrap_parentheses(call.child_by_field_name("function")?)?;
+        (self.text(function.child_by_field_name("attribute")?) == "connect").then_some(call)
+    }
+
     /// Accept only a resolved constructor, a parameter annotated with a
-    /// resolved class, or a cursor made by a known SQLite connection.
+    /// resolved class, or a cursor made by a known connection.
     fn receiver_type(
         &self,
         object: Node<'tree>,
@@ -162,6 +179,8 @@ impl<'tree> Index<'_, 'tree> {
             return None;
         }
         let object = unwrap_parentheses(object)?;
+        let awaited = self.awaited_connect(object);
+        let object = awaited.unwrap_or(object);
         let (name, scope) = match object.kind() {
             "identifier" => {
                 let (owner, binding) =
@@ -170,7 +189,22 @@ impl<'tree> Index<'_, 'tree> {
                     Origin::Alias(value) => return self.receiver_type(value, owner, depth + 1),
                     Origin::ClientInitializer(value) => {
                         let ty = self.receiver_type(value, owner, depth + 1)?;
-                        client_declaration(value, object, ty == "httpx.AsyncClient()")?;
+                        initializer_declaration(
+                            value,
+                            object,
+                            matches!(
+                                ty,
+                                "httpx.AsyncClient()"
+                                    | "psycopg.AsyncConnection"
+                                    | "psycopg.AsyncCursor"
+                            ),
+                            matches!(
+                                ty,
+                                "psycopg.Connection"
+                                    | "psycopg.AsyncConnection"
+                                    | "psycopg2.extensions.connection"
+                            ),
+                        )?;
                         return Some(ty);
                     }
                     Origin::Parameter(Some(ty)) => {
@@ -188,9 +222,16 @@ impl<'tree> Index<'_, 'tree> {
                     .is_some_and(|n| self.text(n) == "cursor")
                 {
                     let db = function.child_by_field_name("object")?;
-                    return (args.next().is_none()
-                        && self.receiver_type(db, scope, depth + 1)? == "sqlite3.Connection")
-                        .then_some("sqlite3.Cursor");
+                    if args.next().is_some() {
+                        return None;
+                    }
+                    return match self.receiver_type(db, scope, depth + 1)? {
+                        "sqlite3.Connection" => Some("sqlite3.Cursor"),
+                        "psycopg.Connection" => Some("psycopg.Cursor"),
+                        "psycopg.AsyncConnection" => Some("psycopg.AsyncCursor"),
+                        "psycopg2.extensions.connection" => Some("psycopg2.extensions.cursor"),
+                        _ => None,
+                    };
                 }
                 // A custom connection factory can replace execute and cursor.
                 if args.enumerate().any(|(i, arg)| match arg.kind() {
@@ -209,6 +250,28 @@ impl<'tree> Index<'_, 'tree> {
         let Resolved::Qualified(ty) = self.resolve(name, scope, depth)? else {
             return None;
         };
+        // Psycopg2 also accepts a positional connection factory. Keep only
+        // the DSN positional and exclude custom cursors or legacy async mode.
+        if object.kind() == "call"
+            && (ty.starts_with("psycopg.") || ty.starts_with("psycopg2."))
+            && children(object.child_by_field_name("arguments")?)
+                .filter(|n| !n.is_extra())
+                .enumerate()
+                .any(|(i, arg)| match arg.kind() {
+                    "keyword_argument" => arg.child_by_field_name("name").is_some_and(|n| {
+                        matches!(
+                            self.text(n),
+                            "cursor_factory" | "connection_factory" | "async" | "async_"
+                        )
+                    }),
+                    _ => i > 0,
+                })
+        {
+            return None;
+        }
+        if awaited.is_some() {
+            return (ty == "psycopg.AsyncConnection.connect").then_some("psycopg.AsyncConnection");
+        }
         match ty.as_str() {
             "requests.Session" | "requests.sessions.Session" => Some("requests.Session()"),
             "requests.session" if object.kind() == "call" => Some("requests.Session()"),
@@ -219,6 +282,16 @@ impl<'tree> Index<'_, 'tree> {
             }
             "sqlite3.Connection" | "sqlite3.dbapi2.Connection" => Some("sqlite3.Connection"),
             "sqlite3.Cursor" | "sqlite3.dbapi2.Cursor" => Some("sqlite3.Cursor"),
+            "psycopg.connect" | "psycopg.Connection.connect" if object.kind() == "call" => {
+                Some("psycopg.Connection")
+            }
+            "psycopg.Connection" => Some("psycopg.Connection"),
+            "psycopg.Cursor" => Some("psycopg.Cursor"),
+            "psycopg.AsyncConnection" => Some("psycopg.AsyncConnection"),
+            "psycopg.AsyncCursor" => Some("psycopg.AsyncCursor"),
+            "psycopg2.connect" if object.kind() == "call" => Some("psycopg2.extensions.connection"),
+            "psycopg2.extensions.connection" => Some("psycopg2.extensions.connection"),
+            "psycopg2.extensions.cursor" => Some("psycopg2.extensions.cursor"),
             _ => None,
         }
     }

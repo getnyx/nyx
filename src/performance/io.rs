@@ -381,7 +381,7 @@ pub(super) fn capture<'t>(
             file.database
                 .then(|| django::classify(&c))
                 .flatten()
-                .or_else(|| python.and_then(|_| python::classify(&c, &scope)))
+                .or_else(|| python.and_then(|_| python::classify(&c, &scope, file.database)))
                 .or_else(|| {
                     if !file.full || !proofs.async_body || !async_work::awaited(node) {
                         return None;

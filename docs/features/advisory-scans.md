@@ -19,11 +19,115 @@ Nyx reports `advisory.artifact_size_limit` so the scan shows why it skipped the 
 
 ## Database
 
+Choose **Database** in Start scan or run `nyx scan . --database --all --no-verify`.
+Nyx reads source files and saved reports locally. It never connects to the database.
+In **Findings**, filter by **Database** to see the operation, evidence and suggested review.
+
+### Application queries
+
+Nyx checks for a separate database operation for each loop item in all ten
+supported languages. Full, CFG and taint analysis can follow a lookup into a
+resolved helper. The [per-item query table](#per-item-requests-and-queries)
+lists the evidence required for each driver.
+
+| Language | Recognized database operations |
+|---|---|
+| Python | Django ORM, SQLite, Psycopg 3 including awaited calls, and psycopg2 cursor reads |
+| JavaScript and TypeScript | Consumed `pg` queries and `mysql2/promise` queries or prepared executions |
+| Rust | SQLx fetches and rusqlite row queries |
+| Go | Parameterized `database/sql` reads |
+| Java | JDBC prepared statements |
+| PHP | PDO prepared statements with positional or named binds |
+| Ruby | Active Record lookups on a recognized model |
+| C and C++ | SQLite prepare, bind and step sequences |
+
+These checks require a demonstrated link between the current item and a query.
+Custom drivers, dynamic SQL and unrecognized wrappers can hide that link.
+Database review works independently of `--performance`.
+
+### SQL queries
+
+For top-level SELECTs with a positive literal page size, Nyx checks for
+offsets of 10,000 or more and for leading random ordering before a limit.
+For example, `LIMIT 100000, 20` in a MySQL file asks the server to skip
+100,000 rows to return up to 20. Check the query plan before changing pagination.
+
+Name dialect-specific files `*.mysql.sql`, `*.sqlite.sql` or `*.mssql.sql`.
+Nyx also recognizes the `mariadb`, `sqlite3` and `sqlserver` suffixes.
+These files stay out of the PostgreSQL schema history. Plain `.sql` files
+retain PostgreSQL migration review. Query checks skip files that fail to parse.
+
+### MySQL optimizer
+
+Save the JSON object from [MySQL EXPLAIN FORMAT=JSON](https://dev.mysql.com/doc/refman/8.4/en/explain.html)
+in a file such as `orders.mysql-plan.json`. Use the version 1 format with a
+`query_block` root. Nyx follows nested loops and supported subqueries.
+For a full table scan with at least 10,000 estimated rows per scan and at most
+10% expected to pass, Nyx distinguishes two cases.
+
+- **Candidates listed, none selected**. Check join order, statistics and actual timings. A listed index may be unusable at this position in the join.
+- **No candidate listed**. Compare the predicates with the available indexes. The plan alone cannot establish whether an index exists.
+
+The [MySQL plan fields](https://dev.mysql.com/doc/refman/8.4/en/explain-output.html)
+describe estimates. A scan may be the best choice, particularly if many rows qualify.
+
+To check a change, save two plans for the **same query and parameter values**
+together as `orders.mysql-plan-review.json`. You can combine two exported
+JSON objects with `jq` and scan the result directly.
+
+```sh
+jq -s '{version: 1, before: .[0], after: .[1]}' before.mysql-plan.json after.mysql-plan.json > orders.mysql-plan-review.json
+nyx scan orders.mysql-plan-review.json --database --all --no-verify
+```
+
+This example shows a switch from indexed access to a full scan.
+
+```json
+{
+  "version": 1,
+  "before": {"query_block": {"select_id": 1, "table": {
+    "table_name": "orders", "access_type": "ref", "key": "by_customer",
+    "rows_examined_per_scan": 4
+  }}},
+  "after": {"query_block": {"select_id": 1, "table": {
+    "table_name": "orders", "access_type": "ALL", "possible_keys": ["by_customer"],
+    "rows_examined_per_scan": 150000, "filtered": "0.10"
+  }}}
+}
+```
+
+Nyx reports a lost index access path when a matched table switches to a full
+scan of at least 10,000 estimated rows and the estimate grows at least tenfold.
+It checks whether the previous index still appears among the candidates.
+Comparison matches unique table aliases in the same query block, including
+reordered joins and plans wrapped in sort, grouping or duplicate-removal
+operations. Ambiguous aliases and runtime index selection are skipped.
+Keep the saved plans local if the SQL contains private values.
+
+For measured evidence, save existing [EXPLAIN ANALYZE](https://dev.mysql.com/doc/refman/8.4/en/explain.html)
+TREE output as `orders.mysql-analyze.txt`. Collecting that output executes the
+statement. Nyx only reads the saved text. It reports table scans that return
+at least 10,000 rows to their parent and spend at least 100 ms across loops.
+The time comes from the iterator's average completion time multiplied by its
+loop count. Parent timings include their children, so avoid adding those times
+together. For a direct filter with the same loop count, Nyx also shows the
+percentage of rows that passed.
+
+### SQLite query plans
+
+Save [EXPLAIN QUERY PLAN](https://www.sqlite.org/eqp.html) rows as a JSON array
+in `*.sqlite-plan.json` with `id`, `parent` and `detail` fields. The SQLite CLI
+can export this format with `-json` and `.explain off`. Nyx recognizes temporary
+B-trees for sorting, grouping or DISTINCT and [automatic indexes](https://www.sqlite.org/optoverview.html#autoindex).
+For frequently repeated lookups, compare the plan and timings before and after an index change.
+SQLite can change the detail text between releases. Unknown descriptions are skipped.
+
+### PostgreSQL
+
 | Input | Findings |
 |---|---|
-| Python | Django ORM queries and parameterized `sqlite3` reads that depend on a loop item, including [reads in helpers](#per-item-requests-and-queries) |
 | PostgreSQL `.sql` files | Equivalent indexes, candidate composite indexes, commands that require autocommit, and migrations that can rewrite tables, block writes, or drop columns still referenced by queries |
-| Rust | Per-item SQLx fetches and rusqlite row queries. In a full scan, explicitly PostgreSQL-typed SQLx calls with literal SQL also join schema and migration analysis |
+| Rust | In a full scan, explicitly PostgreSQL-typed SQLx calls with literal SQL also join schema and migration analysis |
 | `*.pg-plan.json` | Measured sort spills, including incremental sorts, batched hash operations, large row-estimate errors, and scans that filter out many rows |
 | `*.pg-workload.json` | Execution hotspots, temporary I/O, planning costs, and slower mean execution in a later observation |
 | `*.pg-index-stats.json` | Indexes with zero scans during an observed workload and evidence of storage or write overhead |
@@ -271,7 +375,7 @@ Rule IDs start with `perf.javascript.` or `perf.typescript.`.
 | `sequential_await` | Awaited Node.js file reads with no visible ordering dependency in a `for…of` loop |
 | `blocking_in_async` | Synchronous Node.js file operations in async code or a synchronous helper |
 | `overlapping_recursion` | Direct recursive functions and named constant arrows with overlapping argument paths |
-| `query_in_loop` | Parameterized lookup patterns with `pg` under `--database` |
+| `query_in_loop` | Parameterized lookups with `pg` and `mysql2/promise` under `--database` |
 
 Same-language calls can cross files through relative ES module imports.
 Nyx skips ambiguous modules and unresolved dispatch. For a request trace,
@@ -645,9 +749,9 @@ in the original order. Test repeated keys and missing accounts.
 | Review | Rule | What must depend on the current item |
 |---|---|---|
 | `--database` | `perf.django.query_in_loop` | A predicate in a query that Django evaluates |
-| `--database` | `perf.python.query_in_loop` | A bound parameter of a SQLite SELECT |
+| `--database` | `perf.python.query_in_loop` | A SQLite bind or Psycopg `%s` or `%(name)s` bind in a SELECT |
 | `--database` | `perf.rust.query_in_loop` | A bind in an awaited SQLx fetch or a rusqlite row query |
-| `--database` | `perf.javascript.query_in_loop` and `perf.typescript.query_in_loop` | A numbered bind in a consumed `pg` SELECT |
+| `--database` | `perf.javascript.query_in_loop` and `perf.typescript.query_in_loop` | A numbered `pg` bind or a `mysql2/promise` question-mark bind in a consumed SELECT |
 | `--database` | `perf.go.query_in_loop` | A `?` or `$1`-style WHERE bind in a consumed `database/sql` SELECT |
 | `--database` | `perf.java.query_in_loop` | A JDBC predicate parameter set on a prepared SELECT before `executeQuery()` |
 | `--database` | `perf.php.query_in_loop` | A positional or named WHERE bind supplied to a prepared PDO SELECT at `execute` |

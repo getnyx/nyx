@@ -1,16 +1,23 @@
-//! Only request URLs, query parameters and actual SQLite bind values can
+//! Only request URLs, query parameters and actual SQL bind values can
 //! carry a per-item key. Other arguments (timeouts, headers, etc.) cannot.
 
 use super::*;
-use crate::advisory::PythonReadSites;
+use crate::advisory::{PythonDatabase, PythonReadSites};
 
-pub(super) fn classify<'t>(c: &Site<'_, 't>, scope: &inputs::Scope<'_, 't>) -> Option<Read<'t>> {
-    read(c.python?, c.node, |node| scope.bind_container(node))
+pub(super) fn classify<'t>(
+    c: &Site<'_, 't>,
+    scope: &inputs::Scope<'_, 't>,
+    database: bool,
+) -> Option<Read<'t>> {
+    read(c.python?, c.node, database, |node| {
+        scope.bind_container(node)
+    })
 }
 
 fn read<'t>(
     sites: &dyn PythonReadSites<'t>,
     node: Node<'t>,
+    database: bool,
     container: impl FnOnce(Node<'t>) -> Option<Node<'t>>,
 ) -> Option<Read<'t>> {
     if let Some(inputs) = sites.request(node) {
@@ -19,8 +26,14 @@ fn read<'t>(
             inputs,
         });
     }
-    let (query, binds) = sites.sqlite_execute(node)?;
-    let parameters = sql::parameters(query)?;
+    if !database {
+        return None;
+    }
+    let (driver, query, binds) = sites.execute(node)?;
+    let parameters = match driver {
+        PythonDatabase::Sqlite => sql::parameters(query)?,
+        PythonDatabase::Psycopg => sql::psycopg_lookup(query)?,
+    };
     let binds = container(binds)?;
     let inputs = match (parameters, binds.kind()) {
         (sql::Parameters::Positional(count), "tuple" | "list") => {
@@ -31,7 +44,7 @@ fn read<'t>(
             values
         }
         (sql::Parameters::Named(names), "dictionary") => {
-            // SQLite ignores surplus dictionary entries. Those values must
+            // Drivers ignore surplus dictionary entries. Those values must
             // not turn a fixed lookup into a per-item lookup.
             let mut values = std::collections::BTreeMap::new();
             for (i, pair) in children(binds).enumerate() {
@@ -49,7 +62,11 @@ fn read<'t>(
             }
             values.into_values().collect()
         }
-        (sql::Parameters::Positional(_), "identifier" | "attribute" | "subscript") => vec![binds],
+        (sql::Parameters::Positional(_), "identifier" | "attribute" | "subscript")
+            if matches!(driver, PythonDatabase::Sqlite) =>
+        {
+            vec![binds]
+        }
         _ => return None,
     };
     Some(Read {
@@ -78,7 +95,7 @@ mod tests {
         while let Some(site) = pending.pop() {
             pending.extend(children(site));
             if site.kind() == "call"
-                && let Some(read) = read(&sites, site, Some)
+                && let Some(read) = read(&sites, site, true, Some)
             {
                 result.push((
                     site.start_position().row + 1,
@@ -137,6 +154,34 @@ def shadow(r, url):
                 (10, vec!["url", "opts"])
             ]
         );
+    }
+
+    #[test]
+    fn psycopg_rejects_unresolved_custom_or_unconsumed_executions() {
+        let source = r#"import psycopg as pg
+import psycopg2
+from psycopg import Cursor
+def run(pk, fixed, dsn, cur: Cursor):
+    cur.execute("SELECT name FROM t WHERE id = %s", (pk, fixed))
+    cur.execute("SELECT name FROM t WHERE id = %s", pk)
+    cur.execute("SELECT name FROM t WHERE id = ?", (pk,))
+    cur.execute("SELECT name FROM t WHERE id = %(id)s", {"unused": pk})
+    cur.execute("SELECT name FROM t WHERE id = %(id)s", {"id": pk, "id": fixed})
+    pg.connect(dsn, cursor_factory=custom).execute("SELECT x FROM t WHERE id = %s", (pk,))
+    pg.connect(dsn).cursor(name).execute("SELECT x FROM t WHERE id = %s", (pk,))
+    psycopg2.connect(dsn).execute("SELECT x FROM t WHERE id = %s", (pk,))
+    psycopg2.connect(dsn, factory).cursor().execute("SELECT x FROM t WHERE id = %s", (pk,))
+def shadow(pg, pk):
+    pg.connect(dsn).execute("SELECT name FROM t WHERE id = %s", (pk,))
+async def load(db: pg.AsyncConnection, pk):
+    async with db.cursor() as cur:
+        cur.execute("SELECT name FROM t WHERE id = %s", (pk,))
+        await cur.execute("SELECT name FROM t WHERE id = %s", (pk,))
+def rebound(cur: Cursor, pk):
+    cur.execute = custom
+    cur.execute("SELECT name FROM t WHERE id = %s", (pk,))
+"#;
+        assert_eq!(inputs(source), [(9, vec!["fixed"]), (19, vec!["pk"])]);
     }
 
     #[test]
