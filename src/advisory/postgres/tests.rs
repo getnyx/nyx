@@ -495,6 +495,53 @@ fn a_timestamp_precision_change_is_a_rewrite_only_when_it_can_round_rows() {
 }
 
 #[test]
+fn table_settings_a_dump_writes_leave_the_column_types_known() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE public.t (id bigint NOT NULL, name varchar(10));\n\
+            ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY ( SEQUENCE NAME public.t_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1 );\n\
+            ALTER TABLE ONLY public.t ALTER COLUMN name SET STATISTICS 1000;\n\
+            ALTER TABLE ONLY public.t ALTER COLUMN name SET STORAGE EXTERNAL;\n\
+            ALTER TABLE ONLY public.t ALTER COLUMN name SET (n_distinct = 5, n_distinct_inherited = 5);\n\
+            ALTER TABLE public.t CLUSTER ON t_pkey;\n\
+            ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id;\n\
+            ALTER SEQUENCE public.t_id_seq OWNER TO app;\n\
+            ALTER VIEW type OWNER TO app;\n\
+            CREATE TABLE other.u (name varchar(10));\n\
+            ALTER TABLE other.u SET TABLESPACE fast;",
+        ),
+        (
+            "migrations/001_alter.sql",
+            "\
+            ALTER TABLE public.t ALTER COLUMN name TYPE varchar(20);\n\
+            ALTER TABLE other.u ALTER COLUMN name TYPE varchar(20);\n\
+            ALTER TABLE public.t ALTER COLUMN name SET STATISTICS 5, ADD COLUMN made uuid DEFAULT gen_random_uuid();\n\
+            ALTER TABLE public.t ALTER COLUMN name SET STATISTICS 5;\n\
+            ALTER TABLE public.t ALTER COLUMN name TYPE varchar(30);\n\
+            CREATE INDEX ON public.t (name);\n\
+            ALTER TABLE public.t ALTER COLUMN name TYPE varchar(40);",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            (1, MIGRATION_LOCK),
+            (2, MIGRATION_REWRITE),
+            (3, MIGRATION_REWRITE),
+            (5, MIGRATION_LOCK),
+            (6, MIGRATION_LOCK),
+            (7, MIGRATION_LOCK),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn widening_known_text_columns_keeps_the_lock_advice_without_a_rewrite() {
     let findings = analyze(&[
         (
@@ -620,6 +667,227 @@ fn unnamed_indexes_preserve_query_coverage_and_duplicate_detection() {
     );
     assert_eq!(findings[1].rule_id, COMPOSITE_INDEX);
     assert_eq!(findings[1].line, 2);
+}
+
+#[test]
+fn schema_file_column_types_stay_a_later_state_through_alter_and_rename() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE t (id int, a timestamp(3), name varchar(20));\n\
+            ALTER TABLE t ADD COLUMN ts timestamp(3);\n\
+            CREATE TABLE j (id int, made timestamp(3));",
+        ),
+        (
+            "migrations/001_create.sql",
+            "CREATE TABLE j (id int, legacy varchar(10), created timestamp(3));",
+        ),
+        (
+            "migrations/002_retype.sql",
+            "\
+            ALTER TABLE t ALTER COLUMN ts TYPE timestamp(3);\n\
+            ALTER TABLE t RENAME COLUMN a TO b;\n\
+            ALTER TABLE t ALTER COLUMN b TYPE timestamp(3);\n\
+            ALTER TABLE j ALTER COLUMN legacy TYPE varchar(30);\n\
+            ALTER TABLE j RENAME COLUMN created TO made;\n\
+            ALTER TABLE j ALTER COLUMN made TYPE timestamp(3);\n\
+            ALTER TABLE t ALTER COLUMN name TYPE varchar(20);\n\
+            ALTER TABLE t ALTER COLUMN name TYPE varchar(30);\n\
+            ALTER TABLE t ALTER COLUMN name TYPE varchar(30);",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            (1, MIGRATION_REWRITE),
+            (3, MIGRATION_REWRITE),
+            (4, MIGRATION_LOCK),
+            (6, MIGRATION_LOCK),
+            (7, MIGRATION_REWRITE),
+            (8, MIGRATION_LOCK),
+            (9, MIGRATION_LOCK),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_shown_column_added_after_a_guarded_create_in_the_same_file_gets_no_advice() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "CREATE TABLE users (id bigint, name text, token uuid, made uuid);",
+        ),
+        (
+            "migrations/001_init.sql",
+            "\
+            CREATE TABLE IF NOT EXISTS users (id bigint, name text);\n\
+            ALTER TABLE users ADD COLUMN token uuid DEFAULT gen_random_uuid();\n\
+            ALTER TABLE users ALTER COLUMN name SET NOT NULL;",
+        ),
+        (
+            "migrations/002_more.sql",
+            "\
+            CREATE TABLE IF NOT EXISTS users (id bigint, name text);\n\
+            ALTER TABLE users ADD COLUMN made uuid DEFAULT gen_random_uuid();",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.path.as_str(), finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            ("migrations/001_init.sql", 3, MIGRATION_LOCK),
+            ("migrations/002_more.sql", 2, MIGRATION_REWRITE),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn an_unnamed_index_that_a_schema_file_shows_is_not_its_own_duplicate() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE t (a int, b int, c int);\n\
+            CREATE INDEX t_a_idx ON t (a);\n\
+            CREATE INDEX t_b_idx ON t (b);\n\
+            CREATE INDEX t_b_idx1 ON t (b DESC);\n\
+            CREATE INDEX by_c ON t (c);\n\
+            CREATE TABLE old (a int);\n\
+            CREATE INDEX old_a_idx ON old (a);",
+        ),
+        (
+            "migrations/000_create.sql",
+            "CREATE TABLE t (a int, b int, c int);",
+        ),
+        (
+            "migrations/001_index.sql",
+            "\
+            CREATE INDEX ON t (a);\n\
+            CREATE INDEX ON t (b DESC);\n\
+            CREATE INDEX ON t (c);\n\
+            CREATE INDEX ON t (a);\n\
+            CREATE INDEX ON old (a);\n\
+            DROP INDEX old_a_idx;\n\
+            CREATE INDEX again ON old (a);",
+        ),
+    ]);
+    let mut rules: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.line, finding.rule_id))
+        .collect();
+    rules.sort_unstable();
+    assert_eq!(
+        rules,
+        [
+            (1, MIGRATION_LOCK),
+            (2, MIGRATION_LOCK),
+            (3, DUPLICATE_INDEX),
+            (3, MIGRATION_LOCK),
+            (4, DUPLICATE_INDEX),
+            (4, MIGRATION_LOCK),
+            (5, MIGRATION_LOCK),
+            (6, MIGRATION_LOCK),
+            (7, DUPLICATE_INDEX),
+            (7, MIGRATION_LOCK),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn an_unnamed_copy_of_a_schema_file_index_outlives_the_original() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint, created_at timestamptz);\n\
+            CREATE INDEX orders_customer_id_created_at_idx ON orders (customer_id, created_at);",
+        ),
+        (
+            "queries.sql",
+            "SELECT id FROM orders WHERE customer_id = $1 AND created_at > $2;",
+        ),
+        (
+            "migrations/001_rebuild.sql",
+            "\
+            CREATE INDEX CONCURRENTLY ON orders (customer_id, created_at);\n\
+            DROP INDEX CONCURRENTLY orders_customer_id_created_at_idx;",
+        ),
+    ]);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn an_unnamed_copy_counts_once_its_schema_file_index_is_gone_or_its_own_name_is_used() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE t (a int, b int);\n\
+            CREATE INDEX t_a_idx ON t (a);\n\
+            CREATE INDEX z ON t (b);\n\
+            CREATE TABLE u (a int);\n\
+            CREATE INDEX u_a_idx ON u (a);\n\
+            CREATE TABLE v (a int);\n\
+            CREATE INDEX v_a_idx ON v (a);\n\
+            CREATE TABLE r (a int);\n\
+            CREATE INDEX r_a_idx ON r (a);\n\
+            CREATE TABLE f (a int);\n\
+            CREATE INDEX f_a_idx ON f (a) WITH (fillfactor = 70);",
+        ),
+        (
+            "migrations/001_index.sql",
+            "\
+            CREATE INDEX ON t (a);\n\
+            DROP INDEX t_a_idx;\n\
+            ALTER INDEX z RENAME TO t_a_idx;\n\
+            CREATE INDEX w ON t (a);\n\
+            CREATE INDEX ON u (a);\n\
+            ALTER INDEX u_a_idx1 RENAME TO u_a_extra;\n\
+            CREATE INDEX ON v (a);\n\
+            DROP INDEX v_a_idx;\n\
+            ALTER TABLE v ADD CONSTRAINT v_a_idx UNIQUE (a);\n\
+            CREATE INDEX x ON v (a);\n\
+            CREATE INDEX ON r (a);\n\
+            REINDEX INDEX r_a_idx1;\n\
+            CREATE INDEX ON f (a);\n\
+            CREATE INDEX n ON f (a);",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            (1, MIGRATION_LOCK),
+            (2, MIGRATION_LOCK),
+            (4, DUPLICATE_INDEX),
+            (4, MIGRATION_LOCK),
+            (5, DUPLICATE_INDEX),
+            (5, MIGRATION_LOCK),
+            (7, MIGRATION_LOCK),
+            (8, MIGRATION_LOCK),
+            (9, MIGRATION_LOCK),
+            (10, DUPLICATE_INDEX),
+            (10, MIGRATION_LOCK),
+            (11, DUPLICATE_INDEX),
+            (11, MIGRATION_LOCK),
+            (12, MIGRATION_LOCK),
+            (13, MIGRATION_LOCK),
+            (14, DUPLICATE_INDEX),
+            (14, MIGRATION_LOCK),
+        ],
+        "{findings:?}"
+    );
 }
 
 #[test]

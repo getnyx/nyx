@@ -72,6 +72,11 @@ struct Index<'a> {
     owner: Option<String>,
     protected: bool,
     order: usize,
+    /// Only a schema file has declared the index.
+    shown: bool,
+    /// The schema file index that this unnamed one may be, by name and
+    /// order. While that index stands, this one is not a duplicate.
+    maybe: Option<(Name, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -86,13 +91,16 @@ pub(super) struct Table {
     has_inheritors: bool,
     has_after_truncate_trigger: bool,
     /// Declared by a schema file, which may describe a later state than the
-    /// migrations do.
+    /// migrations do, and not yet created by a migration.
     snapshot: bool,
+    /// The columns that only a schema file has declared.
+    shown: BTreeSet<String>,
 }
 
 impl Table {
-    pub fn is_snapshot(&self) -> bool {
-        self.snapshot
+    /// Whether only a schema file has declared the column.
+    pub fn shows(&self, column: &str) -> bool {
+        self.shown.contains(column)
     }
 
     pub fn has_column(&self, name: &str) -> bool {
@@ -118,11 +126,15 @@ impl Table {
     /// that differs is unknown.
     fn redeclare(&mut self, columns: &[ColumnDef], if_not_exists: bool) {
         for column in columns {
+            let name = normalize(&column.name);
             let stored = Stored::for_type(&column.data_type);
-            if let Some(known) = self.columns.get_mut(&normalize(&column.name))
+            // From here on a migration has declared the column, and with
+            // IF NOT EXISTS its type is one of the two.
+            let shown = self.shown.remove(&name) && !if_not_exists;
+            if let Some(known) = self.columns.get_mut(&name)
                 && *known != stored
             {
-                let later = !if_not_exists && (self.snapshot || known.is_none());
+                let later = shown || !if_not_exists && known.is_none();
                 *known = match (*known, stored) {
                     _ if later => stored,
                     (Some(Stored::Text(one)), Some(Stored::Text(other))) => {
@@ -145,6 +157,9 @@ pub(super) struct Schema<'a> {
     uncertain_index_namespaces: BTreeSet<String>,
     uncertain: BTreeSet<Name>,
     dropped: BTreeMap<Name, BTreeMap<String, Location<'a>>>,
+    /// The first file whose CREATE TABLE IF NOT EXISTS met a table that only
+    /// a schema file had declared.
+    guarded: BTreeMap<Name, &'a str>,
     index_order: usize,
     pub utc: super::Utc,
     /// Functions and procedures whose body may change the session time zone.
@@ -179,8 +194,15 @@ impl<'a> Schema<'a> {
     pub fn forget_altered_types(&mut self, text: &str) {
         static RETYPE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"\balter (?:column )?\S+ (?:set data )?type\b").unwrap());
-        // A foreign table is not tracked.
-        if text.starts_with("alter foreign table ") || !RETYPE.is_match(text) {
+        // None of these has a column type that is tracked here.
+        let untyped = [
+            "alter foreign table ",
+            "alter index ",
+            "alter materialized view ",
+            "alter sequence ",
+            "alter view ",
+        ];
+        if untyped.iter().any(|prefix| text.starts_with(prefix)) || !RETYPE.is_match(text) {
             return;
         }
         let words: BTreeSet<_> = text.split(|c: char| !super::is_word(c)).collect();
@@ -225,6 +247,10 @@ impl<'a> Schema<'a> {
             })
     }
 
+    /// Whether the statement fails because what it creates already exists.
+    /// What a schema file declared does not count. The statement can only
+    /// succeed where the object is missing, so the file shows a later state
+    /// and this statement is what created the object.
     pub fn known_migration_error(&self, operation: &Operation, path: &[String]) -> bool {
         let Operation::Statement(statement) = operation else {
             return false;
@@ -232,14 +258,18 @@ impl<'a> Schema<'a> {
         match statement.as_ref() {
             Statement::CreateTable(table) if !table.if_not_exists => {
                 create_relation_name(&table.name, path, table.temporary).is_some_and(|name| {
-                    !self.uncertain.contains(&name) && self.tables.contains_key(&name)
+                    !self.uncertain.contains(&name)
+                        && self.tables.get(&name).is_some_and(|table| !table.snapshot)
                 })
             }
             Statement::CreateIndex(index) if !index.if_not_exists => self
                 .resolve_table(&index.table_name, path)
                 .filter(|table| !self.uncertain.contains(table))
-                .and_then(|table| index_name(index, &table))
-                .is_some_and(|name| self.relation_exists(&name)),
+                .is_some_and(|table| {
+                    index_name(index, &table).is_some_and(|name| {
+                        self.relation_exists(&name) && !self.shows_index(&name, &table)
+                    })
+                }),
             Statement::AlterTable(alter) => {
                 let [
                     AlterTableOperation::AddColumn {
@@ -254,7 +284,10 @@ impl<'a> Schema<'a> {
                 self.resolve_table(&alter.name, path)
                     .filter(|table| !self.uncertain.contains(table))
                     .and_then(|table| self.tables.get(&table))
-                    .is_some_and(|table| table.has_column(&normalize(&column_def.name)))
+                    .is_some_and(|table| {
+                        let column = normalize(&column_def.name);
+                        table.has_column(&column) && !table.shows(&column)
+                    })
             }
             _ => false,
         }
@@ -295,6 +328,9 @@ impl<'a> Schema<'a> {
                     for column in &table.columns {
                         definition.add_column(column);
                     }
+                    if definition.snapshot {
+                        definition.shown = definition.columns.keys().cloned().collect();
+                    }
                     if let Some(existing) = self.tables.get_mut(&name) {
                         if kind == FileKind::Baseline {
                             if existing.columns.keys().ne(definition.columns.keys())
@@ -306,14 +342,21 @@ impl<'a> Schema<'a> {
                             // Only a table from a schema file can be created here
                             // without an error.
                             let unsure = table.if_not_exists || !existing.snapshot;
+                            if existing.snapshot && table.if_not_exists {
+                                self.guarded.entry(name.clone()).or_insert(location.path);
+                            }
                             existing.redeclare(&table.columns, unsure);
-                            // Columns the statement does not declare still have
-                            // their schema file types.
-                            existing.snapshot &= unsure
-                                || existing
-                                    .columns
-                                    .keys()
-                                    .any(|column| !definition.columns.contains_key(column));
+                            if !unsure {
+                                // This statement made the table and its rows.
+                                // Columns it does not declare keep the types the
+                                // schema file shows.
+                                for column in &table.columns {
+                                    existing.add_column(column);
+                                }
+                                existing.snapshot = false;
+                                existing.may_have_rows = definition.may_have_rows;
+                                created.insert(name);
+                            }
                         }
                     } else if !self.relation_exists(&name) {
                         self.tables.insert(name.clone(), definition);
@@ -391,8 +434,12 @@ impl<'a> Schema<'a> {
                     let Some(table) = self.resolve_table(&index.table_name, path) else {
                         return;
                     };
-                    let existing =
-                        index_name(&index, &table).is_some_and(|name| self.relation_exists(&name));
+                    // Without IF NOT EXISTS the statement built an index
+                    // that a schema file shows.
+                    let existing = index_name(&index, &table).is_some_and(|name| {
+                        self.relation_exists(&name)
+                            && (index.if_not_exists || !self.shows_index(&name, &table))
+                    });
                     if kind == FileKind::Migration
                         && !table.is_temporary()
                         && !created.contains(&table)
@@ -404,7 +451,7 @@ impl<'a> Schema<'a> {
                             .is_some_and(|table| table.partitioned);
                         migration::create_index(&index, &table, partitioned, location, findings);
                     }
-                    self.create_index(&index, table, location);
+                    self.create_index(&index, table, location, kind);
                 }
                 Statement::Drop {
                     object_type,
@@ -484,7 +531,7 @@ impl<'a> Schema<'a> {
                             &table,
                             AlterTableActions {
                                 operations: alter.operations,
-                                index_attachments: Vec::new(),
+                                ..AlterTableActions::default()
                             },
                             location,
                             kind,
@@ -505,6 +552,13 @@ impl<'a> Schema<'a> {
                                 if index.owner.is_some() {
                                     index.owner = Some(new.clone());
                                 }
+                                index.shown &= kind == FileKind::Baseline;
+                                // A generated name in use means the schema
+                                // file index was there first.
+                                // shortcut: only RENAME and plain REINDEX INDEX
+                                // count, and not when rolled back; widen if a
+                                // duplicate named another way goes unreported.
+                                index.maybe = None;
                                 self.indexes.insert(name.sibling(new), index);
                             } else {
                                 self.mark_unbound_indexes_uncertain(&name);
@@ -558,11 +612,15 @@ impl<'a> Schema<'a> {
                 }
             }
             Operation::Reindex(target) if kind == FileKind::Migration => {
-                if let Some((name, table)) = self.resolve_reindex(&target, path)
-                    && !name.is_temporary()
-                    && !table.is_some_and(|table| created.contains(&table))
-                {
-                    migration::reindex(&target, &name, location, findings);
+                if let Some((name, table)) = self.resolve_reindex(&target, path) {
+                    // As with a rename, a generated name in use is no guess.
+                    if let Some(index) = self.indexes.get_mut(&name) {
+                        index.maybe = None;
+                    }
+                    if !name.is_temporary() && !table.is_some_and(|table| created.contains(&table))
+                    {
+                        migration::reindex(&target, &name, location, findings);
+                    }
                 }
             }
             Operation::Reindex(_)
@@ -618,6 +676,7 @@ impl<'a> Schema<'a> {
         findings: &mut Vec<Finding>,
     ) {
         for mut operation in operations {
+            let mut redeclared = false;
             if let AlterTableOperation::AddColumn {
                 column_def,
                 if_not_exists,
@@ -626,8 +685,20 @@ impl<'a> Schema<'a> {
                 && let Some(definition) = self.tables.get_mut(table)
                 && definition.has_column(&normalize(&column_def.name))
             {
+                let shown = definition.shows(&normalize(&column_def.name));
                 definition.redeclare(std::slice::from_ref(column_def), *if_not_exists);
-                continue;
+                // Without IF NOT EXISTS the statement added a column that only
+                // a schema file had shown. It keeps its advice and changes
+                // nothing else.
+                if *if_not_exists || !shown {
+                    continue;
+                }
+                // A guarded CREATE TABLE earlier in this file may have made
+                // the table, and then the column is new on an empty table.
+                if self.guarded.get(table) == Some(&location.path) {
+                    continue;
+                }
+                redeclared = true;
             }
             if let AlterTableOperation::DropColumn {
                 column_names,
@@ -682,7 +753,9 @@ impl<'a> Schema<'a> {
                     }
                 }
             }
-            self.alter_table(table, operation, created, location);
+            if !redeclared {
+                self.alter_table(table, operation, created, location);
+            }
         }
     }
 
@@ -836,6 +909,13 @@ impl<'a> Schema<'a> {
             || self.other_relations.contains(name)
     }
 
+    /// Whether only a schema file has declared this index on the table.
+    fn shows_index(&self, name: &Name, table: &Name) -> bool {
+        self.indexes
+            .get(name)
+            .is_some_and(|index| index.shown && index.table == *table)
+    }
+
     fn constraint_exists(&self, name: &Name) -> bool {
         self.tables.iter().any(|(table, definition)| {
             table.schema == name.schema && definition.other_constraints.contains(&name.object)
@@ -891,15 +971,8 @@ impl<'a> Schema<'a> {
         {
             return None;
         }
-        (0..).find_map(|suffix| {
-            let label = if suffix == 0 {
-                label.to_owned()
-            } else {
-                format!("{label}{suffix}")
-            };
-            let name = table.sibling(&generated_name(&table.object, columns, &label));
-            (!self.relation_exists(&name) && (!constraint || !self.constraint_exists(&name)))
-                .then_some(name)
+        generated_names(table, columns, label).find(|name| {
+            !self.relation_exists(name) && (!constraint || !self.constraint_exists(name))
         })
     }
 
@@ -921,6 +994,8 @@ impl<'a> Schema<'a> {
                 owner: Some(owner),
                 protected: false,
                 order: 0,
+                shown: false,
+                maybe: None,
             });
     }
 
@@ -932,12 +1007,20 @@ impl<'a> Schema<'a> {
         }
     }
 
-    fn create_index(&mut self, index: &CreateIndex, table: Name, location: Location<'a>) {
+    fn create_index(
+        &mut self,
+        index: &CreateIndex,
+        table: Name,
+        location: Location<'a>,
+        kind: FileKind,
+    ) {
+        let columns = index_column_names(index).filter(|_| index.name.is_none());
         let name = if index.name.is_some() {
             index_name(index, &table)
         } else {
-            index_column_names(index)
-                .and_then(|columns| self.generated_index_name(&table, Some(&columns), "idx", false))
+            columns
+                .as_deref()
+                .and_then(|columns| self.generated_index_name(&table, Some(columns), "idx", false))
         };
         let Some(name) = name else {
             if index.name.is_none() {
@@ -947,6 +1030,15 @@ impl<'a> Schema<'a> {
             return;
         };
         if self.relation_exists(&name) {
+            // Without IF NOT EXISTS a migration built the index a schema file
+            // shows. A second statement for it fails.
+            if kind == FileKind::Migration
+                && !index.if_not_exists
+                && let Some(built) = self.indexes.get_mut(&name)
+                && built.table == table
+            {
+                built.shown = false;
+            }
             return;
         }
         let is_btree =
@@ -960,6 +1052,34 @@ impl<'a> Schema<'a> {
                 immediate_unique: index.unique,
                 nulls_distinct: index.nulls_distinct.unwrap_or(true),
             });
+        // An unnamed statement always finds a free name, so an equal index a
+        // schema file shows under a name PostgreSQL tried first may be the one
+        // this statement built. Where a migration also created the table, the
+        // schema file is a later state and it is. Elsewhere the copy is kept.
+        // Storage options are not compared, so neither index may have any.
+        let plain = index.with.is_empty() && index.alter_options.is_empty();
+        let built = (kind == FileKind::Migration && definition.is_some() && plain)
+            .then_some(columns.as_deref())
+            .flatten()
+            .and_then(|columns| {
+                generated_names(&table, Some(columns), "idx")
+                    .take_while(|tried| *tried != name)
+                    .find(|tried| {
+                        self.shows_index(tried, &table)
+                            && self.indexes[tried].duplicate_candidate
+                            && self.indexes[tried].definition == definition
+                    })
+            });
+        let mut maybe = None;
+        if let Some(name) = built
+            && let Some(built) = self.indexes.get_mut(&name)
+        {
+            built.shown = false;
+            if self.tables.get(&table).is_some_and(|table| !table.snapshot) {
+                return;
+            }
+            maybe = Some((name, built.order));
+        }
         let opaque_columns = if definition.is_none() {
             self.tables
                 .get(&table)
@@ -974,11 +1094,13 @@ impl<'a> Schema<'a> {
                 table,
                 definition,
                 opaque_columns,
-                duplicate_candidate: index.with.is_empty() && index.alter_options.is_empty(),
+                duplicate_candidate: plain,
                 location,
                 owner: None,
                 protected: false,
                 order: self.index_order,
+                shown: kind == FileKind::Baseline,
+                maybe,
             },
         );
     }
@@ -997,6 +1119,9 @@ impl<'a> Schema<'a> {
                 }
                 if let Some(definition) = self.tables.get_mut(table) {
                     definition.add_column(&column_def);
+                    if FileKind::of(location.path) == Some(FileKind::Baseline) {
+                        definition.shown.insert(normalize(&column_def.name));
+                    }
                 }
                 for constraint in column_constraints(&column_def) {
                     self.add_constraint(table, constraint, location);
@@ -1006,10 +1131,15 @@ impl<'a> Schema<'a> {
                 column_name,
                 op: AlterColumnOperation::SetDataType { data_type, .. },
             } => {
+                let column = normalize(&column_name);
                 if let Some(definition) = self.tables.get_mut(table)
-                    && let Some(limit) = definition.columns.get_mut(&normalize(&column_name))
+                    && let Some(limit) = definition.columns.get_mut(&column)
                 {
                     *limit = Stored::for_type(&data_type);
+                    // A migration has now set the type.
+                    if FileKind::of(location.path) == Some(FileKind::Migration) {
+                        definition.shown.remove(&column);
+                    }
                 }
             }
             AlterTableOperation::AddConstraint { constraint, .. } => {
@@ -1072,6 +1202,13 @@ impl<'a> Schema<'a> {
                 if let Some(definition) = self.tables.get_mut(table) {
                     let limit = definition.columns.remove(&old).flatten();
                     definition.columns.insert(new.clone(), limit);
+                    // The new name takes the old column's type, and with it
+                    // whether only a schema file declared that type.
+                    if definition.shown.remove(&old) {
+                        definition.shown.insert(new.clone());
+                    } else {
+                        definition.shown.remove(&new);
+                    }
                     for index in definition.unbound_indexes.iter_mut().flatten() {
                         rename_key(&mut index.keys, &old, &new);
                     }
@@ -1104,6 +1241,7 @@ impl<'a> Schema<'a> {
                     definition
                         .columns
                         .retain(|column, _| !removed.contains(column));
+                    definition.shown.retain(|column| !removed.contains(column));
                     definition.unbound_indexes.retain(|index| {
                         index
                             .as_ref()
@@ -1188,6 +1326,7 @@ impl<'a> Schema<'a> {
         for name in indexes {
             if let Some(mut index) = self.indexes.remove(&name) {
                 index.table = new.clone();
+                index.shown = false;
                 self.indexes.insert(
                     Name {
                         schema: new.schema.clone(),
@@ -1211,6 +1350,12 @@ impl<'a> Schema<'a> {
                 || self.uncertain.contains(&index.table)
                 || index.owner.is_some()
                 || index.protected
+                || index.maybe.as_ref().is_some_and(|(name, order)| {
+                    // Another index may have taken the name since.
+                    self.indexes
+                        .get(name)
+                        .is_some_and(|shown| shown.order == *order)
+                })
             {
                 continue;
             }
@@ -1265,6 +1410,22 @@ impl<'a> Schema<'a> {
         }
         self.dropped.get(table)?.get(column).copied()
     }
+}
+
+/// The names PostgreSQL tries in turn for an index or constraint it names.
+fn generated_names<'s>(
+    table: &'s Name,
+    columns: Option<&'s str>,
+    label: &'s str,
+) -> impl Iterator<Item = Name> + 's {
+    (0..).map(move |suffix| {
+        let label = if suffix == 0 {
+            label.to_owned()
+        } else {
+            format!("{label}{suffix}")
+        };
+        table.sibling(&generated_name(&table.object, columns, &label))
+    })
 }
 
 fn index_name(index: &CreateIndex, table: &Name) -> Option<Name> {

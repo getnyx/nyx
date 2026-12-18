@@ -49,6 +49,8 @@ pub(super) enum Operation {
 pub(super) struct AlterTableActions {
     pub operations: Vec<AlterTableOperation>,
     pub index_attachments: Vec<IndexAttachment>,
+    /// An action was read and dropped because it changes nothing tracked here.
+    pub untracked: bool,
 }
 
 pub(super) struct IndexAttachment {
@@ -318,7 +320,7 @@ fn parse_postgres_extension(
             }
         }
         if let Ok(actions) = parser.try_parse(parse_alter_actions)
-            && !actions.index_attachments.is_empty()
+            && (actions.untracked || !actions.index_attachments.is_empty())
         {
             return Some(Operation::AlterTable { table, actions });
         }
@@ -378,6 +380,12 @@ fn parse_postgres_extension(
                 });
             }
         }
+        // pg_dump writes these for views and sequences. They change no name.
+        if parser.parse_keywords(&[Keyword::OWNER, Keyword::TO])
+            || parser.parse_keywords(&[Keyword::OWNED, Keyword::BY])
+        {
+            return None;
+        }
         return Some(Operation::UnknownRelationNames(name));
     }
     if parser.parse_keywords(&[Keyword::ALTER, Keyword::DOMAIN]) {
@@ -421,6 +429,8 @@ fn parse_alter_actions(parser: &mut Parser<'_>) -> Result<AlterTableActions, Par
     loop {
         if let Some(attachment) = parser.maybe_parse(parse_index_attachment)? {
             actions.index_attachments.push(attachment);
+        } else if parser.maybe_parse(parse_untracked_action)?.is_some() {
+            actions.untracked = true;
         } else {
             actions
                 .operations
@@ -432,6 +442,49 @@ fn parse_alter_actions(parser: &mut Parser<'_>) -> Result<AlterTableActions, Par
     }
     parser.expect_token(&Token::EOF)?;
     Ok(actions)
+}
+
+/// Read past an action that changes no column type, index, constraint or
+/// row: a column's statistics, storage, options or identity, or the table's
+/// clustering and options. pg_dump writes these and sqlparser reads few.
+fn parse_untracked_action(parser: &mut Parser<'_>) -> Result<(), ParserError> {
+    let options = |parser: &mut Parser<'_>| {
+        parser
+            .parse_one_of_keywords(&[Keyword::SET, Keyword::RESET])
+            .is_some()
+            && parser.peek_token_ref().token == Token::LParen
+    };
+    let untracked = if parser.parse_keyword(Keyword::ALTER) {
+        let _ = parser.parse_keyword(Keyword::COLUMN);
+        parser.parse_identifier()?;
+        parser.parse_keywords(&[Keyword::SET, Keyword::STATISTICS])
+            || parser.parse_keywords(&[Keyword::SET, Keyword::STORAGE])
+            || parser.parse_keywords(&[Keyword::SET, Keyword::COMPRESSION])
+            || parser.parse_keywords(&[Keyword::ADD, Keyword::GENERATED])
+            || parser.parse_keywords(&[Keyword::SET, Keyword::GENERATED])
+            || parser.parse_keywords(&[Keyword::DROP, Keyword::IDENTITY])
+            || parser.parse_keyword(Keyword::RESTART)
+            || options(parser)
+    } else {
+        parser.parse_keywords(&[Keyword::CLUSTER, Keyword::ON])
+            || parser.parse_keywords(&[Keyword::SET, Keyword::WITHOUT, Keyword::CLUSTER])
+            || options(parser)
+    };
+    if !untracked {
+        return parser.expected("an untracked action", parser.peek_token());
+    }
+    // The action ends at the next comma outside parentheses.
+    let mut depth = 0_usize;
+    loop {
+        match parser.peek_token_ref().token {
+            Token::EOF => return Ok(()),
+            Token::Comma if depth == 0 => return Ok(()),
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        parser.next_token();
+    }
 }
 
 fn parse_index_attachment(parser: &mut Parser<'_>) -> Result<IndexAttachment, ParserError> {

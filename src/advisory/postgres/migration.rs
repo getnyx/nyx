@@ -170,7 +170,14 @@ pub(super) fn alter_table(
             let new = Stored::for_type(data_type);
             let keeps_rows = match (previous, new) {
                 // PostgreSQL can reuse stored text when the new type accepts the old length limit.
-                (Some(Stored::Text(old)), Some(Stored::Text(new))) => using.is_none() && old <= new,
+                (Some(Stored::Text(old)), Some(Stored::Text(new))) => {
+                    // A schema file that already shows the new length limit may
+                    // show what this statement left, so the old one is not known.
+                    let later = old == new
+                        && new != TextLimit::Unlimited
+                        && definition.is_some_and(|definition| definition.shows(&column));
+                    using.is_none() && !later && old <= new
+                }
                 (
                     Some(Stored::Timestamp {
                         zoned: was_zoned,
@@ -190,7 +197,7 @@ pub(super) fn alter_table(
                         // shortcut: a schema file written after two changes to one column can still pass, compare file ages if such history shows up.
                         let later = zoned == was_zoned
                             && precision == old
-                            && definition.is_some_and(Table::is_snapshot);
+                            && definition.is_some_and(|definition| definition.shows(&column));
                         // A cast hides the old type and precision from PostgreSQL.
                         let same = zoned == was_zoned && !cast;
                         // PostgreSQL rounds every row unless the new precision

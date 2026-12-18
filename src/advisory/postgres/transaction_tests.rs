@@ -277,7 +277,7 @@ fn known_duplicate_objects_abort_migration_transactions() {
         );
         let findings = analyze(&[
             (
-                "schema.sql",
+                "migrations/000_create.sql",
                 "CREATE TABLE events (id int, retained int); CREATE INDEX existing ON events (id);",
             ),
             ("queries.sql", "SELECT retained FROM events;"),
@@ -285,6 +285,71 @@ fn known_duplicate_objects_abort_migration_transactions() {
         ]);
         assert!(findings.is_empty(), "{statement}: {findings:?}");
     }
+}
+
+#[test]
+fn creating_what_a_schema_file_shows_keeps_the_transaction_and_its_advice() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE events (id int, made uuid, tag uuid);\n\
+            CREATE INDEX events_id ON events (id);\n\
+            CREATE TABLE logs (id int, made uuid);\n\
+            CREATE TABLE copy (id int);",
+        ),
+        (
+            "migrations/001_create.sql",
+            "\
+            BEGIN;\n\
+            CREATE TABLE events (id int);\n\
+            ALTER TABLE events ADD COLUMN tag uuid DEFAULT gen_random_uuid();\n\
+            CREATE TABLE logs (id int, made uuid);\n\
+            CREATE TABLE copy AS SELECT id FROM logs;\n\
+            ALTER TABLE copy ADD COLUMN made uuid DEFAULT gen_random_uuid();\n\
+            COMMIT;",
+        ),
+        (
+            "migrations/002_extend.sql",
+            "\
+            BEGIN;\n\
+            ALTER TABLE events ADD COLUMN made uuid DEFAULT gen_random_uuid();\n\
+            CREATE INDEX events_id ON events (id);\n\
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS tag uuid DEFAULT gen_random_uuid();\n\
+            CREATE INDEX IF NOT EXISTS events_id ON events (id);\n\
+            ALTER TABLE events ALTER COLUMN id SET NOT NULL;\n\
+            COMMIT;",
+        ),
+        (
+            "migrations/003_again.sql",
+            "\
+            BEGIN;\n\
+            ALTER TABLE logs ADD COLUMN made uuid DEFAULT gen_random_uuid();\n\
+            ALTER TABLE logs ALTER COLUMN id SET NOT NULL;\n\
+            COMMIT;\n\
+            BEGIN;\n\
+            ALTER TABLE events ADD COLUMN made uuid DEFAULT gen_random_uuid();\n\
+            ALTER TABLE events ALTER COLUMN id SET NOT NULL;\n\
+            COMMIT;\n\
+            BEGIN;\n\
+            CREATE INDEX events_id ON events (id);\n\
+            ALTER TABLE events ALTER COLUMN id SET NOT NULL;\n\
+            COMMIT;",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.path.as_str(), finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            ("migrations/001_create.sql", 6, MIGRATION_REWRITE),
+            ("migrations/002_extend.sql", 2, MIGRATION_REWRITE),
+            ("migrations/002_extend.sql", 3, MIGRATION_LOCK),
+            ("migrations/002_extend.sql", 6, MIGRATION_LOCK),
+        ],
+        "{findings:?}"
+    );
 }
 
 #[test]

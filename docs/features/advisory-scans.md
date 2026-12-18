@@ -139,6 +139,14 @@ versioned filenames. Supply one logical PostgreSQL database per scan scope.
 Index suggestions describe candidates whose benefit depends on the actual
 workload, including the cost of maintaining the index.
 
+The baseline can be a dump taken after the migrations ran. A migration that
+creates a table, index, or column the baseline already shows is reviewed as the
+statement that created it. With `IF NOT EXISTS`, Nyx assumes the object was
+already there. A column the baseline shows gets no advice when the same file
+adds it after `CREATE TABLE IF NOT EXISTS`, because the table may be new. A
+change to exactly the timestamp type or length limit the baseline shows is
+reported as a rewrite, because the earlier type is not known.
+
 Nyx tracks explicit transactions and savepoints within each migration file.
 Schema advice uses the committed changes. Executed statements can still
 produce lock or rewrite findings when their changes are later rolled back.
