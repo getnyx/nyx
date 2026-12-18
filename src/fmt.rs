@@ -48,32 +48,43 @@ pub(crate) fn render_console_with_root(
     }
 
     let mut grouped: BTreeMap<&str, Vec<&Diag>> = BTreeMap::new();
+    let mut performance: BTreeMap<&str, Vec<&Diag>> = BTreeMap::new();
+    let (mut high, mut medium, mut low, mut suggestions) = (0, 0, 0, 0);
     for d in diags {
-        grouped.entry(&d.path).or_default().push(d);
-    }
-
-    for (path, issues) in &grouped {
-        let path = console_path(path, scan_root);
-        out.push_str(&format!("{}\n", style(path.display()).cyan().bold()));
-        for d in issues {
-            out.push_str(&render_diag(d, width, scan_root));
-            out.push('\n'); // blank line between findings
+        let automatic = d.is_automatic_performance();
+        let section = if automatic {
+            &mut performance
+        } else {
+            &mut grouped
+        };
+        section.entry(&d.path).or_default().push(d);
+        if crate::commands::scan::is_inactive_for_cli(d) {
+            continue;
         }
-    }
-
-    let (mut high, mut medium, mut low) = (0, 0, 0);
-    for diag in diags
-        .iter()
-        .filter(|d| !crate::commands::scan::is_inactive_for_cli(d))
-    {
-        match diag.severity {
+        match d.severity {
+            _ if automatic => suggestions += 1,
             Severity::High => high += 1,
             Severity::Medium => medium += 1,
             Severity::Low => low += 1,
         }
     }
+
+    for (heading, section) in [(None, grouped), (Some("Performance"), performance)] {
+        if let Some(title) = heading.filter(|_| !section.is_empty()) {
+            out.push_str(&format!("{}\n", style(title).bold()));
+        }
+        for (path, items) in section {
+            let path = console_path(path, scan_root);
+            out.push_str(&format!("{}\n", style(path.display()).cyan().bold()));
+            for d in items {
+                out.push_str(&render_diag(d, width, scan_root));
+                out.push('\n');
+            }
+        }
+    }
+
     let active_count = high + medium + low;
-    let inactive_count = diags.len() - active_count;
+    let inactive_count = diags.len() - active_count - suggestions;
     let noun = if active_count == 1 { "issue" } else { "issues" };
     out.push_str(&format!(
         "{} {active_count} {noun}",
@@ -98,6 +109,14 @@ pub(crate) fn render_console_with_root(
     }
     if inactive_count > 0 {
         out.push_str(&format!("  ·  {inactive_count} suppressed/triaged"));
+    }
+    if suggestions > 0 {
+        let noun = if suggestions == 1 {
+            "suggestion"
+        } else {
+            "suggestions"
+        };
+        out.push_str(&format!("  ·  {suggestions} performance {noun}"));
     }
     out.push('\n');
 
@@ -311,6 +330,8 @@ fn render_diag(d: &Diag, width: usize, scan_root: Option<&Path>) -> String {
         "○ [SUPPRESSED]".to_string()
     } else if crate::commands::scan::is_terminal_triage_state(&d.triage_state) {
         triage_state_tag(&d.triage_state)
+    } else if d.is_automatic_performance() {
+        style("◆").cyan().to_string()
     } else {
         severity_tag(d.severity)
     };
@@ -323,7 +344,16 @@ fn render_diag(d: &Diag, width: usize, scan_root: Option<&Path>) -> String {
         (d.id.clone(), false)
     };
     let title = wrap_text(&title, width, 3 + measure_text_width(&sev));
-    out.push_str(&format!("  {sev} {}\n", style(&title).bold()));
+    let title = style(&title).bold();
+    let title = if matches!(
+        d.id.as_str(),
+        "postgres.workload.execution_regression" | "perf.cargo.build_review.wall_time_regression"
+    ) {
+        title.red()
+    } else {
+        title
+    };
+    out.push_str(&format!("  {sev} {title}\n"));
 
     let indent_str = " ".repeat(BODY_INDENT);
     let mut metadata = format!("{}:{}", d.line, d.col);
@@ -395,6 +425,28 @@ fn render_diag(d: &Diag, width: usize, scan_root: Option<&Path>) -> String {
         "{indent_str}{}{engine_notes_suffix}{alt_suffix}{triage_suffix}\n",
         style(&metadata).color256(DETAIL_COLOR),
     ));
+
+    // The message names the caller and the final operation. Show the
+    // intervening calls when reaching the operation takes several hops.
+    if let Some(work) = d.evidence.as_ref().and_then(|ev| ev.performance.as_ref())
+        && work.trace.len() > 2
+    {
+        for (index, frame) in work.trace.iter().enumerate() {
+            let marker = if index == 0 {
+                "Call path"
+            } else {
+                "        →"
+            };
+            out.push_str(&format!(
+                "{indent_str}{}  {} ({}:{}:{})\n",
+                style(marker).color256(DETAIL_COLOR),
+                frame.function,
+                frame.path,
+                frame.span.line,
+                frame.span.col,
+            ));
+        }
+    }
 
     if let Some(ref rollup) = d.rollup {
         if !rollup.occurrences.is_empty() {

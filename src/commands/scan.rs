@@ -14,8 +14,10 @@ mod topo;
 pub(crate) use filesystem::{
     scan_filesystem, scan_filesystem_with_observer, scan_filesystem_with_surface_map,
 };
-pub use findings::retain_converged_findings;
-pub(crate) use findings::{deduplicate_taint_flows, post_process_diags, prioritize};
+pub(crate) use findings::{deduplicate_taint_flows, post_process_diags};
+use findings::{filter_categories, prioritize};
+pub use findings::{retain_converged_findings, separate_performance};
+pub(crate) use indexed::scan_with_index_parallel_profiles;
 pub use indexed::{scan_with_index_parallel, scan_with_index_parallel_observer};
 pub use topo::{
     SCC_UNCONVERGED_CROSS_FILE_NOTE_PREFIX, SCC_UNCONVERGED_NOTE_PREFIX, last_scc_max_iterations,
@@ -124,7 +126,7 @@ pub struct Diag {
     /// deduplication; [`crate::evidence::Evidence::sink_caps`] disambiguates
     /// findings at the same `(path, line, col)` that reach different sinks.
     pub id: String,
-    /// High-level finding category (Security, Reliability, Quality).
+    /// High-level reporting category.
     pub category: FindingCategory,
     /// Whether the finding is guarded by a path validation predicate.
     /// Only set for taint findings; `false` for AST/CFG structural findings.
@@ -184,8 +186,8 @@ pub struct Diag {
     pub rollup: Option<RollupData>,
     /// Stable identifier for this finding.  Populated for taint findings
     /// so that sibling alternative paths can reference this finding by
-    /// ID (see [`Self::alternative_finding_ids`]).  Empty string for
-    /// non-taint findings (CFG structural, state-machine, etc.).
+    /// ID (see [`Self::alternative_finding_ids`]). Performance source rules
+    /// also use a function-local site ID for triage. Empty when unavailable.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub finding_id: String,
     /// Stable IDs of sibling findings that share `(body, sink, source)`
@@ -194,8 +196,8 @@ pub struct Diag {
     /// no alternative paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternative_finding_ids: Vec<String>,
-    /// Blake3 hash of `(rule_id, path, line, col, sink_caps)` truncated to
-    /// 64 bits.  Stable across scans for the same sink location and rule.
+    /// Blake3 hash of the advisory site or finding location, truncated to
+    /// 64 bits.
     /// Always present (no feature gate); enables M6.5 baseline diffing.
     /// Zero until the post-pass in `scan::handle` computes it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -256,8 +258,23 @@ impl Default for Diag {
     }
 }
 
-/// Blake3 of `(rule_id, path, line, col, sink_caps)`, truncated to 64 bits.
+/// Advisory sites use the same identity as triage when available. Other
+/// findings keep their location-based hashes.
 pub fn compute_stable_hash(diag: &Diag) -> u64 {
+    advisory_stable_hash(diag).unwrap_or_else(|| location_stable_hash(diag))
+}
+
+pub(crate) fn advisory_stable_hash(diag: &Diag) -> Option<u64> {
+    // Preserve the existing baseline identities of performance checks,
+    // including AST findings that acquire project traces on a later scan.
+    if crate::advisory::is_performance_rule(&diag.id) {
+        return None;
+    }
+    let hash = crate::server::models::advisory_site_fingerprint(diag, &diag.path)?;
+    Some(u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()))
+}
+
+pub(crate) fn location_stable_hash(diag: &Diag) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(diag.id.as_bytes());
     h.update(b"\0");
@@ -267,9 +284,33 @@ pub fn compute_stable_hash(diag: &Diag) -> u64 {
     h.update(&(diag.col as u64).to_le_bytes());
     let sink_caps = diag.evidence.as_ref().map_or(0u32, |e| e.sink_caps);
     h.update(&sink_caps.to_le_bytes());
+    // Several helper operations can share a single caller location and
+    // rule. Keep their baselines distinct without changing older hashes.
+    if diag.id != "perf.rust.redundant_buffer_clone"
+        && diag
+            .evidence
+            .as_ref()
+            .and_then(|e| e.performance.as_ref())
+            .is_some_and(|work| {
+                // Blocking reports keep one witness per call and rule. A
+                // newly available trace must not reset AST-only baselines.
+                !work.trace.is_empty()
+                    && work.async_pattern != Some(crate::performance::AsyncPattern::Blocking)
+            })
+    {
+        h.update(diag.finding_id.as_bytes());
+    }
     let out = h.finalize();
     let bytes = out.as_bytes();
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
+impl Diag {
+    /// This distinction survives cached scans and history reads, even after
+    /// the project switches modes. A single rule can run in either mode.
+    pub fn is_automatic_performance(&self) -> bool {
+        self.category == FindingCategory::Performance
+    }
 }
 
 /// Aggregate status counts for dynamic verification verdicts attached to
@@ -287,7 +328,7 @@ pub struct DynamicVerificationSummary {
 impl DynamicVerificationSummary {
     pub fn from_diags(diags: &[Diag]) -> Self {
         let mut summary = Self::default();
-        for diag in diags {
+        for diag in diags.iter().filter(|d| !d.is_automatic_performance()) {
             let Some(verdict) = diag
                 .evidence
                 .as_ref()
@@ -340,8 +381,8 @@ pub fn format_dynamic_verification_summary(summary: &DynamicVerificationSummary)
 /// context.
 #[cfg(feature = "dynamic")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_findings_for_scan(
-    diags: &mut [Diag],
+pub(crate) fn verify_findings_for_scan<'a>(
+    diags: impl IntoIterator<Item = &'a mut Diag>,
     project_name: &str,
     db_path: &Path,
     scan_path: &Path,
@@ -354,6 +395,7 @@ pub(crate) fn verify_findings_for_scan(
         return None;
     }
 
+    let diags: Vec<_> = diags.into_iter().collect();
     if let Some(p) = progress {
         p.start_dynamic_verification(diags.len() as u64);
     }
@@ -404,7 +446,7 @@ pub(crate) fn verify_findings_for_scan(
         let lane_trace =
             verbose.then(|| std::sync::Arc::new(crate::dynamic::trace::VerifyTrace::new()));
         let out = crate::dynamic::runner::WorkerPool::run_in_lanes(
-            &*diags,
+            &diags,
             lane_trace.as_ref(),
             |d| {
                 crate::labels::Cap::from_bits_truncate(
@@ -437,7 +479,7 @@ pub(crate) fn verify_findings_for_scan(
         p.record_dynamic_verify_ms(verify_start.elapsed().as_millis() as u64);
     }
 
-    for (diag, mut result) in diags.iter_mut().zip(results) {
+    for (diag, mut result) in diags.into_iter().zip(results) {
         if result.status == crate::dynamic::report::VerifyStatus::Confirmed
             && let Some(ref log_path) = telemetry_log
         {
@@ -779,13 +821,8 @@ pub fn handle(
         }
         cfg
     };
-    // Exceptions need the complete set of findings to check for ambiguous
-    // fingerprints. Apply the CLI limit after filtering suppressed findings.
-    let deferred_limit = if resolved_config.policy.exceptions.is_empty() {
-        None
-    } else {
-        resolved_config.output.max_results.take()
-    };
+    // Apply the CLI limit after policy and visibility filters have run.
+    let deferred_limit = resolved_config.output.max_results.take();
     let config = &resolved_config;
 
     let is_machine = format == OutputFormat::Json || format == OutputFormat::Sarif;
@@ -810,6 +847,7 @@ pub fn handle(
     let chain_reach_slot: std::sync::OnceLock<crate::callgraph::FileReachMap> =
         std::sync::OnceLock::new();
 
+    let cpu_out = std::sync::OnceLock::new();
     let (mut diags, surface_map): (Vec<Diag>, crate::surface::SurfaceMap) =
         if index_mode == IndexMode::Off {
             scan_filesystem_with_observer(
@@ -821,6 +859,7 @@ pub fn handle(
                 None,
                 Some(&preview_tier_seen),
                 Some(&chain_reach_slot),
+                Some(&cpu_out),
             )?
         } else {
             // A missing database needs no separate build: the indexed scan's
@@ -840,7 +879,7 @@ pub fn handle(
             // SQLite table; reload it through the same pool so the indexed
             // chain emission matches the non-indexed branch.
             let scan_pool = Arc::clone(&pool);
-            let diags = scan_with_index_parallel_observer(
+            let diags = scan_with_index_parallel_profiles(
                 &project_name,
                 scan_pool,
                 config,
@@ -851,6 +890,7 @@ pub fn handle(
                 None,
                 Some(&preview_tier_seen),
                 Some(&chain_reach_slot),
+                Some(&cpu_out),
             )?;
             let surface_map = {
                 let idx = Indexer::from_pool(&project_name, &pool)?;
@@ -858,10 +898,18 @@ pub fn handle(
             };
             (diags, surface_map)
         };
-    if let Some(limit) = deferred_limit {
-        resolved_config.output.max_results = Some(limit);
-    }
+    resolved_config.output.max_results = deferred_limit;
     let config = &resolved_config;
+    // 0.9.0 cut the ranked list to max_results here, before any filter,
+    // unless policy exceptions needed every finding. Its baselines hold that
+    // selection. Findings past the cut stay only for --fail-on.
+    let mut past_limit = Vec::new();
+    if let Some(max) = deferred_limit
+        && config.policy.exceptions.is_empty()
+    {
+        let regular = diags.partition_point(|d| !d.is_automatic_performance());
+        past_limit.extend(diags.drain(regular.min(max as usize)..regular));
+    }
 
     // Print the Preview-tier banner to stderr once, after file enumeration
     // completes and before the console output.  Suppressed under --quiet and
@@ -876,52 +924,75 @@ pub fn handle(
 
     tracing::debug!("Found {:?} issues (pre-filter).", diags.len());
 
-    // ── Apply severity filter AFTER all downgrades/dedup ────────────────
-    if let Some(ref filter) = severity_filter {
-        diags.retain(|d| filter.matches(d.severity));
-    }
-
-    // ── Apply minimum-score filter AFTER ranking ─────────────────────
-    if let Some(min) = config.output.min_score {
-        let threshold = f64::from(min);
-        diags.retain(|d| d.rank_score.unwrap_or(0.0) >= threshold);
-    }
-
-    // ── Apply minimum-confidence filter AFTER confidence assignment ──
-    if let Some(min_conf) = config.output.min_confidence {
-        diags.retain(|d| d.confidence.is_none_or(|c| c >= min_conf));
-    }
-
-    // ── Apply --require-converged filter ────────────────────────────
-    if config.output.require_converged {
-        retain_converged_findings(&mut diags);
-    }
-
     // Inline suppressions were applied in `post_process_diags`.  A
     // single-file scan reads the triage file of the enclosing project.
     let triage_root = crate::server::triage_sync::triage_root_for_scan_path(&scan_path);
-    if !show_suppressed {
-        let triage_summary =
-            crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
+    let visible = |diags: &mut Vec<Diag>| -> NyxResult<_> {
+        // ── Apply severity filter AFTER all downgrades/dedup ────────────
+        if let Some(ref filter) = severity_filter {
+            diags.retain(|d| filter.matches(d.severity));
+        }
+
+        // ── Apply minimum-score filter AFTER ranking ─────────────────
+        if let Some(min) = config.output.min_score {
+            let threshold = f64::from(min);
+            diags.retain(|d| d.rank_score.unwrap_or(0.0) >= threshold);
+        }
+
+        // ── Apply minimum-confidence filter AFTER confidence assignment
+        if let Some(min_conf) = config.output.min_confidence {
+            diags.retain(|d| d.confidence.is_none_or(|c| c >= min_conf));
+        }
+
+        // ── Apply --require-converged filter ────────────────────────
+        if config.output.require_converged {
+            retain_converged_findings(diags);
+        }
+
+        let summary =
+            crate::server::triage_sync::apply_triage_file_to_diags(diags, &triage_root)
                 .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
+        if !show_suppressed {
+            diags.retain(|d| !is_inactive_for_cli(d));
+        }
+        Ok(summary)
+    };
+    let triage_summary = visible(&mut diags)?;
+    visible(&mut past_limit)?;
+    if !show_suppressed {
         let count = triage_summary.decisions_applied + triage_summary.suppression_rules_applied;
         if !suppress_status && count > 0 {
             let noun = if count == 1 { "decision" } else { "decisions" };
             eprintln!("Applied {count} triage {noun} from .nyx/triage.json");
         }
-        diags.retain(|d| !is_inactive_for_cli(d));
-    } else {
-        crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
-            .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
     }
 
-    // ── Prioritization: category filter, rollup, LOW budgets ─────────
-    let stats = prioritize(&mut diags, &config.output, show_instances);
+    // Automatic suggestions share visibility and triage filters above, but
+    // never enter LOW budgets, verification, baselines, chains or CI gates.
+    let mut performance = separate_performance(&mut diags);
+    let quality_dropped = filter_categories(&mut diags, &config.output);
+    filter_categories(&mut past_limit, &config.output);
+    let fail_on_breached = fail_on.is_some_and(|threshold| {
+        diags
+            .iter()
+            .chain(&past_limit)
+            .any(|d| !is_inactive_for_cli(d) && d.severity <= threshold)
+    });
 
-    tracing::debug!("Emitting {:?} issues (post-filter).", diags.len());
+    // Report limits apply before baselines, as in v0.9.0. A baseline written
+    // there holds only the findings that survived them.
+    let mut stats = prioritize(&mut diags, &config.output, show_instances, quality_dropped);
+    // Count what the limit hid after rollups and LOW budgets, as the late
+    // limit in `prioritize` does.
+    let unlimited = crate::utils::config::OutputConfig {
+        max_results: None,
+        ..config.output.clone()
+    };
+    prioritize(&mut past_limit, &unlimited, show_instances, 0);
+    stats.max_results_dropped += past_limit.len();
 
     // ── Compute stable_hash for every surviving finding ──────────────────
-    for diag in &mut diags {
+    for diag in diags.iter_mut().chain(&mut performance) {
         diag.stable_hash = compute_stable_hash(diag);
     }
 
@@ -932,7 +1003,7 @@ pub fn handle(
     // a second SQLite round-trip.
     #[cfg(feature = "dynamic")]
     let verify_opts: Option<crate::dynamic::verify::VerifyOptions> = verify_findings_for_scan(
-        &mut diags,
+        diags.iter_mut().filter(|d| !is_inactive_for_cli(d)),
         &project_name,
         &db_path,
         &scan_path,
@@ -997,6 +1068,8 @@ pub fn handle(
         None
     };
 
+    tracing::debug!("Emitting {:?} issues (post-filter).", diags.len());
+
     // ── Phase 25: compose exploit chains from findings + SurfaceMap ────
     // When the inner scan populated the call-graph reach map, pass it
     // to the chain layer so a finding in an internal helper whose
@@ -1043,11 +1116,20 @@ pub fn handle(
         }
     }
 
-    let diags_for_output = crate::output::filter_constituents(
+    let mut diags_for_output = crate::output::filter_constituents(
         diags.clone(),
         &chains,
         config.output.show_chain_constituents,
     );
+    if let Some(max) = config.output.max_results {
+        let before = performance.len();
+        performance.truncate((max as usize).saturating_sub(diags_for_output.len()));
+        stats.max_results_dropped += before - performance.len();
+    }
+    diags_for_output.append(&mut performance);
+
+    let mut profiles = cpu_out.into_inner().unwrap_or_default();
+    crate::performance::link_cpu(&mut profiles, &diags_for_output, &scan_path);
 
     // ── Output ──────────────────────────────────────────────────────────
     match format {
@@ -1055,19 +1137,25 @@ pub fn handle(
             let diff_value = verdict_diff
                 .as_ref()
                 .map(|d| serde_json::to_value(d).unwrap_or(serde_json::Value::Null));
-            let out = crate::output::json::build_report(
+            let mut out = crate::output::json::build_report(
                 &diags_for_output,
                 &chains,
                 diff_value.as_ref(),
                 config.output.fingerprints.then_some(triage_root.as_path()),
             );
+            if !profiles.is_empty() {
+                out["cpu_profiles"] = serde_json::json!(profiles);
+            }
             let json = serde_json::to_string(&out)
                 .map_err(|e| crate::errors::NyxError::Msg(e.to_string()))?;
             println!("{json}");
         }
         OutputFormat::Sarif => {
-            let sarif =
+            let mut sarif =
                 crate::output::build_sarif_with_chains(&diags_for_output, &chains, &scan_path);
+            if !profiles.is_empty() {
+                sarif["runs"][0]["properties"]["cpuProfiles"] = serde_json::json!(profiles);
+            }
             let json = serde_json::to_string_pretty(&sarif)
                 .map_err(|e| crate::errors::NyxError::Msg(e.to_string()))?;
             println!("{json}");
@@ -1085,6 +1173,7 @@ pub fn handle(
         }
         OutputFormat::Console => {
             tracing::debug!("Printing to console");
+            print!("{}", crate::performance::render_cpu(&profiles));
             print!(
                 "{}",
                 crate::fmt::render_console_with_root(
@@ -1148,14 +1237,8 @@ pub fn handle(
     }
 
     // ── --fail-on: exit non-zero if threshold breached ──────────────────
-    // Suppressed findings do not count toward the threshold.
-    if let Some(threshold) = fail_on {
-        let breached = diags
-            .iter()
-            .any(|d| !is_inactive_for_cli(d) && d.severity <= threshold);
-        if breached {
-            std::process::exit(1);
-        }
+    if fail_on_breached {
+        std::process::exit(1);
     }
 
     Ok(())
@@ -1867,6 +1950,15 @@ fn severity_filter_applied_at_output_stage() {
 mod prioritize_tests {
     use super::*;
     use crate::utils::config::OutputConfig;
+
+    fn prioritize(
+        diags: &mut Vec<Diag>,
+        config: &OutputConfig,
+        show_instances: Option<&str>,
+    ) -> SuppressionStats {
+        let quality_dropped = filter_categories(diags, config);
+        super::prioritize(diags, config, show_instances, quality_dropped)
+    }
 
     fn make_diag(
         path: &str,

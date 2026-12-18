@@ -1,8 +1,10 @@
 use crate::commands::scan::Diag;
+use crate::database::index::SuppressionRule;
 use crate::evidence::{Confidence, Evidence, VerifyResult, VerifyStatus};
 use crate::patterns::{FindingCategory, Severity};
 use crate::utils::path::{DEFAULT_UI_MAX_FILE_BYTES, open_repo_text_file};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -58,9 +60,30 @@ impl FindingScope {
     }
 }
 
+/// Aggregated function costs from this scan's CPU profiles. The measured
+/// time belongs to the function, not the individual expression under review.
+#[derive(Debug, Clone, Serialize)]
+pub struct FunctionMeasurement {
+    pub workload: String,
+    pub manifest: String,
+    pub function: String,
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
+    pub rank: usize,
+    pub exclusive_ns: u64,
+    pub inclusive_ns: u64,
+    pub exclusive_percent: f64,
+    pub inclusive_percent: f64,
+}
+
 /// Serializable API representation of a Diag finding.
 #[derive(Debug, Clone, Serialize)]
 pub struct FindingView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisory_domain: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_origin_line: Option<usize>,
     #[serde(flatten)]
     pub scope: Option<FindingScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +119,8 @@ pub struct FindingView {
     pub code_context: Option<CodeContextView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cpu_measurements: Vec<FunctionMeasurement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_verdict: Option<VerifyResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,6 +151,7 @@ pub struct CodeContextView {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct FindingSummary {
     pub total: usize,
+    pub performance_count: usize,
     pub by_severity: HashMap<String, usize>,
     pub by_category: HashMap<String, usize>,
     pub by_rule: HashMap<String, usize>,
@@ -142,6 +168,10 @@ pub struct ScanView {
     pub finished_at: Option<String>,
     pub duration_secs: Option<f64>,
     pub finding_count: Option<usize>,
+    pub performance_count: Option<usize>,
+    pub performance_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisory_domains: Option<Vec<String>>,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_version: Option<String>,
@@ -175,6 +205,10 @@ pub struct TerminatorView {
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleListItem {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisory_domain: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance_tier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub required_setting: Option<&'static str>,
     pub id: String,
     pub title: String,
@@ -194,6 +228,12 @@ pub struct RuleListItem {
 /// Full rule detail for GET /api/rules/:id
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleDetailView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisory_domain: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance_tier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_setting: Option<&'static str>,
     pub id: String,
     pub title: String,
     pub language: String,
@@ -236,6 +276,7 @@ pub struct ProfileView {
 /// Distinct filter values available in a set of findings.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct FilterValues {
+    pub advisory_domains: Vec<String>,
     pub severities: Vec<String>,
     pub categories: Vec<String>,
     pub confidences: Vec<String>,
@@ -249,6 +290,7 @@ pub struct FilterValues {
 pub fn collect_filter_values(findings: &[Diag]) -> FilterValues {
     let mut severities = BTreeSet::new();
     let mut categories = BTreeSet::new();
+    let mut advisory_domains = BTreeSet::new();
     let mut confidences = BTreeSet::new();
     let mut languages = BTreeSet::new();
     let mut rules = BTreeSet::new();
@@ -258,6 +300,9 @@ pub fn collect_filter_values(findings: &[Diag]) -> FilterValues {
     for d in findings {
         severities.insert(d.severity.as_db_str().to_string());
         categories.insert(d.category.to_string());
+        if let Some(domain) = crate::advisory::rule_domain(&d.id) {
+            advisory_domains.insert(domain.to_string());
+        }
         if let Some(c) = d.confidence {
             confidences.insert(format!("{c:?}"));
         }
@@ -282,6 +327,7 @@ pub fn collect_filter_values(findings: &[Diag]) -> FilterValues {
     }
 
     FilterValues {
+        advisory_domains: advisory_domains.into_iter().collect(),
         severities: severities.into_iter().collect(),
         categories: categories.into_iter().collect(),
         confidences: confidences.into_iter().collect(),
@@ -355,6 +401,8 @@ pub(crate) fn is_zero_u64(v: &u64) -> bool {
 /// Convert a Diag to a FindingView at a given index.
 pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
     FindingView {
+        advisory_domain: crate::advisory::rule_domain(&d.id),
+        lock_origin_line: d.evidence.as_ref().and_then(|e| e.lock_origin_line),
         scope: None,
         scan_root: None,
         scan_started_at: None,
@@ -380,6 +428,7 @@ pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
         triage_note: d.triage_note.clone(),
         code_context: None,
         evidence: None,
+        cpu_measurements: vec![],
         dynamic_verdict: d
             .evidence
             .as_ref()
@@ -395,7 +444,10 @@ pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
 /// Convert a Diag to a FindingView with code context loaded from disk.
 pub fn finding_from_diag_with_context(index: usize, d: &Diag, scan_root: &Path) -> FindingView {
     let mut view = finding_from_diag(index, d);
-    view.code_context = load_code_context(&d.path, d.line, scan_root);
+    // A single line of a compact saved report can contain the entire capture.
+    if !crate::advisory::is_saved_report(&d.path) {
+        view.code_context = load_code_context(&d.path, d.line, scan_root);
+    }
     view
 }
 
@@ -565,12 +617,173 @@ pub struct FieldChange {
     pub new_value: String,
 }
 
-/// Compute a stable fingerprint for a finding based on identity fields.
-///
-/// The fingerprint is a blake3 hash of (rule_id, file_path, sink_snippet,
-/// source_snippet, function_context). Line/col are intentionally excluded
-/// so that fingerprints survive code movement.
+/// Local identity for triage, scan comparison and history.
 pub fn compute_fingerprint(d: &Diag) -> String {
+    fingerprint_at_path(d, &d.path)
+}
+
+/// Portable identity for committed `.nyx/triage.json` decisions.
+pub fn compute_portable_fingerprint(d: &Diag, scan_root: &Path) -> String {
+    fingerprint_at_path(d, &relative_path(d, scan_root))
+}
+
+pub(crate) fn relative_path<'a>(d: &'a Diag, scan_root: &Path) -> Cow<'a, str> {
+    if !crate::advisory::is_domain_rule(&d.id) {
+        // Preserve the existing portable fingerprints of unrelated rules.
+        return Cow::Borrowed(
+            d.path
+                .strip_prefix(scan_root.to_string_lossy().as_ref())
+                .unwrap_or(&d.path)
+                .trim_start_matches('/'),
+        );
+    }
+    let file = Path::new(&d.path);
+    let path = file
+        .strip_prefix(scan_root)
+        .unwrap_or(file)
+        .to_string_lossy();
+    if cfg!(windows) && path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        path
+    }
+}
+
+/// Advisories previously used a file-wide key when no flow evidence was available.
+pub(crate) fn legacy_advisory_fingerprint(rule_id: &str, path: &str) -> Option<String> {
+    crate::advisory::is_domain_rule(rule_id).then(|| {
+        blake3::hash(format!("{rule_id}\0{path}\0\0\0").as_bytes())
+            .to_hex()
+            .to_string()
+    })
+}
+
+fn location_fingerprint(rule: &str, path: &str, line: usize, col: usize) -> String {
+    blake3::hash(format!("{rule}\0{path}\0location\0{line}:{col}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// Identity for advisories that can be tracked independently of source lines.
+pub(crate) fn advisory_site_fingerprint(d: &Diag, path: &str) -> Option<blake3::Hash> {
+    if !crate::advisory::is_domain_rule(&d.id) {
+        return None;
+    }
+    if !d.finding_id.is_empty() {
+        let input = format!("{}\0{path}\0site\0{}", d.id, d.finding_id);
+        return Some(blake3::hash(input.as_bytes()));
+    }
+    if !crate::advisory::is_performance_rule(&d.id)
+        && let Some((_, pointer)) = d.labels.iter().find(|(key, _)| key == "JSON pointer")
+    {
+        let input = format!("{}\0{path}\0pointer\0{pointer}", d.id);
+        return Some(blake3::hash(input.as_bytes()));
+    }
+    None
+}
+
+/// Review a site first, then the exact position used when reviewing a
+/// pre-site snapshot, then the original file-wide decision. These aliases
+/// are never used to merge findings or to assign a new fingerprint.
+pub(crate) struct TriageKeys {
+    pub(crate) primary: String,
+    location: Option<String>,
+    legacy: Option<String>,
+}
+
+impl TriageKeys {
+    fn new(primary: String, rule: &str, path: &str, line: usize, col: usize) -> Self {
+        let legacy = legacy_advisory_fingerprint(rule, path);
+        let location = crate::advisory::is_performance_rule(rule)
+            .then(|| location_fingerprint(rule, path, line, col))
+            .filter(|key| *key != primary);
+        Self {
+            primary,
+            location,
+            legacy,
+        }
+    }
+
+    pub(crate) fn local(d: &Diag) -> Self {
+        Self::new(compute_fingerprint(d), &d.id, &d.path, d.line, d.col)
+    }
+
+    fn at_path(d: &Diag, path: &str) -> Self {
+        Self::new(fingerprint_at_path(d, path), &d.id, path, d.line, d.col)
+    }
+
+    /// At each specificity, accept one historical Windows spelling. Older
+    /// exports stripped the root as text, leaving a leading backslash.
+    pub(crate) fn portable_read_keys(
+        d: &Diag,
+        root: &Path,
+    ) -> impl Iterator<Item = (String, Option<String>)> + use<> {
+        let path = relative_path(d, root);
+        let keys = Self::at_path(d, &path);
+        let mut windows = (keys.legacy.is_some() && !path.contains('\\'))
+            .then(|| Self::at_path(d, &format!("\\{}", path.replace('/', "\\"))))
+            .into_iter()
+            .flat_map(Self::into_keys);
+        keys.into_keys().map(move |key| (key, windows.next()))
+    }
+
+    pub(crate) fn for_view(view: &FindingView) -> Self {
+        Self::new(
+            view.fingerprint.clone(),
+            &view.rule_id,
+            &view.path,
+            view.line,
+            view.col,
+        )
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.primary.as_str())
+            .chain(self.location.as_deref())
+            .chain(self.legacy.as_deref())
+    }
+
+    pub(crate) fn into_keys(self) -> impl Iterator<Item = String> {
+        std::iter::once(self.primary)
+            .chain(self.location)
+            .chain(self.legacy)
+    }
+
+    pub(crate) fn pairs(d: &Diag, root: &Path) -> impl Iterator<Item = (String, String)> {
+        Self::local(d)
+            .into_keys()
+            .zip(Self::at_path(d, &relative_path(d, root)).into_keys())
+    }
+
+    #[cfg(feature = "serve")]
+    pub(crate) fn standalone_note<'a>(
+        &self,
+        states: &HashMap<String, (String, String, String)>,
+        rules: &[SuppressionRule],
+        notes: &'a HashMap<String, String>,
+    ) -> Option<&'a String> {
+        for key in self.iter() {
+            if let Some(note) = notes.get(key) {
+                return Some(note);
+            }
+            if states.contains_key(key) || fingerprint_suppression(key, rules).is_some() {
+                break;
+            }
+        }
+        None
+    }
+}
+
+fn fingerprint_at_path(d: &Diag, path: &str) -> String {
+    // Rule metadata keeps the same site key across review modes. JSON pointers
+    // distinguish findings in structured artifacts even after reformatting.
+    if crate::advisory::is_domain_rule(&d.id) {
+        if let Some(site) = advisory_site_fingerprint(d, path) {
+            return site.to_hex().to_string();
+        }
+        return location_fingerprint(&d.id, path, d.line, d.col);
+    }
+    // Preserve the existing evidence-based identity for scanner rules.
     let sink_snippet = d
         .evidence
         .as_ref()
@@ -590,7 +803,7 @@ pub fn compute_fingerprint(d: &Diag) -> String {
         .unwrap_or("");
     let input = format!(
         "{}\0{}\0{}\0{}\0{}",
-        d.id, d.path, sink_snippet, source_snippet, func_ctx
+        d.id, path, sink_snippet, source_snippet, func_ctx
     );
     blake3::hash(input.as_bytes()).to_hex().to_string()
 }
@@ -598,15 +811,16 @@ pub fn compute_fingerprint(d: &Diag) -> String {
 /// Overlay triage states from the database onto a slice of FindingViews.
 ///
 /// For each finding, first checks for an explicit triage state by fingerprint.
-/// If none, checks suppression rules in order: fingerprint → rule → rule_in_file → file.
+/// Advisories check site-specific rules before broader rules. Other findings
+/// use the first matching suppression rule in the stored order.
 pub fn overlay_triage_states(
     views: &mut [FindingView],
     triage_map: &std::collections::HashMap<String, (String, String, String)>,
-    suppression_rules: &[crate::database::index::SuppressionRule],
+    suppression_rules: &[SuppressionRule],
 ) {
     for view in views {
-        if let Some((status, note)) = triage_override(
-            &view.fingerprint,
+        if let Some((status, note, _)) = triage_override(
+            &TriageKeys::for_view(view),
             &view.rule_id,
             &view.path,
             triage_map,
@@ -619,20 +833,35 @@ pub fn overlay_triage_states(
     }
 }
 
+fn fingerprint_suppression<'a>(
+    key: &str,
+    rules: &'a [SuppressionRule],
+) -> Option<&'a SuppressionRule> {
+    rules
+        .iter()
+        .find(|rule| rule.suppress_by == "fingerprint" && rule.match_value == key)
+}
+
 pub(crate) fn triage_override<'a>(
-    fingerprint: &str,
+    keys: &TriageKeys,
     rule_id: &str,
     path: &str,
     triage_map: &'a std::collections::HashMap<String, (String, String, String)>,
-    rules: &'a [crate::database::index::SuppressionRule],
-) -> Option<(&'a str, &'a str)> {
-    if let Some((state, note, _)) = triage_map.get(fingerprint) {
-        return Some((state, note));
+    rules: &'a [SuppressionRule],
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let advisory = crate::advisory::is_domain_rule(rule_id);
+    for key in keys.iter() {
+        if let Some((state, note, _)) = triage_map.get(key) {
+            return Some((state, note, "fingerprint"));
+        }
+        if advisory && let Some(rule) = fingerprint_suppression(key, rules) {
+            return Some((&rule.state, &rule.note, "fingerprint"));
+        }
     }
     rules
         .iter()
         .find(|rule| match rule.suppress_by.as_str() {
-            "fingerprint" => fingerprint == rule.match_value,
+            "fingerprint" => !advisory && keys.primary == rule.match_value,
             "rule" => rule_id == rule.match_value,
             "rule_in_file" => {
                 rule.match_value
@@ -643,51 +872,32 @@ pub(crate) fn triage_override<'a>(
             "file" => path == rule.match_value,
             _ => false,
         })
-        .map(|rule| (rule.state.as_str(), rule.note.as_str()))
+        .map(|rule| {
+            (
+                rule.state.as_str(),
+                rule.note.as_str(),
+                rule.suppress_by.as_str(),
+            )
+        })
 }
 
-/// Compute a portable fingerprint using a path relative to scan_root.
-///
-/// This fingerprint is stable across machines because it strips the absolute
-/// path prefix. Used for `.nyx/triage.json` sync files that get committed to git.
-pub fn compute_portable_fingerprint(d: &Diag, scan_root: &Path) -> String {
-    let rel_path = d
-        .path
-        .strip_prefix(scan_root.to_string_lossy().as_ref())
-        .unwrap_or(&d.path)
-        .trim_start_matches('/');
-    let sink_snippet = d
-        .evidence
-        .as_ref()
-        .and_then(|e| e.sink.as_ref())
-        .and_then(|s| s.snippet.as_deref())
-        .unwrap_or("");
-    let source_snippet = d
-        .evidence
-        .as_ref()
-        .and_then(|e| e.source.as_ref())
-        .and_then(|s| s.snippet.as_deref())
-        .unwrap_or("");
-    let func_ctx = d
-        .evidence
-        .as_ref()
-        .and_then(|e| e.flow_steps.iter().find_map(|s| s.function.as_deref()))
-        .unwrap_or("");
-    let input = format!(
-        "{}\0{}\0{}\0{}\0{}",
-        d.id, rel_path, sink_snippet, source_snippet, func_ctx
-    );
-    blake3::hash(input.as_bytes()).to_hex().to_string()
+/// Server jobs append automatic advisories after verification, so existing
+/// finding indices remain valid in both live and persisted snapshots.
+#[cfg(feature = "serve")]
+pub(crate) fn split_snapshot(snapshot: &[Diag]) -> (&[Diag], &[Diag]) {
+    snapshot.split_at(snapshot.partition_point(|d| d.category != FindingCategory::Performance))
 }
 
 /// Build a summary from a slice of findings.
 pub fn summarize_findings(findings: &[Diag]) -> FindingSummary {
-    let mut summary = FindingSummary {
-        total: findings.len(),
-        ..Default::default()
-    };
+    let mut summary = FindingSummary::default();
 
     for d in findings {
+        if d.category == FindingCategory::Performance {
+            summary.performance_count += 1;
+            continue;
+        }
+        summary.total += 1;
         let sev_key = d.severity.as_db_str().to_string();
         *summary.by_severity.entry(sev_key).or_insert(0) += 1;
         *summary
@@ -710,6 +920,8 @@ pub struct OverviewResponse {
     pub previous_scan_id: Option<String>,
     pub state: String,
     pub total_findings: usize,
+    pub performance_count: usize,
+    pub open_performance_count: usize,
     pub new_since_last: usize,
     pub fixed_since_last: usize,
     pub high_confidence_rate: f64,
@@ -936,6 +1148,7 @@ pub struct ScanSummary {
     pub started_at: Option<String>,
     pub duration_secs: Option<f64>,
     pub finding_count: Option<i64>,
+    pub performance_count: Option<i64>,
     #[serde(skip)]
     pub files_scanned: u64,
     #[serde(skip)]

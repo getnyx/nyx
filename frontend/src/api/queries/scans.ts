@@ -28,6 +28,7 @@ export interface ScanFindingsParams {
   per_page?: number;
   severity?: string;
   category?: string;
+  advisory_domain?: string;
   search?: string;
 }
 

@@ -1,5 +1,10 @@
 import { Fragment, useState, type ReactNode } from 'react';
-import { Navigate, useLocation, useParams } from 'react-router-dom';
+import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
+import {
+  domainName,
+  measuredRegression,
+  savedReportName,
+} from '../utils/advisory';
 import { findingPath, useFinding } from '../api/queries/findings';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { highlightSyntax } from '../utils/syntaxHighlight';
@@ -10,6 +15,7 @@ import { CopyMarkdownButton } from '../components/CopyMarkdownButton';
 import { FindingHistory } from '../components/data-display/FindingHistory';
 import { VerdictBadge } from '../components/VerdictBadge';
 import { StatusControl } from '../components/data-display/StatusControl';
+import { PerformanceEvidence } from '../components/data-display/PerformanceEvidence';
 import { RecordedEvidence } from '../components/data-display/RecordedEvidence';
 import { FindingLink } from '../components/ui/FindingLink';
 import {
@@ -167,7 +173,7 @@ function AnalysisDetails({
   const ev = f.evidence;
   const dynamic = ev?.dynamic_verdict ?? f.dynamic_verdict;
   const metadata: [string, ReactNode][] = [
-    ['Rule', <code>{f.rule_id}</code>],
+    ['Rule', !f.advisory_domain ? <code>{f.rule_id}</code> : null],
     ['Category', f.category],
     ['Language', f.language],
     ['Static confidence', f.confidence],
@@ -177,7 +183,9 @@ function AnalysisDetails({
       'Runtime verification',
       dynamic ? (
         <DynamicVerdictSection verdict={dynamic} />
-      ) : (
+      ) : f.advisory_domain ||
+        f.category === 'Performance' ||
+        f.rule_id.startsWith('perf.') ? null : (
         'No recorded result'
       ),
     ],
@@ -216,20 +224,21 @@ function AnalysisDetails({
               </Fragment>
             )),
           )}
-          {f.labels
-            ?.filter(
-              ([name]) =>
-                !(
-                  (name.toLowerCase() === 'source' && ev?.source) ||
-                  (name.toLowerCase() === 'sink' && ev?.sink)
-                ),
-            )
-            .map(([name, value], i) => (
-              <Fragment key={i}>
-                <dt>{name}</dt>
-                <dd>{value}</dd>
-              </Fragment>
-            ))}
+          {!f.advisory_domain &&
+            f.labels
+              ?.filter(
+                ([name]) =>
+                  !(
+                    (name.toLowerCase() === 'source' && ev?.source) ||
+                    (name.toLowerCase() === 'sink' && ev?.sink)
+                  ),
+              )
+              .map(([name, value], i) => (
+                <Fragment key={i}>
+                  <dt>{name}</dt>
+                  <dd>{value}</dd>
+                </Fragment>
+              ))}
         </dl>
         {!!ev?.confidence_limiters?.length && (
           <>
@@ -285,8 +294,15 @@ function AnalysisDetails({
 
 function FindingReport({ finding: f }: { finding: FindingView }) {
   const [location, setLocation] = useState<SourceLocation | null>(null);
-  const preview = previewForFinding(f);
+  const origin = f.lock_origin_line;
+  const report = savedReportName(f.path);
+  const preview = !report && previewForFinding(f);
   const fix = findingRemediation(f);
+  const labels = f.advisory_domain ? (f.labels ?? []) : [];
+  const facts = labels.filter(([name]) => name !== 'Review');
+  const reviews = labels.filter(
+    ([name, value]) => name === 'Review' && value !== fix,
+  );
   const title = findingTitle(f);
   const message = f.message?.trim() || f.evidence?.explanation?.trim();
   const rest = message?.startsWith(title + '\n')
@@ -296,13 +312,31 @@ function FindingReport({ finding: f }: { finding: FindingView }) {
   return (
     <article className="detail-panel finding-detail page-shell">
       <header className="finding-review-header">
+        {f.advisory_domain && (
+          <div className="finding-advisory-meta">
+            {domainName(f.advisory_domain)}
+            {report && <span>{report}</span>}
+            <Link
+              to={`/rules/${encodeURIComponent(f.rule_id)}?advisory_domain=${encodeURIComponent(f.advisory_domain)}`}
+            >
+              <code>{f.rule_id}</code>
+            </Link>
+          </div>
+        )}
         <div className="finding-review-title">
           <span
             className={`severity-pill severity-pill-${f.severity.toLowerCase()}`}
           >
             {f.severity}
           </span>
-          <h1>{title}</h1>
+          <h1
+            data-finding-rule={f.rule_id}
+            className={
+              measuredRegression(f.rule_id) ? 'measured-regression' : undefined
+            }
+          >
+            {title}
+          </h1>
           <CopyMarkdownButton
             iconOnly
             title="Copy as markdown"
@@ -313,7 +347,7 @@ function FindingReport({ finding: f }: { finding: FindingView }) {
           type="button"
           className="finding-location-link"
           disabled={!path || f.line < 1}
-          title="Open source"
+          title={report ? 'Open saved report' : 'Open source'}
           onClick={() => setLocation(f)}
         >
           {path}:{f.line}:{f.col}
@@ -322,10 +356,67 @@ function FindingReport({ finding: f }: { finding: FindingView }) {
         <StatusControl finding={f} />
       </header>
 
+      {(facts.length > 0 || !!origin) && (
+        <section className="finding-record" aria-labelledby="advisory-evidence">
+          <div className="finding-record-heading">
+            <h2 id="advisory-evidence">
+              {origin ? 'Lock lifetime' : 'Advisory evidence'}
+            </h2>
+            {f.confidence && <span>{f.confidence} confidence</span>}
+          </div>
+          <dl className="finding-facts finding-disclosure-body">
+            {!!origin && (
+              <>
+                <dt>Guard origin</dt>
+                <dd>
+                  <button
+                    type="button"
+                    className="finding-location-link"
+                    onClick={() =>
+                      setLocation({
+                        path: f.path,
+                        line: origin,
+                        col: 1,
+                      })
+                    }
+                  >
+                    {path}:{origin}
+                  </button>
+                </dd>
+                <dt>Await</dt>
+                <dd>
+                  <button
+                    type="button"
+                    className="finding-location-link"
+                    onClick={() => setLocation(f)}
+                  >
+                    {path}:{f.line}:{f.col}
+                  </button>
+                </dd>
+              </>
+            )}
+            {facts.map(([name, value], i) => (
+              <Fragment key={i}>
+                <dt>{name}</dt>
+                <dd>{value}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        </section>
+      )}
+      <PerformanceEvidence finding={f} onOpenLocation={setLocation} />
       <RecordedEvidence finding={f} onOpenLocation={setLocation} />
+      {reviews.length > 0 && (
+        <section className="finding-fix">
+          <h2>What to review</h2>
+          {reviews.map(([, review], i) => (
+            <p key={i}>{review}</p>
+          ))}
+        </section>
+      )}
       {fix && (
         <section className="finding-fix">
-          <h2>How to fix</h2>
+          <h2>{f.evidence?.performance ? 'Suggested change' : 'How to fix'}</h2>
           <p>{fix}</p>
         </section>
       )}

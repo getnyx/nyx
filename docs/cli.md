@@ -52,6 +52,22 @@ Set `NYX_INCREMENTAL_VERIFY=1` to re-analyse reused files anyway and log any dif
 
 **Deprecated aliases**: `--no-index` (use `--index off`), `--rebuild-index` (use `--index rebuild`).
 
+### Advisory scans
+
+| Flag | Default | Inputs |
+|------|---------|--------|
+| `--database` | off | [Database review](features/advisory-scans.md#database) across all ten languages, SQL files, PostgreSQL migrations, saved query plans and workloads |
+| `--infrastructure` | off | Terraform `.tf` source and saved `*.tfplan.json` plans, Kubernetes manifests, Dockerfiles, GitHub Actions workflows, and saved `*.aws-utilization.json` and `*.aws-transfer.json` captures |
+| `--performance` | automatic | Expand high-confidence source checks to a full performance review, including saved Cargo reports and [CPU profiles](#nyx-cpu-profile) |
+| `--no-performance` | off | Skip performance checks and report imports, even with `--all-domains` |
+| `--apis` | off | Saved `*.openapi-review.json` contract comparisons with optional consumer cases |
+| `--all-domains` | off | Enable all advisory domains |
+
+Use `nyx scan . --explain-engine` to see the resolved mode. Choose one of
+`--performance` or `--no-performance` to override the configured mode.
+`--all` changes output visibility only. See [advisory scans](features/advisory-scans.md)
+for rule coverage and artifact formats.
+
 ### Output
 
 | Flag | Default | Description |
@@ -206,7 +222,7 @@ Default builds include the `dynamic` feature. Builds compiled without it run sta
 | `--baseline-write <FILE>` | *(none)* | After scanning, write a stripped baseline (only `stable_hash`, `dynamic_verdict`, `severity`, `path`, `rule_id`). Paths can include the absolute checkout location |
 | `--gate <GATE>` | *(none)* | CI gate to enforce when `--baseline` is active. `no-new-confirmed` exits 2 on any new Confirmed finding; `resolve-all-confirmed` exits 2 if any baseline-Confirmed finding is not fully resolved |
 
-To use a full JSON report, extract the array with `jq '.findings' report.json > findings.json` and pass `--baseline findings.json`. Use the same checkout path for both scans. The baseline hash includes the reported file path, rule ID, location, and sink capabilities.
+To use a full JSON report, extract the array with `jq '.findings' report.json > findings.json` and pass `--baseline findings.json`. Use the same checkout path for both scans. Baselines use the advisory site identity when available. Other findings retain the file path, rule, location, and sink capabilities in their identity. `--fail-on` checks active findings before report limits. A baseline holds the findings left after report limits, so write and compare baselines with the same limits. Regenerate older stripped baselines for advisory rules that now use site identities, or compare against an older full JSON report that includes those identities.
 
 ```bash
 nyx scan . --no-verify --include-quality --baseline-write baseline.json
@@ -254,6 +270,26 @@ nyx scan . --include-quality --show-instances rs.quality.unwrap
 # Allow more LOW findings
 nyx scan . --max-low 50 --max-low-per-file 5
 ```
+
+---
+
+## `nyx cpu-profile`
+
+Bind existing CPU samples to a source tree. This command writes a manifest
+to standard output. Save it as `*.nyx-cpu.json` under the scan root for
+[full performance review](features/advisory-scans.md#measured-cpu-profiles).
+
+```bash
+nyx cpu-profile <PROFILE.speedscope.json> --workload <LABEL> [OPTIONS]
+```
+
+| Option | Meaning |
+|---|---|
+| `--root <DIR>` | Source tree used for capture. Defaults to the current directory. File arguments are relative to this root. |
+| `--workload <LABEL>` | Required identifier for the fixed inputs and amount of work |
+| `--repeat <FILE>` | Another independent sampled capture of this workload. Supply once per additional run, up to 12 runs in total. |
+| `--environment <LABEL>` | Machine, runtime, build and profiler settings. Required for a comparison on both versions. |
+| `--before <FILE>` | Earlier manifest with matching workload and environment. Keep its referenced captures available. |
 
 ---
 
@@ -452,7 +488,7 @@ Add a terminator function (e.g. `process.exit`). Written to `nyx.local`.
 
 ## `nyx rules`
 
-Browse the built-in rule registry from the terminal. Same dataset the dashboard's Rules page reads from: cap-class entries (one per `Cap` with a canonical rule id), per-language label rules (sink / source / sanitizer), gated sinks, and custom rules from your config. The text report shows the exact IDs used by `analysis.disabled_rules`.
+Browse the built-in rule registry from the terminal. Same dataset the dashboard's Rules page reads from: cap-class entries (one per `Cap` with a canonical rule id), per-language label rules (sink / source / sanitizer), gated sinks, advisory rules, and custom rules from your config. The text report shows the exact IDs used by `analysis.disabled_rules`.
 
 ### `nyx rules list`
 
@@ -463,9 +499,9 @@ nyx rules list [--lang <SLUG>] [--kind <KIND>] [--class-only|--no-class] [--json
 | Flag | Values |
 |------|--------|
 | `--lang` | Language slug (`javascript`, `typescript`, `python`, `java`, `php`, `go`, `ruby`, `rust`, `c`, `cpp`). Cap-class entries (`language = "all"`) still surface alongside any language filter unless `--no-class` is set. |
-| `--kind` | `class` (cap-class entry), `source`, `sink`, `sanitizer` |
+| `--kind` | `class` (cap-class entry), `source`, `sink`, `sanitizer`, `advisory` |
 | `--class-only` | Show only the cap-class registry entries, suppressing per-language label rules and gated sinks. |
-| `--no-class` | Suppress cap-class registry entries, show only per-language label rules and gated sinks. Conflicts with `--class-only`. |
+| `--no-class` | Suppress cap-class registry entries. Conflicts with `--class-only`. |
 | `--json` | Emit JSON instead of the human-readable table. Returns an array of rule records. Finding counts and suppression rates are available through the browser API. |
 
 <p align="center"><img src="assets/screenshots/docs/cli-rules-list.png" alt="Nyx lists two C sanitizer rules with full IDs and matchers. The rule c.sanitizer.e0e384b5 matches atoi, atol, strtol, and strtoul." width="900"/></p>

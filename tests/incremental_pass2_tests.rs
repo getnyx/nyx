@@ -147,6 +147,102 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
+fn failed_prebuilt_issue_flush_retries_before_reusing_units() {
+    let _g = lock();
+    let p = Project::empty();
+    // Fail after 64 successful inserts to exercise rollback across many files.
+    for n in 0..65 {
+        p.write(
+            &format!("worker_{n}.py"),
+            &format!("import time\nasync def wait_{n}():\n    time.sleep(1)\n"),
+        );
+    }
+    let cfg = test_config(AnalysisMode::Full);
+    nyx_scanner::commands::index::build_index("incr", &p.root, &p.db, &cfg, false).unwrap();
+    let pool = Indexer::init(&p.db).unwrap();
+    let conn = rusqlite::Connection::open(&p.db).unwrap();
+    let count = || {
+        conn.query_row("SELECT count(*) FROM issues", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 65);
+    conn.execute_batch(
+        "DELETE FROM issues;
+         CREATE TRIGGER fail_last BEFORE INSERT ON issues
+         WHEN (SELECT count(*) FROM issues) = 64
+         BEGIN SELECT RAISE(ABORT, 'failed final flush'); END;",
+    )
+    .unwrap();
+    let error = scan_with_index_parallel("incr", Arc::clone(&pool), &cfg, false, &p.root)
+        .expect_err("the final insert must fail");
+    assert!(error.to_string().contains("failed final flush"), "{error}");
+    assert_eq!(count(), 0);
+    conn.execute_batch(
+        "DROP TRIGGER fail_last;
+         CREATE TRIGGER fail_units BEFORE INSERT ON pass2_units
+         BEGIN SELECT RAISE(ABORT, 'failed unit publication'); END;",
+    )
+    .unwrap();
+    let error = scan_with_index_parallel("incr", Arc::clone(&pool), &cfg, false, &p.root)
+        .expect_err("publishing fresh units must fail");
+    assert!(
+        error.to_string().contains("failed unit publication"),
+        "{error}"
+    );
+    assert_eq!(count(), 0, "issue rows must roll back with their units");
+    conn.execute_batch("DROP TRIGGER fail_units").unwrap();
+    let (diags, retry) = p.indexed(false);
+    assert_eq!(retry.units_reused, 0);
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|d| d.is_automatic_performance())
+            .count(),
+        65
+    );
+    assert_eq!(count(), 65);
+    let (_, replay) = p.indexed(true);
+    assert_eq!(replay.units_reused, retry.units_analysed);
+    assert_eq!(replay.verify_mismatches, 0);
+}
+
+#[test]
+fn deleting_a_new_file_after_a_failed_scan_prunes_its_definitions() {
+    let _g = lock();
+    let p = Project::empty();
+    p.write("existing.py", "def existing():\n    return 1\n");
+    p.indexed(false);
+    p.write(
+        "worker.py",
+        "import time\nasync def pause():\n    time.sleep(1)\n",
+    );
+    let cfg = test_config(AnalysisMode::Full);
+    let pool = Indexer::init(&p.db).unwrap();
+    let conn = rusqlite::Connection::open(&p.db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_issue BEFORE INSERT ON issues
+         BEGIN SELECT RAISE(ABORT, 'failed worker'); END;",
+    )
+    .unwrap();
+    let error = scan_with_index_parallel("incr", pool, &cfg, false, &p.root)
+        .expect_err("saving the new worker must fail");
+    assert!(error.to_string().contains("failed worker"), "{error}");
+    let count = || {
+        conn.query_row(
+            "SELECT count(*) FROM function_summaries WHERE project = 'incr' AND file_path = ?",
+            [p.root.join("worker.py").to_string_lossy()],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert!(count() > 0, "pass 1 saved definitions before the failure");
+    conn.execute_batch("DROP TRIGGER fail_issue").unwrap();
+    p.remove("worker.py");
+    p.step("deleted worker after interrupted scan");
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn unchanged_rescan_reuses_every_unit() {
     let _g = lock();
     for fixture in [

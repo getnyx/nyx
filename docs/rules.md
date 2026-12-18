@@ -245,7 +245,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rb.ssrf.open_uri` | Medium | A | High |
 | `rb.crypto.md5` | Low | A | Medium |
 
-### Rust: 18 patterns
+### Rust: 21 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -259,8 +259,11 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rs.memory.raw_extent` | High | A | High |
 | `rs.memory.transmute` | High | A | High |
 | `rs.memory.uninit` | High | A | High |
+| `rs.crypto.weak_cipher` | Medium | A | High |
 | `rs.quality.unsafe_block` | Medium | A | High |
 | `rs.quality.unsafe_fn` | Medium | A | High |
+| `rs.config.insecure_cookie_secure` | Low | A | High |
+| `rs.crypto.insecure_random` | Low | A | Medium |
 | `rs.memory.mem_forget` | Low | A | High |
 | `rs.memory.narrow_cast` | Low | A | Medium |
 | `rs.quality.expect` | Low | A | High |

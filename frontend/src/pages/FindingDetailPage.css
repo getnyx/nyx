@@ -1,3 +1,16 @@
+.finding-advisory-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  align-items: baseline;
+  margin-bottom: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.finding-advisory-meta code {
+  font-size: var(--text-xs);
+}
 .finding-review-title {
   display: flex;
   align-items: baseline;
@@ -164,6 +177,7 @@
 .finding-diagnostic {
   font-size: var(--text-sm);
   line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 .finding-disclosure {
   margin: 8px 0;

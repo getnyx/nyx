@@ -12,11 +12,23 @@ fn clear_and_vacuum_reset_tables() {
     let pool = index::Indexer::init(&db).unwrap();
     let idx = index::Indexer::from_pool("proj", &pool).unwrap();
     idx.upsert_file(&f).unwrap();
+    idx.store_project_analysis("postgres", b"fingerprint", b"findings")
+        .unwrap();
 
     assert!(!idx.get_files("proj").unwrap().is_empty());
+    assert_eq!(
+        idx.load_project_analysis("postgres", b"fingerprint")
+            .unwrap(),
+        Some(b"findings".to_vec())
+    );
     idx.clear().unwrap();
     idx.vacuum().unwrap();
     assert!(idx.get_files("proj").unwrap().is_empty());
+    assert!(
+        idx.load_project_analysis("postgres", b"fingerprint")
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Helper: insert a fake summary + SSA summary + file row for a project.

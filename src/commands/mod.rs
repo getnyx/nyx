@@ -22,7 +22,7 @@ pub mod surface;
 use crate::cli::{Commands, EngineProfile, IndexMode, ScanMode};
 use crate::errors::NyxResult;
 use crate::patterns::{Severity, SeverityFilter};
-use crate::utils::config::{AnalysisMode, Config, ModelGapReport};
+use crate::utils::config::{AnalysisMode, Config, ModelGapReport, PerformanceMode};
 use std::path::Path;
 
 const MODEL_GAPS_BASELINE_CONFLICT: &str =
@@ -62,6 +62,7 @@ pub fn handle_command(
     };
 
     match command {
+        Commands::CpuProfile(opts) => crate::performance::capture_manifest(opts, config)?,
         Commands::Scan {
             path,
             config_file,
@@ -86,6 +87,12 @@ pub fn handle_command(
             show_suppressed,
             show_all,
             include_quality,
+            database,
+            infrastructure,
+            performance,
+            no_performance,
+            apis,
+            all_domains,
             max_low,
             max_low_per_file,
             max_low_per_rule,
@@ -280,6 +287,14 @@ pub fn handle_command(
             if include_quality {
                 config.output.include_quality = true;
             }
+            config.advisory.database |= database || all_domains;
+            config.advisory.infrastructure |= infrastructure || all_domains;
+            if no_performance {
+                config.advisory.performance = PerformanceMode::Off;
+            } else if performance || all_domains {
+                config.advisory.performance = PerformanceMode::Full;
+            }
+            config.advisory.apis |= apis || all_domains;
             if let Some(value) = max_low {
                 config.output.max_low = value;
             }
@@ -704,7 +719,7 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     let row_plain = |label: &str, value: &str| {
         println!("    {:<24} {}", format!("{label}:"), value);
     };
-    let row_num = |label: &str, value: String, flags: &str| {
+    let row_value = |label: &str, value: String, flags: &str| {
         println!("    {:<24} {:<10} {}", format!("{label}:"), value, flags);
     };
     let section = |title: &str| {
@@ -726,6 +741,100 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     row_plain("Taint (SSA)", &onoff(pipeline_on));
     row_plain("State analysis", &onoff(scanner.enable_state_analysis));
     row_plain("Auth analysis", &onoff(scanner.enable_auth_analysis));
+    row_flag("Database review", config.advisory.database, "--database");
+    row_flag(
+        "Infrastructure review",
+        config.advisory.infrastructure,
+        "--infrastructure",
+    );
+    let performance = config.advisory.performance;
+    row_value(
+        "Performance review",
+        performance.as_str().into(),
+        "--performance / --no-performance",
+    );
+    let show_checks = |label: &str, mut checks: Vec<&str>| {
+        checks.retain(|&id| !config.analysis.disabled_rules.iter().any(|rule| rule == id));
+        if checks.is_empty() {
+            row_plain(label, "none (all disabled)");
+        } else {
+            row_plain(label, &checks.join(", "));
+        }
+    };
+    if config.advisory.database {
+        if Severity::Low <= scanner.min_severity {
+            row_plain(
+                "SQL queries",
+                "Pagination and random ordering in .sql files",
+            );
+            row_plain("Saved query plans", "PostgreSQL, MySQL and SQLite");
+            row_plain(
+                "MySQL optimizer",
+                "Saved plan comparisons and EXPLAIN ANALYZE timings",
+            );
+        }
+        if pipeline_on && Severity::Low <= scanner.min_severity {
+            show_checks(
+                "Per-item database reads",
+                crate::advisory::cfg_database_rule_ids()
+                    .chain(["perf.django.query_in_loop"])
+                    .collect(),
+            );
+        } else if Severity::Low <= scanner.min_severity {
+            show_checks("Per-item database reads", vec!["perf.django.query_in_loop"]);
+        }
+    }
+    if performance == PerformanceMode::Full {
+        row_plain(
+            "Sampled CPU profiles",
+            if pipeline_on {
+                "*.nyx-cpu.json with verified source and profile digests"
+            } else {
+                "off (requires --mode full, cfg or taint)"
+            },
+        );
+    }
+    match performance {
+        PerformanceMode::Off => {}
+        _ if Severity::Low > scanner.min_severity => {
+            row_plain("Performance checks", "none (LOW excluded by scanner)");
+        }
+        PerformanceMode::Auto => show_checks(
+            "Performance checks",
+            crate::advisory::automatic_rule_ids().collect(),
+        ),
+        PerformanceMode::Full if !pipeline_on => {
+            row_plain(
+                "Performance checks",
+                "enabled AST checks and saved Cargo reports",
+            );
+            row_plain("Repeated work", "off (requires --mode full, cfg or taint)");
+        }
+        PerformanceMode::Full => {
+            row_plain(
+                "Performance checks",
+                "all enabled source checks and saved Cargo reports",
+            );
+            for (lang, label) in [
+                ("python", "Python repeated work"),
+                ("rust", "Rust repeated work"),
+                ("javascript", "JavaScript repeated work"),
+                ("typescript", "TypeScript repeated work"),
+                ("go", "Go repeated work"),
+                ("java", "Java repeated work"),
+                ("php", "PHP repeated work"),
+                ("ruby", "Ruby repeated work"),
+                ("c", "C repeated work (preview)"),
+                ("cpp", "C++ repeated work (preview)"),
+            ] {
+                show_checks(
+                    label,
+                    crate::advisory::cfg_performance_rule_ids(lang).collect(),
+                );
+            }
+        }
+    }
+    row_flag("API review", config.advisory.apis, "--apis");
 
     section("Engine toggles");
     row_flag(
@@ -758,7 +867,7 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         engine.backwards_analysis,
         "--backwards-analysis / NYX_BACKWARDS",
     );
-    row_num(
+    row_value(
         "Environment reads",
         engine.env_sources.as_str().to_string(),
         "--env-sources / NYX_ENV_SOURCES (operator or attacker)",
@@ -784,22 +893,22 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     row_flag("SMT (Z3)", engine.symex.smt && smt_compiled, smt_note);
 
     section("Limits");
-    row_num(
+    row_value(
         "Parse timeout",
         format!("{} ms", engine.parse_timeout_ms),
         "--parse-timeout-ms / NYX_PARSE_TIMEOUT_MS (0 disables)",
     );
-    row_num(
+    row_value(
         "Max taint origins",
         engine.max_origins.to_string(),
         "--max-origins / NYX_MAX_ORIGINS (per-lattice-value cap)",
     );
-    row_num(
+    row_value(
         "Max worklist iterations",
         engine.max_worklist_iterations.to_string(),
         "analysis.engine.max_worklist_iterations",
     );
-    row_num(
+    row_value(
         "Max points-to set",
         engine.max_pointsto.to_string(),
         "--max-pointsto / NYX_MAX_POINTSTO (per-variable heap cap)",

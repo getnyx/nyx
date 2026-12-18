@@ -73,6 +73,13 @@
   font: 0.76rem/1.4 var(--font-mono);
   overflow-wrap: anywhere;
 }
+.finding-domain {
+  font-family: var(--font);
+}
+a.measured-regression,
+.finding-review-title .measured-regression {
+  color: var(--sev-high);
+}
 .finding-confidence,
 .finding-no-verdict {
   color: var(--text-secondary);

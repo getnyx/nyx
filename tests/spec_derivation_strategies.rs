@@ -209,6 +209,7 @@ mod spec_strategies {
             tainted_sink_params: vec![1],
             param_to_sink: vec![],
             callees: vec![],
+            postgres_queries: vec![],
             container: String::new(),
             disambig: None,
             kind: Default::default(),
@@ -217,7 +218,7 @@ mod spec_strategies {
             rust_wildcards: None,
             hierarchy_edges: vec![],
             entry_kind: None,
-            param_lifetimes: None,
+            ..Default::default()
         };
         let spec = derive_from_func_summary(&diag, diag.evidence.as_ref().unwrap(), Some(&summary))
             .expect("summary strategy must succeed");

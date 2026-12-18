@@ -9,7 +9,7 @@
 //! only `stable_hash`, `dynamic_verdict`, `severity`, `path`, and `rule_id`.
 //! No source code is included.
 
-use crate::commands::scan::Diag;
+use crate::commands::scan::{Diag, advisory_stable_hash, is_inactive_for_cli};
 use crate::evidence::VerifyStatus;
 use crate::fmt::console_path;
 use console::Style;
@@ -105,23 +105,27 @@ pub fn load_baseline(path: &Path) -> crate::errors::NyxResult<Vec<BaselineEntry>
     }
 
     // Fall back to full Diag list.
-    let diags: Vec<Diag> = serde_json::from_str(&content).map_err(|e| {
+    let mut diags: Vec<Diag> = serde_json::from_str(&content).map_err(|e| {
         crate::errors::NyxError::Msg(format!(
             "baseline {}: not a valid BaselineEntry list or Diag list: {e}",
             path.display()
         ))
     })?;
+    for d in diags.iter_mut().filter(|d| d.stable_hash != 0) {
+        if let Some(site_hash) = advisory_stable_hash(d) {
+            d.stable_hash = site_hash;
+        }
+    }
     Ok(diags_to_baseline_entries(&diags))
 }
 
 /// Convert `Diag` values to `BaselineEntry` values.
 ///
-/// Only findings with a non-zero `stable_hash` are included; findings without
-/// a hash cannot be joined across scans.
+/// Includes active findings with a non-zero `stable_hash`.
 pub fn diags_to_baseline_entries(diags: &[Diag]) -> Vec<BaselineEntry> {
     diags
         .iter()
-        .filter(|d| d.stable_hash != 0)
+        .filter(|d| is_baseline_finding(d))
         .map(|d| BaselineEntry {
             stable_hash: d.stable_hash,
             dynamic_verdict: d
@@ -134,6 +138,10 @@ pub fn diags_to_baseline_entries(diags: &[Diag]) -> Vec<BaselineEntry> {
             rule_id: d.id.clone(),
         })
         .collect()
+}
+
+fn is_baseline_finding(d: &Diag) -> bool {
+    d.stable_hash != 0 && !d.is_automatic_performance() && !is_inactive_for_cli(d)
 }
 
 /// Write a stripped baseline JSON to `path`.
@@ -222,11 +230,13 @@ fn classify_transition(
 /// Compute a verdict diff between a loaded baseline and the current findings.
 pub fn compute_verdict_diff(baseline: &[BaselineEntry], current: &[Diag]) -> VerdictDiff {
     // Build lookup maps keyed by stable_hash.
-    let baseline_map: HashMap<u64, &BaselineEntry> =
-        baseline.iter().map(|e| (e.stable_hash, e)).collect();
+    let baseline_map: HashMap<u64, &BaselineEntry> = baseline
+        .iter()
+        .map(|entry| (entry.stable_hash, entry))
+        .collect();
     let current_map: HashMap<u64, &Diag> = current
         .iter()
-        .filter(|d| d.stable_hash != 0)
+        .filter(|d| is_baseline_finding(d))
         .map(|d| (d.stable_hash, d))
         .collect();
 
@@ -297,6 +307,8 @@ pub fn compute_verdict_diff(baseline: &[BaselineEntry], current: &[Diag]) -> Ver
             .cmp(&order(b.transition))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.stable_hash.cmp(&b.stable_hash))
     });
 
     VerdictDiff { entries }
@@ -708,6 +720,55 @@ mod tests {
         let loaded = load_baseline(tmp.path()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].stable_hash, d.stable_hash);
+    }
+
+    #[test]
+    fn legacy_advisory_baselines_recover_only_known_site_identities() {
+        let mut first = make_diag("Dockerfile", 2, "docker.runtime.root_user");
+        first.finding_id = "stage/named/first".into();
+        let mut second = first.clone();
+        second.finding_id = "stage/named/second".into();
+        let legacy_hash = crate::commands::scan::location_stable_hash(&first);
+        assert_eq!(
+            legacy_hash,
+            crate::commands::scan::location_stable_hash(&second)
+        );
+        let mut old_first = first.clone();
+        let mut old_second = second.clone();
+        old_first.stable_hash = legacy_hash;
+        old_second.stable_hash = legacy_hash;
+        first.stable_hash = compute_stable_hash(&first);
+        second.stable_hash = compute_stable_hash(&second);
+
+        let stripped = diags_to_baseline_entries(std::slice::from_ref(&old_first));
+        let unique = compute_verdict_diff(&stripped, std::slice::from_ref(&first));
+        // A location-only record could belong to a different previously
+        // selected stage. Do not transfer its old finding identity.
+        assert_eq!(unique.entries.len(), 2);
+        assert_eq!(unique.entries[0].transition, Transition::Resolved);
+        assert_eq!(unique.entries[1].stable_hash, first.stable_hash);
+        assert_eq!(unique.entries[1].transition, Transition::New);
+
+        let ambiguous = compute_verdict_diff(&stripped, &[first.clone(), second]);
+        assert_eq!(ambiguous.entries.len(), 3);
+        assert_eq!(ambiguous.entries[0].transition, Transition::Resolved);
+        assert!(
+            ambiguous.entries[1..]
+                .iter()
+                .all(|e| e.transition == Transition::New)
+        );
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            serde_json::to_vec(&[old_first, old_second]).unwrap(),
+        )
+        .unwrap();
+        let hydrated = load_baseline(tmp.path()).unwrap();
+        let diff = compute_verdict_diff(&hydrated, &[first]);
+        assert_eq!(diff.entries.len(), 2);
+        assert_eq!(diff.entries[0].transition, Transition::Resolved);
+        assert_eq!(diff.entries[1].transition, Transition::Unchanged);
     }
 
     #[test]

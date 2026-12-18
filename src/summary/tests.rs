@@ -187,3 +187,83 @@ fn free_summary(
         sink_bits,
     )
 }
+
+#[test]
+fn performance_facts_survive_refinements_only_on_the_matching_key() {
+    let plain = make("work", 1, 0, 0);
+    let key = plain.func_key(None);
+    let extracted = FuncSummary {
+        performance: Some(std::sync::Arc::new(crate::performance::FunctionFacts {
+            incomplete: true,
+            ..Default::default()
+        })),
+        ..make("work", 0, 0, 2)
+    };
+    let sibling = FuncSummary {
+        disambig: Some(1),
+        ..plain.clone()
+    };
+    let sibling_key = sibling.func_key(None);
+    let mut global = merge_summaries([plain.clone(), sibling], None);
+    global.merge(merge_summaries([extracted.clone()], None));
+    global.insert(key.clone(), plain);
+
+    let merged = global.get(&key).unwrap();
+    assert_eq!(merged.performance, extracted.performance);
+    assert_eq!((merged.source_caps, merged.sink_caps), (1, 2));
+    assert!(global.get(&sibling_key).unwrap().performance.is_none());
+
+    let updated = FuncSummary {
+        performance: Some(std::sync::Arc::default()),
+        ..extracted
+    };
+    global.insert(key.clone(), updated);
+    assert_eq!(
+        global.get(&key).unwrap().performance,
+        Some(std::sync::Arc::default())
+    );
+}
+
+#[test]
+fn performance_facts_are_optional_and_versioned_in_both_cache_formats() {
+    let mut summary = make("work", 1, 0, 0);
+    let legacy = serde_json::to_value(&summary).unwrap();
+    assert!(legacy.get("performance").is_none());
+    let loaded: FuncSummary = serde_json::from_value(legacy).unwrap();
+    assert!(loaded.performance.is_none());
+
+    summary.performance = Some(std::sync::Arc::default());
+    let bytes = rmp_serde::to_vec_named(&summary).unwrap();
+    let replayed: FuncSummary = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(replayed.performance, summary.performance);
+
+    std::sync::Arc::make_mut(summary.performance.as_mut().unwrap()).version = 0;
+    let stale = serde_json::to_string(&summary).unwrap();
+    let loaded: FuncSummary = serde_json::from_str(&stale).unwrap();
+    assert!(loaded.performance.is_none());
+    assert_eq!(loaded.source_caps, 1);
+    let mut future = serde_json::to_value(&summary).unwrap();
+    future["performance"][6] = serde_json::json!({"future_variant": 17});
+    let bytes = rmp_serde::to_vec_named(&future).unwrap();
+    for loaded in [
+        serde_json::from_value::<FuncSummary>(future).unwrap(),
+        rmp_serde::from_slice::<FuncSummary>(&bytes).unwrap(),
+    ] {
+        assert!(loaded.performance.is_none());
+        assert_eq!(loaded.source_caps, 1);
+    }
+}
+
+#[test]
+fn performance_facts_do_not_turn_an_identical_refinement_into_a_cached_write() {
+    use crate::commands::incremental::GsOp;
+    let plain = make("work", 1, 0, 0);
+    let key = plain.func_key(None);
+    let mut first = plain.clone();
+    first.performance = Some(std::sync::Arc::default());
+    let global = merge_summaries([first.clone()], None);
+    assert!(GsOp::Func(key.clone(), plain).is_noop(&global));
+    assert!(!GsOp::Func(key.clone(), make("work", 3, 0, 0)).is_noop(&global));
+    std::sync::Arc::make_mut(first.performance.as_mut().unwrap()).incomplete = true;
+    assert!(!GsOp::Func(key, first).is_noop(&global));
+}

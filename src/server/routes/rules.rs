@@ -40,6 +40,7 @@ fn build_rule_list(config: &Config) -> Vec<RuleInfo> {
             let cap = cr.cap.to_cap();
             let enabled = !config.analysis.disabled_rules.contains(&id);
             rules.push(RuleInfo {
+                performance_tier: None,
                 required_setting: None,
                 id,
                 title,
@@ -65,8 +66,7 @@ fn build_rule_list(config: &Config) -> Vec<RuleInfo> {
 async fn list_rules(State(state): State<AppState>) -> Json<Vec<RuleListItem>> {
     let rules = build_rule_list(&state.config.read());
 
-    // Best-effort finding count: read latest findings from job manager
-    let findings = state.job_manager.latest_findings();
+    let findings = super::findings::load_latest_findings(&state);
     let finding_counts = compute_finding_counts(&rules, &findings);
 
     let items: Vec<RuleListItem> = rules
@@ -80,6 +80,8 @@ async fn list_rules(State(state): State<AppState>) -> Json<Vec<RuleListItem>> {
                 0.0
             };
             RuleListItem {
+                advisory_domain: crate::advisory::rule_domain(&r.id),
+                performance_tier: r.performance_tier,
                 required_setting: r.required_setting,
                 id: r.id,
                 title: r.title,
@@ -112,20 +114,23 @@ async fn get_rule(
         .find(|r| r.id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let findings = state.job_manager.latest_findings();
-    let examples = match_findings_for_rule(rule, &findings, 5);
-    let total = match_findings_for_rule(rule, &findings, usize::MAX).len();
-    let suppressed = examples
-        .iter()
-        .filter(|f| f.severity == crate::patterns::Severity::Low)
-        .count();
+    let findings = super::findings::load_latest_findings(&state);
+    Ok(Json(rule_detail_view(rule, &findings)))
+}
+
+fn rule_detail_view(rule: &RuleInfo, findings: &[crate::commands::scan::Diag]) -> RuleDetailView {
+    let examples = match_findings_for_rule(rule, findings, 5);
+    let (total, suppressed) = compute_finding_counts(std::slice::from_ref(rule), findings)[0];
     let rate = if total > 0 {
         suppressed as f64 / total as f64
     } else {
         0.0
     };
 
-    Ok(Json(RuleDetailView {
+    RuleDetailView {
+        advisory_domain: crate::advisory::rule_domain(&rule.id),
+        performance_tier: rule.performance_tier,
+        required_setting: rule.required_setting,
         id: rule.id.clone(),
         title: rule.title.clone(),
         language: rule.language.clone(),
@@ -140,7 +145,7 @@ async fn get_rule(
         finding_count: total,
         suppression_rate: rate,
         example_findings: examples,
-    }))
+    }
 }
 
 /// POST /api/rules/:id/toggle, enable/disable a rule.
@@ -253,10 +258,10 @@ fn compute_finding_counts(
             .unwrap_or("");
 
         for (i, rule) in rules.iter().enumerate() {
-            let matched = rule
-                .matchers
-                .iter()
-                .any(|m| sink_snippet.contains(m.as_str()) || source_snippet.contains(m.as_str()));
+            let matched = rule.id == d.id
+                || rule.matchers.iter().any(|m| {
+                    sink_snippet.contains(m.as_str()) || source_snippet.contains(m.as_str())
+                });
             if matched {
                 counts[i].0 += 1;
                 if d.suppressed {
@@ -294,10 +299,11 @@ fn match_findings_for_rule(
             .and_then(|s| s.snippet.as_deref())
             .unwrap_or("");
 
-        let matched = rule
-            .matchers
-            .iter()
-            .any(|m| sink_snippet.contains(m.as_str()) || source_snippet.contains(m.as_str()));
+        let matched = rule.id == d.id
+            || rule
+                .matchers
+                .iter()
+                .any(|m| sink_snippet.contains(m.as_str()) || source_snippet.contains(m.as_str()));
         if matched {
             out.push(RelatedFindingView {
                 message: d.message.clone(),
@@ -318,4 +324,45 @@ fn bad_request(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({ "error": msg })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_rule_list, rule_detail_view};
+    use crate::commands::scan::Diag;
+    use crate::patterns::Severity;
+    use crate::utils::config::Config;
+
+    #[test]
+    fn advisory_rule_details_count_actual_suppressions() {
+        let config = Config::default();
+        let rules = build_rule_list(&config);
+        let id = "postgres.plan.sort_spill";
+        let rule = rules.iter().find(|rule| rule.id == id).unwrap();
+        let finding = |id: &str, suppressed| Diag {
+            id: id.into(),
+            severity: Severity::Low,
+            suppressed,
+            ..Diag::default()
+        };
+        let findings = [
+            finding(id, false),
+            finding("postgres.plan.hash_batches", true),
+            finding(id, true),
+        ];
+
+        let detail = rule_detail_view(rule, &findings);
+        assert_eq!(detail.finding_count, 2);
+        assert_eq!(detail.suppression_rate, 0.5);
+        assert_eq!(
+            detail
+                .example_findings
+                .iter()
+                .map(|f| f.index)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+        let body = serde_json::to_value(detail).unwrap();
+        assert_eq!(body["required_setting"], "advisory.database");
+    }
 }

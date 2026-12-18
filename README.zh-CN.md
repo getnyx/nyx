@@ -24,6 +24,10 @@
 
 你也可以用自定义规则描述项目自己的函数。例如，如果项目封装了 HTML 转义函数，可以用规则告诉 Nyx，该函数的返回值已经过 HTML 输出所需的转义。[检测器指南](docs/detectors.md) · [自定义规则示例](docs/configuration.md#custom-rules-for-a-nodejs-project)
 
+## 性能检查
+
+Nyx 默认检查 Python 异步函数中的阻塞式休眠。建议单独列在 **Performance** 下，不影响 CI 的通过条件。使用 `nyx scan . --performance` 运行[完整检查](docs/features/advisory-scans.md#application-performance)，包括检查跨函数重复计算和 Rust 缓冲区复制，以及读取已保存的 Cargo 报告和 CPU 采样数据。使用 `--no-performance` 可跳过性能检查。
+
 ## 快速开始
 
 可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/getnyx/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)

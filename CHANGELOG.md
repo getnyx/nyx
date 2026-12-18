@@ -20,6 +20,19 @@ Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0
 - Flow descriptions name the original parameter when it passes through a project helper. Nyx also recognizes helpers that return a value sanitized for the reported operation. The debug panels display all 24 capability names. [#343](https://github.com/getnyx/nyx/pull/343)
 - Static reports use the physical file for package findings. JavaScript locations point to the expression under review, including in callbacks. [#317](https://github.com/getnyx/nyx/pull/317) · [#320](https://github.com/getnyx/nyx/pull/320) · [#324](https://github.com/getnyx/nyx/pull/324)
 - The new `--model-gaps` report ranks missing function models by distinct callers and files. Custom models can describe which arguments affect a return value in any supported language. Only uncovered calls contribute to the report. [#377](https://github.com/getnyx/nyx/pull/377)
+- `--fail-on` now checks every active finding, including findings hidden by `max_results` or the LOW limits. A scan can fail where 0.9.0 passed because the finding was hidden.
+- Baselines, CI gates and dynamic verification now skip suppressed findings shown with `--show-suppressed`.
+
+### Advisory and performance checks
+
+- Database review now recognizes MySQL lookups in JavaScript and TypeScript and Psycopg lookups in Python. [Database checks](docs/features/advisory-scans.md#database) cover per-item queries in all ten supported languages.
+- Compare saved MySQL plans to spot lost index access and review measured scan times. Nyx also reviews SQLite plans, deep pagination and random ordering in SQL files.
+- Added opt-in [advisory scans](docs/features/advisory-scans.md) for infrastructure, PostgreSQL, and API compatibility. The PostgreSQL review uses migration history and saved workload statistics. Infrastructure checks use Terraform, Kubernetes, and Docker inputs.
+- Select database, infrastructure, API and performance checks for a single dashboard scan or save defaults in Config. Filter findings and rules by domain and open the selected checks from scan history.
+- Trusted `nyx.toml` files support the same four `[advisory]` fields as `nyx.local`.
+- Default scans now flag direct blocking sleeps in Python coroutines. Automatic suggestions have separate console, dashboard, JSON and SARIF output. They leave CI gates and dashboard health unchanged.
+- Full review traces repeated work across functions in Python, Rust, JavaScript, TypeScript, Go, Java, PHP, Ruby, C and C++. It can also rank functions from saved CPU samples and link them to findings in the same scan.
+- Use `--performance` for full review, including Rust buffer copies and saved Cargo reports, or `--no-performance` to skip it. Existing `[advisory]` boolean settings still select full review or off. Omit `performance` or set it to `"auto"` for the new default. [Performance checks and configuration](docs/features/advisory-scans.md#application-performance)
 
 ### C and C++
 
@@ -30,6 +43,7 @@ Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0
 - Check writes before and after array bounds, including writes through pointers. Track changing string lengths and the available space in wide string destinations. [#247](https://github.com/getnyx/nyx/pull/247) · [#267](https://github.com/getnyx/nyx/pull/267) · [#282](https://github.com/getnyx/nyx/pull/282) · [#293](https://github.com/getnyx/nyx/pull/293) · [#371](https://github.com/getnyx/nyx/pull/371)
 - Extend format checks across the `printf` family and variadic functions. Resolve calls through fixed parameters and unambiguous local function pointers, and recognize constant local format strings. [#241](https://github.com/getnyx/nyx/pull/241) · [#259](https://github.com/getnyx/nyx/pull/259) · [#268](https://github.com/getnyx/nyx/pull/268) · [#313](https://github.com/getnyx/nyx/pull/313) · [#361](https://github.com/getnyx/nyx/pull/361)
 - Keep copy bounds across constant branches and account for object macros and file-scope constants when evaluating expressions and branches. [#308](https://github.com/getnyx/nyx/pull/308) · [#325](https://github.com/getnyx/nyx/pull/325) · [#349](https://github.com/getnyx/nyx/pull/349)
+- Files with an uppercase `.C` extension are now scanned as C++. Their findings appear as new against a baseline from an earlier version.
 
 ### Go
 
@@ -64,6 +78,7 @@ Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0
 ### PHP
 
 - Preserve string operands when concatenating the result of a choice between fixed values. [#316](https://github.com/getnyx/nyx/pull/316)
+- Code inside braced `namespace Name { ... }` blocks is now analyzed for taint. Its findings appear as new against a baseline from an earlier version.
 
 ### Python
 

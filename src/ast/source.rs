@@ -112,7 +112,7 @@ pub(crate) const SUPPORTED_LANGUAGE_EXTENSIONS: &[(&str, &[&str])] = &[
     ("c", &["c"]),
     (
         "cpp",
-        &["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh", "h++"],
+        &["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh", "h++", "C"],
     ),
     ("java", &["java"]),
     ("go", &["go"]),

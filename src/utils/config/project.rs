@@ -103,6 +103,7 @@ struct Project {
     extends: Vec<PathBuf>,
     scanner: toml::Table,
     output: toml::Table,
+    advisory: toml::Table,
     performance: toml::Table,
     analysis: Analysis,
     profiles: BTreeMap<String, toml::Table>,
@@ -196,6 +197,12 @@ impl Project {
                 "rollup_examples",
                 "show_chain_constituents",
             ],
+        )?;
+        overlay(
+            "advisory",
+            &mut cfg.advisory,
+            self.advisory,
+            &["database", "infrastructure", "apis", "performance"],
         )?;
         overlay(
             "performance",

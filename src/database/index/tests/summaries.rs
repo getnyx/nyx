@@ -11,6 +11,49 @@ pub(super) fn make_test_ssa_summary() -> crate::summary::ssa_summary::SsaFuncSum
 }
 
 #[test]
+fn performance_facts_round_trip_with_package_keys_and_expire_on_mode_change() {
+    use crate::summary::{FuncSummary, merge_summaries_with_resolver};
+    use crate::symbol::{FuncKey, Lang};
+    use crate::utils::config::{Config, PerformanceMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"@test/pkg"}"#).unwrap();
+    let file = root.join("work.ts");
+    let code = b"export function work() {}";
+    std::fs::write(&file, code).unwrap();
+    let graph = crate::resolve::build_module_graph(std::slice::from_ref(&root));
+    let pool = index::Indexer::init(&root.join("nyx.sqlite")).unwrap();
+    let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
+    let mut cfg = Config::default();
+    let cache_key = cfg.analysis_cache_key();
+    idx.reconcile_analysis_cache_key(&cache_key).unwrap();
+
+    let summary = FuncSummary {
+        name: "work".into(),
+        file_path: file.to_string_lossy().into_owned(),
+        lang: "typescript".into(),
+        performance: Some(std::sync::Arc::default()),
+        ..Default::default()
+    };
+    let hash = index::Indexer::digest_bytes(code);
+    idx.replace_summaries_for_file(&file, &hash, std::slice::from_ref(&summary))
+        .unwrap();
+    assert!(!idx.reconcile_analysis_cache_key(&cache_key).unwrap());
+    let loaded = idx.load_all_summaries().unwrap();
+    let global = merge_summaries_with_resolver(loaded, root.to_str(), Some(&graph));
+    let key = FuncKey::new_function(Lang::TypeScript, "@test/pkg::work.ts", "work", Some(0));
+    assert_eq!(global.get(&key).unwrap().performance, summary.performance);
+
+    cfg.advisory.performance = PerformanceMode::Off;
+    assert!(
+        idx.reconcile_analysis_cache_key(&cfg.analysis_cache_key())
+            .unwrap()
+    );
+    assert!(idx.load_all_summaries().unwrap().is_empty());
+}
+
+#[test]
 fn ssa_summaries_round_trip() {
     use crate::labels::Cap;
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
@@ -701,4 +744,44 @@ fn c_variadic_index_retains_fixed_and_variadic_overloads() {
     ssa.sort();
     assert_eq!(coarse, [None, Some(1)]);
     assert_eq!(ssa, [None, Some(1)]);
+}
+
+#[test]
+fn interrupted_summary_replacement_invalidates_old_file_stamp() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("app.py");
+    let original = b"def warm(x):\n    return x * x\n";
+    let changed = b"def cold(x):\n    return x * x\n";
+    std::fs::write(&file, original).unwrap();
+    let pool = index::Indexer::init(&root.path().join("nyx.sqlite")).unwrap();
+    let mut idx = index::Indexer::from_pool("project", &pool).unwrap();
+    let digest = index::Indexer::digest_bytes(original);
+    let summary = crate::summary::FuncSummary {
+        name: "cold".into(),
+        file_path: file.to_string_lossy().into_owned(),
+        lang: "python".into(),
+        cpu_span: Some((0, changed.len() as u32 - 1)),
+        ..Default::default()
+    };
+    for rows in [std::slice::from_ref(&summary), &[][..]] {
+        idx.upsert_file_with_hash(&file, &digest).unwrap();
+        idx.replace_all_for_file(&file, &digest, &[], &[], &[], &[], None, &[], None)
+            .unwrap();
+        assert!(!idx.should_scan_with_hash(&file, &digest).unwrap());
+        idx.replace_all_for_file(
+            &file,
+            &index::Indexer::digest_bytes(changed),
+            rows,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        // Pass 1 committed the changed source. The scan stops before
+        // pass 2 and the next scan encounters the original bytes again.
+        assert!(idx.should_scan_with_hash(&file, &digest).unwrap());
+    }
 }

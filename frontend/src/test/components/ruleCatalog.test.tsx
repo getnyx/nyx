@@ -38,6 +38,30 @@ const findingClass: RuleListItem = {
 };
 const catalog = [findingClass, sink, { ...sink, cap: 'data_exfil' }];
 
+it.each([
+  ['auto', 'Automatic and full review'],
+  ['full', 'Full review only'],
+])(
+  'shows the eligible performance modes for %s rules',
+  async (tier, expected) => {
+    const rule = {
+      ...sink,
+      id: 'perf.example',
+      title: 'Repeated allocation',
+      kind: 'advisory',
+      matchers: [],
+      performance_tier: tier,
+    };
+    vi.mocked(apiGet).mockImplementation(async (path) => {
+      if (path === '/config') return { advisory: { performance: true } };
+      return path === '/rules' ? [rule] : [];
+    });
+    open('/rules/perf.example');
+    expect(await screen.findByText(expected)).toBeVisible();
+    expect(await screen.findByText('Full review')).toBeVisible();
+  },
+);
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(apiGet).mockImplementation(async (path) =>
@@ -117,6 +141,88 @@ it('keeps shared IDs together and copies the selected capability', async () => {
     'Saved to custom rules.',
   );
 });
+
+it('lists advisory rules and shows the domain setting they require', async () => {
+  const task = userEvent.setup();
+  const advisory: RuleListItem = {
+    ...sink,
+    id: 'postgres.plan.sort_spill',
+    title: 'PostgreSQL sort used disk',
+    kind: 'advisory',
+    language: 'sql',
+    cap: '',
+    matchers: [],
+    enabled: false,
+    is_gated: false,
+    required_setting: 'advisory.database',
+    advisory_domain: 'database',
+  };
+  vi.mocked(apiGet).mockImplementation(async (path) =>
+    path === '/rules' ? [advisory, findingClass] : [],
+  );
+  open('/rules?kind=advisory');
+  await task.click(
+    await screen.findByRole('link', { name: /PostgreSQL sort used disk/ }),
+  );
+  const detail = screen.getByRole('region', { name: advisory.title });
+  expect(within(detail).getByText('advisory.database')).toBeVisible();
+  expect(
+    within(detail).getByRole('link', { name: 'advisory.database' }),
+  ).toHaveAttribute('href', '/config#config-advisory');
+  expect(within(detail).queryByText('Capability')).not.toBeInTheDocument();
+  expect(
+    within(detail).queryByRole('button', { name: /copy/i }),
+  ).not.toBeInTheDocument();
+});
+
+it.each([
+  ['database', 'perf.python.query_in_loop', false, 'advisory_domain=database'],
+  [
+    'performance',
+    'perf.python.blocking_sleep',
+    false,
+    'advisory_domain=performance',
+  ],
+  ['performance', 'perf.python.blocking_sleep', true, 'category=Performance'],
+] as const)(
+  'filters by scanner domain and links %s rule %s to the correct queue (automatic %s)',
+  async (domain, id, automatic, filter) => {
+    const user = userEvent.setup();
+    const advisory: RuleListItem = {
+      ...sink,
+      id,
+      title: 'Python check',
+      language: 'python',
+      kind: 'advisory',
+      cap: '',
+      matchers: [],
+      is_gated: false,
+      advisory_domain: domain,
+      performance_tier: domain === 'performance' ? 'auto' : undefined,
+      finding_count: 3,
+    };
+    vi.mocked(apiGet).mockImplementation(async (path) => {
+      if (path === '/rules') return [advisory, findingClass];
+      if (path === '/findings/filters?category=Performance')
+        return { rules: automatic ? [id] : [] };
+      return [];
+    });
+    const router = open();
+    await user.click(await screen.findByRole('button', { name: 'Filters' }));
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Advisory domain' }),
+      domain,
+    );
+    expect(
+      screen.queryByRole('link', { name: /SQL Injection/ }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole('link', { name: /Python check/ }));
+    expect(router.state.location.search).toBe('?advisory_domain=' + domain);
+    expect(
+      await screen.findByRole('link', { name: '3 findings' }),
+    ).toHaveAttribute('href', `/findings?rule_id=${id}&${filter}`);
+  },
+);
 
 it('recovers from empty filters and stale detail links', async () => {
   const user = userEvent.setup();

@@ -6,6 +6,16 @@ use crate::utils::config::Config;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Partition in place, keeping the relative order of both sets of results.
+pub fn separate_performance(diags: &mut Vec<Diag>) -> Vec<Diag> {
+    if diags.iter().all(Diag::is_automatic_performance) {
+        return std::mem::take(diags);
+    }
+    diags
+        .extract_if(.., |d| d.is_automatic_performance())
+        .collect()
+}
+
 /// Apply inline suppressions, assign confidence, rank, and truncate
 /// diagnostics.  Shared by every front end (CLI, `serve`, library API).
 pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config, root: &Path) {
@@ -46,9 +56,15 @@ pub(crate) fn post_process_diags(diags: &mut Vec<Diag>, cfg: &Config, root: &Pat
             d.confidence = Some(crate::evidence::compute_confidence(d));
         }
     }
-    // 2. Rank (now has access to confidence).
+    // Rank only ordinary findings by exposure. Give them priority under
+    // max_results even when ranking is disabled. Keep automatic suggestions
+    // in canonical file order across all scan entry points.
     if cfg.output.attack_surface_ranking {
-        crate::rank::rank_diags(diags);
+        let regular = diags.partition_point(|d| !d.is_automatic_performance());
+        crate::rank::rank_diags(&mut diags[..regular]);
+    }
+    if cfg.advisory.performance == crate::utils::config::PerformanceMode::Full {
+        crate::performance::group_by_driver(diags);
     }
     if let Some(max) = cfg.output.max_results {
         diags.truncate(max as usize);
@@ -390,8 +406,12 @@ fn sets_header_with_variable_name(text: &str) -> bool {
 /// Total order over findings by location, rule and message, independent of
 /// the order the analysis produced them in.
 fn canonical_diag_order(a: &Diag, b: &Diag) -> std::cmp::Ordering {
-    (&a.path, a.line, a.col, &a.id, a.severity, &a.message)
-        .cmp(&(&b.path, b.line, b.col, &b.id, b.severity, &b.message))
+    a.is_automatic_performance()
+        .cmp(&b.is_automatic_performance())
+        .then_with(|| {
+            (&a.path, a.line, a.col, &a.id, a.severity, &a.message)
+                .cmp(&(&b.path, b.line, b.col, &b.id, b.severity, &b.message))
+        })
 }
 
 /// Drop diagnostics whose engine provenance notes indicate the analysis
@@ -546,16 +566,31 @@ const ROLLUP_RULES: &[&str] = &[
     "rs.quality.panic_macro",
 ];
 
-/// Apply category filtering, rollup grouping, and LOW budgets to reduce noise.
+/// Keep the categories selected for both reporting and CI checks.
+pub(super) fn filter_categories(
+    diags: &mut Vec<Diag>,
+    config: &crate::utils::config::OutputConfig,
+) -> usize {
+    let before = diags.len();
+    if !config.show_all && !config.include_quality {
+        diags.retain(|d| {
+            d.category != FindingCategory::Quality || crate::advisory::is_domain_rule(&d.id)
+        });
+    }
+    before - diags.len()
+}
+
+/// Apply rollup grouping and output budgets to reduce noise.
 ///
 /// Modifies `diags` in place and returns suppression statistics for the footer.
-pub(crate) fn prioritize(
+pub(super) fn prioritize(
     diags: &mut Vec<Diag>,
     config: &crate::utils::config::OutputConfig,
     show_instances: Option<&str>,
+    quality_dropped: usize,
 ) -> SuppressionStats {
     let mut stats = SuppressionStats {
-        quality_dropped: 0,
+        quality_dropped,
         low_budget_dropped: 0,
         max_results_dropped: 0,
         include_quality: config.include_quality,
@@ -572,13 +607,6 @@ pub(crate) fn prioritize(
             stats.max_results_dropped = before - diags.len();
         }
         return stats;
-    }
-
-    // ── 1. Category filter: drop Quality unless include_quality ────────
-    if !config.include_quality {
-        let before = diags.len();
-        diags.retain(|d| d.category != FindingCategory::Quality);
-        stats.quality_dropped = before - diags.len();
     }
 
     // ── 2. Rollup: group high-frequency LOW Quality findings ──────────
@@ -768,8 +796,12 @@ fn apply_low_budgets(
 
     let before = diags.len();
     diags.retain(|d| {
-        // High/Medium always kept
-        if d.severity != Severity::Low {
+        // Showing an ignored site must not evict an active finding or
+        // change --fail-on. Coverage warnings also sit outside LOW budgets.
+        if d.severity != Severity::Low
+            || super::is_inactive_for_cli(d)
+            || d.id == crate::advisory::ARTIFACT_SIZE_LIMIT
+        {
             return true;
         }
 
@@ -809,6 +841,10 @@ fn apply_suppressions(diags: &mut [Diag]) {
     // Group diag indices by path (clone path strings to avoid borrowing diags).
     let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, d) in diags.iter().enumerate() {
+        // A file rejected by the size limit must stay unread.
+        if d.id == crate::advisory::ARTIFACT_SIZE_LIMIT {
+            continue;
+        }
         by_path.entry(d.path.clone()).or_default().push(i);
     }
 
@@ -817,11 +853,23 @@ fn apply_suppressions(diags: &mut [Diag]) {
             continue;
         };
         let file_path = Path::new(path.as_str());
-        let index = crate::suppress::parse_inline_suppressions(file_path, &source);
-        if index.is_empty() {
-            continue;
-        }
+        let source_rules = crate::suppress::parse_inline_suppressions(file_path, &source);
+        let docker_rules = std::cell::OnceCell::new();
+        let yaml_rules = std::cell::OnceCell::new();
+        // Workflows, Kubernetes manifests and Compose files.
+        let yaml = file_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
         for &i in indices {
+            let id = diags[i].id.as_str();
+            let domain = crate::advisory::is_domain_rule(id);
+            let index = if domain && id.starts_with("docker.") {
+                docker_rules.get_or_init(|| crate::suppress::docker_inline_suppressions(&source))
+            } else if domain && yaml {
+                yaml_rules.get_or_init(|| crate::suppress::yaml_inline_suppressions(&source))
+            } else {
+                &source_rules
+            };
             if let Some(meta) = index.check(diags[i].line, &diags[i].id) {
                 diags[i].suppressed = true;
                 diags[i].suppression = Some(meta);

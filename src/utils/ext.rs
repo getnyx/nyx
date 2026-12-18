@@ -2,6 +2,7 @@ pub fn lowercase_ext(path: &std::path::Path) -> Option<&'static str> {
     path.extension().and_then(|s| match s.to_str()? {
         "rs" | "RS" => Some("rs"),
         "c" => Some("c"),
+        "C" => Some("cpp"),
         // Real-world C++ codebases overwhelmingly use `.cc` / `.cxx` /
         // `.hpp` / `.hh` / `.h++` rather than the `.cpp` synthetic-fixture
         // extension.  All map to the same tree-sitter-cpp grammar.  `.h`
@@ -49,6 +50,7 @@ fn lowercase_ext_all_supported_extensions() {
         ("main.rs", "rs"),
         ("main.RS", "rs"),
         ("util.c", "c"),
+        ("util.C", "cpp"),
         ("util.cpp", "cpp"),
         ("util.c++", "cpp"),
         ("util.cc", "cpp"),

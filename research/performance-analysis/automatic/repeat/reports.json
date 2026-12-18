@@ -1,0 +1,151 @@
+{
+  "off": {
+    "exit": 0,
+    "report": {
+      "chains": [],
+      "dynamic_verification": {
+        "confirmed": 0,
+        "inconclusive": 0,
+        "not_confirmed": 0,
+        "partially_confirmed": 0,
+        "total": 0,
+        "unsupported": 0
+      },
+      "findings": []
+    }
+  },
+  "default": {
+    "exit": 0,
+    "report": {
+      "chains": [],
+      "dynamic_verification": {
+        "confirmed": 0,
+        "inconclusive": 0,
+        "not_confirmed": 0,
+        "partially_confirmed": 0,
+        "total": 0,
+        "unsupported": 0
+      },
+      "findings": [],
+      "performance_advisories": [
+        {
+          "category": "Performance",
+          "col": 26,
+          "confidence": "High",
+          "id": "perf.rust.redundant_buffer_clone",
+          "line": 2,
+          "message": "`payload.clone()` can allocate and copy a String buffer just to call `len()`. Call `len()` on `payload` directly.",
+          "path": "payload.rs",
+          "severity": "Low"
+        },
+        {
+          "category": "Performance",
+          "col": 5,
+          "confidence": "High",
+          "id": "perf.python.blocking_sleep",
+          "line": 9,
+          "message": "`time.sleep` can block the event loop. For an async delay, use `await asyncio.sleep(...)`.",
+          "path": "worker.py",
+          "severity": "Low"
+        }
+      ]
+    }
+  },
+  "full": {
+    "exit": 1,
+    "report": {
+      "chains": [],
+      "dynamic_verification": {
+        "confirmed": 0,
+        "inconclusive": 0,
+        "not_confirmed": 0,
+        "partially_confirmed": 0,
+        "total": 0,
+        "unsupported": 0
+      },
+      "findings": [
+        {
+          "category": "Quality",
+          "col": 1,
+          "confidence": "High",
+          "id": "perf.cargo.build_review.wall_time_regression",
+          "labels": [
+            [
+              "Median elapsed time",
+              "4.00 s baseline, 5.00 s proposed"
+            ],
+            [
+              "Workload",
+              "workspace, default targets, default features, profile dev, target aarch64-apple-darwin, 4 jobs"
+            ],
+            [
+              "Toolchain",
+              "Cargo 1.97.1, rustc 1.97.1, host aarch64-apple-darwin"
+            ]
+          ],
+          "line": 1,
+          "message": "The proposed cold Cargo build added 1.00 s (25.0%) at the median across 4 paired builds. 4 pairs showed at least 10% and 250 ms of slowdown.",
+          "path": "sample.cargo-build-review.json",
+          "rank_reason": [
+            [
+              "severity",
+              "10"
+            ],
+            [
+              "evidence",
+              "3"
+            ],
+            [
+              "confidence",
+              "3"
+            ]
+          ],
+          "rank_score": 16.0,
+          "severity": "Low"
+        },
+        {
+          "category": "Quality",
+          "col": 5,
+          "confidence": "High",
+          "id": "perf.python.blocking_sleep",
+          "line": 9,
+          "message": "`time.sleep` can block the event loop. For an async delay, use `await asyncio.sleep(...)`.",
+          "path": "worker.py",
+          "rank_reason": [
+            [
+              "severity",
+              "10"
+            ],
+            [
+              "confidence",
+              "3"
+            ]
+          ],
+          "rank_score": 13.0,
+          "severity": "Low"
+        },
+        {
+          "category": "Quality",
+          "col": 26,
+          "confidence": "High",
+          "id": "perf.rust.redundant_buffer_clone",
+          "line": 2,
+          "message": "`payload.clone()` can allocate and copy a String buffer just to call `len()`. Call `len()` on `payload` directly.",
+          "path": "payload.rs",
+          "rank_reason": [
+            [
+              "severity",
+              "10"
+            ],
+            [
+              "confidence",
+              "3"
+            ]
+          ],
+          "rank_score": 13.0,
+          "severity": "Low"
+        }
+      ]
+    }
+  }
+}

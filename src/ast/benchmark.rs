@@ -197,7 +197,7 @@ pub fn perf_stage_breakdown(
     let t_parse_cfg = s_parse.elapsed().as_micros();
 
     let s_taint = Instant::now();
-    let taint = parsed.run_cfg_analyses(cfg, global_summaries, scan_root);
+    let taint = parsed.run_cfg_analyses(cfg, global_summaries, scan_root, &mut []);
     let t_taint = s_taint.elapsed().as_micros();
 
     let s_suppr = Instant::now();
