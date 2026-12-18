@@ -884,9 +884,7 @@ impl Review {
             self.unresolved = true;
             return None;
         }
-        let Some(dockerfile) = fallback_or_default(dockerfile, "Dockerfile") else {
-            return None;
-        };
+        let dockerfile = fallback_or_default(dockerfile, "Dockerfile")?;
         let dockerfile = if dockerfile.is_empty() {
             "Dockerfile"
         } else {

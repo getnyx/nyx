@@ -1,6 +1,6 @@
 # Stage 2 · Function performance facts
 
-Nyx now saves structural work for Python, Rust, JavaScript, TypeScript, Go and Java functions. You can review two occurrences of the same performance rule in one file independently. The automatic rule set and CI policy from [Stage 1](AUTOMATIC.md) stay in place. [Stage 3](LOCAL.md) uses the facts for local findings.
+Full review and database review save structural work for Python, Rust, JavaScript, TypeScript, Go and Java functions. Automatic mode saves none. You can review two occurrences of the same performance rule in one file independently. The automatic rule set and CI policy from [Stage 1](AUTOMATIC.md) stay in place. [Stage 3](LOCAL.md) uses the facts for local findings.
 
 ## How to read a function
 
@@ -23,7 +23,7 @@ These are structural bounds for modeled operations. An early match or an excepti
 
 ## Extraction and storage
 
-- [Pass 1](../../src/ast/parsed_file.rs) borrows the existing tree, function CFGs and optimized SSA. The [fused](../../src/ast/scan.rs) and [indexed](../../src/ast/summaries.rs) paths both attach facts before the callee export size limit. The standalone coarse summary API also lowers once when facts are enabled. Pass 2 can reuse summaries. AST-only scans, excluded LOW results and unsupported languages skip this collection. With performance off, database review can still request shared facts for per-item queries.
+- [Pass 1](../../src/ast/parsed_file.rs) borrows the existing tree, function CFGs and optimized SSA. The [fused](../../src/ast/scan.rs) and [indexed](../../src/ast/summaries.rs) paths both attach facts before the callee export size limit. The standalone coarse summary API also lowers once when facts are enabled. Pass 2 can reuse summaries. Automatic mode, AST-only scans, excluded LOW results and unsupported languages skip this collection. With performance off, database review can still request shared facts for per-item queries.
 - [FunctionFacts](../../src/performance/model.rs) belongs to the canonical key of its [function summary](../../src/summary/mod.rs). A source span uses half-open byte offsets and one-based line and byte column. Operations carry argument identities, dependencies and a callee ordinal when one original call site matches. Each operation records its syntactic loop and the nearest loop in which it can repeat.
 - [Flow analysis](../../src/performance/flow.rs) uses optimized reachability, live back edges, constants, copies and input dependencies. The extractor also preserves parameter writes, returned aliases and fresh allocation evidence from SSA summaries. A natural loop count describes graph structure. Trip counts come from source semantics. No solver or target execution is involved.
 - [Costs](../../src/performance/model.rs) count modeled work, allocation volume in elements or bytes and I/O calls independently. Sequence adds, alternatives take a maximum and a loop scales by its supported bound. A terminating branch is charged at most once on entry. Scalar inputs and collection lengths are distinct. Missing inputs, unknown operations and arithmetic overflow prevent a total where the missing term matters.
@@ -68,7 +68,7 @@ The release build ran two 24-round batches on macOS arm64. Each workload uses 32
 | Loops | Warm | 41.26 ms | 43.69 ms | 43.86 ms | 🔴 +3.71% | 🔴 +2.47% | 🔴 +4.57% |
 | Loops | Edited | 115.62 ms | 117.84 ms | 117.85 ms | 🔴 +1.61% | 🔴 +2.18% | 🔴 +4.69% |
 
-Times are per-mode medians. Each paired column is the median percentage change from off to automatic within the same round. Separate medians can give different results when the machine changes speed. For example, the ratio of warm loop medians gives 🔴 +5.89%. The warm loop paired change was 🔴 +5.75% in the [first batch](function-facts/loops/samples.csv) and 🔴 +2.22% in the [repeat](function-facts/repeat/loops/samples.csv). Original workload samples are available for [batch one](function-facts/original/samples.csv) and [batch two](function-facts/repeat/original/samples.csv). The provisional 5% target held for the combined paired medians. Real-project evaluation remains open.
+These runs measured automatic mode while it still saved facts. It no longer does, and the table has not been measured again. Times are per-mode medians. Each paired column is the median percentage change from off to automatic within the same round. Separate medians can give different results when the machine changes speed. For example, the ratio of warm loop medians gives 🔴 +5.89%. The warm loop paired change was 🔴 +5.75% in the [first batch](function-facts/loops/samples.csv) and 🔴 +2.22% in the [repeat](function-facts/repeat/loops/samples.csv). Original workload samples are available for [batch one](function-facts/original/samples.csv) and [batch two](function-facts/repeat/original/samples.csv). The provisional 5% target held for the combined paired medians. Real-project evaluation remains open.
 
 To reproduce from the repository root, run each test command again with `--no-default-features` before the first target selector for the static build.
 

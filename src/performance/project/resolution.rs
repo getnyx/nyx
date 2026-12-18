@@ -118,9 +118,12 @@ pub(super) fn link(
 ) -> Links {
     let mut definitions = Definitions::new();
     // A second Rust module file makes the binding ambiguous even if it
-    // contains no functions, or none of them have performance facts.
+    // contains no functions, or none of them have performance facts. So does
+    // a Python file that pass 1 could not read or analyze.
     for file in scan.files {
-        if file.extension().is_some_and(|ext| ext == "rs")
+        let ext = file.extension();
+        if (ext.is_some_and(|ext| ext == "rs")
+            || ext.is_some_and(|ext| ext == "py") && (scan.file_hash)(file).is_none())
             && let Some(path) = relative_path(file, scan.root)
         {
             definitions.entry(path).or_default();

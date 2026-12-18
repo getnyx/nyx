@@ -134,6 +134,367 @@ fn truncate_clears_new_tables_unless_statement_triggers_may_refill_them() {
 }
 
 #[test]
+fn timestamp_zone_changes_in_a_utc_session_keep_the_lock_advice_without_a_rewrite() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "CREATE TABLE posts (published timestamp, updated timestamp(3), day date);",
+        ),
+        (
+            "migrations/001_zones.sql",
+            "\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp USING published;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz USING published AT TIME ZONE 'UTC';\n\
+            ALTER TABLE posts ALTER COLUMN updated TYPE timestamptz;\n\
+            ALTER TABLE posts ALTER COLUMN updated TYPE timestamp(3);\n\
+            ALTER TABLE posts ALTER COLUMN day TYPE timestamptz;\n\
+            ALTER TABLE untracked ALTER COLUMN published TYPE timestamptz;\n\
+            SET LOCAL timezone = 'Europe/Paris';\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET TIME ZONE 'Etc/UTC';\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp with time zone;\n\
+            RESET timezone;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            BEGIN;\n\
+            SET LOCAL timezone = 'UTC';\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            COMMIT;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone TO utc;\n\
+            BEGIN;\n\
+            SET timezone = 'America/Chicago';\n\
+            ROLLBACK;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            DISCARD ALL;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            SELECT set_config('timezone', 'Asia/Tokyo', false);\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            DISCARD TEMP;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            RESET TIME ZONE;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            DO $$ BEGIN PERFORM set_config('timezone', 'Asia/Tokyo', false); END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            UPDATE posts SET day = day WHERE set_config('timezone', 'Asia/Tokyo', false) IS NOT NULL;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            LOCK TABLE posts IN ACCESS EXCLUSIVE MODE;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp USING (published::timestamp);\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz USING CAST(published AS timestamp(3));\n\
+            BEGIN;\n\
+            SET LOCAL timezone = 'Europe/Paris';\n\
+            SELECT set_config('timezone', 'Asia/Tokyo', false);\n\
+            COMMIT;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            UPDATE pg_settings SET setting = 'Asia/Tokyo' WHERE name = 'TimeZone';\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            DO $$ BEGIN UPDATE posts SET published = published AT TIME ZONE 'UTC' WHERE day IS NULL; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            CREATE UNLOGGED TABLE zone AS SELECT set_config('timezone', 'Asia/Tokyo', false);\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            BEGIN;\n\
+            SET LOCAL timezone = 'UTC';\n\
+            PREPARE TRANSACTION 'zones';\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;",
+        ),
+        (
+            "migrations/002_new_session.sql",
+            "ALTER TABLE posts ALTER COLUMN published TYPE timestamp;",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.path.as_str(), finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            ("migrations/001_zones.sql", 1, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 3, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 4, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 5, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 6, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 7, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 8, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 10, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 12, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 14, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 17, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 19, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 24, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 26, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 29, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 32, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 34, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 37, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 40, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 43, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 44, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 49, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 52, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 55, MIGRATION_LOCK),
+            ("migrations/001_zones.sql", 57, MIGRATION_REWRITE),
+            ("migrations/001_zones.sql", 61, MIGRATION_REWRITE),
+            ("migrations/002_new_session.sql", 1, MIGRATION_REWRITE),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_new_connection_or_a_zone_changing_routine_ends_the_utc_session() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE posts (published timestamp);\n\
+            CREATE FUNCTION set_zone() RETURNS void LANGUAGE plpgsql AS $$ BEGIN SET timezone = 'Asia/Tokyo'; END $$;\n\
+            CREATE FUNCTION wrap_zone() RETURNS void LANGUAGE sql AS $$ SELECT set_zone() $$;\n\
+            CREATE PROCEDURE zone_proc() LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'SET ' || 'timezone = 1'; END $$;\n\
+            CREATE FUNCTION touch() RETURNS timestamp LANGUAGE sql AS $$ SELECT timezone('utc', now()) $$;",
+        ),
+        (
+            "migrations/001_zones.sql",
+            "\
+            SET timezone = 'UTC';\n\
+            \\connect app\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            SELECT touch();\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SELECT wrap_zone();\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            CALL zone_proc();\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            DO $$ BEGIN EXECUTE 'SET ' || 'time' || 'zone = 1'; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            CREATE FUNCTION later() RETURNS text LANGUAGE sql AS $$ SELECT set_config('timezone', 'Asia/Tokyo', false) $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            DO $$ BEGIN PERFORM later(); END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            (3, MIGRATION_REWRITE),
+            (6, MIGRATION_LOCK),
+            (8, MIGRATION_REWRITE),
+            (11, MIGRATION_REWRITE),
+            (14, MIGRATION_REWRITE),
+            (17, MIGRATION_LOCK),
+            (19, MIGRATION_REWRITE),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn only_text_that_can_change_the_zone_ends_the_utc_session() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE posts (published timestamp, executed_at timestamp);\n\
+            CREATE TABLE users (timezone text);\n\
+            CREATE FUNCTION set_zone() RETURNS void LANGUAGE plpgsql AS $$\nBEGIN\n  SET\n    timezone = 'Asia/Tokyo';\nEND $$;\n\
+            CREATE FUNCTION manage(_tbl regclass) RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE format('CREATE TRIGGER t BEFORE UPDATE ON %s FOR EACH ROW EXECUTE PROCEDURE touch()', _tbl); END $$;\n\
+            CREATE FUNCTION mark() RETURNS void LANGUAGE sql AS $$ UPDATE posts SET executed_at = now() $$;\n\
+            CREATE FUNCTION update_zone() RETURNS void LANGUAGE plpgsql AS $$ BEGIN SET timezone = 'Asia/Tokyo'; END $$;",
+        ),
+        (
+            "migrations/001_zones.sql",
+            "\
+            SET timezone = 'UTC';\n\
+            GRANT EXECUTE ON FUNCTION set_zone() TO PUBLIC;\n\
+            COMMENT ON FUNCTION set_zone() IS 'zone';\n\
+            SELECT manage('posts');\n\
+            SELECT mark();\n\
+            SELECT set_config('search_path', 'public', false);\n\
+            DO $$ DECLARE n int; BEGIN EXECUTE 'SELECT count(*) FROM posts' INTO n; EXECUTE $q$CREATE INDEX i ON posts (published)$q$; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            DO $$ BEGIN RESET ALL; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            DO $$ BEGIN SET \"timezone\" = 'Asia/Tokyo'; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            SELECT set_zone();\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            SELECT set_config('time' || 'zone', 'Asia/Tokyo', false);\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            SELECT update_zone();\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;\n\
+            SET timezone = 'UTC';\n\
+            DO $$ BEGIN\n-- reset update flag\nSET timezone = 'Asia/Tokyo'; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            SET timezone = 'UTC';\n\
+            DO $$ BEGIN EXECUTE 'create table z(); set time' || 'zone to ''Asia/Tokyo'''; END $$;\n\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamp;",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            (8, MIGRATION_LOCK),
+            (10, MIGRATION_REWRITE),
+            (13, MIGRATION_REWRITE),
+            (16, MIGRATION_REWRITE),
+            (19, MIGRATION_REWRITE),
+            (22, MIGRATION_REWRITE),
+            (27, MIGRATION_REWRITE),
+            (30, MIGRATION_REWRITE),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_column_type_from_a_later_snapshot_or_a_hidden_change_is_not_trusted() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "\
+            CREATE TABLE posts (published timestamptz, stamp timestamp(3), added timestamptz, kept timestamp(3));\n\
+            CREATE TABLE notes (at timestamptz);\n\
+            CREATE TABLE old (at timestamp(3));\n\
+            CREATE TABLE a (x timestamp(3));\n\
+            CREATE TABLE b (x timestamp(3));\n\
+            CREATE TABLE adds (id int, note varchar(100), tag varchar(100));",
+        ),
+        (
+            "migrations/001_create.sql",
+            "\
+            CREATE TABLE posts (published timestamp, stamp timestamp, kept timestamp(3));\n\
+            CREATE TABLE IF NOT EXISTS notes (at timestamp);\n\
+            CREATE TABLE logs (at timestamp);\n\
+            CREATE TABLE a (x timestamptz);\n\
+            CREATE TABLE IF NOT EXISTS b (x timestamptz);\n\
+            CREATE TABLE dup (n timestamp(3));\n\
+            CREATE TABLE dup (n timestamp(5));\n\
+            CREATE PROCEDURE retype(name text) LANGUAGE plpgsql AS $$ BEGIN EXECUTE format('ALTER TABLE %I ALTER COLUMN note TYPE text', name); END $$;",
+        ),
+        (
+            "migrations/002_alter.sql",
+            "\
+            ALTER TABLE posts ALTER COLUMN published TYPE timestamptz;\n\
+            ALTER TABLE posts ALTER COLUMN stamp TYPE timestamp(3);\n\
+            ALTER TABLE posts ADD COLUMN added timestamp;\n\
+            ALTER TABLE posts ALTER COLUMN added TYPE timestamptz;\n\
+            ALTER TABLE posts ALTER COLUMN kept TYPE timestamp(4);\n\
+            ALTER TABLE notes ALTER COLUMN at TYPE timestamptz;\n\
+            ALTER TABLE old ALTER COLUMN at TYPE timestamp(3);\n\
+            DO $$ BEGIN ALTER TABLE logs ALTER COLUMN at TYPE timestamptz; END $$;\n\
+            ALTER TABLE logs ALTER COLUMN at TYPE timestamp;\n\
+            DO $$ BEGIN ALTER TABLE posts ADD COLUMN type text; UPDATE posts SET executed_at = now(); END $$;\n\
+            ALTER TABLE posts ALTER COLUMN kept TYPE timestamp(5);\n\
+            ALTER TABLE a ALTER COLUMN x TYPE timestamp(4);\n\
+            ALTER TABLE b ALTER COLUMN x TYPE timestamp(4);\n\
+            ALTER TABLE dup ALTER COLUMN n TYPE timestamp(5);\n\
+            ALTER TABLE adds ADD COLUMN note text;\n\
+            ALTER TABLE adds ALTER COLUMN note TYPE varchar(200);\n\
+            ALTER TABLE adds ADD COLUMN IF NOT EXISTS tag varchar(50);\n\
+            ALTER TABLE adds ALTER COLUMN tag TYPE varchar(100);\n\
+            DO $$ BEGIN PERFORM 1 FROM logs; EXECUTE format('ALTER TABLE %I ALTER COLUMN tag TYPE text', 'adds'); END $$;\n\
+            ALTER TABLE adds ALTER COLUMN tag TYPE varchar(300);",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (finding.line, finding.rule_id))
+            .collect::<Vec<_>>(),
+        [
+            (1, MIGRATION_REWRITE),
+            (2, MIGRATION_REWRITE),
+            (4, MIGRATION_REWRITE),
+            (5, MIGRATION_LOCK),
+            (6, MIGRATION_REWRITE),
+            (7, MIGRATION_REWRITE),
+            (9, MIGRATION_REWRITE),
+            (11, MIGRATION_LOCK),
+            (12, MIGRATION_REWRITE),
+            (13, MIGRATION_REWRITE),
+            (14, MIGRATION_REWRITE),
+            (16, MIGRATION_REWRITE),
+            (18, MIGRATION_LOCK),
+            (20, MIGRATION_REWRITE),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_timestamp_precision_change_is_a_rewrite_only_when_it_can_round_rows() {
+    let findings = analyze(&[
+        (
+            "schema.sql",
+            "CREATE TABLE t (a timestamp(3), b timestamp, c timestamptz(3), d timestamptz, e timestamp(6));",
+        ),
+        (
+            "migrations/001_precision.sql",
+            "\
+            ALTER TABLE t ALTER COLUMN a TYPE timestamp(6);\n\
+            ALTER TABLE t ALTER COLUMN a TYPE timestamp(4);\n\
+            ALTER TABLE t ALTER COLUMN a TYPE timestamp;\n\
+            ALTER TABLE t ALTER COLUMN a TYPE timestamp(3);\n\
+            ALTER TABLE t ALTER COLUMN a TYPE timestamp(3) USING a::timestamp;\n\
+            ALTER TABLE t ALTER COLUMN a TYPE timestamp(5) USING (a);\n\
+            ALTER TABLE t ALTER COLUMN b TYPE timestamptz(6);\n\
+            SET timezone = 'UTC';\n\
+            ALTER TABLE t ALTER COLUMN b TYPE timestamp(6);\n\
+            ALTER TABLE t ALTER COLUMN c TYPE timestamp(3);\n\
+            ALTER TABLE t ALTER COLUMN b TYPE timestamptz(7);\n\
+            ALTER TABLE t ALTER COLUMN d TYPE timestamptz;\n\
+            ALTER TABLE t ALTER COLUMN e TYPE timestamp(7);",
+        ),
+    ]);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| (
+                finding.line,
+                finding.rule_id,
+                finding.message.contains("rebuild indexes")
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, MIGRATION_LOCK, false),
+            (2, MIGRATION_REWRITE, false),
+            (3, MIGRATION_LOCK, false),
+            (4, MIGRATION_REWRITE, false),
+            (5, MIGRATION_REWRITE, false),
+            (6, MIGRATION_LOCK, false),
+            (7, MIGRATION_REWRITE, false),
+            (9, MIGRATION_LOCK, true),
+            (10, MIGRATION_REWRITE, false),
+            (11, MIGRATION_LOCK, true),
+            (12, MIGRATION_REWRITE, false),
+            (13, MIGRATION_REWRITE, false),
+        ],
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn widening_known_text_columns_keeps_the_lock_advice_without_a_rewrite() {
     let findings = analyze(&[
         (

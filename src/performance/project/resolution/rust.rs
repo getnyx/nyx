@@ -184,7 +184,7 @@ impl RustModules {
     pub(in crate::performance::project) fn check(
         &mut self,
         path: &Path,
-        source: &mut std::fs::File,
+        source: &mut impl std::io::Read,
         links: &mut Links,
     ) -> std::io::Result<blake3::Hash> {
         use std::io::Read;

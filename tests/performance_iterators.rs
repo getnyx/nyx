@@ -1,11 +1,13 @@
 //! Verify consumption, callback multiplicity and loop ownership independently.
 use nyx_scanner::ast::extract_all_summaries_from_bytes;
 use nyx_scanner::performance::{Bound, Count, FunctionFacts, LoopKind, OperationKind as Op, Value};
-use nyx_scanner::utils::Config;
+use nyx_scanner::utils::config::{Config, PerformanceMode};
 use std::path::Path;
 
 fn facts(path: &str, source: &str) -> std::sync::Arc<FunctionFacts> {
-    extract_all_summaries_from_bytes(source.as_bytes(), Path::new(path), &Config::default(), None)
+    let mut cfg = Config::default();
+    cfg.advisory.performance = PerformanceMode::Full;
+    extract_all_summaries_from_bytes(source.as_bytes(), Path::new(path), &cfg, None)
         .unwrap()
         .0
         .into_iter()

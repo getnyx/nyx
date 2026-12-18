@@ -508,6 +508,8 @@ Suppress specific findings in source with `nyx:ignore` comments. Suppressed find
 | Rust, C, C++, Java, Go, JS, TS | `// nyx:ignore ...` or `/* nyx:ignore ... */` |
 | Python, Ruby | `# nyx:ignore ...` |
 | PHP | `// nyx:ignore ...`, `# nyx:ignore ...`, or `/* nyx:ignore ... */` |
+| Dockerfile, YAML (workflows, Kubernetes, Compose) | `# nyx:ignore ...` |
+| Terraform | `# nyx:ignore ...`, `// nyx:ignore ...`, or `/* nyx:ignore ... */` |
 
 Directives work in every file extension Nyx scans for the language (`.jsx`, `.tsx`, `.cc`, `.cxx`, `.hpp`, `.hh`, and so on). Rust lifetimes (`&'static str`) on the same line do not hide a directive.
 

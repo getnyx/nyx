@@ -58,10 +58,11 @@ fn report_limits_and_showing_suppressed_findings_do_not_change_baselines_or_fail
     for name in ["Dockerfile.a", "Dockerfile.b", "Dockerfile.c"] {
         app.write(name, "FROM scratch\nUSER 0\n");
     }
+    // The limit keeps a and b. c is past it, as in 0.9.0.
     app.write(
         "nyx.toml",
         &format!(
-            "[output]\nmax_results = 1\nmax_low = 0\n[policy.severity]\n\"{ROOT}\" = 'High'\n\
+            "[output]\nmax_results = 2\nmax_low = 0\n[policy.severity]\n\"{ROOT}\" = 'High'\n\
             [[policy.overrides]]\npaths = ['Dockerfile.a']\nseverity = {{ \"{ROOT}\" = 'Low' }}\n"
         ),
     );
@@ -70,6 +71,7 @@ fn report_limits_and_showing_suppressed_findings_do_not_change_baselines_or_fail
         &json!({"suppression_rules": [{"by": "file", "value": "Dockerfile.b"}]}).to_string(),
     );
 
+    // Only c is an active HIGH finding, and the limit hides it.
     app.scan(
         &[
             "--infrastructure",
@@ -99,22 +101,18 @@ fn report_limits_and_showing_suppressed_findings_do_not_change_baselines_or_fail
     assert!(shown[0]["path"].as_str().unwrap().ends_with("Dockerfile.a"));
     let baseline_json: Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
     let baseline_entries = baseline_json.as_array().unwrap();
-    assert_eq!(baseline_entries.len(), 2, "{baseline_json}");
-    let files: Vec<_> = baseline_entries
-        .iter()
-        .map(|entry| {
-            std::path::Path::new(entry["path"].as_str().unwrap())
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(files, ["Dockerfile.a", "Dockerfile.c"]);
+    assert_eq!(baseline_entries.len(), 1, "{baseline_json}");
+    assert!(
+        baseline_entries[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Dockerfile.a")
+    );
 
     let reviewed = app.scan(
         &[
             "--infrastructure",
+            "--all",
             "--show-suppressed",
             "--no-rank",
             "--fail-on",
@@ -125,11 +123,11 @@ fn report_limits_and_showing_suppressed_findings_do_not_change_baselines_or_fail
         1,
     );
     let shown = reviewed["findings"].as_array().unwrap();
-    assert_eq!(shown.len(), 1, "{reviewed}");
-    assert_eq!(shown[0]["triage_state"], "suppressed");
+    assert_eq!(shown.len(), 2, "{reviewed}");
+    assert_eq!(shown[1]["triage_state"], "suppressed");
     let entries = reviewed["verdict_diff"]["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 2, "{reviewed}");
-    assert!(entries.iter().all(|d| d["transition"] == "Unchanged"));
+    assert_eq!(entries.len(), 1, "{reviewed}");
+    assert_eq!(entries[0]["transition"], "Unchanged");
 
     let filtered = app.scan(
         &[
@@ -142,6 +140,37 @@ fn report_limits_and_showing_suppressed_findings_do_not_change_baselines_or_fail
         0,
     );
     assert_eq!(filtered["findings"], json!([]));
+}
+
+/// v0.9.0 wrote baselines after report limits, so one of its baselines holds
+/// only the findings that were shown. Hidden findings are not new.
+#[test]
+fn a_baseline_written_under_report_limits_reports_nothing_new() {
+    let app = Project::new();
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        app.write(
+            name,
+            "pub fn value(padding: Option<usize>) -> usize { padding.unwrap() }\n",
+        );
+    }
+    app.write("nyx.toml", "[output]\nmax_low = 1\n");
+    let shown = app.scan(&["--include-quality", "--no-rank"], 0);
+    assert_eq!(shown["findings"].as_array().unwrap().len(), 1, "{shown}");
+    let baseline = app.home.path().join("baseline.json");
+    fs::write(&baseline, shown["findings"].to_string()).unwrap();
+
+    let report = app.scan(
+        &[
+            "--include-quality",
+            "--no-rank",
+            "--baseline",
+            baseline.to_str().unwrap(),
+        ],
+        0,
+    );
+    let entries = report["verdict_diff"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{report}");
+    assert_eq!(entries[0]["transition"], "Unchanged");
 }
 
 #[test]

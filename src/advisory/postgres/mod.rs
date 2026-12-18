@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use sqlparser::ast::{
-    ContextModifier, Expr, Ident, ObjectName, OnCommit, Reset, Set, Statement, Value,
+    ContextModifier, DiscardObject, Expr, Ident, ObjectName, OnCommit, Reset, Set, Statement, Value,
 };
 use sqlparser::keywords::ALL_KEYWORDS;
 
@@ -120,16 +120,78 @@ pub(super) fn analyze_with_queries(
             search_path: SearchPath::default(),
             created: BTreeSet::new(),
         };
-        let mut transaction = None;
+        let mut transaction: Option<Transaction<'_>> = None;
         for statement in sql::statements(source) {
             let location = Location {
                 path,
                 line: statement.line,
             };
+            if matches!(statement.operation, Operation::Reconnect) {
+                // The old session ends and its open transaction is rolled back.
+                if let Some(active) = transaction.take() {
+                    state = active.before;
+                }
+                state.schema.end_session();
+                state.search_path = SearchPath::default();
+                continue;
+            }
             if let Operation::Statement(ref parsed) = statement.operation
                 && transaction_control(parsed, &mut state, &mut transaction)
             {
                 continue;
+            }
+            let routine = match &statement.operation {
+                Operation::Statement(parsed) => match parsed.as_ref() {
+                    Statement::CreateFunction(function) => object_parts(&function.name),
+                    Statement::CreateProcedure { name, .. } => object_parts(name),
+                    _ => None,
+                }
+                .and_then(|mut parts| parts.pop()),
+                _ => routine(&statement.text).map(str::to_owned),
+            };
+            let utc = state.schema.utc;
+            // Defining a routine runs nothing.
+            let defines = routine.is_some();
+            if defines || utc.session || utc.local == Some(true) {
+                // A setting name can be quoted.
+                let text = match &statement.operation {
+                    Operation::Statement(parsed) => sql::flat(&parsed.to_string()),
+                    _ => statement.text.clone(),
+                }
+                .replace('"', "");
+                let body = routine.is_some() || text.starts_with("do ");
+                let opaque = body || matches!(statement.operation, Operation::Unparsed);
+                // A call runs the body of its routine. These statements only name it.
+                let names_only = [
+                    "grant ",
+                    "revoke ",
+                    "comment ",
+                    "drop ",
+                    "alter function ",
+                    "alter procedure ",
+                    "alter routine ",
+                    "create trigger ",
+                    "create or replace trigger ",
+                    "create constraint trigger ",
+                    "create event trigger ",
+                ]
+                .iter()
+                .any(|prefix| text.starts_with(prefix));
+                let changes = changes_zone(&text, opaque, body)
+                    || !names_only
+                        && text
+                            .split(|c: char| !is_word(c))
+                            .any(|word| state.schema.zone_changers.contains(word));
+                match routine {
+                    Some(name) if changes => {
+                        state.schema.zone_changers.insert(name.to_ascii_lowercase());
+                    }
+                    None if changes => state.schema.utc = Utc::default(),
+                    _ => {}
+                }
+            }
+            if !defines && matches!(statement.operation, Operation::Unparsed) {
+                state.schema.forget_altered_types(&statement.text);
             }
             if let Some(active) = &mut transaction {
                 if let Some(command) =
@@ -178,7 +240,7 @@ pub(super) fn analyze_with_queries(
                         variable,
                         values,
                         ..
-                    }) if is_search_path(variable) => {
+                    }) if is_setting(variable, "search_path") => {
                         if *scope != Some(ContextModifier::Local) {
                             state.search_path.session = parse_search_path(values);
                             state.search_path.local = None;
@@ -187,13 +249,35 @@ pub(super) fn analyze_with_queries(
                         }
                         continue;
                     }
+                    Statement::Set(Set::SingleAssignment {
+                        scope,
+                        variable,
+                        values,
+                        ..
+                    }) if is_setting(variable, "timezone") => {
+                        let local = *scope == Some(ContextModifier::Local);
+                        let utc = is_utc(values);
+                        state.schema.utc.set(utc, local, transaction.is_some());
+                        continue;
+                    }
+                    Statement::Set(Set::SetTimeZone { local, value }) => {
+                        let utc = is_utc(std::slice::from_ref(value));
+                        state.schema.utc.set(utc, *local, transaction.is_some());
+                        continue;
+                    }
+                    Statement::Discard {
+                        object_type: DiscardObject::ALL,
+                    } => state.schema.utc = Utc::default(),
                     Statement::Reset(reset) => {
-                        let resets_search_path = match &reset.reset {
+                        let resets = |name| match &reset.reset {
                             Reset::ALL => true,
-                            Reset::ConfigurationParameter(variable) => is_search_path(variable),
+                            Reset::ConfigurationParameter(variable) => is_setting(variable, name),
                         };
-                        if resets_search_path {
+                        if resets("search_path") {
                             state.search_path = SearchPath::default();
+                        }
+                        if resets("timezone") {
+                            state.schema.utc = Utc::default();
                         }
                         continue;
                     }
@@ -331,6 +415,7 @@ fn transaction_control<'a>(
                     state.schema.commit(&mut state.created);
                 }
                 state.search_path.local = None;
+                state.schema.utc.local = None;
                 if *chain {
                     *transaction = Some(Transaction::new(state));
                 }
@@ -377,12 +462,168 @@ fn default_search_path() -> Vec<String> {
     vec!["public".to_owned()]
 }
 
-fn is_search_path(variable: &ObjectName) -> bool {
+/// The function or procedure that unparsed text defines.
+fn routine(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("create ")?;
+    let rest = rest.strip_prefix("or replace ").unwrap_or(rest);
+    let rest = rest
+        .strip_prefix("function ")
+        .or_else(|| rest.strip_prefix("procedure "))?;
+    let name = rest.split(" (").next()?.rsplit(['.', ' ']).next()?;
+    Some(name.trim_matches('"'))
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Whether running this text may change the session time zone or end the
+/// transaction. The text is lowercase with single spaces. The parser read
+/// none of `opaque` text, and a `body` belongs to a routine or a DO block.
+fn changes_zone(text: &str, opaque: bool, body: bool) -> bool {
+    // set_config changes the zone from inside any statement, unless its
+    // first argument is a string that names another setting.
+    let other_setting = |call: &str| {
+        let argument = call.trim_start().strip_prefix('(').map(str::trim_start);
+        argument
+            .and_then(|argument| argument.strip_prefix('\''))
+            .and_then(|name| name.split_once('\''))
+            .is_some_and(|(name, rest)| name != "timezone" && rest.trim_start().starts_with(','))
+    };
+    if text.contains("pg_settings")
+        || text
+            .split("set_config")
+            .skip(1)
+            .any(|call| !other_setting(call))
+    {
+        return true;
+    }
+    opaque
+        && [
+            "set timezone",
+            "set local timezone",
+            "set session timezone",
+            "set time zone",
+            "session time zone",
+            "local time zone",
+            "reset all",
+            "prepare transaction",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+        || body && runs_built_sql(text)
+}
+
+/// Whether a body runs SQL it builds that may set the time zone. A template
+/// that starts another command, as in `EXECUTE format('CREATE TRIGGER ...')`,
+/// cannot.
+fn runs_built_sql(body: &str) -> bool {
+    const OTHER_COMMANDS: [&str; 17] = [
+        "alter ",
+        "analyze ",
+        "comment ",
+        "create ",
+        "delete ",
+        "drop ",
+        "grant ",
+        "insert ",
+        "lock ",
+        "refresh ",
+        "reindex ",
+        "revoke ",
+        "select ",
+        "truncate ",
+        "update ",
+        "vacuum ",
+        "with ",
+    ];
+    body.match_indices("execute").any(|(at, word)| {
+        let rest = &body[at + word.len()..];
+        // `executed_at` is a name.
+        if body[..at].ends_with(is_word) || rest.starts_with(is_word) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let template = rest
+            .strip_prefix("format")
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix('('))
+            .unwrap_or(rest)
+            .trim_start();
+        // The template is a quoted or dollar-quoted string.
+        let sql = template.strip_prefix('\'').or_else(|| {
+            let (_, sql) = template.strip_prefix('$')?.split_once('$')?;
+            Some(sql)
+        });
+        match sql {
+            Some(sql) => {
+                // A template can hold a second command.
+                let first = sql.split(['\'', '$']).next().unwrap_or(sql);
+                first
+                    .split_once(';')
+                    .is_some_and(|(_, more)| !more.trim().is_empty())
+                    || !OTHER_COMMANDS
+                        .iter()
+                        .any(|command| sql.trim_start().starts_with(command))
+            }
+            // GRANT EXECUTE ON, and a trigger definition names its function this way.
+            None => !["on ", "function ", "procedure "]
+                .iter()
+                .any(|next| rest.starts_with(next)),
+        }
+    })
+}
+
+fn is_setting(variable: &ObjectName, name: &str) -> bool {
     let [part] = variable.0.as_slice() else {
         return false;
     };
     part.as_ident()
-        .is_some_and(|ident| ident.value.eq_ignore_ascii_case("search_path"))
+        .is_some_and(|ident| ident.value.eq_ignore_ascii_case(name))
+}
+
+/// Whether the session time zone is known to be UTC.
+#[derive(Clone, Copy, Default)]
+struct Utc {
+    session: bool,
+    local: Option<bool>,
+}
+
+impl Utc {
+    fn current(self) -> bool {
+        self.local.unwrap_or(self.session)
+    }
+
+    fn set(&mut self, utc: bool, local: bool, in_transaction: bool) {
+        if !local {
+            *self = Self {
+                session: utc,
+                local: None,
+            };
+        } else if in_transaction {
+            self.local = Some(utc);
+        } else if !utc {
+            // PostgreSQL ignores SET LOCAL outside a transaction, but a
+            // migration runner may have opened one around the file.
+            self.session = false;
+        }
+    }
+}
+
+fn is_utc(values: &[Expr]) -> bool {
+    let name = match values {
+        [Expr::Identifier(name)] => name.value.to_ascii_lowercase(),
+        [Expr::Value(value)] => match &value.value {
+            Value::SingleQuotedString(name) => name.to_ascii_lowercase(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    // PostgreSQL skips the rewrite for any zone with a fixed zero offset.
+    matches!(
+        name.strip_prefix("etc/").unwrap_or(&name),
+        "utc" | "uct" | "gmt" | "zulu" | "universal"
+    )
 }
 
 fn parse_search_path(values: &[Expr]) -> Vec<String> {

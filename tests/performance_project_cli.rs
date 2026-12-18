@@ -248,6 +248,31 @@ fn cold_rebuilt_and_warm_project_reviews_match_clean_output() {
 }
 
 #[test]
+fn a_file_pass_one_cannot_read_does_not_hide_findings_in_other_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let app = Project::new();
+    app.write(
+        "extra.py",
+        "def has_order(orders: list[int], key: int):\n    return key in orders\n",
+    );
+    // Index the file first so the next scan finds its saved facts.
+    assert_ids(&app.full("auto"), &[PY, RS]);
+    let extra = app.root.join("extra.py");
+    fs::set_permissions(&extra, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&extra).is_ok() {
+        // Root reads the file anyway.
+        return;
+    }
+    assert_ids(&app.full("auto"), &[PY, RS]);
+    assert_ids(&app.full("off"), &[PY, RS]);
+    // The helper's saved facts no longer describe anything the scan can read.
+    let helper = app.root.join("helpers.py");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_ids(&app.full("auto"), &[RS]);
+    assert_ids(&app.full("off"), &[RS]);
+}
+
+#[test]
 fn index_build_supplies_the_same_project_facts_as_a_clean_scan() {
     let app = Project::new();
     // The analysis cache key includes the review mode. Build with the same

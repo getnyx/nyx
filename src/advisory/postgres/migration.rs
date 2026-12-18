@@ -1,6 +1,6 @@
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, CharacterLength, ColumnOption, CreateIndex,
-    DataType, Expr, GeneratedExpressionMode, TableConstraint,
+    AlterColumnOperation, AlterTableOperation, CastKind, CharacterLength, ColumnOption,
+    CreateIndex, DataType, Expr, GeneratedExpressionMode, Ident, TableConstraint, TimezoneInfo,
 };
 
 use super::schema::Table;
@@ -29,6 +29,47 @@ impl TextLimit {
                 _ => None,
             },
             _ => None,
+        }
+    }
+}
+
+/// The column a USING expression passes on unchanged, and whether a cast is
+/// in the way. PostgreSQL looks through parentheses and casts between
+/// timestamp and timestamptz.
+fn passed_column(expr: &Expr) -> Option<(&Ident, bool)> {
+    match expr {
+        Expr::Identifier(name) => Some((name, false)),
+        Expr::Nested(inner) => passed_column(inner),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type: DataType::Timestamp(None, _),
+            ..
+        } => passed_column(expr).map(|(name, _)| (name, true)),
+        _ => None,
+    }
+}
+
+/// A column type whose stored values PostgreSQL can keep through some type changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Stored {
+    Text(TextLimit),
+    /// `timestamp`, or `timestamptz` when zoned.
+    Timestamp {
+        zoned: bool,
+        precision: Option<u64>,
+    },
+}
+
+impl Stored {
+    pub(super) fn for_type(data_type: &DataType) -> Option<Self> {
+        match data_type {
+            DataType::Timestamp(precision, zone) => Some(Self::Timestamp {
+                zoned: matches!(zone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz),
+                // PostgreSQL keeps at most 6 digits.
+                precision: precision.map(|digits| digits.min(6)),
+            }),
+            _ => TextLimit::for_type(data_type).map(Self::Text),
         }
     }
 }
@@ -111,6 +152,7 @@ pub(super) fn alter_table(
     table: &Name,
     definition: Option<&Table>,
     populated_here: bool,
+    utc: bool,
     location: Location<'_>,
     findings: &mut Vec<Finding>,
 ) {
@@ -124,16 +166,58 @@ pub(super) fn alter_table(
                 },
         } => {
             let column = normalize(column_name);
-            let previous = definition.and_then(|definition| definition.text_limit(&column));
-            let target = TextLimit::for_type(data_type);
+            let previous = definition.and_then(|definition| definition.stored(&column));
+            let new = Stored::for_type(data_type);
+            let keeps_rows = match (previous, new) {
+                // PostgreSQL can reuse stored text when the new type accepts the old length limit.
+                (Some(Stored::Text(old)), Some(Stored::Text(new))) => using.is_none() && old <= new,
+                (
+                    Some(Stored::Timestamp {
+                        zoned: was_zoned,
+                        precision: old,
+                    }),
+                    Some(Stored::Timestamp { zoned, precision }),
+                ) => {
+                    let cast = match using {
+                        None => Some(false),
+                        Some(expr) => passed_column(expr)
+                            .filter(|(name, _)| normalize(name) == column)
+                            .map(|(_, cast)| cast),
+                    };
+                    cast.is_some_and(|cast| {
+                        // A schema file that already shows the new type was written
+                        // after this migration ran, so the old type is not known.
+                        // shortcut: a schema file written after two changes to one column can still pass, compare file ages if such history shows up.
+                        let later = zoned == was_zoned
+                            && precision == old
+                            && definition.is_some_and(Table::is_snapshot);
+                        // A cast hides the old type and precision from PostgreSQL.
+                        let same = zoned == was_zoned && !cast;
+                        // PostgreSQL rounds every row unless the new precision
+                        // is the full 6 digits or no lower than the old one.
+                        let rounds = precision.is_some_and(|new| {
+                            new < 6 && !(same && old.is_some_and(|old| old <= new))
+                        });
+                        // In a UTC session timestamp and timestamptz share one stored form.
+                        !later && (same || utc) && !rounds
+                    })
+                }
+                _ => false,
+            };
             let column = identifier(&column);
-            // PostgreSQL can reuse stored text when the new type accepts the old length limit.
-            if using.is_none() && matches!((previous, target), (Some(old), Some(new)) if old <= new)
-            {
+            if keeps_rows {
+                // Text and precision changes keep their indexes. A time zone change rebuilds them.
+                let indexes = if matches!((previous, new),
+                    (Some(Stored::Timestamp { zoned: old, .. }), Some(Stored::Timestamp { zoned, .. })) if old != zoned)
+                {
+                    " PostgreSQL 12 and later skip the table rewrite in a UTC session but still rebuild indexes on the column."
+                } else {
+                    ""
+                };
                 (
                     MIGRATION_LOCK,
                     format!(
-                        "Changing {table}.{column} to {data_type} takes an ACCESS EXCLUSIVE lock."
+                        "Changing {table}.{column} to {data_type} takes an ACCESS EXCLUSIVE lock.{indexes}"
                     ),
                     "Evaluate a lock timeout or schedule the change during a low-traffic period.",
                 )

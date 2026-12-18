@@ -1421,6 +1421,33 @@ fn rust_sqlx_call_changes_invalidate_cross_file_migration_impact() {
     check(false);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_rust_file_pass_one_cannot_read_keeps_schema_only_database_advice() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    fs::write(
+        root.join("schema.sql"),
+        "CREATE TABLE users (id bigint, age int);\nCREATE INDEX a ON users (age);\nCREATE INDEX b ON users (age);\n",
+    )
+    .unwrap();
+    let locked = root.join("locked.rs");
+    fs::write(&locked, "fn main() {}\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        // Root reads the file anyway.
+        return;
+    }
+    let mut cfg = Config::default();
+    cfg.advisory.database = true;
+    let found = scan_no_index(root, &cfg).unwrap();
+    assert!(
+        advisory_ids(&found).contains(&"postgres.duplicate-index"),
+        "{found:?}"
+    );
+}
+
 #[test]
 fn changing_a_migration_invalidates_advice_on_an_unchanged_query() {
     let source = tempfile::tempdir().unwrap();

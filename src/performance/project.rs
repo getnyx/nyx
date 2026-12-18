@@ -28,11 +28,13 @@ use crate::{
     utils::Config,
 };
 use petgraph::graph::NodeIndex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use tree_sitter::Node;
 
@@ -374,6 +376,37 @@ fn signature(value: &impl Serialize) -> NyxResult<[u8; 32]> {
     Ok(*blake3::hash(&bytes).as_bytes())
 }
 
+/// Source text in lowercase, with the other spellings of an ASCII name
+/// undone: `\u0066` and `\u{66}` escapes, and full-width letters. PHP names
+/// ignore case.
+// shortcut: other characters Python folds into ASCII, such as U+00AA, are kept, fold with NFKC tables if such source shows up.
+fn folded(text: &[u8]) -> String {
+    static ESCAPE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\u+(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))").unwrap());
+    let text = String::from_utf8_lossy(text);
+    let text = ESCAPE.replace_all(&text, |found: &regex::Captures| {
+        let digits = found.get(1).or(found.get(2)).map_or("", |m| m.as_str());
+        u32::from_str_radix(digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(|| found[0].to_owned(), String::from)
+    });
+    text.chars()
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// The ASCII words of source text. A byte order mark or a no-break space next
+/// to a name must not become part of it, so other bytes separate words.
+fn identifiers(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .filter(|word| !word.is_empty())
+}
+
 pub(crate) fn review_project(
     scan: ProjectScan<'_>,
     cfg: &Config,
@@ -422,6 +455,10 @@ pub(crate) fn review_project(
             continue;
         };
         let path = Path::new(&summary.file_path);
+        // Pass 1 failed on this file, so these facts are left from an earlier scan.
+        if (scan.file_hash)(path).is_none() {
+            continue;
+        }
         let Some(path) = relative_path(path, scan.root).and_then(Path::to_str) else {
             continue;
         };
@@ -521,7 +558,49 @@ pub(crate) fn review_project(
     }
     for path in paths {
         let Some(expected) = (scan.file_hash)(path) else {
-            return Ok(Vec::new());
+            // Pass 1 could not read or analyze this file, so what it defines
+            // is unknown. An unreadable file is read as empty: it is outside
+            // the scan, like an ignored file.
+            let text = std::fs::read(path).unwrap_or_default();
+            let source = &mut text.as_slice();
+            // Reading from memory cannot fail.
+            if ruby.needs_check(path) {
+                let _ = ruby.check(path, source, &mut links);
+            } else if php.needs_check(path) {
+                let _ = php.check(path, source, &mut links);
+            } else if let Some(relative) = relative_path(path, scan.root)
+                && rust.needs_check(relative)
+            {
+                let _ = rust.check(relative, source, &mut links);
+            }
+            // A callee whose name or class is a word of the text may have a
+            // second definition here.
+            let lower = folded(&text);
+            let words: HashSet<&[u8]> = identifiers(lower.as_bytes()).collect();
+            // A name without a word in it, such as a Ruby operator, is taken as found.
+            let found = |name: &str| {
+                let name = folded(name.as_bytes());
+                !name.is_empty() && identifiers(name.as_bytes()).all(|word| words.contains(word))
+            };
+            let mut named = HashMap::new();
+            links.retain(|_, link| {
+                let target = functions[&link.target].summary;
+                // `Foo<T>` is declared as `Foo`.
+                let class = target.container.split('<').next().unwrap_or_default();
+                let class = class.rsplit(['.', ':', '\\']).next().unwrap_or_default();
+                !*named
+                    .entry((target.name.as_str(), class))
+                    .or_insert_with(|| found(&target.name) || found(class))
+            });
+            if links.is_empty() {
+                return Ok(Vec::new());
+            }
+            if index.is_some() {
+                fingerprint.update(b"unanalyzed");
+                hash_path(&mut fingerprint, path);
+                fingerprint.update(blake3::hash(&text).as_bytes());
+            }
+            continue;
         };
         let Ok(mut source) = std::fs::File::open(path) else {
             return Ok(Vec::new());

@@ -170,3 +170,49 @@ fn infrastructure_applies_yaml_and_docker_comments_and_nonproduction_severity() 
         );
     }
 }
+
+#[test]
+fn kubernetes_and_terraform_findings_honor_inline_directives() {
+    const RULES: [&str; 3] = [
+        "kubernetes.workload.missing_readiness_probe",
+        "terraform.cost.ebs_gp2",
+        "terraform.reliability.rds_backups_disabled",
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap();
+    let mut cfg = Config::default();
+    cfg.advisory.infrastructure = true;
+    for suppressed in [false, true] {
+        let on = |directive: &'static str| if suppressed { directive } else { "" };
+        write(
+            &project,
+            "deploy.yaml",
+            &format!(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n  \
+                 selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        \
+                 app: web\n    spec:\n      containers:\n        - name: web\n          image: nginx:1.27\n          \
+                 ports:\n{}            - containerPort: 80\n",
+                on(
+                    "            # nyx:ignore-next-line kubernetes.workload.missing_readiness_probe\n"
+                )
+            ),
+        );
+        write(
+            &project,
+            "main.tf",
+            &format!(
+                "resource \"aws_db_instance\" \"orders\" {{\n  backup_retention_period = 0{}\n}}\n\
+                 resource \"aws_ebs_volume\" \"data\" {{\n  availability_zone = \"us-east-1a\"\n  size = 100\n\
+                 {}  type = \"gp2\"\n}}\n",
+                on(" # nyx:ignore terraform.reliability.rds_backups_disabled"),
+                on("  // nyx:ignore-next-line terraform.cost.ebs_gp2\n")
+            ),
+        );
+        let rows = scan_no_index(&project, &cfg).unwrap();
+        let found: Vec<_> = findings(&rows)
+            .into_iter()
+            .map(|row| (row.0, row.4))
+            .collect();
+        assert_eq!(found, RULES.map(|rule| (rule, suppressed)), "{rows:?}");
+    }
+}

@@ -856,11 +856,16 @@ fn apply_suppressions(diags: &mut [Diag]) {
         let source_rules = crate::suppress::parse_inline_suppressions(file_path, &source);
         let docker_rules = std::cell::OnceCell::new();
         let yaml_rules = std::cell::OnceCell::new();
+        // Workflows, Kubernetes manifests and Compose files.
+        let yaml = file_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
         for &i in indices {
             let id = diags[i].id.as_str();
-            let index = if id.starts_with("docker.") && crate::advisory::is_domain_rule(id) {
+            let domain = crate::advisory::is_domain_rule(id);
+            let index = if domain && id.starts_with("docker.") {
                 docker_rules.get_or_init(|| crate::suppress::docker_inline_suppressions(&source))
-            } else if id.starts_with("github.actions.") && crate::advisory::is_domain_rule(id) {
+            } else if domain && yaml {
                 yaml_rules.get_or_init(|| crate::suppress::yaml_inline_suppressions(&source))
             } else {
                 &source_rules

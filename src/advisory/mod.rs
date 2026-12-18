@@ -1609,6 +1609,11 @@ fn scan_postgres(
             .iter()
             .filter(|path| crate::utils::ext::lowercase_ext(path) == Some("rs"))
         {
+            // Pass 1 could not read or analyze this file, so it has no
+            // query sites to check.
+            if (snapshot.file_hash)(path).is_none() {
+                continue;
+            }
             let bytes = match std::fs::read(path) {
                 Ok(bytes) => bytes,
                 Err(error) => {

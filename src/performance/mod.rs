@@ -51,10 +51,6 @@ fn structural_enabled(cfg: &Config) -> bool {
         && Severity::Low <= cfg.scanner.min_severity
 }
 
-pub(crate) fn enabled(cfg: &Config, lang: &str) -> bool {
-    (structural_enabled(cfg) && matches!(lang, "python" | "rust")) || review_enabled(cfg, lang)
-}
-
 pub(crate) fn project_enabled(cfg: &Config) -> bool {
     (cfg.advisory.performance == PerformanceMode::Full || cfg.advisory.database)
         && structural_enabled(cfg)
@@ -70,7 +66,7 @@ pub(crate) fn review_enabled(cfg: &Config, lang: &str) -> bool {
 
 pub(crate) struct ReviewContext<'a> {
     pub global: Option<&'a GlobalSummaries>,
-    pub full_path: Option<&'a std::path::Path>,
+    pub path: &'a std::path::Path,
     pub cfg: &'a Config,
 }
 
@@ -230,13 +226,11 @@ pub(crate) fn attach(
         let facts = extract::analyze(node, bytes, body, lowered, ssa.get(&key), summary, imports);
         summary.performance = facts.map(|mut snapshot| {
             snapshot.source_hash = source_hash();
-            if let Some(path) = context.full_path
-                && !snapshot.incomplete
-                && !snapshot.operations.is_empty()
-            {
+            if !snapshot.incomplete && !snapshot.operations.is_empty() {
                 let types = types.get_or_init(|| {
                     std::cell::RefCell::new(crate::advisory::rust_memory::TypeScope::new(
-                        bytes, path,
+                        bytes,
+                        context.path,
                     ))
                 });
                 snapshot.project =

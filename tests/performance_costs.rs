@@ -3,17 +3,17 @@ use nyx_scanner::ast::extract_all_summaries_from_bytes;
 use nyx_scanner::performance::{
     Bound, Collection, Count, FunctionFacts, LoopKind, OperationKind as Op, Value,
 };
-use nyx_scanner::utils::Config;
+use nyx_scanner::utils::config::{Config, PerformanceMode};
 use std::path::Path;
 
+fn full() -> Config {
+    let mut cfg = Config::default();
+    cfg.advisory.performance = PerformanceMode::Full;
+    cfg
+}
 fn analyze(path: &str, code: &str) -> Option<std::sync::Arc<FunctionFacts>> {
-    let (summaries, ..) = extract_all_summaries_from_bytes(
-        code.as_bytes(),
-        Path::new(path),
-        &Config::default(),
-        None,
-    )
-    .unwrap();
+    let (summaries, ..) =
+        extract_all_summaries_from_bytes(code.as_bytes(), Path::new(path), &full(), None).unwrap();
     summaries
         .into_iter()
         .find(|s| s.name == "work")
@@ -361,13 +361,9 @@ fn same_line_calls_keep_their_original_summary_ordinals() {
             "fn work(xs: &[u8]) { for x in xs { visit(x); visit(xs); } }",
         ),
     ] {
-        let (summaries, ..) = extract_all_summaries_from_bytes(
-            source.as_bytes(),
-            Path::new(file),
-            &Config::default(),
-            None,
-        )
-        .unwrap();
+        let (summaries, ..) =
+            extract_all_summaries_from_bytes(source.as_bytes(), Path::new(file), &full(), None)
+                .unwrap();
         let s = summaries.iter().find(|s| s.name == "work").unwrap();
         let f = s.performance.as_deref().unwrap();
         let calls: Vec<_> = f.operations.iter().filter(|o| o.kind == Op::Call).collect();
@@ -481,10 +477,6 @@ fn simple_returns_and_parameters_do_not_require_work_summaries() {
     for (file, source) in [
         ("app.py", "def work(x: int):\n    return 42\n"),
         ("lib.rs", "fn work(x: usize) -> usize { 42 }"),
-        (
-            "app.js",
-            "function work(data) { for (const key of data) { visit(key); } }",
-        ),
     ] {
         let result = analyze(file, source);
         assert!(result.is_none(), "{file} {result:?}");

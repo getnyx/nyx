@@ -42,7 +42,7 @@ pub fn extract_summaries_from_bytes_with_root(
         crate::advisory::postgres_review_enabled(cfg),
         crate::performance::cpu_enabled(cfg),
     );
-    if crate::performance::enabled(cfg, parsed.source.lang_slug) && !summaries.is_empty() {
+    if crate::performance::review_enabled(cfg, parsed.source.lang_slug) && !summaries.is_empty() {
         parsed.lower_with_performance(cfg, None, scan_root, &mut summaries);
     }
     Ok(summaries)

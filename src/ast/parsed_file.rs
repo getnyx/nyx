@@ -563,9 +563,9 @@ impl<'a> ParsedFile<'a> {
     ) {
         let (ssa, bodies) =
             self.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
-        if (global_summaries.is_none() && crate::performance::enabled(cfg, self.source.lang_slug))
-            || crate::performance::review_enabled(cfg, self.source.lang_slug)
-        {
+        // Automatic mode has no reader for these facts, and each one carries
+        // a whole-file hash that would invalidate its callers on any edit.
+        if crate::performance::review_enabled(cfg, self.source.lang_slug) {
             crate::performance::attach(
                 &self.file_cfg,
                 &self.source.tree,
@@ -576,8 +576,7 @@ impl<'a> ParsedFile<'a> {
                 crate::performance::ReviewContext {
                     cfg,
                     global: global_summaries,
-                    full_path: crate::performance::review_enabled(cfg, self.source.lang_slug)
-                        .then_some(self.source.path),
+                    path: self.source.path,
                 },
             );
         }

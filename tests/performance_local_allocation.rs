@@ -9,9 +9,14 @@ const RUST: &str = "perf.rust.repeated_allocation";
 const CAPACITY: &str = "perf.rust.repeated_buffer_allocation";
 const CLONE: &str = "perf.rust.redundant_buffer_clone";
 
-fn allocations(path: &str, source: &str) -> Vec<Diag> {
+fn full() -> Config {
     let mut cfg = Config::default();
     cfg.advisory.performance = PerformanceMode::Full;
+    cfg
+}
+
+fn allocations(path: &str, source: &str) -> Vec<Diag> {
+    let cfg = full();
     let mut findings = run_rules_on_bytes(source.as_bytes(), Path::new(path), &cfg, None, None)
         .unwrap()
         .into_iter()
@@ -112,13 +117,9 @@ fn size_only_copies_scale_with_both_inputs_and_disappear_after_borrowing() {
         assert_eq!(findings.len(), 1, "{file}: {findings:?}");
         assert_eq!(findings[0].id, rule);
         assert!(allocations(file, after).is_empty());
-        let (summaries, ..) = extract_all_summaries_from_bytes(
-            before.as_bytes(),
-            Path::new(file),
-            &Config::default(),
-            None,
-        )
-        .unwrap();
+        let (summaries, ..) =
+            extract_all_summaries_from_bytes(before.as_bytes(), Path::new(file), &full(), None)
+                .unwrap();
         let facts = summaries[0].performance.as_deref().unwrap();
         for (rows, data) in [(0, 1024), (3, 256), (100, 256), (100, 512)] {
             let units = facts.cost.allocation.evaluate(&|b| match b {

@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterIndexOperation, AlterTableOperation, CascadeOption, ColumnDef,
@@ -12,7 +15,7 @@ use sqlparser::ast::{
 use super::constraints::{
     Constraint, IDENTIFIER_BYTES, column_constraints, generated_name, table_constraints, truncate,
 };
-use super::migration::TextLimit;
+use super::migration::Stored;
 use super::sql::{AlterTableActions, IndexAttachment, Located, Operation, ReindexTarget};
 use super::{
     DUPLICATE_INDEX, FileKind, Finding, Location, Name, TEMP_SCHEMA, migration, normalize,
@@ -73,7 +76,7 @@ struct Index<'a> {
 
 #[derive(Clone, Default)]
 pub(super) struct Table {
-    columns: BTreeMap<String, Option<TextLimit>>,
+    columns: BTreeMap<String, Option<Stored>>,
     unbound_indexes: Vec<Option<Definition>>,
     other_constraints: BTreeSet<String>,
     columns_may_be_incomplete: bool,
@@ -82,21 +85,53 @@ pub(super) struct Table {
     may_have_rows: bool,
     has_inheritors: bool,
     has_after_truncate_trigger: bool,
+    /// Declared by a schema file, which may describe a later state than the
+    /// migrations do.
+    snapshot: bool,
 }
 
 impl Table {
+    pub fn is_snapshot(&self) -> bool {
+        self.snapshot
+    }
+
     pub fn has_column(&self, name: &str) -> bool {
         self.columns.contains_key(name)
     }
 
-    pub fn text_limit(&self, name: &str) -> Option<TextLimit> {
+    pub fn stored(&self, name: &str) -> Option<Stored> {
         self.columns.get(name).copied().flatten()
     }
 
     fn add_column(&mut self, column: &ColumnDef) {
         self.columns
             .entry(normalize(&column.name))
-            .or_insert_with(|| TextLimit::for_type(&column.data_type));
+            .or_insert_with(|| Stored::for_type(&column.data_type));
+    }
+
+    /// Settle the types a migration declares for columns that are already
+    /// known. The statement can only run before they exist, so a type that
+    /// comes from a schema file, or is not known, is a later state and the
+    /// declared type replaces it. With IF NOT EXISTS the statement may also do
+    /// nothing, and a type an earlier migration set is as likely as this one.
+    /// Then the wider of two text types stands for both, and any other type
+    /// that differs is unknown.
+    fn redeclare(&mut self, columns: &[ColumnDef], if_not_exists: bool) {
+        for column in columns {
+            let stored = Stored::for_type(&column.data_type);
+            if let Some(known) = self.columns.get_mut(&normalize(&column.name))
+                && *known != stored
+            {
+                let later = !if_not_exists && (self.snapshot || known.is_none());
+                *known = match (*known, stored) {
+                    _ if later => stored,
+                    (Some(Stored::Text(one)), Some(Stored::Text(other))) => {
+                        Some(Stored::Text(one.max(other)))
+                    }
+                    _ => None,
+                };
+            }
+        }
     }
 }
 
@@ -111,6 +146,9 @@ pub(super) struct Schema<'a> {
     uncertain: BTreeSet<Name>,
     dropped: BTreeMap<Name, BTreeMap<String, Location<'a>>>,
     index_order: usize,
+    pub utc: super::Utc,
+    /// Functions and procedures whose body may change the session time zone.
+    pub zone_changers: BTreeSet<String>,
 }
 
 impl<'a> Schema<'a> {
@@ -132,6 +170,28 @@ impl<'a> Schema<'a> {
         }
         self.uncertain_namespaces.remove(TEMP_SCHEMA);
         self.uncertain_index_namespaces.remove(TEMP_SCHEMA);
+        self.utc = super::Utc::default();
+    }
+
+    /// Forget the column types of tables that text this parser cannot read
+    /// may have changed. That is every table when the text builds its SQL or
+    /// names no known table.
+    pub fn forget_altered_types(&mut self, text: &str) {
+        static RETYPE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\balter (?:column )?\S+ (?:set data )?type\b").unwrap());
+        // A foreign table is not tracked.
+        if text.starts_with("alter foreign table ") || !RETYPE.is_match(text) {
+            return;
+        }
+        let words: BTreeSet<_> = text.split(|c: char| !super::is_word(c)).collect();
+        let named = |name: &Name| words.contains(name.object.to_ascii_lowercase().as_str());
+        let all = words.contains("execute") || !self.tables.keys().any(named);
+        for (name, table) in &mut self.tables {
+            // A name that is not one word cannot be looked up in the text.
+            if all || named(name) || !name.object.chars().all(super::is_word) {
+                table.columns.values_mut().for_each(|stored| *stored = None);
+            }
+        }
     }
 
     pub fn commit(&mut self, created: &mut BTreeSet<Name>) {
@@ -229,17 +289,31 @@ impl<'a> Schema<'a> {
                                 .query
                                 .as_deref()
                                 .is_some_and(|query| !query_returns_no_rows(query)),
+                        snapshot: kind == FileKind::Baseline,
                         ..Table::default()
                     };
                     for column in &table.columns {
                         definition.add_column(column);
                     }
-                    if let Some(existing) = self.tables.get(&name) {
-                        if kind == FileKind::Baseline
-                            && existing.columns.keys().ne(definition.columns.keys())
-                            && !table.if_not_exists
-                        {
-                            self.uncertain.insert(name);
+                    if let Some(existing) = self.tables.get_mut(&name) {
+                        if kind == FileKind::Baseline {
+                            if existing.columns.keys().ne(definition.columns.keys())
+                                && !table.if_not_exists
+                            {
+                                self.uncertain.insert(name);
+                            }
+                        } else {
+                            // Only a table from a schema file can be created here
+                            // without an error.
+                            let unsure = table.if_not_exists || !existing.snapshot;
+                            existing.redeclare(&table.columns, unsure);
+                            // Columns the statement does not declare still have
+                            // their schema file types.
+                            existing.snapshot &= unsure
+                                || existing
+                                    .columns
+                                    .keys()
+                                    .any(|column| !definition.columns.contains_key(column));
                         }
                     } else if !self.relation_exists(&name) {
                         self.tables.insert(name.clone(), definition);
@@ -491,7 +565,10 @@ impl<'a> Schema<'a> {
                     migration::reindex(&target, &name, location, findings);
                 }
             }
-            Operation::Reindex(_) | Operation::TransactionForbidden(_) => {}
+            Operation::Reindex(_)
+            | Operation::TransactionForbidden(_)
+            | Operation::Unparsed
+            | Operation::Reconnect => {}
         }
     }
 
@@ -541,12 +618,15 @@ impl<'a> Schema<'a> {
         findings: &mut Vec<Finding>,
     ) {
         for mut operation in operations {
-            if let AlterTableOperation::AddColumn { column_def, .. } = &operation
-                && self
-                    .tables
-                    .get(table)
-                    .is_some_and(|definition| definition.has_column(&normalize(&column_def.name)))
+            if let AlterTableOperation::AddColumn {
+                column_def,
+                if_not_exists,
+                ..
+            } = &operation
+                && let Some(definition) = self.tables.get_mut(table)
+                && definition.has_column(&normalize(&column_def.name))
             {
+                definition.redeclare(std::slice::from_ref(column_def), *if_not_exists);
                 continue;
             }
             if let AlterTableOperation::DropColumn {
@@ -588,6 +668,7 @@ impl<'a> Schema<'a> {
                         table,
                         definition,
                         populated_here,
+                        self.utc.current(),
                         location,
                         findings,
                     );
@@ -928,7 +1009,7 @@ impl<'a> Schema<'a> {
                 if let Some(definition) = self.tables.get_mut(table)
                     && let Some(limit) = definition.columns.get_mut(&normalize(&column_name))
                 {
-                    *limit = TextLimit::for_type(&data_type);
+                    *limit = Stored::for_type(&data_type);
                 }
             }
             AlterTableOperation::AddConstraint { constraint, .. } => {

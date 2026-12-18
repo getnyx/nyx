@@ -141,6 +141,15 @@ impl CommentStyle {
 /// every file the scanner analyses (`.jsx`, `.cc`, `.hpp`, ...) honours its
 /// directives.
 fn comment_style_for_path(path: &std::path::Path) -> Option<CommentStyle> {
+    // Terraform takes `#`, `//` and `/* */` comments, like PHP.
+    // shortcut: a heredoc body is read as code, so a directive written inside
+    // one counts. Use an HCL tokenizer if that ever matters.
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tf"))
+    {
+        return Some(CommentStyle::PhpStyle);
+    }
     match crate::ast::lang_slug_for_path(path)? {
         "rust" => Some(CommentStyle::Rust),
         "c" | "cpp" | "java" | "go" | "javascript" | "typescript" => Some(CommentStyle::CStyle),
@@ -923,6 +932,21 @@ mod artifact_comment_tests {
         assert!(index.check(7, "rule.inline").is_some());
         assert!(index.check(3, "rule.inside_string").is_none());
         assert!(index.check(5, "rule.inside_script").is_none());
+    }
+
+    #[test]
+    fn terraform_directives_use_hash_and_slash_comments() {
+        let source = concat!(
+            "resource \"aws_db_instance\" \"orders\" {\n",
+            "  backup_retention_period = 0 # nyx:ignore rule.hash\n",
+            "  // nyx:ignore-next-line rule.slash\n",
+            "  name = \"# nyx:ignore rule.inside_string\"\n",
+            "}\n",
+        );
+        let index = parse_inline_suppressions(std::path::Path::new("main.tf"), source);
+        assert!(index.check(2, "rule.hash").is_some());
+        assert!(index.check(4, "rule.slash").is_some());
+        assert!(index.check(4, "rule.inside_string").is_none());
     }
 
     #[test]

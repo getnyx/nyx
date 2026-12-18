@@ -39,6 +39,10 @@ pub(super) enum Operation {
     UnknownRelationNames(ObjectName),
     Reindex(ReindexTarget),
     TransactionForbidden(&'static str),
+    /// A statement this parser does not understand. It may change session state.
+    Unparsed,
+    /// psql `\connect`. The statements after it run in a new session.
+    Reconnect,
 }
 
 #[derive(Default)]
@@ -62,6 +66,8 @@ pub(super) struct Located {
     pub line: usize,
     pub concurrently: bool,
     pub without_data: bool,
+    /// Lowercase text with single spaces. Empty for a parsed statement.
+    pub text: String,
     pub operation: Operation,
 }
 
@@ -129,7 +135,8 @@ fn scan_section(source: &str, lines_before: usize) -> (Vec<Located>, SectionEnd)
         .tokenize_with_location_into_buf(&mut tokens)
         .is_ok();
     let mut meta_line = None;
-    for token in tokens {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
         let line = token.span.start.line;
         if meta_line == Some(line) {
             continue;
@@ -141,7 +148,20 @@ fn scan_section(source: &str, lines_before: usize) -> (Vec<Located>, SectionEnd)
                 return (result, SectionEnd::Down);
             }
             Token::Whitespace(_) => {}
-            Token::Backslash if statement.is_empty() => meta_line = Some(line),
+            Token::Backslash if statement.is_empty() => {
+                meta_line = Some(line);
+                if matches!(tokens.peek(), Some(next) if matches!(&next.token,
+                    Token::Word(word) if matches!(word.value.as_str(), "c" | "connect")))
+                {
+                    result.push(Located {
+                        line: line as usize + lines_before,
+                        concurrently: false,
+                        without_data: false,
+                        text: String::new(),
+                        operation: Operation::Reconnect,
+                    });
+                }
+            }
             Token::SemiColon => {
                 if statement.starts_with_keywords(&[Keyword::COPY]) {
                     // sqlparser expects the delimiter on COPY FROM STDIN.
@@ -202,37 +222,53 @@ fn parse(dialect: &PostgreSqlDialect, mut tokens: Vec<TokenWithSpan>) -> Option<
         .with_recursion_limit(64)
         .with_tokens_with_locations(tokens.clone());
     let mut without_data = false;
-    let operation = match parser.parse_statement() {
-        // sqlparser also accepts Redshift-specific VACUUM modifiers.
-        Ok(Statement::Vacuum(vacuum))
-            if vacuum.sort_only
-                || vacuum.delete_only
-                || vacuum.reindex
-                || vacuum.recluster
-                || vacuum.threshold.is_some()
-                || vacuum.boost =>
-        {
-            parse_postgres_extension(dialect, tokens)?
-        }
-        Ok(statement) if at_end(&parser) => Operation::Statement(Box::new(statement)),
-        // sqlparser leaves PostgreSQL's CREATE TABLE AS population clause unconsumed.
-        Ok(Statement::CreateTable(table))
-            if table.query.is_some() && parser.parse_keyword(Keyword::WITH) =>
-        {
-            without_data = parser.parse_keyword(Keyword::NO);
-            if !parser.parse_keyword(Keyword::DATA) || !at_end(&parser) {
-                return None;
+    let operation = (|| {
+        Some(match parser.parse_statement() {
+            // sqlparser also accepts Redshift-specific VACUUM modifiers.
+            Ok(Statement::Vacuum(vacuum))
+                if vacuum.sort_only
+                    || vacuum.delete_only
+                    || vacuum.reindex
+                    || vacuum.recluster
+                    || vacuum.threshold.is_some()
+                    || vacuum.boost =>
+            {
+                parse_postgres_extension(dialect, tokens.clone())?
             }
-            Operation::Statement(Box::new(Statement::CreateTable(table)))
-        }
-        _ => parse_postgres_extension(dialect, tokens)?,
+            Ok(statement) if at_end(&parser) => Operation::Statement(Box::new(statement)),
+            // sqlparser leaves PostgreSQL's CREATE TABLE AS population clause unconsumed.
+            Ok(Statement::CreateTable(table))
+                if table.query.is_some() && parser.parse_keyword(Keyword::WITH) =>
+            {
+                without_data = parser.parse_keyword(Keyword::NO);
+                if !parser.parse_keyword(Keyword::DATA) || !at_end(&parser) {
+                    return None;
+                }
+                Operation::Statement(Box::new(Statement::CreateTable(table)))
+            }
+            _ => parse_postgres_extension(dialect, tokens.clone())?,
+        })
+    })()
+    .unwrap_or(Operation::Unparsed);
+    let text = if matches!(operation, Operation::Statement(_)) {
+        String::new()
+    } else {
+        let text: Vec<_> = tokens.iter().map(|token| token.token.to_string()).collect();
+        flat(&text.join(" "))
     };
     Some(Located {
         line,
         concurrently,
         without_data,
+        text,
         operation,
     })
+}
+
+/// Lowercase text with single spaces.
+pub(super) fn flat(text: &str) -> String {
+    let text = text.to_ascii_lowercase();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn parse_postgres_extension(

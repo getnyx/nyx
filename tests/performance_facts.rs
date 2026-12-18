@@ -32,6 +32,12 @@ const RUST: &str = "fn lookup(orders: &[i32], customers: &[i32]) {
 
 type Facts = HashMap<FuncKey, Option<Arc<FunctionFacts>>>;
 
+fn full() -> Config {
+    let mut cfg = Config::default();
+    cfg.advisory.performance = PerformanceMode::Full;
+    cfg
+}
+
 fn by_key(summaries: Vec<FuncSummary>) -> Facts {
     let mut facts = Facts::new();
     for summary in summaries {
@@ -83,25 +89,28 @@ fn assert_scan(facts: &FunctionFacts, input: u32, subject: u32) {
 }
 
 #[test]
-fn auto_and_full_extract_matching_facts_while_off_and_ast_skip_them() {
+fn full_extracts_facts_while_auto_off_and_ast_skip_them() {
     for (name, source) in [("lookup.py", PYTHON), ("lookup.rs", RUST)] {
         let path = Path::new(name);
-        let mut cfg = Config::default();
+        let mut cfg = full();
         let expected = compare_paths(path, source, &cfg);
         assert_eq!(expected.len(), 1);
         let (key, facts) = expected.iter().next().unwrap();
         assert_scan(facts.as_deref().expect(name), 0, 1);
 
-        cfg.advisory.performance = PerformanceMode::Full;
         for mode in [AnalysisMode::Full, AnalysisMode::Cfg, AnalysisMode::Taint] {
             cfg.scanner.mode = mode;
             assert_eq!(compare_paths(path, source, &cfg), expected);
         }
 
+        // Automatic mode has no reader for stored facts. Each one carries a
+        // hash of the whole file, so storing them would dirty callers on any edit.
         cfg.scanner.mode = AnalysisMode::Full;
-        cfg.advisory.performance = PerformanceMode::Off;
         let disabled = Facts::from([(key.clone(), None)]);
-        assert_eq!(compare_paths(path, source, &cfg), disabled);
+        for mode in [PerformanceMode::Auto, PerformanceMode::Off] {
+            cfg.advisory.performance = mode;
+            assert_eq!(compare_paths(path, source, &cfg), disabled);
+        }
 
         cfg.advisory.performance = PerformanceMode::Full;
         cfg.scanner.min_severity = Severity::Medium;
@@ -124,7 +133,7 @@ class Reverse:
         for order in orders:
             customers.index(order)
 ";
-    let facts = compare_paths(Path::new("methods.py"), source, &Config::default());
+    let facts = compare_paths(Path::new("methods.py"), source, &full());
     assert_eq!(facts.len(), 2);
     for (container, line, input, subject) in [("Forward", 2, 1, 2), ("Reverse", 7, 2, 1)] {
         let (_, facts) = facts
@@ -147,7 +156,7 @@ fn reachable_loop_survives_the_cross_file_body_export_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("large.py");
     fs::write(&path, &source).unwrap();
-    let cfg = Config::default();
+    let cfg = full();
 
     // Check the fixture against the SSA block limit even when body export is disabled.
     let (file, lang) = build_cfg_for_file(&path, &cfg).unwrap().unwrap();
@@ -191,7 +200,7 @@ fn sqlite_preserves_facts_across_prebuilt_index_warm_edit_and_mode_switches() {
     let rs = root.join("lookup.rs");
     fs::write(&py, PYTHON).unwrap();
     fs::write(&rs, RUST).unwrap();
-    let mut cfg = Config::default();
+    let mut cfg = full();
     let mut expected = compare_paths(&py, PYTHON, &cfg);
     expected.extend(compare_paths(&rs, RUST, &cfg));
     assert_eq!(expected.len(), 2);
@@ -244,7 +253,7 @@ fn sqlite_preserves_facts_across_prebuilt_index_warm_edit_and_mode_switches() {
     assert_eq!(scan(&cfg, 0), expected);
     cfg.scanner.mode = AnalysisMode::Ast;
     assert!(scan(&cfg, 0).is_empty());
-    assert_eq!(scan(&Config::default(), 0), expected);
+    assert_eq!(scan(&Config::default(), 0), disabled);
 }
 
 #[test]
@@ -253,13 +262,9 @@ fn nested_costs_never_make_the_containing_summary_unreadable() {
         "def work(rows: list):\n    return [x{}]\n",
         " for x in rows".repeat(40)
     );
-    let (summaries, ..) = extract_all_summaries_from_bytes(
-        code.as_bytes(),
-        Path::new("app.py"),
-        &Config::default(),
-        None,
-    )
-    .unwrap();
+    let (summaries, ..) =
+        extract_all_summaries_from_bytes(code.as_bytes(), Path::new("app.py"), &full(), None)
+            .unwrap();
     let s = summaries.iter().find(|s| s.name == "work").unwrap();
     let facts = s.performance.as_ref().unwrap();
     assert!(facts.incomplete);

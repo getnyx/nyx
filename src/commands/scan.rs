@@ -900,6 +900,16 @@ pub fn handle(
         };
     resolved_config.output.max_results = deferred_limit;
     let config = &resolved_config;
+    // 0.9.0 cut the ranked list to max_results here, before any filter,
+    // unless policy exceptions needed every finding. Its baselines hold that
+    // selection. Findings past the cut stay only for --fail-on.
+    let mut past_limit = Vec::new();
+    if let Some(max) = deferred_limit
+        && config.policy.exceptions.is_empty()
+    {
+        let regular = diags.partition_point(|d| !d.is_automatic_performance());
+        past_limit.extend(diags.drain(regular.min(max as usize)..regular));
+    }
 
     // Print the Preview-tier banner to stderr once, after file enumeration
     // completes and before the console output.  Suppressed under --quiet and
@@ -914,57 +924,72 @@ pub fn handle(
 
     tracing::debug!("Found {:?} issues (pre-filter).", diags.len());
 
-    // ── Apply severity filter AFTER all downgrades/dedup ────────────────
-    if let Some(ref filter) = severity_filter {
-        diags.retain(|d| filter.matches(d.severity));
-    }
-
-    // ── Apply minimum-score filter AFTER ranking ─────────────────────
-    if let Some(min) = config.output.min_score {
-        let threshold = f64::from(min);
-        diags.retain(|d| d.rank_score.unwrap_or(0.0) >= threshold);
-    }
-
-    // ── Apply minimum-confidence filter AFTER confidence assignment ──
-    if let Some(min_conf) = config.output.min_confidence {
-        diags.retain(|d| d.confidence.is_none_or(|c| c >= min_conf));
-    }
-
-    // ── Apply --require-converged filter ────────────────────────────
-    if config.output.require_converged {
-        retain_converged_findings(&mut diags);
-    }
-
     // Inline suppressions were applied in `post_process_diags`.  A
     // single-file scan reads the triage file of the enclosing project.
     let triage_root = crate::server::triage_sync::triage_root_for_scan_path(&scan_path);
-    let triage_summary =
-        crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
-            .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
+    let visible = |diags: &mut Vec<Diag>| -> NyxResult<_> {
+        // ── Apply severity filter AFTER all downgrades/dedup ────────────
+        if let Some(ref filter) = severity_filter {
+            diags.retain(|d| filter.matches(d.severity));
+        }
+
+        // ── Apply minimum-score filter AFTER ranking ─────────────────
+        if let Some(min) = config.output.min_score {
+            let threshold = f64::from(min);
+            diags.retain(|d| d.rank_score.unwrap_or(0.0) >= threshold);
+        }
+
+        // ── Apply minimum-confidence filter AFTER confidence assignment
+        if let Some(min_conf) = config.output.min_confidence {
+            diags.retain(|d| d.confidence.is_none_or(|c| c >= min_conf));
+        }
+
+        // ── Apply --require-converged filter ────────────────────────
+        if config.output.require_converged {
+            retain_converged_findings(diags);
+        }
+
+        let summary =
+            crate::server::triage_sync::apply_triage_file_to_diags(diags, &triage_root)
+                .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
+        if !show_suppressed {
+            diags.retain(|d| !is_inactive_for_cli(d));
+        }
+        Ok(summary)
+    };
+    let triage_summary = visible(&mut diags)?;
+    visible(&mut past_limit)?;
     if !show_suppressed {
         let count = triage_summary.decisions_applied + triage_summary.suppression_rules_applied;
         if !suppress_status && count > 0 {
             let noun = if count == 1 { "decision" } else { "decisions" };
             eprintln!("Applied {count} triage {noun} from .nyx/triage.json");
         }
-        diags.retain(|d| !is_inactive_for_cli(d));
     }
 
     // Automatic suggestions share visibility and triage filters above, but
     // never enter LOW budgets, verification, baselines, chains or CI gates.
     let mut performance = separate_performance(&mut diags);
     let quality_dropped = filter_categories(&mut diags, &config.output);
+    filter_categories(&mut past_limit, &config.output);
     let fail_on_breached = fail_on.is_some_and(|threshold| {
         diags
             .iter()
+            .chain(&past_limit)
             .any(|d| !is_inactive_for_cli(d) && d.severity <= threshold)
     });
 
-    // Baselines need verdicts for every active finding in the selected
-    // categories. Other scans keep verification bounded by the output limits.
-    let needs_baseline = baseline.is_some() || baseline_write.is_some();
-    let stats = (!needs_baseline)
-        .then(|| prioritize(&mut diags, &config.output, show_instances, quality_dropped));
+    // Report limits apply before baselines, as in v0.9.0. A baseline written
+    // there holds only the findings that survived them.
+    let mut stats = prioritize(&mut diags, &config.output, show_instances, quality_dropped);
+    // Count what the limit hid after rollups and LOW budgets, as the late
+    // limit in `prioritize` does.
+    let unlimited = crate::utils::config::OutputConfig {
+        max_results: None,
+        ..config.output.clone()
+    };
+    prioritize(&mut past_limit, &unlimited, show_instances, 0);
+    stats.max_results_dropped += past_limit.len();
 
     // ── Compute stable_hash for every surviving finding ──────────────────
     for diag in diags.iter_mut().chain(&mut performance) {
@@ -1043,13 +1068,6 @@ pub fn handle(
         None
     };
 
-    let mut stats = stats.unwrap_or_else(|| {
-        let stats = prioritize(&mut diags, &config.output, show_instances, quality_dropped);
-        for diag in diags.iter_mut().filter(|d| d.rollup.is_some()) {
-            diag.stable_hash = compute_stable_hash(diag);
-        }
-        stats
-    });
     tracing::debug!("Emitting {:?} issues (post-filter).", diags.len());
 
     // ── Phase 25: compose exploit chains from findings + SurfaceMap ────

@@ -59,7 +59,7 @@ impl<'a> PhpClasses<'a> {
     pub(in crate::performance::project) fn check(
         &mut self,
         path: &Path,
-        source: &mut std::fs::File,
+        source: &mut impl Read,
         links: &mut Links,
     ) -> io::Result<blake3::Hash> {
         const LIMIT: usize = 16 * 1024 * 1024;
