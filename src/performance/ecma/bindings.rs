@@ -306,13 +306,10 @@ impl<'a> Bindings<'a> {
                 "identifier" => match self.value(n) {
                     Value::Param(i) => out.params |= 1u32.checked_shl(i).unwrap_or_default(),
                     Value::Item(i) => out.items |= 1u64 << i,
-                    Value::Local(_)
-                        if let Some(rhs) = self
-                            .declaration(n)
-                            .and_then(|d| d.child_by_field_name("value")) =>
-                    {
-                        stack.push(rhs)
-                    }
+                    Value::Local(_) => stack.extend(
+                        self.declaration(n)
+                            .and_then(|d| d.child_by_field_name("value")),
+                    ),
                     _ => {}
                 },
                 "member_expression" => stack.extend(n.child_by_field_name("object")),
