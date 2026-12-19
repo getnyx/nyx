@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "workload": {
+    "cargo": "1.97.1",
+    "rustc": "1.97.1",
+    "host": "aarch64-apple-darwin",
+    "target": "aarch64-apple-darwin",
+    "profile": "dev",
+    "jobs": 4,
+    "packages": [],
+    "all_targets": false,
+    "default_features": true,
+    "all_features": false,
+    "features": [],
+    "cache": "cold_cargo"
+  },
+  "pairs": [
+    { "order": "baseline_first", "baseline_ms": 4000, "proposed_ms": 5000 },
+    { "order": "proposed_first", "baseline_ms": 4050, "proposed_ms": 5050 },
+    { "order": "baseline_first", "baseline_ms": 3950, "proposed_ms": 4950 },
+    { "order": "proposed_first", "baseline_ms": 4000, "proposed_ms": 5000 }
+  ]
+}

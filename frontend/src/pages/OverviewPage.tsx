@@ -7,6 +7,7 @@ import { usePinBaseline, useUnpinBaseline } from '../api/mutations/baseline';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { HorizontalBarChart } from '../components/charts/HorizontalBarChart';
+import { measuredRegression } from '../utils/advisory';
 import { sourcePath } from '../utils/sourceLocation';
 import { OverviewIcon } from '../components/icons/Icons';
 import { truncPath } from '../utils/truncPath';
@@ -118,6 +119,15 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
                   : 'files'}{' '}
                 scanned
               </span>
+            )}
+            {!!overview.open_performance_count && (
+              <Link to="/findings?category=Performance&status=open">
+                {overview.open_performance_count.toLocaleString()} open
+                performance{' '}
+                {overview.open_performance_count === 1
+                  ? 'advisory'
+                  : 'advisories'}
+              </Link>
             )}
           </div>
           {compareUrl && (
@@ -291,7 +301,7 @@ function OpenFindingsCard() {
                 <tr key={findingPath(finding.index, finding)}>
                   <td>
                     <FindingLink
-                      className="finding-title"
+                      className={`finding-title${measuredRegression(finding.rule_id) ? ' measured-regression' : ''}`}
                       title={title}
                       to={findingPath(finding.index, finding)}
                     >

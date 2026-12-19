@@ -1,0 +1,1 @@
+-> Index lookup on orders using by_customer (customer=42)  (cost=3.66 rows=9) (actual time=0.0515..0.0528 rows=9 loops=1)

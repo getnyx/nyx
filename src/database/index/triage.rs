@@ -1,7 +1,9 @@
 use super::Indexer;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
-use rusqlite::{OptionalExtension, params};
+use crate::server::models::{TriageKeys, relative_path};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A triage audit log entry.
@@ -27,7 +29,76 @@ pub struct SuppressionRule {
     pub created_at: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct TriageSite {
+    pub portable_fingerprint: String,
+    pub windows_fingerprint: Option<String>,
+    pub rule_id: String,
+    pub path: String,
+}
+
+impl TriageSite {
+    pub(crate) fn for_finding<'a>(
+        finding: &'a Diag,
+        root: &Path,
+    ) -> impl Iterator<Item = (String, Self)> + use<'a> {
+        let path = relative_path(finding, root);
+        TriageKeys::local(finding)
+            .into_keys()
+            .zip(TriageKeys::portable_read_keys(finding, root))
+            .map(
+                move |(local, (portable_fingerprint, windows_fingerprint))| {
+                    (
+                        local,
+                        Self {
+                            portable_fingerprint,
+                            windows_fingerprint,
+                            rule_id: finding.id.clone(),
+                            path: path.to_string(),
+                        },
+                    )
+                },
+            )
+    }
+
+    pub(crate) fn portable_keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.portable_fingerprint.as_str())
+            .chain(self.windows_fingerprint.as_deref())
+    }
+}
+
+fn save_triage_site(
+    conn: &Connection,
+    root: &Path,
+    fingerprint: &str,
+    site: &TriageSite,
+) -> NyxResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO triage_sites
+         (scan_root, fingerprint, portable_fingerprint, windows_fingerprint, rule_id, path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            root.to_string_lossy(),
+            fingerprint,
+            site.portable_fingerprint,
+            site.windows_fingerprint,
+            site.rule_id,
+            site.path
+        ],
+    )?;
+    Ok(())
+}
+
 impl Indexer {
+    pub(crate) fn remember_triage_site(
+        &self,
+        root: &Path,
+        fingerprint: &str,
+        site: &TriageSite,
+    ) -> NyxResult<()> {
+        save_triage_site(self.c(), root, fingerprint, site)
+    }
+
     pub(crate) fn begin_triage_write(&self) -> NyxResult<rusqlite::Transaction<'_>> {
         Ok(rusqlite::Transaction::new_unchecked(
             self.c(),
@@ -93,6 +164,21 @@ impl Indexer {
         note: Option<&str>,
         action: &str,
     ) -> NyxResult<Vec<(String, String)>> {
+        self.update_triage_states_with_sites(
+            findings.into_iter().map(|(fp, note)| (fp, note, None)),
+            state,
+            note,
+            action,
+        )
+    }
+
+    pub(crate) fn update_triage_states_with_sites<'a>(
+        &self,
+        findings: impl IntoIterator<Item = (&'a str, &'a str, Option<(&'a Path, &'a TriageSite)>)>,
+        state: &str,
+        note: Option<&str>,
+        action: &str,
+    ) -> NyxResult<Vec<(String, String)>> {
         let tx = self.begin_triage_write()?;
         let now = crate::utils::time::now_rfc3339();
         let mut results = Vec::new();
@@ -112,7 +198,7 @@ impl Indexer {
                 "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for (fp, inherited_note) in findings {
+            for (fp, inherited_note, site) in findings {
                 let (prev_state, prev_note): (String, String) = previous
                     .query_row([fp], |row| Ok((row.get(0)?, row.get(1)?)))
                     .optional()?
@@ -121,6 +207,9 @@ impl Indexer {
                 upsert.execute(params![fp, state, next_note, now])?;
                 clear_note.execute([fp])?;
                 audit.execute(params![fp, action, prev_state, state, next_note, now])?;
+                if let Some((root, site)) = site {
+                    save_triage_site(&tx, root, fp, site)?;
+                }
                 results.push((fp.to_owned(), prev_state));
             }
         }
@@ -146,24 +235,42 @@ impl Indexer {
             |row| row.get(0),
         ).optional()?;
         let state = match state {
-            Some(stored) => stored,
+            Some(stored) => {
+                if let Some((_, site)) =
+                    TriageSite::for_finding(finding, scan_root).find(|(key, _)| key == fingerprint)
+                {
+                    save_triage_site(&tx, scan_root, fingerprint, &site)?;
+                }
+                stored
+            }
             None => {
+                let mut pairs = TriageKeys::pairs(finding, scan_root);
+                let (_, portable) = pairs
+                    .find(|(key, _)| key == fingerprint)
+                    .ok_or_else(|| "unknown fingerprint for triage note".to_string())?;
                 tx.execute(
                     "INSERT INTO triage_notes (fingerprint, scan_root, portable_fingerprint, note) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(fingerprint) DO UPDATE SET note = excluded.note",
-                    params![fingerprint, scan_root.to_string_lossy(), crate::server::models::compute_portable_fingerprint(finding, scan_root), note],
+                    params![fingerprint, scan_root.to_string_lossy(), portable, note],
                 )?;
+                let mut inherited = std::collections::HashMap::new();
+                for (key, _) in pairs {
+                    if let Some(decision) = self.get_triage_state(&key)? {
+                        inherited.insert(key, decision);
+                        break;
+                    }
+                }
                 let rules = self.get_suppression_rules()?;
                 crate::server::models::triage_override(
-                    fingerprint,
+                    &TriageKeys::local(finding),
                     &finding.id,
                     &finding.path,
-                    &Default::default(),
+                    &inherited,
                     &rules,
                 )
                 .map_or_else(
                     || crate::server::models::triage_state_for_diag(finding),
-                    |(state, _)| state,
+                    |(state, _, _)| state,
                 )
                 .to_owned()
             }
@@ -175,6 +282,29 @@ impl Indexer {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn get_triage_sites(
+        &self,
+        scan_root: &Path,
+    ) -> NyxResult<HashMap<String, TriageSite>> {
+        let mut stmt = self.c().prepare(
+            "SELECT fingerprint, portable_fingerprint, windows_fingerprint, rule_id, path
+             FROM triage_sites WHERE scan_root = ?1",
+        )?;
+        Ok(stmt
+            .query_map([scan_root.to_string_lossy()], |row| {
+                Ok((
+                    row.get(0)?,
+                    TriageSite {
+                        portable_fingerprint: row.get(1)?,
+                        windows_fingerprint: row.get(2)?,
+                        rule_id: row.get(3)?,
+                        path: row.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<Result<_, _>>()?)
     }
 
     /// Notes on findings whose status still comes from a scan or suppression rule.
@@ -349,15 +479,46 @@ impl Indexer {
         state: &str,
         note: Option<&str>,
     ) -> NyxResult<i64> {
+        self.upsert_suppression_rule_with_site(suppress_by, match_value, state, note, None)
+    }
+
+    pub(crate) fn upsert_suppression_rule_with_site(
+        &self,
+        suppress_by: &str,
+        match_value: &str,
+        state: &str,
+        note: Option<&str>,
+        site: Option<(&Path, &TriageSite)>,
+    ) -> NyxResult<i64> {
+        let tx = self.begin_triage_write()?;
         let now = crate::utils::time::now_rfc3339();
-        self.c().execute(
+        tx.execute(
             "INSERT OR REPLACE INTO triage_suppression_rules
              (suppress_by, match_value, state, note, created_at)
              VALUES (?1, ?2, ?3, COALESCE(?4, (SELECT note FROM triage_suppression_rules
                     WHERE suppress_by = ?1 AND match_value = ?2), ''), ?5)",
             params![suppress_by, match_value, state, note, now],
         )?;
-        Ok(self.c().last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        if let Some((root, site)) = site {
+            save_triage_site(&tx, root, match_value, site)?;
+            // An import can initially know only the portable key. Replace that
+            // row once a snapshot supplies the corresponding local fingerprint.
+            for key in site.portable_keys().filter(|key| *key != match_value) {
+                tx.execute(
+                    "DELETE FROM triage_suppression_rules WHERE suppress_by = 'fingerprint'
+                     AND match_value = ?1",
+                    [key],
+                )?;
+                tx.execute(
+                    "DELETE FROM triage_sites WHERE scan_root = ?1 AND fingerprint = ?2
+                     AND fingerprint = portable_fingerprint AND rule_id = ''",
+                    params![root.to_string_lossy(), key],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Get all suppression rules.

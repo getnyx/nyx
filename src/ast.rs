@@ -43,6 +43,7 @@ mod suppression;
 pub use benchmark::{
     bench_node_text_walk, bench_run_ast_queries, perf_stage_breakdown, perf_stage_breakdown_fused,
 };
+pub(crate) use diagnostics::apply_artifact_severity;
 pub(crate) use paths::is_test_file;
 #[cfg(not(feature = "dynamic"))]
 pub(crate) use scan::analyse_file_fused_for_recursive_batch;

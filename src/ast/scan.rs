@@ -83,7 +83,7 @@ pub fn run_rules_on_bytes(
         // Not a recognized tree-sitter language, try text-based patterns,
         // but first surface a parse-timeout synthetic diag if that's what
         // caused try_new to return None.
-        let mut out = scan_text_based_patterns(bytes, path, cfg);
+        let mut out = scan_text_based_patterns(bytes, path, cfg, scan_root);
         if let Some(timeout_ms) = take_last_parse_timeout_ms() {
             out.push(parse_timeout_diag(path, timeout_ms));
         }
@@ -106,6 +106,7 @@ pub fn run_rules_on_bytes(
         out.extend(source.run_ast_queries(cfg, global_summaries, scan_root));
         let parsed = ParsedFile::from_source(source, cfg);
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
+        out.extend(scan_source_advisories(&parsed, cfg, &[]));
         parsed.source.finalize_diags(&mut out, cfg);
     }
 
@@ -118,7 +119,12 @@ fn run_parsed_cfg_rules(
     global_summaries: Option<&GlobalSummaries>,
     scan_root: Option<&Path>,
 ) -> Vec<Diag> {
-    let mut out = parsed.run_cfg_analyses(cfg, global_summaries, scan_root);
+    let mut summaries = if crate::performance::review_enabled(cfg, parsed.source.lang_slug) {
+        parsed.export_summaries_with_root(scan_root, false, false)
+    } else {
+        Vec::new()
+    };
+    let mut out = parsed.run_cfg_analyses(cfg, global_summaries, scan_root, &mut summaries);
     if cfg.scanner.mode == AnalysisMode::Full {
         // Layer B: suppress AST findings where taint confirmed safety.
         let suppression = TaintSuppressionCtx::build(parsed, &out);
@@ -132,6 +138,7 @@ fn run_parsed_cfg_rules(
         );
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
     }
+    out.extend(scan_source_advisories(parsed, cfg, &summaries));
     parsed.source.finalize_diags(&mut out, cfg);
     out
 }
@@ -377,7 +384,7 @@ fn analyse_file_fused_impl(
         let parse_timeout = take_last_parse_timeout_ms();
         let mut diags = Vec::new();
         if report_findings {
-            diags = scan_text_based_patterns(bytes, path, cfg);
+            diags = scan_text_based_patterns(bytes, path, cfg, scan_root);
             if let Some(timeout_ms) = parse_timeout {
                 diags.push(parse_timeout_diag(path, timeout_ms));
             }
@@ -396,7 +403,11 @@ fn analyse_file_fused_impl(
     };
 
     let cfg_nodes = parsed.cfg_graph().node_count();
-    let summaries = parsed.export_summaries_with_root(scan_root);
+    let mut summaries = parsed.export_summaries_with_root(
+        scan_root,
+        crate::advisory::postgres_review_enabled(cfg) && global_summaries.is_none(),
+        global_summaries.is_none() && crate::performance::cpu_enabled(cfg),
+    );
 
     let mut out = Vec::new();
 
@@ -423,7 +434,7 @@ fn analyse_file_fused_impl(
         crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
         crate::taint::ssa_transfer::reset_all_validated_spans();
         let (lowered_summaries, lowered_bodies) =
-            parsed.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
+            parsed.lower_with_performance(cfg, global_summaries, scan_root, &mut summaries);
         if report_findings {
             out.extend(parsed.run_cfg_analyses_with_lowered(
                 cfg,
@@ -564,7 +575,17 @@ fn analyse_file_fused_impl(
         }
     }
     if report_findings {
+        out.extend(scan_source_advisories(&parsed, cfg, &summaries));
         parsed.source.finalize_diags(&mut out, cfg);
+    }
+    if global_summaries.is_some()
+        && crate::performance::review_enabled(cfg, parsed.source.lang_slug)
+    {
+        // Pass 1 owns the snapshots. A refinement only borrows them for
+        // diagnostics and must not replay copies in the pass-2 write log.
+        for summary in &mut summaries {
+            summary.performance = None;
+        }
     }
 
     let cross_package_imports_for_this_file =
@@ -584,19 +605,71 @@ fn analyse_file_fused_impl(
     })
 }
 
-/// Run text-based pattern scanners on files whose extension is not supported
-/// by tree-sitter.  Currently handles `.ejs` templates.
-fn scan_text_based_patterns(bytes: &[u8], path: &Path, cfg: &Config) -> Vec<Diag> {
-    let ext = lowercase_ext(path);
-    match ext {
-        Some("ejs") => {
-            let mut diags = crate::patterns::ejs::scan_ejs_file(path, bytes);
-            // Respect severity filter
-            diags.retain(|d| d.severity <= cfg.scanner.min_severity);
-            diags
-        }
-        _ => vec![],
+fn scan_source_advisories(
+    parsed: &ParsedFile<'_>,
+    cfg: &Config,
+    summaries: &[FuncSummary],
+) -> Vec<Diag> {
+    let source = &parsed.source;
+    let mut findings = crate::advisory::scan_source(
+        source.tree.root_node(),
+        source.bytes,
+        source.path,
+        source.lang_slug,
+        cfg,
+    );
+    if crate::performance::review_enabled(cfg, source.lang_slug) {
+        crate::performance::review(
+            source.tree.root_node(),
+            source.bytes,
+            source.path,
+            cfg,
+            summaries,
+            &mut findings,
+        );
     }
+    if !findings.is_empty()
+        && (cfg.advisory.performance != crate::utils::config::PerformanceMode::Off
+            || cfg.advisory.database)
+        && matches!(
+            source.lang_slug,
+            "python"
+                | "rust"
+                | "javascript"
+                | "typescript"
+                | "go"
+                | "java"
+                | "php"
+                | "ruby"
+                | "c"
+                | "cpp"
+        )
+    {
+        crate::performance::identify_sites(
+            &mut findings,
+            &parsed.file_cfg,
+            &source.tree,
+            source.bytes,
+        );
+    }
+    findings
+}
+
+/// Run file-based checks outside the application-language parser pipeline.
+fn scan_text_based_patterns(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    scan_root: Option<&Path>,
+) -> Vec<Diag> {
+    let mut diags = crate::advisory::scan_artifact(path, bytes, cfg);
+    super::diagnostics::apply_artifact_severity(&mut diags, cfg, scan_root);
+    if lowercase_ext(path) == Some("ejs") {
+        let mut template = crate::patterns::ejs::scan_ejs_file(path, bytes);
+        template.retain(|d| d.severity <= cfg.scanner.min_severity);
+        diags.extend(template);
+    }
+    diags
 }
 
 #[cfg(test)]

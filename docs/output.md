@@ -2,6 +2,151 @@
 
 Nyx supports three output formats, selected with `--format` or `output.default_format` in config.
 
+## Automatic performance suggestions
+
+The console lists automatic checks under **Performance** and counts active suggestions separately.
+They leave dynamic verification, baselines, `--fail-on`, CI gates, and the dashboard grade unchanged.
+The JSON and SARIF fields below are omitted when there are no suggestions.
+
+| Format | Location |
+|---|---|
+| JSON | `performance_advisories` contains finding objects with category `Performance` |
+| SARIF | `runs[0].properties.performanceAdvisories` contains the rule ID, message, location and properties for each suggestion |
+
+For example, `nyx scan . --format json | jq '.performance_advisories // []'` selects the automatic suggestions.
+GitHub Code Scanning and the Nyx Action continue to count ordinary SARIF results.
+With [full performance review](features/advisory-scans.md#application-performance),
+performance checks appear once in `findings` or SARIF `results` as LOW Quality findings.
+They count toward the existing output limits and can trigger `--fail-on LOW`.
+
+[Repeated work](features/advisory-scans.md#repeated-work-in-a-function) findings include
+`evidence.performance` in JSON and `properties.performance` in SARIF.
+For a local operation, SARIF links the loop in `relatedLocations` and uses the
+operation as the primary location. For [work in a helper](features/advisory-scans.md#repeated-work-across-helpers),
+the primary location is normally the call inside the loop. An existing
+`perf.rust.redundant_buffer_clone` warning keeps its original clone site
+when Nyx adds a caller trace. SARIF links both the loop
+and the final operation in `relatedLocations` and records the path in `codeFlows`.
+The console prints a **Call path** with file, line and column when there are intermediate calls.
+
+| Field | Meaning |
+|---|---|
+| `function`, `operation`, `suggestion` | Enclosing function, description and a change to evaluate |
+| `loop_span`, `operation_span` | One-based line and byte column, zero-based byte offsets with an exclusive end. `loop_span` is omitted for recursion and for blocking outside a loop |
+| `recursion` | Optional `parameters`, `branches`, `paths` and `shared_arguments` for overlapping recursive calls |
+| `async_pattern` | Optional `blocking` for synchronous work in async code, `sequential_await` for awaited reads, `sequential_read` for synchronous reads, `goroutine_launch` for Go, `task_submission` for Java or `thread_launch` for Ruby, C and C++ |
+| `conditional` | The loop or operation is guarded in the modeled flow |
+| `iteration_bound` | Upper bound for iterations of this loop, when known |
+| `work_bound`, `work_unit` | Upper bound and unit for this operation within the loop, when known |
+| `bound_kind` | Structural priority, from highest to lowest, `input_product`, `input`, `unknown`, `fixed` |
+| `trace` | For helper calls, ordered frames from the caller to the operation. Each includes a scan-relative `path`, `function`, `span` and an optional call `ordinal` |
+
+A bound such as `len(orders) × len(customers)` counts potential element visits.
+For [JavaScript and TypeScript](features/advisory-scans.md#javascript-and-typescript),
+the same bound uses `orders.length × customers.length`. For an eager
+array callback, `loop_span` identifies the array method call and
+`operation_span` identifies the work repeated by that callback.
+These bounds describe structural work. Nyx omits unknown numerical bounds.
+With a trace, read `loop_span` in the first frame’s file and `operation_span`
+in the last frame’s file.
+
+For [overlapping recursion](features/advisory-scans.md#overlapping-recursive-calls),
+`operation_span` identifies the first recursive call. Each entry in
+`recursion.branches` has a `span` and a list of `decrements` in parameter
+order. Zero preserves an argument. The two `paths` use zero-based indices
+into those branches. For steps of 1 and 2, `[[0, 1], [1, 0]]` reaches
+`shared_arguments` of `["n - 3"]` when both calls continue. SARIF links
+the other calls in `relatedLocations`. There is no inferred execution count.
+
+For [async helper calls](features/advisory-scans.md#async-helpers-and-sequential-waits),
+the primary location can be the synchronous call in an async function.
+SARIF links the blocking operation even when there is no loop. A sequential
+wait bound counts file reads or HTTP requests. It cannot predict latency
+or establish that concurrent execution is safe.
+
+For [Go](features/advisory-scans.md#go), a `goroutine_launch` bound counts
+launches. Peak concurrency and scheduling depend on execution.
+`sequential_read` counts file reads or requests. An eligible HTTP read
+carries this evidence on the request finding.
+
+For [Java](features/advisory-scans.md#java), `task_submission` counts
+calls that submit tasks. It cannot predict the number of concurrent workers.
+`len(rows)` denotes the array length or the list size. Fixed-width Java
+string appends count UTF-16 code units in rebuilt strings. Varying chunks
+count rebuilds. `sequential_read` can also describe Java file or HTTP reads.
+
+For [PHP](features/advisory-scans.md#php), `count($rows)` denotes array
+length. Rebuilding a packed array one element at a time can copy up to
+`count($rows) × (count($rows) + 1) / 2` elements. A `sequential_read`
+bound counts file reads. Method names use `Class::method` in traces.
+
+For [Ruby](features/advisory-scans.md#ruby), `items(rows)` counts values yielded
+to the block or loop. `keys.length` refers to an array established by a type
+check. `thread_launch` counts thread starts and `sequential_read` counts file
+reads. A trace uses `Class.method` and points to the enclosing method even
+when the operation occurs inside an iterator block.
+
+For the [C preview](features/advisory-scans.md#c-preview), `strlen(keys) + 1`
+counts byte positions through the terminator. A loop testing
+`i < strlen(keys)` checks once more after the last iteration. Its bound
+for that call is `(strlen(keys) + 1) × (strlen(keys) + 1)`. Signed limits
+use `max(0, n)`. The `thread_launch` count covers POSIX thread creation
+attempts and `sequential_read` counts file opens. Actual CPU instructions,
+successful starts and bytes read can differ from these source counts.
+
+For the [C++ preview](features/advisory-scans.md#c-performance-preview),
+`rows.size() × keys.size()` counts potential element visits in a repeated
+vector search. A range loop that copies each string counts copy
+constructions. An append such as `out = out + "ab"` from an empty string
+counts the total characters in the successive results. Variable-width
+appends count rebuilds. `thread_launch` counts thread creation attempts
+before the join loop and `sequential_read` counts file opens.
+
+For [per-item reads](features/advisory-scans.md#per-item-requests-and-queries),
+`HTTP requests` and `query executions` count modeled calls from one loop site.
+If a wrapper calls the same query twice per item, the trace shows one path
+and the bound includes both calls. For example, `len(rows) × 2` covers two
+calls for each row. The evidence omits request values and SQL text.
+
+For [growing results](features/advisory-scans.md#growing-results-and-temporary-storage),
+`elements copied` counts the accumulated sequence elements copied into new
+results. `rebuilds` counts operations when their individual widths vary.
+For filled buffers, `elements initialized` counts the requested elements
+across loop iterations. Peak memory requires separate measurement.
+
+## Sampled CPU
+
+[CPU profiles](features/advisory-scans.md#measured-cpu-profiles) appear under
+**Sampled CPU** in the console, `cpu_profiles` in JSON and
+`runs[0].properties.cpuProfiles` in SARIF. Empty sections are omitted.
+Measurements leave finding IDs, counts, triage, health and CI gates unchanged.
+
+| Field | Meaning |
+|---|---|
+| `manifest`, `capture_id`, `workload` | Manifest path, BLAKE3 digest of the manifest and user-supplied work label |
+| `status`, `issue` | `ready` for a current capture. `stale`, `invalid`, `limit` and `unsupported` have no ranking. An optional issue can explain a missing comparison. |
+| `runs`, `samples`, `total_ns` | Number of captures, sampled stacks and sum of their time weights |
+| `unmatched_frames`, `ambiguous_frames`, `unattributed_ns` | Counts of unresolved and ambiguous frame entries used per capture, plus CPU time without a unique leaf |
+| `hotspots`, `omitted_hotspots` | Up to 64 functions per workload in descending exclusive time, then inclusive time, with a count of additional functions |
+| `comparison` | Before and after mean CPU nanoseconds per run, run counts, signed percentage change and uncertainty |
+
+Each hotspot has a rank, function, path, line and column. Its
+`exclusive_ns` and `inclusive_ns` pool all runs. Percentages use the entire
+sampled time, including unmapped time. Recursive functions contribute once
+per stack to inclusive time. Inclusive shares can overlap across functions.
+Each of the top three `call_paths` records up to six locations and whether
+the path was truncated. A gap breaks a path. `finding_ids` and `rule_ids`
+list the visible performance findings and rules associated with a function.
+Use `sites` for up to 64 exact links per function after filtering. Each entry has a zero-based scan `index`, `finding_id`,
+`rule_id`, project-relative `path`, `line` and `col`. Identical code can have the
+same `finding_id` in different files. Match both path and ID when comparing
+reports. The index only applies within one scan and can change with filters.
+
+```bash
+nyx scan . --performance --no-verify --format json |
+  jq '.cpu_profiles[]? | select(.status == "ready") | .hotspots[:5]'
+```
+
 ## Console (default)
 
 Human-readable, color-coded output to stdout. Status messages go to stderr.
@@ -87,6 +232,8 @@ Machine-readable JSON object. The main keys are:
 | Key | Type | Description |
 |-----|------|-------------|
 | `findings` | array | Finding objects |
+| `performance_advisories` | array | Automatic performance suggestions, when present |
+| `cpu_profiles` | array | [Sampled CPU](#sampled-cpu) reports from full review, when present |
 | `chains` | array | Composed exploit chains, when emitted |
 | `dynamic_verification` | object | Count of attached dynamic verdicts |
 | `verdict_diff` | object | Baseline comparison, only when `--baseline` is used |
@@ -130,7 +277,7 @@ Selected fields from the same static scan:
 | `col` | int | yes | 1-indexed column number |
 | `severity` | string | yes | `"High"`, `"Medium"`, or `"Low"` |
 | `id` | string | yes | Rule ID |
-| `category` | string | yes | Finding category: `"Security"`, `"Reliability"`, or `"Quality"` |
+| `category` | string | yes | `"Security"`, `"Reliability"`, `"Quality"`, or `"Performance"` for automatic suggestions |
 | `path_validated` | bool | no | True if guarded by validation predicate |
 | `guard_kind` | string | no | Predicate type (e.g. `"NullCheck"`, `"ValidationCall"`) |
 | `message` | string | no | Human-readable description of the finding |
@@ -141,7 +288,7 @@ Selected fields from the same static scan:
 | `rank_reason` | array | no | Score breakdown (omitted when ranking disabled) |
 | `rollup` | object | no | Rollup data when findings are grouped (see below) |
 | `stable_hash` | integer | no | 64-bit baseline key derived from rule ID, reported path, location, and sink capabilities |
-| `finding_id` | string | no | Finding identifier used to reference taint paths |
+| `finding_id` | string | no | Identifier for a taint path or a performance check’s source site |
 | `alternative_finding_ids` | array | no | Identifiers of related taint paths |
 | `exposure` | object | no | Route that can reach the finding |
 | `triage_state`, `triage_note` | string | no | Repository review state and note, when present |
@@ -297,6 +444,11 @@ Without `--fail-on` or `--gate`, Nyx always exits `0` on a successful scan regar
 fingerprints are portable, so committed triage decisions survive different
 checkout paths in local runs and CI.
 
+Performance checks distinguish repeated calls in the same file. Automatic and full
+review use the same fingerprint for a given site. When a diagnostic lacks a site
+identifier, Nyx uses its line and column. A saved decision for one site takes
+precedence over earlier file-wide decisions and suppressions.
+
 When the file exists, CLI scans apply it automatically:
 
 - `open` and `investigating` findings remain active.
@@ -356,6 +508,8 @@ Suppress specific findings in source with `nyx:ignore` comments. Suppressed find
 | Rust, C, C++, Java, Go, JS, TS | `// nyx:ignore ...` or `/* nyx:ignore ... */` |
 | Python, Ruby | `# nyx:ignore ...` |
 | PHP | `// nyx:ignore ...`, `# nyx:ignore ...`, or `/* nyx:ignore ... */` |
+| Dockerfile, YAML (workflows, Kubernetes, Compose) | `# nyx:ignore ...` |
+| Terraform | `# nyx:ignore ...`, `// nyx:ignore ...`, or `/* nyx:ignore ... */` |
 
 Directives work in every file extension Nyx scans for the language (`.jsx`, `.tsx`, `.cc`, `.cxx`, `.hpp`, `.hh`, and so on). Rust lifetimes (`&'static str`) on the same line do not hide a directive.
 

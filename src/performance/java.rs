@@ -1,0 +1,220 @@
+//! Java work evidence. Reuse depends on a typed input and a path on
+//! which that operation can repeat without the input being changed.
+mod bindings;
+mod patterns;
+mod reads;
+mod walk;
+
+use super::{
+    extract::{MAX_ARGUMENTS, MAX_DEPTH, MAX_LOOPS, MAX_NODES, MAX_OPERATIONS},
+    flow::Flow,
+    io,
+    local::{self, CallProof, Export, ExportKind, Measure, Report},
+    model::*,
+    project,
+    syntax::*,
+};
+use crate::{commands::scan::Diag, summary::FuncSummary, utils::Config};
+pub(super) use bindings::Names;
+use bindings::{Bindings, Shape};
+use std::path::Path;
+use tree_sitter::Node;
+pub(super) use walk::analyze;
+
+fn exact(function: Node<'_>, pos: Span) -> Option<Node<'_>> {
+    function
+        .named_descendant_for_byte_range(pos.start as usize, pos.end as usize)
+        .filter(|n| Span::from(*n) == pos)
+}
+
+fn only(n: Node<'_>) -> Option<Node<'_>> {
+    let mut parts = children(n);
+    let one = parts.next()?;
+    parts.next().is_none().then_some(one)
+}
+
+pub(super) fn has(n: Node<'_>, kind: &str) -> bool {
+    n.children(&mut n.walk()).any(|op| op.kind() == kind)
+}
+
+pub(super) fn unbound(imports: &Imports<'_>, at: Node<'_>, bytes: &[u8]) -> bool {
+    Names::get(imports, at, bytes).free(at, bytes)
+}
+
+fn single(n: Node<'_>) -> Option<Node<'_>> {
+    if n.kind() == "block" {
+        only(n)
+    } else {
+        Some(n)
+    }
+}
+
+fn export(function: Node<'_>, bytes: &[u8], i: usize, op: &Operation) -> Option<Export> {
+    let kind = match op.kind {
+        OperationKind::LinearScan => {
+            let site = exact(function, op.span)?;
+            if site.kind() == "enhanced_for_statement" || call(site, bytes)?.leaf == "contains" {
+                ExportKind::Search
+            } else {
+                ExportKind::Position
+            }
+        }
+        OperationKind::Compute => match call(exact(function, op.span)?, bytes)?.leaf {
+            "min" => ExportKind::Min,
+            "max" => ExportKind::Max,
+            "sum" => ExportKind::Sum,
+            _ => ExportKind::Regex,
+        },
+        OperationKind::Copy => ExportKind::ReadCopy,
+        _ => return None,
+    };
+    Some(Export {
+        op: i as u16,
+        kind,
+        fixed_probe: false,
+    })
+}
+
+pub(super) fn proofs(
+    function: Node<'_>,
+    bytes: &[u8],
+    imports: &Imports<'_>,
+    summary: &FuncSummary,
+    facts: &FunctionFacts,
+    file: &io::File<'_, '_>,
+) -> (Vec<Export>, Vec<CallProof>, io::Proofs) {
+    let mut bindings = Bindings::new(function, bytes, imports, summary);
+    for (i, region) in facts.loops.iter().enumerate() {
+        if let Some(node) = exact(function, region.span) {
+            bindings.bind(node, i as u16);
+        }
+    }
+    let reads = reads::capture(function, bytes, &bindings, facts, file.full, file.database);
+    let (exports, proofs) =
+        project::simple_proofs(facts, file.full, |i, op| export(function, bytes, i, op));
+    (exports, proofs, reads)
+}
+
+pub(super) fn review(
+    function: Node<'_>,
+    bytes: &[u8],
+    summary: &FuncSummary,
+    facts: &FunctionFacts,
+    cfg: &Config,
+    findings: &mut Vec<Diag>,
+) {
+    let path = Path::new(&summary.file_path);
+    for (i, op) in facts.operations.iter().enumerate() {
+        let Some(index) = op.repeated_by.filter(|i| Some(*i) == op.enclosing_loop) else {
+            continue;
+        };
+        let Some(region) = facts.loops.get(index as usize) else {
+            continue;
+        };
+        if matches!(region.bound, Bound::Fixed(n) if n <= local::SMALL) {
+            continue;
+        }
+        let report = Report {
+            summary,
+            region,
+            site: op.span,
+            units: op.units,
+            conditional: op.conditional,
+            trace: vec![],
+        };
+        let d = match op.kind {
+            OperationKind::Rebuild => {
+                let width = if let Bound::Fixed(n) = op.units {
+                    u32::try_from(n).ok()
+                } else {
+                    None
+                };
+                let advice = local::Advice {
+                    operation: "rebuilds the accumulated string on every append".into(),
+                    suggestion: "Append to a local StringBuilder and call toString() once after the loop. Preserve the order and conversion of each value.".into(),
+                };
+                report.render(
+                    path,
+                    "perf.java.growing_concatenation",
+                    Measure::Growth(width),
+                    advice,
+                )
+            }
+            OperationKind::Launch => {
+                let advice = local::Advice {
+                    operation: "submits a CompletableFuture task for each item without a visible limit on outstanding tasks".into(),
+                    suggestion: "Bound outstanding tasks with batches or a limited queue. Preserve error handling, completion and cancellation.".into(),
+                };
+                let mut d =
+                    report.render(path, "perf.java.unbounded_tasks", Measure::Launch, advice);
+                if let Some(work) = d.evidence.as_mut().and_then(|ev| ev.performance.as_mut()) {
+                    work.async_pattern = Some(AsyncPattern::TaskSubmission)
+                }
+                d
+            }
+            _ => {
+                if facts.mutated.contains(&op.subject) {
+                    continue;
+                }
+                let Some(witness) = export(function, bytes, i, op) else {
+                    continue;
+                };
+                let Some(d) = report.render_export(witness) else {
+                    continue;
+                };
+                d
+            }
+        };
+        if !cfg.analysis.disabled_rules.contains(&d.id) {
+            findings.push(d)
+        }
+    }
+}
+
+pub(super) fn render(report: Report<'_>, witness: Export, name: &str) -> Option<Diag> {
+    use ExportKind::*;
+    let (id, operation, suggestion) = match witness.kind {
+        Search | Position => (
+            "perf.java.repeated_linear_search",
+            format!("can scan `{name}` for every lookup"),
+            if witness.kind == Position {
+                "On first use, index the required first or last position of each value. Preserve -1 for missing keys, null handling and equality semantics."
+            } else {
+                "If equality and hashing agree and the memory cost is acceptable, build one HashSet on first use. Preserve row order and duplicates."
+            },
+        ),
+        Min | Max | Sum => (
+            "perf.java.invariant_computation",
+            format!(
+                "recomputes the {} of `{name}`",
+                match witness.kind {
+                    Min => "minimum",
+                    Max => "maximum",
+                    _ => "sum",
+                }
+            ),
+            "Reuse the reduction after its first evaluation while the input is unchanged. Preserve other helper work, empty-input behavior and exceptions.",
+        ),
+        Regex => (
+            "perf.java.invariant_computation",
+            "compiles the same regular expression repeatedly".into(),
+            "Reuse a compiled Pattern and create a Matcher for each input. Preserve flags and the timing of any pattern errors.",
+        ),
+        ReadCopy => (
+            "perf.java.repeated_allocation",
+            format!("copies `{name}` for a read"),
+            "Read the size or element directly if a snapshot is unnecessary. Preserve the static result type, overload selection and exceptions.",
+        ),
+        _ => return None,
+    };
+    let path = Path::new(&report.summary.file_path);
+    Some(report.render(
+        path,
+        id,
+        Measure::Uniform(witness.kind),
+        local::Advice {
+            operation,
+            suggestion: suggestion.into(),
+        },
+    ))
+}

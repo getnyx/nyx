@@ -280,12 +280,28 @@ impl<'a> ParsedFile<'a> {
         }
     }
 
-    pub(super) fn export_summaries_with_root(&self, scan_root: Option<&Path>) -> Vec<FuncSummary> {
+    pub(super) fn export_summaries_with_root(
+        &self,
+        scan_root: Option<&Path>,
+        collect_sql_calls: bool,
+        cpu_spans: bool,
+    ) -> Vec<FuncSummary> {
         let mut out = export_summaries(
             self.local_summaries(),
             &self.source.file_path_str,
             self.source.lang_slug,
         );
+        if collect_sql_calls
+            && self.source.lang_slug == "rust"
+            && self.source.bytes.windows(4).any(|bytes| bytes == b"sqlx")
+        {
+            crate::advisory::sql_calls::attach(
+                self.file_cfg.function_bodies().iter(),
+                &self.source.tree,
+                self.source.bytes,
+                &mut out,
+            );
+        }
 
         // every
         // `FuncSummary` exported from this file carries a copy of the
@@ -305,27 +321,37 @@ impl<'a> ParsedFile<'a> {
         // summary's body span (looked up via `FuncSummaries` keyed on
         // `FuncKey`) against the per-file `entry_kinds` table so the
         // tag survives SQLite round-trips and cross-file consumption.
-        if !self.file_cfg.entry_kinds.is_empty() {
-            // Build a (name, container, disambig) → span lookup from
-            // the file's bodies so we can associate each exported
-            // FuncSummary with its body span.
-            let mut by_identity: std::collections::HashMap<
-                (String, String, Option<u32>),
-                (usize, usize),
-            > = std::collections::HashMap::new();
+        if cpu_spans || !self.file_cfg.entry_kinds.is_empty() {
+            let mut by_identity = HashMap::new();
             for body in self.file_cfg.function_bodies() {
                 if let Some(key) = &body.meta.func_key {
                     by_identity.insert(
-                        (key.name.clone(), key.container.clone(), key.disambig),
+                        (
+                            &key.name,
+                            &key.container,
+                            key.disambig,
+                            key.kind,
+                            body.meta.param_count,
+                        ),
                         body.meta.span,
                     );
                 }
             }
             for s in &mut out {
-                let id = (s.name.clone(), s.container.clone(), s.disambig);
+                let id = (&s.name, &s.container, s.disambig, s.kind, s.param_count);
                 if let Some(span) = by_identity.get(&id) {
                     s.entry_kind = self.file_cfg.entry_kinds.get(span).cloned();
+                    if cpu_spans && span.0 < span.1 && span.1 <= u32::MAX as usize {
+                        s.cpu_span = Some((span.0 as u32, span.1 as u32));
+                    }
                 }
+            }
+            if cpu_spans && matches!(self.source.lang_slug, "javascript" | "typescript") {
+                crate::performance::exclude_dynamic_methods(
+                    &self.source.tree,
+                    self.source.bytes,
+                    &mut out,
+                );
             }
         }
 
@@ -521,6 +547,40 @@ impl<'a> ParsedFile<'a> {
             scan_root_str.as_deref(),
             module_graph,
         )
+    }
+
+    /// Capture structural work from the same SSA maps used by the scan.
+    /// This precedes both the indexed export cap and deferred body selection.
+    pub(super) fn lower_with_performance(
+        &self,
+        cfg: &Config,
+        global_summaries: Option<&GlobalSummaries>,
+        scan_root: Option<&Path>,
+        summaries: &mut [FuncSummary],
+    ) -> (
+        HashMap<crate::symbol::FuncKey, SsaFuncSummary>,
+        HashMap<crate::symbol::FuncKey, crate::taint::ssa_transfer::CalleeSsaBody>,
+    ) {
+        let (ssa, bodies) =
+            self.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
+        // Automatic mode has no reader for these facts, and each one carries
+        // a whole-file hash that would invalidate its callers on any edit.
+        if crate::performance::review_enabled(cfg, self.source.lang_slug) {
+            crate::performance::attach(
+                &self.file_cfg,
+                &self.source.tree,
+                self.source.bytes,
+                summaries,
+                &bodies,
+                &ssa,
+                crate::performance::ReviewContext {
+                    cfg,
+                    global: global_summaries,
+                    path: self.source.path,
+                },
+            );
+        }
+        (ssa, bodies)
     }
 
     /// Per-file facts for cross-file Python router dependency resolution.

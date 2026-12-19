@@ -27,6 +27,48 @@ a fast static-only result. See [Dynamic verification](dynamic.md) for details.
 
 <p align="center"><img src="assets/screenshots/docs/serve-overview.png" alt="The ledger-service overview shows its health score, recent finding counts, and changes since the previous scan." width="900"/></p>
 
+## Advisory checks
+
+**Start scan → Advisory checks** inherits the [local defaults](configuration.md#advisory-scans).
+Choose **On** or **Off** for Database, Infrastructure and APIs. Choose **Automatic**,
+**Full review** or **Off** for Performance. **Enable all** turns on the three
+optional domains and selects full performance review. **Reset** restores inheritance.
+Use **Full** under **Analysis Mode** to include checks that rely on control flow.
+These choices last for one scan. Save persistent choices in **Config → Overview → Advisory defaults**.
+
+Filter **Findings** or **Rules** by advisory domain to inspect [supported reports](features/advisory-scans.md).
+Scan summaries link to the domains selected for that run. Older runs may lack saved domain settings.
+
+In `POST /api/scans`, send optional booleans `database`, `infrastructure`, `apis` and
+`all_domains`, or `performance` as `"auto"`, `"full"` or `"off"`. Explicit fields take precedence
+over `all_domains: true`. For example, this request includes all three optional domains
+and keeps performance automatic.
+
+```json
+{"all_domains": true, "performance": "auto"}
+```
+
+`PUT /api/config/advisory` accepts a partial update to the four defaults.
+`all_domains` is a scan shortcut. To filter current or historical findings, add
+`advisory_domain=database`, `infrastructure`, `apis`, `performance` or `advisory` (artifact size limits).
+Automatic performance suggestions use `category=Performance`.
+
+## Performance checks
+
+Overview links to open automatic suggestions. Select **Findings → Performance** to review them separately. They skip dynamic verification and do not change the health score. Full review includes performance checks in the regular findings list and Quality score. Scan history records the mode and separate count for new runs.
+
+For scans with [sampled CPU profiles](features/advisory-scans.md#measured-cpu-profiles),
+open **CPU profiles** in the scan detail view. Expand a function’s top call
+paths to inspect its callers. Select a linked finding to see its location,
+call path and suggested change in that scan. When a profile matches, the
+finding detail API includes `cpu_measurements` by workload. Exclusive and
+inclusive time describe the enclosing function across sampled runs.
+Measured decreases appear in green and increases
+in red. Saved scan details retain the aggregates and source locations as of
+that scan. The scan list omits these details. Run a new scan to check freshness.
+
+Review each occurrence of a performance rule separately. Automatic and full review share the decision for the same call. Earlier file-wide decisions and suppressions still apply to every occurrence unless you save a decision for an individual site. Editing an older scan or exporting a scan with performance checks off preserves saved decisions for sites that are absent from the latest scan.
+
 ## Local storage
 
 Release binaries include the browser app. It reads scan results and triage decisions from the local server. The project’s SQLite index holds scan history. When triage sync is enabled, Nyx also writes decisions to `.nyx/triage.json` in the project root.

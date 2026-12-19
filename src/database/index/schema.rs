@@ -18,6 +18,7 @@ pub(super) const SCHEMA: &str = r#"
             severity TEXT NOT NULL,
             line INTEGER NOT NULL,
             col INTEGER NOT NULL,
+            category TEXT,
             PRIMARY KEY (file_id, rule_id, line, col));
 
         CREATE TABLE IF NOT EXISTS function_summaries (
@@ -152,6 +153,10 @@ pub(super) const SCHEMA: &str = r#"
             files_scanned INTEGER,
             files_skipped INTEGER,
             finding_count INTEGER,
+            performance_count INTEGER,
+            performance_mode TEXT,
+            advisory_domains TEXT,
+            cpu_profiles_json TEXT,
             findings_json TEXT,
             timing_json TEXT,
             error TEXT
@@ -203,6 +208,16 @@ pub(super) const SCHEMA: &str = r#"
             portable_fingerprint TEXT NOT NULL,
             note TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS triage_sites (
+            scan_root TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            portable_fingerprint TEXT NOT NULL,
+            windows_fingerprint TEXT,
+            rule_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            PRIMARY KEY (scan_root, fingerprint)
+        ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS triage_audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,6 +304,24 @@ pub(super) const SCHEMA: &str = r#"
             payload BLOB NOT NULL,
             PRIMARY KEY (project, file_path)
         );
+
+        -- Results whose evidence spans the full set of inputs to an analyzer.
+        CREATE TABLE IF NOT EXISTS project_analysis (
+            project TEXT NOT NULL,
+            analyzer TEXT NOT NULL,
+            fingerprint BLOB NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (project, analyzer)
+        );
+
+        -- Latest per-file infrastructure findings. These do not invalidate
+        -- source summaries or share their location-only issue keys.
+        CREATE TABLE IF NOT EXISTS infrastructure_issues (
+            project TEXT NOT NULL,
+            path TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (project, path)
+        ) WITHOUT ROWID;
 
         -- Indexes on (project, file_path) for the per-file replace_* paths.
         -- Without these, every DELETE WHERE project=? AND file_path=? does a

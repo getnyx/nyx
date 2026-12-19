@@ -18,6 +18,27 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[derive(clap::Args)]
+pub struct CpuProfileArgs {
+    /// Project-relative .speedscope.json with sampled CPU time for a fixed amount of work
+    pub profile: String,
+    /// Project directory used for capture and scanning
+    #[arg(long, default_value = ".")]
+    pub root: std::path::PathBuf,
+    /// Fixed workload identifier including input and iteration count
+    #[arg(long)]
+    pub workload: String,
+    /// Machine, runtime, build and sampler settings shared by compared runs
+    #[arg(long)]
+    pub environment: Option<String>,
+    /// Additional independent capture of the same workload (repeatable)
+    #[arg(long)]
+    pub repeat: Vec<String>,
+    /// Prior manifest inside the root, with matching workload and environment
+    #[arg(long, requires = "environment")]
+    pub before: Option<String>,
+}
+
 impl Commands {
     /// Resolve the effective output format, using the config default when the
     /// CLI flag is omitted.
@@ -40,6 +61,7 @@ impl Commands {
                     && !explain_config
                     && self.effective_format(config) != OutputFormat::Console
             }
+            Commands::CpuProfile(_) => true,
             Commands::Surface { format, .. } => *format != SurfaceFormat::Text,
             Commands::Rules {
                 action: RulesAction::List { json, .. },
@@ -73,7 +95,7 @@ impl Commands {
                 explain_config,
                 ..
             } => *explain_engine || *explain_config,
-            Commands::List { .. } => true,
+            Commands::List { .. } | Commands::CpuProfile(_) => true,
             Commands::Rules { .. } => true,
             Commands::Surface { .. } => true,
             Commands::Config { action } => {
@@ -242,6 +264,9 @@ impl std::fmt::Display for EngineProfile {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
+    /// Bind an existing sampled CPU capture to this source tree and print a .nyx-cpu.json manifest
+    CpuProfile(CpuProfileArgs),
+
     /// Scan a project and report findings
     Scan {
         /// Path to scan (defaults to current directory)
@@ -357,6 +382,30 @@ pub enum Commands {
         /// Include Quality findings (excluded by default)
         #[arg(long, help_heading = "Output")]
         include_quality: bool,
+
+        /// Review per-item database calls, SQL, migrations, saved plans and workload captures
+        #[arg(long, help_heading = "Analysis")]
+        database: bool,
+
+        /// Review Terraform, Kubernetes, Dockerfiles, GitHub Actions, and saved AWS evidence
+        #[arg(long, help_heading = "Analysis")]
+        infrastructure: bool,
+
+        /// Run full source checks and import saved Cargo reports and CPU profiles
+        #[arg(long, help_heading = "Analysis")]
+        performance: bool,
+
+        /// Skip performance checks and imports, even with --all-domains
+        #[arg(long, conflicts_with = "performance", help_heading = "Analysis")]
+        no_performance: bool,
+
+        /// Compare OpenAPI contracts and review saved consumer cases
+        #[arg(long, help_heading = "Analysis")]
+        apis: bool,
+
+        /// Enable all advisory domains, including full performance review
+        #[arg(long, help_heading = "Analysis")]
+        all_domains: bool,
 
         /// Maximum total LOW findings to show
         #[arg(long, help_heading = "Output")]
@@ -819,7 +868,7 @@ pub enum RulesAction {
         #[arg(long)]
         lang: Option<String>,
 
-        /// Filter by rule kind (`class`, `source`, `sink`, `sanitizer`).
+        /// Filter by rule kind (`class`, `source`, `sink`, `sanitizer`, `advisory`).
         #[arg(long)]
         kind: Option<String>,
 

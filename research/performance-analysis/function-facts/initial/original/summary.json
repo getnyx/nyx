@@ -1,0 +1,94 @@
+{
+  "platform": "Darwin",
+  "architecture": "arm64",
+  "binary_sha256": "157a8bf53f3d0350d0ddb455ead7e33c79264e4fc844eff4f9e8a281d572b4c6",
+  "samples": 16,
+  "copies": 32,
+  "workload": "original",
+  "medians": {
+    "off/unindexed": {
+      "elapsed_ns": 266693687.5,
+      "peak_rss_bytes": 39247872.0,
+      "index_bytes": 0.0,
+      "findings": 0.0,
+      "suggestions": 0.0
+    },
+    "off/cold": {
+      "elapsed_ns": 422120291.5,
+      "peak_rss_bytes": 44613632.0,
+      "index_bytes": 1646592.0,
+      "findings": 0.0,
+      "suggestions": 0.0
+    },
+    "off/warm": {
+      "elapsed_ns": 58428458.5,
+      "peak_rss_bytes": 22724608.0,
+      "index_bytes": 1646592.0,
+      "findings": 0.0,
+      "suggestions": 0.0
+    },
+    "off/edit": {
+      "elapsed_ns": 180232687.5,
+      "peak_rss_bytes": 29474816.0,
+      "index_bytes": 1646592.0,
+      "findings": 0.0,
+      "suggestions": 0.0
+    },
+    "default/unindexed": {
+      "elapsed_ns": 267712666.5,
+      "peak_rss_bytes": 40443904.0,
+      "index_bytes": 0.0,
+      "findings": 0.0,
+      "suggestions": 64.0
+    },
+    "default/cold": {
+      "elapsed_ns": 436179083.0,
+      "peak_rss_bytes": 48496640.0,
+      "index_bytes": 1826816.0,
+      "findings": 0.0,
+      "suggestions": 64.0
+    },
+    "default/warm": {
+      "elapsed_ns": 62620750.0,
+      "peak_rss_bytes": 23691264.0,
+      "index_bytes": 1826816.0,
+      "findings": 0.0,
+      "suggestions": 64.0
+    },
+    "default/edit": {
+      "elapsed_ns": 185436063.0,
+      "peak_rss_bytes": 30687232.0,
+      "index_bytes": 1830912.0,
+      "findings": 0.0,
+      "suggestions": 63.0
+    },
+    "full/unindexed": {
+      "elapsed_ns": 269266166.5,
+      "peak_rss_bytes": 40861696.0,
+      "index_bytes": 0.0,
+      "findings": 20.0,
+      "suggestions": 0.0
+    },
+    "full/cold": {
+      "elapsed_ns": 442171354.0,
+      "peak_rss_bytes": 46112768.0,
+      "index_bytes": 1843200.0,
+      "findings": 20.0,
+      "suggestions": 0.0
+    },
+    "full/warm": {
+      "elapsed_ns": 62777208.5,
+      "peak_rss_bytes": 24002560.0,
+      "index_bytes": 1843200.0,
+      "findings": 20.0,
+      "suggestions": 0.0
+    },
+    "full/edit": {
+      "elapsed_ns": 186774833.0,
+      "peak_rss_bytes": 31219712.0,
+      "index_bytes": 1845248.0,
+      "findings": 20.0,
+      "suggestions": 0.0
+    }
+  }
+}

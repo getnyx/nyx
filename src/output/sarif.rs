@@ -8,10 +8,15 @@
 use crate::chain::finding::ChainFinding;
 use crate::commands::scan::Diag;
 use crate::patterns::{self, Severity};
+use crate::performance::PerformanceEvidence;
 use once_cell::sync::Lazy;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::fmt::Write;
+use std::path::{Component, Path};
+
+// An absolute URI keeps the redaction distinct from every relative file URI.
+const REDACTED_ARTIFACT_URI: &str = "urn:nyx:out-of-root";
 
 /// Lazily-built global map: pattern ID → description from all language registries.
 static PATTERN_DESCRIPTIONS: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
@@ -89,6 +94,9 @@ pub(crate) fn rule_description(id: &str) -> &str {
     if let Some(desc) = cfg_rule_description(base_id) {
         return desc;
     }
+    if let Some(title) = crate::advisory::rule_title(base_id) {
+        return title;
+    }
     match base_id {
         "taint-unsanitised-flow" => "Unsanitised data flows from source to sink",
         "taint-data-exfiltration" => {
@@ -104,6 +112,89 @@ pub(crate) fn severity_to_level(sev: Severity) -> &'static str {
         Severity::Medium => "warning",
         Severity::Low => "note",
     }
+}
+
+fn artifact_path<'a>(file: &'a str, scan_root: &Path) -> Option<&'a Path> {
+    let path = Path::new(file);
+    let relative = path.strip_prefix(scan_root).ok()?;
+    if relative.as_os_str().is_empty() {
+        // A single-file scan uses the artifact itself as its root.
+        path.file_name().map(Path::new)
+    } else {
+        Some(relative)
+    }
+}
+
+fn relative_artifact_uri(path: &Path) -> Option<String> {
+    let mut uri = String::new();
+    for component in path.components() {
+        let name = match component {
+            Component::Normal(name) => name.to_str()?,
+            Component::CurDir => continue,
+            _ => return None,
+        };
+        if !uri.is_empty() {
+            uri.push('/');
+        }
+        // RFC 3986 path segment characters, excluding ':' so the first
+        // segment cannot be mistaken for a scheme.
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=@".contains(&byte) {
+                uri.push(char::from(byte));
+            } else {
+                write!(uri, "%{byte:02X}").expect("writing to a String cannot fail");
+            }
+        }
+    }
+    (!uri.is_empty()).then_some(uri)
+}
+
+fn performance_trace_locations(
+    work: &PerformanceEvidence,
+    scan_root: &Path,
+    details: &mut Value,
+) -> Vec<Value> {
+    let mut locations = Vec::with_capacity(work.trace.len());
+    for (i, frame) in work.trace.iter().enumerate() {
+        // Frames normally carry relative paths. Never expose an absolute or
+        // out-of-root path in the evidence property alongside a redacted URI.
+        let path = Path::new(&frame.path);
+        let relative = if path.has_root() {
+            artifact_path(&frame.path, scan_root).unwrap_or(path)
+        } else {
+            path
+        };
+        let uri = match relative_artifact_uri(relative) {
+            Some(uri) => {
+                if path.has_root() {
+                    details["trace"][i]["path"] = json!(relative);
+                }
+                uri
+            }
+            None => {
+                details["trace"][i]["path"] = json!(REDACTED_ARTIFACT_URI);
+                REDACTED_ARTIFACT_URI.to_string()
+            }
+        };
+        let message = match work.trace.get(i + 1) {
+            Some(next) => format!("{} calls {}", frame.function, next.function),
+            None => format!("Repeated operation in {}", frame.function),
+        };
+        locations.push(json!({
+            "executionOrder": i + 1,
+            "location": {
+                "message": { "text": message },
+                "physicalLocation": {
+                    "artifactLocation": { "uri": uri },
+                    "region": {
+                        "startLine": frame.span.line,
+                        "startColumn": frame.span.col
+                    }
+                }
+            }
+        }));
+    }
+    locations
 }
 
 /// Build a SARIF 2.1.0 JSON value from a list of diagnostics.
@@ -127,7 +218,9 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
     let mut rule_ids: Vec<String> = Vec::new();
     let mut rule_index_map: HashMap<String, usize> = HashMap::new();
 
-    for d in diags {
+    // Only ordinary results reference driver rule indices. Keep both the
+    // driver and results unchanged when automatic suggestions are present.
+    for d in diags.iter().filter(|d| !d.is_automatic_performance()) {
         let base = sarif_base_id(&d.id).to_string();
         if !rule_index_map.contains_key(&base) {
             let idx = rule_ids.len();
@@ -139,10 +232,24 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
     let rules: Vec<Value> = rule_ids
         .iter()
         .map(|id| {
-            json!({
+            let mut rule = json!({
                 "id": id,
                 "shortDescription": { "text": rule_description(id) },
-            })
+            });
+            if let Some(severity) = crate::advisory::security_rule_severity(id) {
+                // Use GitHub's severity band boundaries. Nyx assigns a
+                // categorical rule severity rather than a CVSS score.
+                let band = match severity {
+                    Severity::High => "7.0",
+                    Severity::Medium => "4.0",
+                    Severity::Low => "0.1",
+                };
+                rule["properties"] = json!({
+                    "tags": ["security"],
+                    "security-severity": band,
+                });
+            }
+            rule
         })
         .collect();
 
@@ -153,21 +260,21 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
     // `canonicalise`-order wins (deterministic).
     let chain_member_of: HashMap<u64, u64> = build_chain_member_map(chains);
 
+    let mut performance = Vec::new();
     let results: Vec<Value> = diags
         .iter()
-        .map(|d| {
+        .filter_map(|d| {
             let base = sarif_base_id(&d.id);
-            let rule_index = rule_index_map[base];
 
-            let uri = match Path::new(&d.path).strip_prefix(scan_root) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => {
+            let uri = match artifact_path(&d.path, scan_root).and_then(relative_artifact_uri) {
+                Some(uri) => uri,
+                None => {
                     tracing::warn!(
                         path = %d.path,
                         scan_root = %scan_root.display(),
                         "SARIF: finding path is outside scan root; redacting"
                     );
-                    "<out-of-root>".to_string()
+                    REDACTED_ARTIFACT_URI.to_string()
                 }
             };
 
@@ -178,7 +285,6 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
 
             let mut result = json!({
                 "ruleId": base,
-                "ruleIndex": rule_index,
                 "level": severity_to_level(d.severity),
                 "message": { "text": msg_text },
                 "locations": [{
@@ -192,6 +298,7 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
                 }]
             });
 
+            let mut code_flows = Vec::new();
             if let Some(ev) = d.evidence.as_ref()
                 && !ev.flow_steps.is_empty()
             {
@@ -199,10 +306,11 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
                     .flow_steps
                     .iter()
                     .map(|step| {
-                        let step_uri = Path::new(&step.file)
-                            .strip_prefix(scan_root)
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|_| step.file.clone());
+                        let step_uri = artifact_path(&step.file, scan_root)
+                            .and_then(relative_artifact_uri)
+                            // Evidence may already store a project-relative path.
+                            .or_else(|| relative_artifact_uri(Path::new(&step.file)))
+                            .unwrap_or_else(|| REDACTED_ARTIFACT_URI.to_string());
                         let mut loc = json!({
                             "location": {
                                 "physicalLocation": {
@@ -222,13 +330,72 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
                         loc
                     })
                     .collect();
-                result["codeFlows"] = json!([{
+                code_flows.push(json!({
                     "threadFlows": [{ "locations": thread_locations }]
-                }]);
+                }));
             }
 
             let mut props = serde_json::Map::new();
             props.insert("category".into(), json!(d.category.to_string()));
+            if let Some(work) = d.evidence.as_ref().and_then(|ev| ev.performance.as_ref()) {
+                let mut details = json!(work);
+                let trace = performance_trace_locations(work, scan_root, &mut details);
+                let loop_uri = trace
+                    .first()
+                    .and_then(|frame| {
+                        frame["location"]["physicalLocation"]["artifactLocation"]["uri"].as_str()
+                    })
+                    .unwrap_or(&uri);
+                props.insert("performance".into(), details);
+                let mut related = Vec::new();
+                if work.loop_span.line != 0 {
+                    related.push(json!({
+                        "id": 1,
+                        "message": { "text": format!("Repeating loop in {}", work.function) },
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": loop_uri },
+                            "region": {
+                                "startLine": work.loop_span.line,
+                                "startColumn": work.loop_span.col
+                            }
+                        }
+                    }));
+                }
+                if let Some(recursion) = &work.recursion {
+                    // The first recursive call is the primary site. The
+                    // sibling calls are alternatives, not a linear stack.
+                    for branch in recursion.branches.iter().skip(1) {
+                        related.push(json!({
+                            "id": related.len() + 1,
+                            "message": { "text": format!("Overlapping recursive call in {}", work.function) },
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": uri },
+                                "region": {
+                                    "startLine": branch.span.line,
+                                    "startColumn": branch.span.col
+                                }
+                            }
+                        }));
+                    }
+                }
+                if let Some(last) = trace.last() {
+                    let mut operation = last["location"].clone();
+                    operation["id"] = json!(related.len() + 1);
+                    related.push(operation);
+                    code_flows.push(json!({
+                        "threadFlows": [{ "locations": trace }]
+                    }));
+                }
+                if !related.is_empty() {
+                    result["relatedLocations"] = Value::Array(related);
+                }
+            }
+            if !code_flows.is_empty() {
+                result["codeFlows"] = Value::Array(code_flows);
+            }
+            if crate::advisory::is_domain_rule(&d.id) && !d.labels.is_empty() {
+                props.insert("advisoryDetails".into(), json!(d.labels));
+            }
             if let Some(conf) = d.confidence {
                 props.insert("confidence".into(), json!(conf.to_string()));
             }
@@ -352,13 +519,22 @@ pub fn build_sarif_with_chains(diags: &[Diag], chains: &[ChainFinding], scan_roo
 
             result["properties"] = Value::Object(props);
 
-            result
+            if d.is_automatic_performance() {
+                performance.push(result);
+                None
+            } else {
+                result["ruleIndex"] = json!(rule_index_map[base]);
+                Some(result)
+            }
         })
         .collect();
 
-    let run_properties = json!({
+    let mut run_properties = json!({
         "chains": chains.iter().map(serialize_chain).collect::<Vec<_>>(),
     });
+    if !performance.is_empty() {
+        run_properties["performanceAdvisories"] = Value::Array(performance);
+    }
 
     json!({
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
@@ -634,6 +810,106 @@ mod tests {
         assert!(result.get("relatedLocations").is_none());
     }
 
+    fn performance_diag(paths: &[&str]) -> Diag {
+        use crate::evidence::Evidence;
+        use crate::performance::{PerformanceFrame, Span};
+
+        let mut diag = make_diag("perf.rust.repeated_linear_search", Severity::Low);
+        diag.category = FindingCategory::Quality;
+        let span = |line, col| Span {
+            line,
+            col,
+            ..Span::default()
+        };
+        let trace: Vec<_> = paths
+            .iter()
+            .zip([("main", 10, 5), ("forward", 18, 9), ("lookup", 3, 12)])
+            .map(|(path, (function, line, col))| PerformanceFrame {
+                path: (*path).into(),
+                function: function.into(),
+                span: span(line, col),
+                ordinal: (function != "lookup").then_some(1),
+            })
+            .collect();
+        diag.evidence = Some(Evidence {
+            performance: Some(Box::new(PerformanceEvidence {
+                function: "main".into(),
+                loop_span: span(9, 1),
+                async_pattern: None,
+                recursion: None,
+                operation_span: trace.last().map_or(span(10, 5), |frame| frame.span),
+                operation: "searches the list".into(),
+                conditional: false,
+                iteration_bound: None,
+                work_bound: None,
+                bound_kind: Default::default(),
+                work_unit: None,
+                suggestion: "Use a set.".into(),
+                trace,
+            })),
+            ..Evidence::default()
+        });
+        diag
+    }
+
+    #[test]
+    fn performance_trace_follows_calls_and_links_loop_and_final_operation() {
+        let diag = performance_diag(&["src/main.rs", "lib/a b.rs", "lib/find#1.rs"]);
+        let details = json!(diag.evidence.as_ref().unwrap().performance);
+        let sarif = build_sarif(&[diag], Path::new("/scan_root"));
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(result["properties"]["performance"], details);
+        let steps = result["codeFlows"][0]["threadFlows"][0]["locations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(steps.len(), 3);
+        for (i, expected) in ["src/main.rs", "lib/a%20b.rs", "lib/find%231.rs"]
+            .iter()
+            .enumerate()
+        {
+            let step = &steps[i]["location"]["physicalLocation"];
+            let span = &details["trace"][i]["span"];
+            assert_eq!(steps[i]["executionOrder"], i + 1);
+            assert_eq!(step["artifactLocation"]["uri"], *expected);
+            assert_eq!(step["region"]["startLine"], span["line"]);
+            assert_eq!(step["region"]["startColumn"], span["col"]);
+        }
+        let related = result["relatedLocations"].as_array().unwrap();
+        assert_eq!(related.len(), 2);
+        assert_eq!(related[0]["physicalLocation"]["region"]["startLine"], 9);
+        assert_eq!(
+            related[1]["physicalLocation"],
+            steps[2]["location"]["physicalLocation"]
+        );
+    }
+
+    #[test]
+    fn performance_trace_redacts_outside_files_in_locations_and_properties() {
+        let diag =
+            performance_diag(&["/scan_root/src/main.rs", "../private/a.rs", "/private/b.rs"]);
+        let sarif = build_sarif(&[diag], Path::new("/scan_root"));
+        assert!(!sarif.to_string().contains("private"));
+        let result = &sarif["runs"][0]["results"][0];
+        let trace = &result["properties"]["performance"]["trace"];
+        assert_eq!(trace[0]["path"], "src/main.rs");
+        for i in [1, 2] {
+            assert_eq!(trace[i]["path"], REDACTED_ARTIFACT_URI);
+        }
+        assert_eq!(
+            result["relatedLocations"][1]["physicalLocation"]["artifactLocation"]["uri"],
+            REDACTED_ARTIFACT_URI
+        );
+    }
+
+    #[test]
+    fn local_performance_only_links_the_loop() {
+        let sarif = build_sarif(&[performance_diag(&[])], Path::new("/scan_root"));
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(result["relatedLocations"].as_array().unwrap().len(), 1);
+        assert!(result["properties"]["performance"].get("trace").is_none());
+        assert!(result.get("codeFlows").is_none());
+    }
+
     #[test]
     fn build_sarif_path_relative_to_scan_root() {
         let mut diag = make_diag("rule-x", Severity::High);
@@ -648,16 +924,134 @@ mod tests {
     }
 
     #[test]
+    fn relative_artifact_uris_distinguish_files_with_literal_percent_escapes() {
+        for (path, expected) in [
+            ("src/net box.rs", "src/net%20box.rs"),
+            ("src/net%20box.rs", "src/net%2520box.rs"),
+            ("src%2Fnet box.rs", "src%252Fnet%20box.rs"),
+            ("urn:nyx:out-of-root", "urn%3Anyx%3Aout-of-root"),
+        ] {
+            assert_eq!(
+                relative_artifact_uri(Path::new(path)).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_artifact_uris_encode_literal_unix_backslashes() {
+        assert_eq!(
+            relative_artifact_uri(Path::new(r"src\lib.rs")).as_deref(),
+            Some("src%5Clib.rs")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_artifact_uris_use_forward_slashes_for_windows_separators() {
+        let mut diag = make_diag("rule-x", Severity::High);
+        diag.path = r"C:\workspace\src dir\lib.rs".into();
+        let sarif = build_sarif(&[diag], Path::new(r"C:\workspace"));
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+                ["uri"],
+            "src%20dir/lib.rs"
+        );
+    }
+
+    #[test]
+    fn build_sarif_single_file_scan_uses_file_name_in_locations() {
+        use crate::evidence::{Evidence, FlowStep, FlowStepKind};
+
+        let file = "/workspace/api #review?25% é.openapi-review.json";
+        let mut diag = make_diag("openapi.compat.operation_removed", Severity::Low);
+        diag.path = file.into();
+        diag.rollup = Some(RollupData {
+            count: 2,
+            occurrences: vec![Location { line: 5, col: 1 }],
+        });
+        diag.evidence = Some(Evidence {
+            flow_steps: vec![FlowStep {
+                step: 1,
+                kind: FlowStepKind::Source,
+                file: file.into(),
+                line: 5,
+                col: 1,
+                snippet: None,
+                variable: None,
+                callee: None,
+                function: None,
+                is_cross_file: false,
+            }],
+            ..Evidence::default()
+        });
+        let sarif = build_sarif(&[diag], Path::new(file));
+        let result = &sarif["runs"][0]["results"][0];
+        for location in [
+            &result["locations"][0],
+            &result["relatedLocations"][0],
+            &result["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"],
+        ] {
+            assert_eq!(
+                location["physicalLocation"]["artifactLocation"]["uri"],
+                "api%20%23review%3F25%25%20%C3%A9.openapi-review.json"
+            );
+        }
+    }
+
+    #[test]
     fn build_sarif_path_outside_scan_root_is_redacted() {
+        use crate::evidence::{Evidence, FlowStep, FlowStepKind};
+
         let mut diag = make_diag("rule-x", Severity::High);
         diag.path = "/other/place/file.rs".into();
+        let files = [
+            diag.path.as_str(),
+            "/workspace/../other/place/file.rs",
+            "../other/place/file.rs",
+            "src/net box.rs",
+        ];
+        diag.evidence = Some(Evidence {
+            flow_steps: files
+                .iter()
+                .enumerate()
+                .map(|(i, file)| FlowStep {
+                    step: (i + 1) as u32,
+                    kind: FlowStepKind::Source,
+                    file: (*file).into(),
+                    line: 5,
+                    col: 1,
+                    snippet: None,
+                    variable: None,
+                    callee: None,
+                    function: None,
+                    is_cross_file: true,
+                })
+                .collect(),
+            ..Evidence::default()
+        });
         let sarif = build_sarif(&[diag], Path::new("/workspace"));
-        let uri =
-            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
-                ["uri"]
-                .as_str()
-                .unwrap();
-        assert_eq!(uri, "<out-of-root>");
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "urn:nyx:out-of-root"
+        );
+        let steps = &result["codeFlows"][0]["threadFlows"][0]["locations"];
+        for (i, expected) in [
+            "urn:nyx:out-of-root",
+            "urn:nyx:out-of-root",
+            "urn:nyx:out-of-root",
+            "src/net%20box.rs",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                steps[i]["location"]["physicalLocation"]["artifactLocation"]["uri"],
+                expected
+            );
+        }
     }
 
     #[test]

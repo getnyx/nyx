@@ -1,8 +1,8 @@
 use crate::commands::scan::Diag;
-use crate::database::index::{Indexer, SuppressionRule};
+use crate::database::index::{Indexer, TriageSite};
 use crate::server::app::AppState;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::models::{compute_fingerprint, finding_from_diag, is_valid_triage_state};
+use crate::server::models::{TriageKeys, compute_fingerprint, is_valid_triage_state};
 use crate::server::routes::findings::load_latest_for_root;
 use crate::server::routes::targets::resolve_target_root;
 use axum::extract::{Query, State};
@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -93,17 +94,13 @@ async fn set_triage(
         Indexer::from_pool("_triage", &pool).map_err(|e| ApiError::internal(e.to_string()))?;
     ensure_exclusive_triage_target(&state, &idx, &scan_root, body.target_id.as_deref())?;
 
-    let snapshot = if let Some(scan_id) = body.scan_id.as_deref() {
-        Some(super::scans::load_scan_findings(
-            &state, &scan_root, scan_id,
-        )?)
+    let findings = if let Some(scan_id) = body.scan_id.as_deref() {
+        super::scans::load_scan_findings(&state, &scan_root, scan_id)?
     } else {
-        None
+        load_latest_for_root(&state, &scan_root).findings
     };
 
     let Some(status) = body.state.as_deref() else {
-        let findings =
-            snapshot.unwrap_or_else(|| load_latest_for_root(&state, &scan_root).findings);
         let fingerprint = &body.fingerprints[0];
         let finding = findings
             .iter()
@@ -122,29 +119,26 @@ async fn set_triage(
         return Ok(Json(serde_json::json!({ "updated": 1 })));
     };
 
-    if let Some(findings) = &snapshot {
-        let mut missing: std::collections::HashSet<_> =
-            body.fingerprints.iter().map(String::as_str).collect();
-        for diag in findings.iter() {
-            missing.remove(compute_fingerprint(diag).as_str());
-            if missing.is_empty() {
-                break;
-            }
+    let mut missing: HashSet<_> = body.fingerprints.iter().map(String::as_str).collect();
+    let mut sites = HashMap::new();
+    for diag in findings.iter() {
+        if missing.remove(compute_fingerprint(diag).as_str())
+            && let Some((fp, site)) = TriageSite::for_finding(diag, &scan_root).next()
+        {
+            sites.insert(fp, site);
         }
-        if !missing.is_empty() {
-            return Err(ApiError::not_found(
-                "A selected finding is absent from this scan.",
-            ));
+        if missing.is_empty() {
+            break;
         }
+    }
+    if body.scan_id.is_some() && !missing.is_empty() {
+        return Err(ApiError::not_found(
+            "A selected finding is absent from this scan.",
+        ));
     }
 
     let inherited = if body.note.is_none() {
-        let findings =
-            snapshot.unwrap_or_else(|| load_latest_for_root(&state, &scan_root).findings);
-        let rules = idx
-            .get_suppression_rules()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        inherited_notes(&findings, &rules)
+        inherited_notes(&idx, &findings)?
     } else {
         HashMap::new()
     };
@@ -160,6 +154,7 @@ async fn set_triage(
         } else {
             "set_state"
         },
+        (&scan_root, &sites),
     )?;
 
     drop(idx);
@@ -172,27 +167,37 @@ async fn set_triage(
 }
 
 /// The note shown before a finding receives its first explicit triage decision.
-fn inherited_notes(findings: &[Diag], rules: &[SuppressionRule]) -> HashMap<String, String> {
-    let no_explicit_states = HashMap::new();
+fn inherited_notes(idx: &Indexer, findings: &[Diag]) -> ApiResult<HashMap<String, String>> {
+    let rules = idx
+        .get_suppression_rules()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let states = idx
+        .get_all_triage_states()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let standalone = idx
+        .get_triage_notes()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     let mut notes = HashMap::new();
     for diag in findings {
-        if rules.is_empty() && diag.triage_note.is_empty() {
+        if rules.is_empty()
+            && diag.triage_note.is_empty()
+            && !crate::advisory::is_domain_rule(&diag.id)
+        {
             continue;
         }
-        let fp = compute_fingerprint(diag);
-        let note = crate::server::models::triage_override(
-            &fp,
-            &diag.id,
-            &diag.path,
-            &no_explicit_states,
-            rules,
-        )
-        .map_or(diag.triage_note.as_str(), |(_, note)| note);
+        let keys = TriageKeys::local(diag);
+        let note = keys
+            .standalone_note(&states, &rules, &standalone)
+            .map(String::as_str)
+            .unwrap_or_else(|| {
+                crate::server::models::triage_override(&keys, &diag.id, &diag.path, &states, &rules)
+                    .map_or(diag.triage_note.as_str(), |(_, note, _)| note)
+            });
         if !note.is_empty() {
-            notes.insert(fp, note.to_owned());
+            notes.insert(keys.primary, note.to_owned());
         }
     }
-    notes
+    Ok(notes)
 }
 
 fn apply_decisions(
@@ -202,14 +207,16 @@ fn apply_decisions(
     state: &str,
     note: Option<&str>,
     action: &str,
+    (root, sites): (&Path, &HashMap<String, TriageSite>),
 ) -> ApiResult<()> {
     let findings = fingerprints.iter().map(|fp| {
         (
             fp.as_str(),
             inherited.get(fp).map(String::as_str).unwrap_or_default(),
+            sites.get(fp).map(|site| (root, site)),
         )
     });
-    idx.update_triage_states(findings, state, note, action)
+    idx.update_triage_states_with_sites(findings, state, note, action)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(())
 }
@@ -352,37 +359,44 @@ async fn add_suppression(
 
     let findings = load_latest_for_root(&state, &scan_root).findings;
     let inherited = if body.note.is_none() {
-        let rules = idx
-            .get_suppression_rules()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        inherited_notes(&findings, &rules)
+        inherited_notes(&idx, &findings)?
     } else {
         HashMap::new()
     };
-    let rule_id = idx
-        .upsert_suppression_rule(&body.by, &body.value, "suppressed", body.note.as_deref())
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let views: Vec<_> = findings
-        .iter()
-        .enumerate()
-        .map(|(i, d)| finding_from_diag(i, d))
-        .collect();
-
     // Find matching fingerprints
-    let matching_fps: Vec<String> = views
+    let mut sites = HashMap::new();
+    let matching_fps: Vec<String> = findings
         .iter()
-        .filter(|v| match body.by.as_str() {
-            "fingerprint" => v.fingerprint == body.value,
-            "rule" => v.rule_id == body.value,
-            "rule_in_file" => {
-                let key = format!("{}:{}", v.rule_id, v.path);
-                key == body.value
-            }
-            "file" => v.path == body.value,
-            _ => false,
+        .filter_map(|diag| {
+            let mut pairs = TriageSite::for_finding(diag, &scan_root);
+            let matched = match body.by.as_str() {
+                "fingerprint" => pairs.find(|(fp, _)| *fp == body.value),
+                "rule" if diag.id == body.value => pairs.next(),
+                "rule_in_file" if format!("{}:{}", diag.id, diag.path) == body.value => {
+                    pairs.next()
+                }
+                "file" if diag.path == body.value => pairs.next(),
+                _ => None,
+            };
+            matched.map(|(fp, site)| {
+                sites.insert(fp.clone(), site);
+                fp
+            })
         })
-        .map(|v| v.fingerprint.clone())
         .collect();
+    let site = (body.by == "fingerprint")
+        .then(|| sites.get(&body.value))
+        .flatten()
+        .map(|site| (scan_root.as_path(), site));
+    let rule_id = idx
+        .upsert_suppression_rule_with_site(
+            &body.by,
+            &body.value,
+            "suppressed",
+            body.note.as_deref(),
+            site,
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let affected = matching_fps.len();
     if !matching_fps.is_empty() {
@@ -393,9 +407,9 @@ async fn add_suppression(
             "suppressed",
             body.note.as_deref(),
             "suppress_pattern",
+            (&scan_root, &sites),
         )?;
     }
-    drop(views);
 
     // Auto-sync to .nyx/triage.json
     drop(idx);
@@ -456,14 +470,18 @@ async fn remove_suppression(
 
 // ── Auto-sync helper ────────────────────────────────────────────────────────
 
-fn auto_sync_to_file(state: &AppState, scan_root: &std::path::Path) {
+fn auto_sync_to_file(state: &AppState, scan_root: &Path) {
     let sync_enabled = state.config.read().server.triage_sync;
     if !sync_enabled {
         return;
     }
     if let Some(pool) = state.db_pool_for(scan_root) {
-        let findings = load_latest_for_root(state, scan_root).findings;
-        let _ = crate::server::triage_sync::sync_to_file(&pool, &findings, scan_root);
+        let latest = load_latest_for_root(state, scan_root).findings;
+        if let Err(error) =
+            crate::server::triage_sync::save_current_triage(&pool, latest.as_slice(), scan_root)
+        {
+            tracing::warn!(%error, "Failed to sync triage decisions");
+        }
     }
 }
 
@@ -479,13 +497,14 @@ async fn export_triage_file(
     ))?;
 
     let findings = load_latest_for_root(&state, &scan_root).findings;
-    let file = crate::server::triage_sync::save_current_triage(&pool, &findings, &scan_root)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-        })?;
+    let file =
+        crate::server::triage_sync::save_current_triage(&pool, findings.as_slice(), &scan_root)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
 
     let path = crate::server::triage_sync::triage_file_path(&scan_root).map_err(|e| {
         (

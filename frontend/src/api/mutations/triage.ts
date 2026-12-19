@@ -1,4 +1,8 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import {
+  useMutation,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query';
 import { apiPost, apiDelete } from '../client';
 
 export type BulkTriageBody = {
@@ -19,16 +23,21 @@ export interface AddSuppressionBody {
   note?: string;
 }
 
+function refreshTriage(qc: QueryClient) {
+  return qc.invalidateQueries({
+    predicate: ({ queryKey: [resource, , section] }) =>
+      resource === 'findings' ||
+      resource === 'triage' ||
+      resource === 'overview' ||
+      (resource === 'scans' && section === 'findings'),
+  });
+}
+
 export function useBulkTriage() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: BulkTriageBody) => apiPost<void>('/triage', body),
-    onSuccess: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ['findings'] }),
-        qc.invalidateQueries({ queryKey: ['triage'] }),
-        qc.invalidateQueries({ queryKey: ['overview'] }),
-      ]),
+    onSuccess: () => refreshTriage(qc),
   });
 }
 
@@ -40,10 +49,7 @@ export function useUpdateFindingTriage() {
       ...body
     }: UpdateFindingTriageBody & { index: number | string }) =>
       apiPost<void>(`/findings/${index}/triage`, body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['findings'] });
-      qc.invalidateQueries({ queryKey: ['triage'] });
-    },
+    onSuccess: () => refreshTriage(qc),
   });
 }
 
@@ -52,11 +58,7 @@ export function useAddSuppression() {
   return useMutation({
     mutationFn: (body: AddSuppressionBody) =>
       apiPost<void>('/triage/suppress', body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['triage'] });
-      qc.invalidateQueries({ queryKey: ['findings'] });
-      qc.invalidateQueries({ queryKey: ['triage', 'suppress'] });
-    },
+    onSuccess: () => refreshTriage(qc),
   });
 }
 
@@ -64,9 +66,7 @@ export function useDeleteSuppression() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: number) => apiDelete<void>(`/triage/suppress?id=${id}`),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['triage', 'suppress'] });
-    },
+    onSuccess: () => refreshTriage(qc),
   });
 }
 
@@ -91,10 +91,6 @@ export function useTriageImport() {
         total_in_file: number;
         suppression_rules: number;
       }>('/triage/import'),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['triage'] });
-      qc.invalidateQueries({ queryKey: ['findings'] });
-      qc.invalidateQueries({ queryKey: ['overview'] });
-    },
+    onSuccess: () => refreshTriage(qc),
   });
 }

@@ -1,0 +1,251 @@
+{
+  "binary_sha256": "f2c1dc440fdd80f3edcbda031fb945caab21c6fccd2d4556677e95d735615713",
+  "projects": {
+    "flask": {
+      "files": 83,
+      "source_sha256": "bd219212fc34def2e01fcbc2555503127ca73efd78bba4a44b10c70d69b35fa6",
+      "automatic": 0,
+      "full": 1,
+      "warm_reuse": {
+        "auto": 81,
+        "full": 81,
+        "off": 81
+      },
+      "verified_reuse": {
+        "auto": 81,
+        "full": 81,
+        "off": 81
+      },
+      "rules": {
+        "perf.python.unbounded_cache": 1
+      }
+    },
+    "express": {
+      "files": 141,
+      "source_sha256": "bfa26ca0e697a9c210dc9b70a4af4fe6fc06c5b238d1d22be774d7a72e59d277",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 140,
+        "full": 140,
+        "off": 140
+      },
+      "verified_reuse": {
+        "auto": 140,
+        "full": 140,
+        "off": 140
+      },
+      "rules": {}
+    },
+    "gin": {
+      "files": 99,
+      "source_sha256": "a3610576b5cf3633f3421e211c1f1592b9c8aae2c12158bf15cdff6d040e10fa",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 91,
+        "full": 91,
+        "off": 91
+      },
+      "verified_reuse": {
+        "auto": 91,
+        "full": 91,
+        "off": 91
+      },
+      "rules": {}
+    },
+    "django": {
+      "files": 3,
+      "source_sha256": "035896a44ce3aea62599a781154540d2d690001bdb16f7d7379026ee4e315a90",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 3,
+        "full": 3,
+        "off": 3
+      },
+      "verified_reuse": {
+        "auto": 3,
+        "full": 3,
+        "off": 3
+      },
+      "rules": {}
+    },
+    "ripgrep": {
+      "files": 101,
+      "source_sha256": "7dd3c685181c1fa8a211bb160c51fef13f623fe2ea66dace36ca1ea64a31b180",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 97,
+        "full": 97,
+        "off": 97
+      },
+      "verified_reuse": {
+        "auto": 97,
+        "full": 97,
+        "off": 97
+      },
+      "rules": {}
+    },
+    "axum": {
+      "files": 296,
+      "source_sha256": "6a215dbc996dee67fc32d2cf1c5ed1f53cad945c7f8b7ff063a3e0c7b3a70ebf",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 296,
+        "full": 296,
+        "off": 296
+      },
+      "verified_reuse": {
+        "auto": 296,
+        "full": 296,
+        "off": 296
+      },
+      "rules": {}
+    },
+    "outline": {
+      "files": 295,
+      "source_sha256": "f67911f8b18e4f59871cdfc5c47b95a505367cd3e26e420a22953d5f5d4d053d",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 295,
+        "full": 295,
+        "off": 295
+      },
+      "verified_reuse": {
+        "auto": 295,
+        "full": 295,
+        "off": 295
+      },
+      "rules": {}
+    },
+    "openmrs": {
+      "files": 70,
+      "source_sha256": "6bfc2a9cacfa966091fbbec009c8fd81de245339900cec970c44b5b250ec2202",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 70,
+        "full": 70,
+        "off": 70
+      },
+      "verified_reuse": {
+        "auto": 70,
+        "full": 70,
+        "off": 70
+      },
+      "rules": {}
+    },
+    "redmine": {
+      "files": 91,
+      "source_sha256": "6faae6e015008e51a464bd3a035d2dfc1d25a28bf4c156c70df4c0b86a99d6d1",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 88,
+        "full": 88,
+        "off": 88
+      },
+      "verified_reuse": {
+        "auto": 88,
+        "full": 88,
+        "off": 88
+      },
+      "rules": {}
+    },
+    "joomla": {
+      "files": 119,
+      "source_sha256": "3edd87a1f6d38900b666ba10bf4e0a84d127509d8614805c740c86cc1a54d050",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 118,
+        "full": 118,
+        "off": 118
+      },
+      "verified_reuse": {
+        "auto": 118,
+        "full": 118,
+        "off": 118
+      },
+      "rules": {}
+    },
+    "curl": {
+      "files": 38,
+      "source_sha256": "6a9c11011b83a259f611aecbdc8a00fd0557c7ece4bcfa56ab1a35c7283ecb57",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 38,
+        "full": 38,
+        "off": 38
+      },
+      "verified_reuse": {
+        "auto": 38,
+        "full": 38,
+        "off": 38
+      },
+      "rules": {}
+    },
+    "bitcoin": {
+      "files": 79,
+      "source_sha256": "57781b91fffeb21cfafa318b640a030834d8a0c2cf32fe96b1a64a2a14775704",
+      "automatic": 0,
+      "full": 0,
+      "warm_reuse": {
+        "auto": 79,
+        "full": 79,
+        "off": 79
+      },
+      "verified_reuse": {
+        "auto": 79,
+        "full": 79,
+        "off": 79
+      },
+      "rules": {}
+    },
+    "TikTokApi": {
+      "files": 43,
+      "source_sha256": "1db89fd1ec52ddd4210d041ce7c4b70628bda8e86e7b1017501d1a7cfadc125e",
+      "automatic": 0,
+      "full": 5,
+      "warm_reuse": {
+        "auto": 43,
+        "full": 43,
+        "off": 43
+      },
+      "verified_reuse": {
+        "auto": 43,
+        "full": 43,
+        "off": 43
+      },
+      "rules": {
+        "perf.python.blocking_sleep": 1,
+        "perf.python.http_missing_timeout": 2,
+        "perf.python.sync_http_in_async": 2
+      }
+    },
+    "arduino-mcp": {
+      "files": 8,
+      "source_sha256": "c23a03297f593ccd27c7481465c3757c05d2b9d6d63de4c129437a205204bc54",
+      "automatic": 3,
+      "full": 3,
+      "warm_reuse": {
+        "auto": 8,
+        "full": 8,
+        "off": 8
+      },
+      "verified_reuse": {
+        "auto": 8,
+        "full": 8,
+        "off": 8
+      },
+      "rules": {
+        "perf.python.blocking_sleep": 3
+      }
+    }
+  }
+}

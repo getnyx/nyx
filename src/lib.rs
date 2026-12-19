@@ -89,6 +89,7 @@
 //! | [`walk`] | Filesystem traversal with batched delivery |
 
 pub mod abstract_interp;
+mod advisory;
 pub mod ast;
 pub mod auth_analysis;
 pub mod baseline;
@@ -112,6 +113,7 @@ pub mod interop;
 pub mod labels;
 pub mod output;
 pub mod patterns;
+pub mod performance;
 pub mod pointer;
 pub mod rank;
 pub mod resolve;

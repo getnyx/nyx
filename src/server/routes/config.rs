@@ -1,16 +1,17 @@
 use crate::commands::config as config_cmd;
 use crate::server::app::{AppState, ServerEvent};
 use crate::server::models::{LabelEntryView, ProfileView, RuleView, TerminatorView};
-use crate::utils::config::{CapName, Config, RuleKind, ScanProfile};
+use crate::utils::config::{CapName, Config, PerformanceMode, RuleKind, ScanProfile};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use std::fs;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/config", get(get_config))
+        .route("/config/advisory", put(put_advisory))
         .route("/config/raw", get(get_config_raw).put(put_config_raw))
         .route(
             "/config/rules",
@@ -56,6 +57,96 @@ async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::to_value(&*config).unwrap_or_default())
 }
 
+fn validated_config(content: &str) -> Result<Config, (StatusCode, Json<serde_json::Value>)> {
+    let parsed: Config =
+        toml::from_str(content).map_err(|e| bad_request(&format!("invalid TOML: {e}")))?;
+    if let Err(errs) = parsed.validate() {
+        let joined = errs
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(bad_request(&format!("config validation failed: {joined}")));
+    }
+    Ok(parsed)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AdvisoryChanges {
+    performance: Option<PerformanceMode>,
+    database: Option<bool>,
+    infrastructure: Option<bool>,
+    apis: Option<bool>,
+}
+
+async fn put_advisory(
+    State(state): State<AppState>,
+    Json(changes): Json<AdvisoryChanges>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let path = state.config_dir.join("nyx.local");
+    save_advisory_defaults(&path, &changes, &mut state.config.write())?;
+    let _ = state.event_tx.send(ServerEvent::ConfigChanged);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn save_advisory_defaults(
+    path: &std::path::Path,
+    changes: &AdvisoryChanges,
+    live: &mut Config,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    use toml_edit::{DocumentMut, Item, Table};
+
+    let original = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(bad_request(&format!(
+                "failed to read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    validated_config(&original)?;
+    let parse = |text: &str| {
+        text.parse::<DocumentMut>()
+            .map_err(|e| bad_request(&format!("invalid TOML: {e}")))
+    };
+    let mut doc = parse(&original)?;
+    // Serialize only supplied fields, using the same mode encoding as config show.
+    let patch = parse(&toml::to_string(changes).map_err(|e| bad_request(&e.to_string()))?)?;
+    if patch.as_table().is_empty() {
+        return Err(bad_request("missing advisory settings"));
+    }
+    let table = doc
+        .as_table_mut()
+        .entry("advisory")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| bad_request("advisory must be a table"))?;
+    for (key, item) in patch.iter() {
+        let mut next = item.clone();
+        if let Some(existing) = table.get_mut(key) {
+            // Preserve key formatting and trailing comments on changed values.
+            if let (Some(old), Some(new)) = (existing.as_value(), next.as_value_mut()) {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *existing = next;
+        } else {
+            table.insert(key, next);
+        }
+    }
+    let updated = doc.to_string();
+    let parsed = validated_config(&updated)?;
+    if updated != original {
+        fs::write(path, updated)
+            .map_err(|e| bad_request(&format!("failed to write {}: {e}", path.display())))?;
+    }
+    // Keep session-only profile settings out of nyx.local and active in memory.
+    live.advisory = parsed.advisory;
+    Ok(())
+}
+
 // ── Raw nyx.local read/write ─────────────────────────────────────────────────
 
 async fn get_config_raw(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -84,26 +175,17 @@ async fn put_config_raw(
         .ok_or_else(|| bad_request("missing content field"))?
         .to_string();
 
-    // Validate by parsing into Config (round-trip check).
-    let parsed: Config =
-        toml::from_str(&content).map_err(|e| bad_request(&format!("invalid TOML: {e}")))?;
-    if let Err(errs) = parsed.validate() {
-        let joined = errs
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(bad_request(&format!("config validation failed: {joined}")));
-    }
+    validated_config(&content)?;
 
     let local_path = state.config_dir.join("nyx.local");
+    let mut live = state.config.write();
     fs::write(&local_path, &content)
         .map_err(|e| bad_request(&format!("failed to write {}: {e}", local_path.display())))?;
 
     // Reload the merged config so live state matches the file.
     match Config::load(&state.config_dir) {
         Ok((reloaded, _note)) => {
-            *state.config.write() = reloaded;
+            *live = reloaded;
         }
         Err(e) => return Err(bad_request(&format!("config reload failed: {e}"))),
     }
@@ -593,4 +675,98 @@ fn bad_request(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({ "error": msg })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn advisory_defaults_preserve_comments_unrelated_fields_and_session_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let original = r#"# local defaults
+[advisory]
+performance = false # saved choice
+database = true
+future_domain = true
+[performance]
+worker_threads = 3 # scanner resources
+[profiles.review]
+quiet = true
+"#;
+        fs::write(&path, original).unwrap();
+        let (mut live, _) = Config::load(dir.path()).unwrap();
+        live.apply_profile("review").unwrap();
+        let changes = serde_json::from_value(json!({
+            "performance": "full", "database": false, "apis": true, "infrastructure": true
+        }))
+        .unwrap();
+        save_advisory_defaults(&path, &changes, &mut live).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            content.starts_with("# local defaults\n[advisory]\nperformance = true # saved choice")
+        );
+        assert!(content.contains("future_domain = true"));
+        assert!(content.contains("worker_threads = 3 # scanner resources"));
+        let (stored, _) = Config::load(dir.path()).unwrap();
+        assert!(live.output.quiet);
+        assert!(!stored.output.quiet);
+        for cfg in [live, stored] {
+            assert_eq!(cfg.advisory.performance, PerformanceMode::Full);
+            assert!(!cfg.advisory.database);
+            assert!(cfg.advisory.apis && cfg.advisory.infrastructure);
+        }
+    }
+
+    #[test]
+    fn advisory_defaults_write_only_changed_keys_and_accept_legacy_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let mut live = Config::default();
+        for (value, mode) in [
+            (json!(true), PerformanceMode::Full),
+            (json!("off"), PerformanceMode::Off),
+            (json!("auto"), PerformanceMode::Auto),
+        ] {
+            let changes = serde_json::from_value(json!({"performance": value})).unwrap();
+            save_advisory_defaults(&path, &changes, &mut live).unwrap();
+            assert_eq!(live.advisory.performance, mode);
+            let (saved, _) = Config::load(dir.path()).unwrap();
+            assert_eq!(saved.advisory.performance, mode);
+            let content = fs::read_to_string(&path).unwrap();
+            assert_eq!(content.lines().count(), 2, "{content}");
+        }
+        fs::write(&path, "advisory = { apis = true } # inline\n").unwrap();
+        let changes = serde_json::from_value(json!({"database": true})).unwrap();
+        save_advisory_defaults(&path, &changes, &mut live).unwrap();
+        assert!(live.advisory.apis && live.advisory.database);
+        assert!(fs::read_to_string(&path).unwrap().contains("# inline"));
+    }
+
+    #[test]
+    fn invalid_advisory_updates_leave_disk_and_live_settings_alone() {
+        for body in [
+            json!({"performance": "fast"}),
+            json!({"database": 1}),
+            json!({"unknown": true}),
+        ] {
+            assert!(serde_json::from_value::<AdvisoryChanges>(body).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyx.local");
+        let mut live = Config::default();
+        let changes = serde_json::from_value(json!({"apis": true})).unwrap();
+        for original in ["[broken", "[server]\nport = 0\n", "[advisory]\napis = 1\n"] {
+            fs::write(&path, original).unwrap();
+            assert!(save_advisory_defaults(&path, &changes, &mut live).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert!(!live.advisory.apis);
+        }
+        let missing_dir = dir.path().join("missing/nyx.local");
+        assert!(save_advisory_defaults(&missing_dir, &changes, &mut live).is_err());
+        assert!(!live.advisory.apis);
+    }
 }

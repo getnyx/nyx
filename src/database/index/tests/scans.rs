@@ -14,6 +14,10 @@ fn pass2_metrics_migrate_old_runs_and_round_trip_new_counts() {
             .execute_batch(
                 "ALTER TABLE scan_metrics DROP COLUMN pass2_units_reused;
              ALTER TABLE scan_metrics DROP COLUMN pass2_units_analyzed;
+             ALTER TABLE scans DROP COLUMN performance_count;
+             ALTER TABLE scans DROP COLUMN performance_mode;
+             ALTER TABLE scans DROP COLUMN advisory_domains;
+             ALTER TABLE scans DROP COLUMN cpu_profiles_json;
              INSERT INTO scans(id, status, scan_root) VALUES ('old', 'completed', '.'),
                                                              ('new', 'completed', '.');
              INSERT INTO scan_metrics VALUES ('old', 0, 0, 0, 7, 0);",
@@ -24,6 +28,11 @@ fn pass2_metrics_migrate_old_runs_and_round_trip_new_counts() {
     let pool = index::Indexer::init(&path).unwrap();
     let idx = index::Indexer::from_pool("_scans", &pool).unwrap();
     let old = idx.get_scan_metrics("old").unwrap().unwrap();
+    let legacy_scan = idx.get_scan("old").unwrap().unwrap();
+    assert_eq!(legacy_scan.performance_mode, None);
+    assert_eq!(legacy_scan.advisory_domains, None);
+    assert_eq!(legacy_scan.performance_count, None);
+    assert_eq!(legacy_scan.cpu_profiles_json, None);
     assert_eq!(old.summaries_reused, 7);
     assert_eq!(old.pass2_units_reused, None);
     assert_eq!(old.pass2_units_analyzed, None);
@@ -62,6 +71,10 @@ fn clear_preserves_scan_history_tables() {
         files_scanned: Some(1),
         files_skipped: Some(0),
         finding_count: Some(0),
+        performance_count: Some(0),
+        performance_mode: Some("auto".into()),
+        cpu_profiles_json: None,
+        advisory_domains: Some("database,performance".into()),
         findings_json: Some("[]".to_string()),
         timing_json: None,
         error: None,
@@ -74,6 +87,12 @@ fn clear_preserves_scan_history_tables() {
     let summaries = idx.list_scan_metadata_for_root(td.path(), 10).unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].finding_count, Some(0));
+    assert_eq!(summaries[0].performance_count, Some(0));
+    assert_eq!(
+        summaries[0].advisory_domains.as_deref(),
+        Some("database,performance")
+    );
+    assert_eq!(summaries[0].performance_mode.as_deref(), Some("auto"));
     assert!(summaries[0].findings_json.is_none());
     let snapshots = idx.list_scans_for_root(td.path(), 10).unwrap();
     assert_eq!(snapshots[0].findings_json.as_deref(), Some("[]"));

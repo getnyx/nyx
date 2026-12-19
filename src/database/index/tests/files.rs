@@ -66,6 +66,88 @@ fn replace_issues_and_query_back() {
 }
 
 #[test]
+fn upsert_reports_commit_failure_after_returning_an_id() {
+    let td = tempfile::tempdir().unwrap();
+    let pool = index::Indexer::init(&td.path().join("nyx.sqlite")).unwrap();
+    let idx = index::Indexer::from_pool("proj", &pool).unwrap();
+    let file = td.path().join("worker.py");
+    std::fs::write(&file, "pass").unwrap();
+    idx.c().execute_batch(
+        "CREATE TABLE file_guard (id INTEGER REFERENCES files(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TEMP TRIGGER guard AFTER INSERT ON files
+         BEGIN INSERT INTO file_guard VALUES(-1); END;",
+    ).unwrap();
+    let error = idx.upsert_file_with_hash(&file, b"new").unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    assert!(idx.should_scan_with_hash(&file, b"new").unwrap());
+}
+
+#[test]
+fn failed_issue_batch_rolls_back_stamps_and_contents_together() {
+    let td = tempfile::tempdir().unwrap();
+    let pool = index::Indexer::init(&td.path().join("nyx.sqlite")).unwrap();
+    let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
+    let first = td.path().join("first.py");
+    let second = td.path().join("second.py");
+    let issue = index::IssueRow {
+        rule_id: "perf.python.blocking_sleep",
+        severity: "High",
+        line: 3,
+        col: 5,
+    };
+    let old = b"old".as_slice();
+    let new = b"new".as_slice();
+    for path in [&first, &second] {
+        std::fs::write(path, "pass").unwrap();
+        let id = idx.upsert_file_with_hash(path, old).unwrap();
+        idx.replace_issues(id, [issue.clone()]).unwrap();
+    }
+    let high = crate::commands::scan::Diag {
+        line: 7,
+        col: 5,
+        id: issue.rule_id.to_owned(),
+        severity: crate::patterns::Severity::High,
+        ..Default::default()
+    };
+    let low = crate::commands::scan::Diag {
+        severity: crate::patterns::Severity::Low,
+        ..high.clone()
+    };
+    let rows = [&high, &low];
+    let changes = [
+        index::Pass2File::new(&first, new, &[]).unwrap(),
+        index::Pass2File::new(&second, new, &rows).unwrap(),
+    ];
+    idx.c()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_issue BEFORE INSERT ON issues
+         BEGIN SELECT RAISE(ABORT, 'failed issue'); END;",
+        )
+        .unwrap();
+    let error = idx
+        .write_pass2_results(&[], &Default::default(), &changes)
+        .unwrap_err();
+    assert!(error.to_string().contains("failed issue"), "{error}");
+    for path in [&first, &second] {
+        assert!(!idx.should_scan_with_hash(path, old).unwrap());
+        let rows = idx.get_issues_from_file(path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line, 3);
+    }
+    idx.c().execute_batch("DROP TRIGGER fail_issue").unwrap();
+    idx.write_pass2_results(&[], &Default::default(), &changes)
+        .unwrap();
+    for path in [&first, &second] {
+        assert!(!idx.should_scan_with_hash(path, new).unwrap());
+    }
+    assert!(idx.get_issues_from_file(&first).unwrap().is_empty());
+    let rows = idx.get_issues_from_file(&second).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].line, 7);
+    assert_eq!(rows[0].severity, crate::patterns::Severity::High);
+}
+
+#[test]
 fn get_issues_from_file_recomputes_category_from_rule_id() {
     // Regression for the hardcoded `category = Security` bug: cached rows
     // must reconstruct the finding category from the rule id, otherwise a
@@ -88,6 +170,12 @@ fn get_issues_from_file_recomputes_category_from_rule_id() {
             rule_id: "rs.quality.unwrap",
             severity: "Low",
             line: 1,
+            col: 1,
+        },
+        index::IssueRow {
+            rule_id: "perf.python.http_missing_timeout",
+            severity: "Low",
+            line: 5,
             col: 1,
         },
         // May-analysis resource leak -> Reliability.
@@ -122,6 +210,10 @@ fn get_issues_from_file_recomputes_category_from_rule_id() {
             .unwrap_or_else(|| panic!("missing {id}"))
             .category
     };
+    assert_eq!(
+        cat("perf.python.http_missing_timeout"),
+        FindingCategory::Quality
+    );
     assert_eq!(
         cat("rs.quality.unwrap"),
         FindingCategory::Quality,

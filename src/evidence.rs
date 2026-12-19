@@ -956,6 +956,14 @@ pub struct VerifyResult {
 /// Structured evidence for a diagnostic finding.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Evidence {
+    /// One-based line of a guard acquisition or parameter in the same Rust file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_origin_line: Option<usize>,
+
+    /// Structural work in application code, independent of data-flow traces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<Box<crate::performance::PerformanceEvidence>>,
+
     /// Where tainted data originated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SpanEvidence>,
@@ -1055,7 +1063,8 @@ fn is_zero_cap_bits(v: &u32) -> bool {
 impl Evidence {
     /// Returns `true` if the evidence contains no useful data.
     pub fn is_empty(&self) -> bool {
-        self.source.is_none()
+        self.performance.is_none()
+            && self.source.is_none()
             && self.sink.is_none()
             && self.guards.is_empty()
             && self.sanitizers.is_empty()

@@ -1,5 +1,7 @@
 import type { FindingView, VerdictDiffEntry } from './findings';
 
+export type PerformanceMode = 'auto' | 'full' | 'off';
+
 export interface TimingBreakdown {
   walk_ms: number;
   pass1_ms: number;
@@ -19,20 +21,79 @@ export interface ScanMetricsSnapshot {
   pass2_units_analyzed?: number;
 }
 
+export interface CpuLocation {
+  path: string;
+  function: string;
+  line: number;
+  col: number;
+}
+
+export interface CpuHotspot extends CpuLocation {
+  rank: number;
+  exclusive_ns: number;
+  inclusive_ns: number;
+  exclusive_percent: number;
+  inclusive_percent: number;
+  call_paths: {
+    locations: CpuLocation[];
+    inclusive_ns: number;
+    truncated: boolean;
+  }[];
+  finding_ids: string[];
+  rule_ids: string[];
+  sites?: {
+    index: number;
+    finding_id: string;
+    rule_id: string;
+    path: string;
+    line: number;
+    col: number;
+  }[];
+}
+
+export interface CpuProfile {
+  manifest: string;
+  workload?: string;
+  status: string;
+  issue?: string;
+  runs?: number;
+  total_ns: number;
+  samples: number;
+  unmatched_frames: number;
+  ambiguous_frames: number;
+  unattributed_ns: number;
+  hotspots: CpuHotspot[];
+  omitted_hotspots?: number;
+  comparison?: {
+    before_ns: number;
+    after_ns: number;
+    before_runs: number;
+    after_runs: number;
+    change_percent: number;
+    uncertainty: string;
+  };
+}
+
 export interface ScanView {
   id: string;
+  target_id?: string;
   status: string;
   scan_root: string;
   started_at?: string;
   finished_at?: string;
   duration_secs?: number;
   finding_count?: number;
+  /** Enabled domains at scan time. Older snapshots omit this field. */
+  advisory_domains?: string[];
+  performance_mode?: PerformanceMode;
+  performance_count?: number;
   error?: string;
   engine_version?: string;
   languages?: string[];
   files_scanned?: number;
   timing?: TimingBreakdown;
   metrics?: ScanMetricsSnapshot;
+  cpu_profiles?: CpuProfile[];
 }
 
 export interface TargetView {

@@ -221,6 +221,8 @@ fn from_extension_accepts_phase02_additions() {
     assert_eq!(Lang::from_extension("kt"), Some(Lang::Java));
     assert_eq!(Lang::from_extension("kts"), Some(Lang::Java));
     // C++ inventory extended in Phase 01 / ast.rs: keep the helper aligned.
+    assert_eq!(Lang::from_extension("c"), Some(Lang::C));
+    assert_eq!(Lang::from_extension("C"), Some(Lang::Cpp));
     assert_eq!(Lang::from_extension("cc"), Some(Lang::Cpp));
     assert_eq!(Lang::from_extension("hpp"), Some(Lang::Cpp));
 }

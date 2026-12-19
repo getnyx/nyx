@@ -9,13 +9,13 @@ use super::{
     recover_or_propagate, run_rules_on_bytes, run_rules_on_file,
 };
 use crate::commands::incremental::{self, Pass2Cache};
-use crate::database::index::{IndexWriteQueue, Indexer, IssueRow};
+use crate::database::index::{IndexWriteQueue, Indexer, Pass2File, ScanIssue};
 use crate::errors::NyxResult;
 use crate::server::progress::{ScanMetrics, ScanProgress, ScanStage};
 use crate::server::scan_log::ScanLogCollector;
 use crate::summary::{self, GlobalSummaries};
 use crate::utils::config::Config;
-use crate::walk::spawn_file_walker;
+use crate::walk::collect_scan_inputs;
 use dashmap::DashMap;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -95,6 +95,35 @@ pub fn scan_with_index_parallel_observer(
     preview_tier_seen: Option<&Arc<AtomicBool>>,
     chain_reach_out: Option<&std::sync::OnceLock<crate::callgraph::FileReachMap>>,
 ) -> NyxResult<Vec<Diag>> {
+    scan_with_index_parallel_profiles(
+        project,
+        pool,
+        cfg,
+        show_progress,
+        scan_root,
+        progress,
+        metrics,
+        logs,
+        preview_tier_seen,
+        chain_reach_out,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_with_index_parallel_profiles(
+    project: &str,
+    pool: Arc<Pool<SqliteConnectionManager>>,
+    cfg: &Config,
+    show_progress: bool,
+    scan_root: &Path,
+    progress: Option<&Arc<ScanProgress>>,
+    metrics: Option<&Arc<ScanMetrics>>,
+    logs: Option<&Arc<ScanLogCollector>>,
+    preview_tier_seen: Option<&Arc<AtomicBool>>,
+    chain_reach_out: Option<&std::sync::OnceLock<crate::callgraph::FileReachMap>>,
+    cpu_out: Option<&std::sync::OnceLock<Vec<crate::performance::CpuProfile>>>,
+) -> NyxResult<Vec<Diag>> {
     // Match scan_filesystem_with_observer: auto-fill framework detection when
     // the caller didn't supply one.  Without this, directly-invoked indexed
     // scans drop framework-specific findings and break indexed/non-indexed
@@ -106,9 +135,8 @@ pub fn scan_with_index_parallel_observer(
         p.set_stage(ScanStage::Discovering);
     }
     let walk_start = std::time::Instant::now();
-    let (rx, handle) = spawn_file_walker(scan_root, cfg);
-    let files: Vec<PathBuf> = rx.into_iter().flatten().collect();
-    if let Err(err) = handle.join() {
+    let (files, walk_diags, walk_result) = collect_scan_inputs(scan_root, cfg);
+    if let Err(err) = walk_result {
         tracing::error!("walker thread panicked: {:#?}", err);
         if let Some(l) = logs {
             l.error(
@@ -118,6 +146,10 @@ pub fn scan_with_index_parallel_observer(
             );
         }
     }
+    let advisory_cfg = cfg;
+    let source_cfg = crate::advisory::source_config(cfg);
+    let cfg = source_cfg.as_ref();
+
     if let Some(flag) = preview_tier_seen {
         if files.iter().any(|p| is_preview_tier_path(p)) {
             flag.store(true, Ordering::Relaxed);
@@ -211,6 +243,10 @@ pub fn scan_with_index_parallel_observer(
     // freezing stale summaries against the new content forever.
     let pass1_safe_hashes: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+
+    // An earlier interrupted scan may have invalidated a file stamp even
+    // though its original pass-2 unit is reusable after a source revert.
+    let refreshed = Mutex::new(HashSet::new());
 
     // ── Pass 1: ensure summaries are up‑to‑date ──────────────────────────
     if needs_taint {
@@ -331,6 +367,7 @@ pub fn scan_with_index_parallel_observer(
                                 if let Ok(mut m) = pass1_safe_hashes_ref.lock() {
                                     m.insert(path.clone(), hash.clone());
                                 }
+                                refreshed.lock().unwrap_or_else(|e| e.into_inner()).insert(path.as_path());
                                 // Single transaction for all four caches:
                                 // one fsync per file instead of four.
                                 let path_for_write = path.clone();
@@ -690,17 +727,17 @@ pub fn scan_with_index_parallel_observer(
         let persist_errors_ref = Arc::clone(&persist_errors);
         let unchanged_files_ref = Arc::clone(&unchanged_files);
         let progress_ref = progress.cloned();
-        files.into_par_iter().for_each_init(
+        files.par_iter().for_each_init(
             || Indexer::from_pool(project, &pool).expect("db pool"),
             |idx, path| {
                 if let Some(p) = &progress_ref {
                     p.set_current_file(&path.to_string_lossy());
                 }
-                let bytes_opt = std::fs::read(&path).ok();
+                let bytes_opt = std::fs::read(path).ok();
                 let hash = bytes_opt.as_ref().map(|b| Indexer::digest_bytes(b));
 
                 let changed = match (&hash, &bytes_opt) {
-                    (Some(h), _) => idx.should_scan_with_hash(&path, h).unwrap_or(true),
+                    (Some(h), _) => idx.should_scan_with_hash(path, h).unwrap_or(true),
                     _ => true,
                 };
 
@@ -715,28 +752,18 @@ pub fn scan_with_index_parallel_observer(
                     p.inc_analyzed(1);
                 }
                 let mut diags =
-                    recover_or_propagate(cfg.scanner.enable_panic_recovery, &path, logs, || {
+                    recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
                         match &bytes_opt {
                             Some(bytes) => {
-                                run_rules_on_bytes(bytes, &path, cfg, None, Some(scan_root))
+                                run_rules_on_bytes(bytes, path, cfg, None, Some(scan_root))
                             }
-                            None => run_rules_on_file(&path, cfg, None, Some(scan_root)),
+                            None => run_rules_on_file(path, cfg, None, Some(scan_root)),
                         }
                     })
                     .unwrap_or_default();
 
                 if changed {
-                    let issue_rows: Vec<(String, String, i64, i64)> = diags
-                        .iter()
-                        .map(|d| {
-                            (
-                                d.id.clone(),
-                                d.severity.as_db_str().to_string(),
-                                d.line as i64,
-                                d.col as i64,
-                            )
-                        })
-                        .collect();
+                    let issue_rows: Vec<_> = diags.iter().map(ScanIssue::from).collect();
                     let path_for_write = path.clone();
                     let path_label = path.display().to_string();
                     let hash_for_write = hash;
@@ -745,17 +772,7 @@ pub fn scan_with_index_parallel_observer(
                             Some(h) => writer_idx.upsert_file_with_hash(&path_for_write, h),
                             None => writer_idx.upsert_file(&path_for_write),
                         }?;
-                        writer_idx.replace_issues(
-                            file_id,
-                            issue_rows
-                                .iter()
-                                .map(|(rule_id, severity, line, col)| IssueRow {
-                                    rule_id: rule_id.as_str(),
-                                    severity: severity.as_str(),
-                                    line: *line,
-                                    col: *col,
-                                }),
-                        )?;
+                        writer_idx.replace_scan_issues(file_id, &issue_rows)?;
                         Ok(())
                     }) {
                         record_persist_error(
@@ -791,6 +808,15 @@ pub fn scan_with_index_parallel_observer(
         writer_result?;
 
         let mut diags: Vec<Diag> = diag_map.into_iter().flat_map(|(_, v)| v).collect();
+        crate::advisory::add_project_advisories(
+            &mut diags,
+            scan_root,
+            &files,
+            advisory_cfg,
+            Some(&Indexer::from_pool(project, &pool)?),
+            None,
+        )?;
+        diags.extend(walk_diags);
         let post_process_start = std::time::Instant::now();
         post_process_diags(&mut diags, cfg, scan_root);
         if let Some(p) = progress {
@@ -808,6 +834,15 @@ pub fn scan_with_index_parallel_observer(
                 None,
             );
         }
+        crate::performance::collect_profiles(
+            cpu_out,
+            scan_root,
+            &files,
+            cfg,
+            None,
+            &|_| None,
+            &diags,
+        );
         return Ok(diags);
     }
 
@@ -922,9 +957,47 @@ pub fn scan_with_index_parallel_observer(
     );
     pb2.finish_and_clear();
     let rewritten = pass2_cache.analysed_paths();
+    // Restore the stamp for every file refreshed in pass 1, even when
+    // pass 2 could replay its old findings after an interrupted scan.
+    let refreshed = refreshed.into_inner().unwrap_or_else(|e| e.into_inner());
     let pass2_stats = {
+        let mut by_file: HashMap<&str, Vec<&Diag>> = HashMap::new();
+        for d in &topo_diags {
+            by_file.entry(&d.path).or_default().push(d);
+        }
         let mut idx = Indexer::from_pool(project, &pool)?;
-        pass2_cache.finish(&mut idx)?
+        let mut pending = Vec::new();
+        for path in &files {
+            if !path.exists() {
+                idx.remove_file_and_related(path)?;
+                continue;
+            }
+            if !rewritten.contains(path) && !refreshed.contains(path.as_path()) {
+                continue;
+            }
+
+            // Only stamp the `files` row when pass-1 extraction for this file
+            // succeeded (or was correctly skipped as unchanged); use the
+            // pass-1-time hash, never a fresh re-read (avoids the TOCTOU where
+            // a mid-scan edit would pair pass-1 artifacts with content that was
+            // never analysed). Files whose pass-1 extraction FAILED are absent
+            // from `safe_hashes`: their `files` row is left untouched so its
+            // previous hash forces a pass-1 retry on the next scan instead of
+            // freezing stale summaries against the new content forever. Their
+            // best-effort pass-2 findings still appear in this scan's in-memory
+            // result; we just do not persist them or advance the hash.
+            let Some(pass1_hash) = safe_hashes.get(path) else {
+                continue;
+            };
+
+            let file_diags = by_file
+                .get(path.to_string_lossy().as_ref())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+
+            pending.push(Pass2File::new(path, pass1_hash, file_diags)?);
+        }
+        pass2_cache.finish(&mut idx, &pending)?
     };
     if let Some(m) = metrics {
         let _ = m.pass2.set(pass2_stats);
@@ -965,56 +1038,6 @@ pub fn scan_with_index_parallel_observer(
         );
     }
 
-    // Persist issues to DB after topo analysis, grouped by file.  A file
-    // whose pass-2 unit was reused has the same findings as last time, so
-    // only files pass 2 analysed again are rewritten.
-    {
-        let mut by_file: HashMap<&str, Vec<&Diag>> = HashMap::new();
-        for d in &topo_diags {
-            by_file.entry(&d.path).or_default().push(d);
-        }
-        let mut idx = Indexer::from_pool(project, &pool)?;
-        for path in &files {
-            if !path.exists() {
-                idx.remove_file_and_related(path)?;
-                continue;
-            }
-            if !rewritten.contains(path) {
-                continue;
-            }
-
-            // Only stamp the `files` row when pass-1 extraction for this file
-            // succeeded (or was correctly skipped as unchanged); use the
-            // pass-1-time hash, never a fresh re-read (avoids the TOCTOU where
-            // a mid-scan edit would pair pass-1 artifacts with content that was
-            // never analysed). Files whose pass-1 extraction FAILED are absent
-            // from `safe_hashes`: their `files` row is left untouched so its
-            // previous hash forces a pass-1 retry on the next scan instead of
-            // freezing stale summaries against the new content forever. Their
-            // best-effort pass-2 findings still appear in this scan's in-memory
-            // result; we just do not persist them or advance the hash.
-            let Some(pass1_hash) = safe_hashes.get(path) else {
-                continue;
-            };
-
-            let file_id = idx.upsert_file_with_hash(path, pass1_hash)?;
-            let empty: [&Diag; 0] = [];
-            let file_diags = by_file
-                .get(path.to_string_lossy().as_ref())
-                .map(Vec::as_slice)
-                .unwrap_or(&empty);
-
-            idx.replace_issues(
-                file_id,
-                file_diags.iter().map(|d| IssueRow {
-                    rule_id: &d.id,
-                    severity: d.severity.as_db_str(),
-                    line: d.line as i64,
-                    col: d.col as i64,
-                }),
-            )?;
-        }
-    }
     if let Some(l) = logs {
         l.info(
             format!("Persisted findings for {} files", files.len()),
@@ -1026,6 +1049,44 @@ pub fn scan_with_index_parallel_observer(
     fill_cross_file_trace_hashes(&mut diags, scan_root, |path| {
         blake3::Hash::from_slice(safe_hashes.get(path)?).ok()
     });
+    if crate::performance::project_enabled(cfg) {
+        let repeated = crate::performance::review_project(
+            crate::performance::ProjectScan {
+                root: scan_root,
+                files: &files,
+                summaries: &global_summaries,
+                graph: &call_graph,
+                analysis: &cg_analysis,
+                file_hash: &|path| blake3::Hash::from_slice(safe_hashes.get(path)?).ok(),
+            },
+            cfg,
+            Some(&Indexer::from_pool(project, &pool)?),
+            &mut diags,
+        )?;
+        diags.extend(repeated);
+    }
+    crate::advisory::add_project_advisories(
+        &mut diags,
+        scan_root,
+        &files,
+        advisory_cfg,
+        Some(&Indexer::from_pool(project, &pool)?),
+        Some(crate::advisory::PostgresSummarySnapshot {
+            summaries: &global_summaries,
+            file_hash: &|path| blake3::Hash::from_slice(safe_hashes.get(path)?).ok(),
+        }),
+    )?;
+    diags.extend(walk_diags);
+
+    crate::performance::collect_profiles(
+        cpu_out,
+        scan_root,
+        &files,
+        cfg,
+        Some(&global_summaries),
+        &|path| blake3::Hash::from_slice(safe_hashes.get(path)?).ok(),
+        &diags,
+    );
 
     // Phase 21: build + persist the SurfaceMap from the post-pass-2
     // view.  Errors here are logged but not propagated — the surface

@@ -15,6 +15,13 @@ export function findingTitle(
 ): string {
   const evidence = finding.evidence;
   const message = finding.message?.trim();
+  const work = evidence?.performance;
+  if (work && !work.async_pattern) {
+    return `${work.function} ${work.operation}`.replace(/`/g, '');
+  }
+  if (work?.suggestion && message?.endsWith(work.suggestion)) {
+    return message.slice(0, -work.suggestion.length).trim();
+  }
   // List responses carry the scanner's short flow diagnostic without the full evidence.
   const flow = message?.match(/^unsanitised [^\n]+? flows from (.+?) → (.+)$/i);
   const source = operation(evidence?.source?.snippet) ?? operation(flow?.[1]);
@@ -51,6 +58,8 @@ const STATE_FIX: Record<string, string> = {
 };
 
 export function findingRemediation(finding: FindingView): string | undefined {
+  if (finding.evidence?.performance?.suggestion)
+    return finding.evidence.performance.suggestion;
   if (STATE_FIX[finding.rule_id]) return STATE_FIX[finding.rule_id];
   const sink = operation(finding.evidence?.sink?.snippet);
   if (sink && /^(?:fs\.(?:promises\.)?)?readFile(?:Sync)?$/.test(sink)) {

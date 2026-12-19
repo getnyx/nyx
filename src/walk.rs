@@ -8,10 +8,14 @@
 //! All paths are checked via [`crate::utils::path::path_stays_within_root`]
 //! before entering a batch, preventing traversal outside the scan root.
 
+use crate::advisory::{ARTIFACT_SIZE_LIMIT, artifact_size_limit_diagnostic, github_workflow};
+use crate::commands::scan::Diag;
 use crate::utils::Config;
 use crate::utils::path::path_stays_within_root;
-use crossbeam_channel::{Receiver, Sender, bounded};
-use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use ignore::{DirEntry, WalkBuilder, WalkState, overrides::OverrideBuilder};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::{
     mem,
@@ -93,8 +97,45 @@ fn build_overrides(root: &Path, cfg: &Config) -> ignore::overrides::Override {
     })
 }
 
+fn workflow_entry(entry: &DirEntry) -> bool {
+    match entry.depth() {
+        0 => true,
+        1 => entry.file_name() == ".github",
+        2 => entry.file_name() == "workflows",
+        3 => {
+            github_workflow::is_workflow(entry.path()) || github_workflow::is_lockfile(entry.path())
+        }
+        _ => false,
+    }
+}
+
 /// Walk `root` and send *batches* of paths through the returned channel.
 pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHandle<()>) {
+    spawn_file_walker_with_diagnostics(root, cfg, None)
+}
+
+pub(crate) fn collect_scan_inputs(
+    root: &Path,
+    cfg: &Config,
+) -> (Paths, Vec<Diag>, thread::Result<()>) {
+    let (diag_tx, diag_rx) = unbounded();
+    let disabled = cfg
+        .analysis
+        .disabled_rules
+        .iter()
+        .any(|id| id == ARTIFACT_SIZE_LIMIT);
+    let diagnostics = (!disabled).then_some(diag_tx);
+    let (paths, handle) = spawn_file_walker_with_diagnostics(root, cfg, diagnostics);
+    let paths = paths.into_iter().flatten().collect();
+    let result = handle.join();
+    (paths, diag_rx.into_iter().collect(), result)
+}
+
+fn spawn_file_walker_with_diagnostics(
+    root: &Path,
+    cfg: &Config,
+    diagnostics: Option<Sender<Diag>>,
+) -> (Receiver<Paths>, JoinHandle<()>) {
     let _span = tracing::info_span!("spawn_file_walker", root = %root.display()).entered();
     let overrides = build_overrides(root, cfg);
 
@@ -106,11 +147,14 @@ pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHan
     let canonical_root = std::fs::canonicalize(&root).ok();
     let scan_hidden = cfg.scanner.scan_hidden_files;
     let follow = cfg.scanner.follow_symlinks;
-    let max_bytes = cfg.scanner.max_file_size_mb.unwrap_or(0) * 1_048_576;
+    let max_file_size_mb = cfg.scanner.max_file_size_mb.unwrap_or(0);
+    let max_bytes = max_file_size_mb.saturating_mul(1_048_576);
+    let advisory = cfg.advisory;
     let batch_size = cfg.performance.batch_size;
     let max_depth = cfg.performance.max_depth;
     let same_file_system = cfg.scanner.one_file_system;
     let require_git = cfg.scanner.require_git_to_read_vcsignore;
+    let discover_workflows = advisory.infrastructure && !scan_hidden;
 
     // ----- 3  the background walker thread ---------------------------------
     let handle = thread::spawn(move || {
@@ -124,50 +168,93 @@ pub fn spawn_file_walker(root: &Path, cfg: &Config) -> (Receiver<Paths>, JoinHan
             "starting directory walk"
         );
 
-        let mut builder = WalkBuilder::new(root);
+        let configure = move |path: &Path| {
+            let mut builder = WalkBuilder::new(path);
+            builder
+                .follow_links(follow)
+                .overrides(overrides.clone())
+                .same_file_system(same_file_system)
+                .require_git(require_git);
+            builder
+        };
+        let mut builder = configure(&root);
         builder
             .hidden(!scan_hidden)
-            .follow_links(follow)
             .threads(workers)
-            .overrides(overrides)
-            .same_file_system(same_file_system)
-            .require_git(require_git);
-        if let Some(depth) = max_depth {
-            builder.max_depth(Some(depth));
-        }
-        builder
-            .filter_entry(|e| {
-                e.file_type()
-                    .map(|ft| ft.is_dir() || ft.is_file())
-                    .unwrap_or(true)
-            })
-            .build_parallel()
-            .run(move || {
-                let mut bs = BatchSender::new(tx.clone(), batch_size);
-                let canonical_root = canonical_root.clone();
-
-                Box::new(move |entry| {
-                    if let Ok(e) = entry {
-                        let metadata = match e.metadata() {
-                            Ok(metadata) => metadata,
-                            Err(_) => return WalkState::Continue,
-                        };
-                        let is_file = metadata.file_type().is_file();
-                        let under_limit = max_bytes == 0 || metadata.len() <= max_bytes;
-                        // Always canonicalize and verify containment, a symlink
-                        // in the tree can escape the root even when follow=false
-                        // if the walker resolves it at metadata time.
-                        let path_allowed = canonical_root.as_ref().is_none_or(|root| {
-                            path_stays_within_root(root, e.path()).unwrap_or(false)
-                        });
-
-                        if is_file && under_limit && path_allowed {
-                            bs.push_path(e.into_path());
-                        }
-                    }
-                    WalkState::Continue
-                })
+            .max_depth(max_depth)
+            .filter_entry(|entry| {
+                entry
+                    .file_type()
+                    .is_none_or(|kind| kind.is_dir() || kind.is_file())
             });
+        let workflows = discover_workflows.then(|| Arc::new(Mutex::new(HashSet::new())));
+        builder.build_parallel().run(move || {
+            let mut bs = BatchSender::new(tx.clone(), batch_size);
+            let canonical_root = canonical_root.clone();
+            let diagnostics = diagnostics.clone();
+            let workflows = workflows.clone();
+            let configure = configure.clone();
+            let mut enqueue = move |entry: DirEntry| {
+                let Ok(metadata) = entry.metadata() else {
+                    return;
+                };
+                if !metadata.is_file()
+                    || canonical_root.as_ref().is_some_and(|root| {
+                        !path_stays_within_root(root, entry.path()).unwrap_or(false)
+                    })
+                {
+                    return;
+                }
+                if let Some(seen) = &workflows
+                    && (github_workflow::is_workflow(entry.path())
+                        || github_workflow::is_lockfile(entry.path()))
+                    && !seen
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entry.path().to_path_buf())
+                {
+                    return;
+                }
+                if max_bytes == 0 || metadata.len() <= max_bytes {
+                    bs.push_path(entry.into_path());
+                } else if let Some(diagnostics) = &diagnostics
+                    && let Some(diag) = artifact_size_limit_diagnostic(
+                        entry.path(),
+                        metadata.len(),
+                        max_file_size_mb,
+                        &advisory,
+                    )
+                {
+                    let _ = diagnostics.send(diag);
+                }
+            };
+            Box::new(move |entry| {
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
+                if discover_workflows
+                    && entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && max_depth.is_none_or(|depth| entry.depth().saturating_add(3) <= depth)
+                    && entry.path().join(".github/workflows").is_dir()
+                {
+                    // Start at the project directory so ignore files can still
+                    // exclude .github or workflows. The ordinary walk retains
+                    // its original hidden-path and whitelist semantics.
+                    for workflow in configure(entry.path())
+                        .hidden(false)
+                        .max_depth(Some(3))
+                        .filter_entry(workflow_entry)
+                        .build()
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.depth() == 3)
+                    {
+                        enqueue(workflow);
+                    }
+                }
+                enqueue(entry);
+                WalkState::Continue
+            })
+        });
         tracing::info!("directory walk complete");
     });
 

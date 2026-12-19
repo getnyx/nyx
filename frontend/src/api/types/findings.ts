@@ -1,3 +1,4 @@
+import type { CpuLocation } from './scans';
 // Evidence types (from src/evidence.rs)
 export type Confidence = 'Low' | 'Medium' | 'High';
 export type FlowStepKind = 'source' | 'assignment' | 'call' | 'phi' | 'sink';
@@ -68,7 +69,43 @@ export interface StateEvidence {
   to_state: string;
 }
 
+export interface WorkSpan {
+  line: number;
+  col: number;
+  start: number;
+  end: number;
+}
+
+export interface PerformanceEvidence {
+  function: string;
+  loop_span?: WorkSpan;
+  operation_span: WorkSpan;
+  operation: string;
+  conditional: boolean;
+  iteration_bound?: string;
+  work_bound?: string;
+  work_unit?: string;
+  suggestion: string;
+  async_pattern?: string;
+  recursion?: {
+    parameters?: string[];
+    branches: { span: WorkSpan; decrements?: number[] }[];
+  };
+  trace?: { function: string; path: string; span: WorkSpan }[];
+}
+
+export interface FunctionMeasurement extends CpuLocation {
+  workload: string;
+  manifest: string;
+  rank: number;
+  exclusive_ns: number;
+  inclusive_ns: number;
+  exclusive_percent: number;
+  inclusive_percent: number;
+}
+
 export interface Evidence {
+  performance?: PerformanceEvidence;
   trace_file_hashes?: Record<string, string>;
   symbolic?: { verdict: string };
   source?: SpanEvidence;
@@ -139,6 +176,8 @@ export interface FindingHistoryCell {
 }
 
 export interface FindingView extends FindingScope {
+  advisory_domain?: string;
+  lock_origin_line?: number;
   scan_started_at?: string;
   scan_root?: string;
   index: number;
@@ -164,6 +203,7 @@ export interface FindingView extends FindingScope {
   triage_note?: string;
   code_context?: CodeContextView;
   evidence?: Evidence;
+  cpu_measurements?: FunctionMeasurement[];
   dynamic_verdict?: VerifyResult;
   guard_kind?: string;
   rank_reason?: [string, string][];
@@ -173,6 +213,7 @@ export interface FindingView extends FindingScope {
 
 export interface FindingSummary {
   total: number;
+  performance_count?: number;
   by_severity: Record<string, number>;
   by_category: Record<string, number>;
   by_rule: Record<string, number>;
@@ -180,6 +221,7 @@ export interface FindingSummary {
 }
 
 export interface FilterValues {
+  advisory_domains?: string[];
   severities: string[];
   categories: string[];
   confidences: string[];
@@ -191,6 +233,8 @@ export interface FilterValues {
 
 export interface PaginatedFindings {
   scan_root?: string;
+  finding_count?: number;
+  performance_count?: number;
   findings: FindingView[];
   total: number;
   page: number;

@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "before": {
+    "query_block": {
+      "select_id": 1,
+      "cost_info": {
+        "query_cost": "3.66"
+      },
+      "table": {
+        "table_name": "orders",
+        "access_type": "ref",
+        "possible_keys": [
+          "by_customer"
+        ],
+        "key": "by_customer",
+        "used_key_parts": [
+          "customer"
+        ],
+        "key_length": "4",
+        "ref": [
+          "const"
+        ],
+        "rows_examined_per_scan": 9,
+        "rows_produced_per_join": 9,
+        "filtered": "100.00",
+        "cost_info": {
+          "read_cost": "2.76",
+          "eval_cost": "0.90",
+          "prefix_cost": "3.66",
+          "data_read_per_join": "1K"
+        },
+        "used_columns": [
+          "id",
+          "customer",
+          "label"
+        ]
+      }
+    }
+  },
+  "after": {
+    "query_block": {
+      "select_id": 1,
+      "cost_info": {
+        "query_cost": "88131.61"
+      },
+      "table": {
+        "table_name": "orders",
+        "access_type": "ALL",
+        "rows_examined_per_scan": 859281,
+        "rows_produced_per_join": 9,
+        "filtered": "0.00",
+        "cost_info": {
+          "read_cost": "88130.71",
+          "eval_cost": "0.91",
+          "prefix_cost": "88131.62",
+          "data_read_per_join": "1K"
+        },
+        "used_columns": [
+          "id",
+          "customer",
+          "label"
+        ],
+        "attached_condition": "(`nyx_sample`.`orders`.`customer` = 42)"
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 import { useViewSearchParams } from '../hooks/useViewSearchParams';
 import { useFindingOrigin } from '../hooks/useFindingOrigin';
 import { FindingLink } from '../components/ui/FindingLink';
-import { useState, useMemo } from 'react';
+import { Fragment, useState, useMemo } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import {
   useScan,
@@ -11,12 +11,24 @@ import {
   useScanMetrics,
 } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
+import { CpuProfiles } from '../components/data-display/CpuProfiles';
 import { LoadingState } from '../components/ui/LoadingState';
 import { PageBackLink } from '../components/ui/PageBackLink';
 import { Pagination } from '../components/ui/Pagination';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
-import type { ScanView, ScanLogEntry, ScanMetricsSnapshot } from '../api/types';
+import {
+  advisorySubject,
+  domainName,
+  measuredRegression,
+} from '../utils/advisory';
+import { performanceLabels } from '../utils/performanceMode';
+import type {
+  FindingView,
+  ScanView,
+  ScanLogEntry,
+  ScanMetricsSnapshot,
+} from '../api/types';
 
 function truncPath(p?: string, max = 50): string {
   if (!p) return '';
@@ -32,12 +44,18 @@ function fmtNum(n?: number | null): string {
   return n != null ? n.toLocaleString() : '-';
 }
 
+function domainLink(domain: string) {
+  return `?tab=findings&advisory_domain=${encodeURIComponent(domain)}`;
+}
+
 // ── Summary Tab ──────────────────────────────────────────────────────────────
 
 function SummaryTab({ scan }: { scan: ScanView }) {
   const duration =
     scan.duration_secs != null ? scan.duration_secs.toFixed(2) + 's' : '-';
   const langs = (scan.languages || []).join(', ') || '-';
+  const domains = scan.advisory_domains?.filter((d) => d !== 'performance');
+  const performance = scan.performance_mode;
 
   const timing = scan.timing;
   const dynamicVerifyMs = timing?.dynamic_verify_ms ?? 0;
@@ -107,6 +125,43 @@ function SummaryTab({ scan }: { scan: ScanView }) {
                 <td style={{ color: 'var(--text-secondary)' }}>Engine</td>
                 <td>{scan.engine_version || '-'}</td>
               </tr>
+              {domains && domains.length > 0 && (
+                <tr>
+                  <td>Advisory domains</td>
+                  <td>
+                    {domains.map((domain, i) => (
+                      <Fragment key={domain}>
+                        {i > 0 && ' · '}
+                        <Link to={domainLink(domain)}>
+                          {domainName(domain)}
+                        </Link>
+                      </Fragment>
+                    ))}
+                  </td>
+                </tr>
+              )}
+              {performance && (
+                <tr>
+                  <td style={{ color: 'var(--text-secondary)' }}>
+                    Performance checks
+                  </td>
+                  <td>
+                    {performance === 'off' ? (
+                      performanceLabels.off
+                    ) : (
+                      <Link
+                        to={
+                          performance === 'auto'
+                            ? '?tab=performance'
+                            : domainLink('performance')
+                        }
+                      >
+                        {performanceLabels[performance]}
+                      </Link>
+                    )}
+                  </td>
+                </tr>
+              )}
               <tr>
                 <td style={{ color: 'var(--text-secondary)' }}>Started</td>
                 <td>{fmtDate(scan.started_at)}</td>
@@ -217,7 +272,26 @@ function SummaryTab({ scan }: { scan: ScanView }) {
 
 // ── Findings Tab ─────────────────────────────────────────────────────────────
 
-function FindingsTab({ scanId }: { scanId: string }) {
+function FindingFile({ finding }: { finding: FindingView }) {
+  const subject =
+    finding.advisory_domain && advisorySubject(finding.labels ?? []);
+  return (
+    <td className="cell-path" title={finding.path}>
+      {truncPath(finding.path)}
+      {subject && <span className="finding-location">{subject}</span>}
+    </td>
+  );
+}
+
+function FindingsTab({
+  scanId,
+  performance,
+  domain,
+}: {
+  scanId: string;
+  performance: boolean;
+  domain?: string;
+}) {
   const navigate = useNavigate();
   const { path: findingOrigin } = useFindingOrigin();
   const [params, updateParams] = useViewSearchParams();
@@ -231,6 +305,8 @@ function FindingsTab({ scanId }: { scanId: string }) {
   const { data, isLoading, error } = useScanFindings(scanId, {
     page,
     per_page: perPage,
+    category: performance ? 'Performance' : undefined,
+    advisory_domain: domain,
   });
 
   if (isLoading) return <LoadingState message="Loading findings..." />;
@@ -238,7 +314,7 @@ function FindingsTab({ scanId }: { scanId: string }) {
   if (!data?.findings || data.findings.length === 0) {
     return (
       <div className="empty-state">
-        <h3>No findings</h3>
+        <h3>{performance ? 'No performance advisories' : 'No findings'}</h3>
       </div>
     );
   }
@@ -249,8 +325,8 @@ function FindingsTab({ scanId }: { scanId: string }) {
         <table>
           <thead>
             <tr>
-              <th>Severity</th>
-              <th>Rule</th>
+              <th>{performance ? 'Status' : 'Severity'}</th>
+              <th>{performance || domain ? 'Advisory' : 'Finding'}</th>
               <th>File</th>
               <th>Line</th>
               <th>Confidence</th>
@@ -269,19 +345,39 @@ function FindingsTab({ scanId }: { scanId: string }) {
                 }}
               >
                 <td>
-                  <span className={`badge badge-${f.severity.toLowerCase()}`}>
-                    {f.severity}
-                  </span>
+                  {performance ? (
+                    <span className={`badge badge-triage-${f.status}`}>
+                      {f.status.replace(/_/g, ' ')}
+                    </span>
+                  ) : (
+                    <span className={`badge badge-${f.severity.toLowerCase()}`}>
+                      {f.severity}
+                    </span>
+                  )}
                 </td>
-                <td>
-                  <FindingLink to={findingPath(f.index, f)}>
-                    {f.rule_id}
+                <td className="finding-subject">
+                  <FindingLink
+                    to={findingPath(f.index, f)}
+                    title={f.rule_id}
+                    className={`finding-title${measuredRegression(f.rule_id) ? ' measured-regression' : ''}`}
+                  >
+                    {performance || f.advisory_domain
+                      ? f.message?.trim() || f.rule_id
+                      : f.rule_id}
                   </FindingLink>
+                  {!performance && !domain && f.advisory_domain && (
+                    <Link
+                      className="finding-location finding-domain"
+                      to={domainLink(f.advisory_domain)}
+                    >
+                      {domainName(f.advisory_domain)}
+                    </Link>
+                  )}
                 </td>
-                <td className="cell-path" title={f.path}>
-                  {truncPath(f.path)}
+                <FindingFile finding={f} />
+                <td>
+                  {f.advisory_domain && f.col ? `${f.line}:${f.col}` : f.line}
                 </td>
-                <td>{f.line}</td>
                 <td>
                   {f.confidence ? (
                     <span
@@ -446,7 +542,8 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
 
 // ── Scan Detail Page ─────────────────────────────────────────────────────────
 
-type TabId = 'summary' | 'findings' | 'logs' | 'metrics';
+type TabId =
+  'summary' | 'findings' | 'performance' | 'cpu-profiles' | 'logs' | 'metrics';
 
 export function ScanDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -475,15 +572,38 @@ export function ScanDetailPage() {
     );
   }
 
+  const profiles = scan.cpu_profiles ?? [];
   const tabs: { id: TabId; label: string }[] = [
     { id: 'summary', label: 'Summary' },
     { id: 'findings', label: 'Findings' },
+    ...(scan.performance_mode === 'auto'
+      ? [
+          {
+            id: 'performance' as const,
+            label: `Performance · ${fmtNum(scan.performance_count)}`,
+          },
+        ]
+      : []),
+    ...(profiles.length
+      ? [{ id: 'cpu-profiles' as const, label: 'CPU profiles' }]
+      : []),
     { id: 'logs', label: 'Logs' },
     { id: 'metrics', label: 'Metrics' },
   ];
 
+  const domain = params.get('advisory_domain') || undefined;
+  const requestedTab =
+    tabs.find((tab) => tab.id === params.get('tab'))?.id ??
+    (domain ? 'findings' : 'summary');
   const activeTab =
-    tabs.find((tab) => tab.id === params.get('tab'))?.id ?? 'summary';
+    requestedTab === 'findings' &&
+    domain === 'performance' &&
+    scan.performance_mode === 'auto'
+      ? 'performance'
+      : requestedTab;
+  const domains = new Set(scan.advisory_domains);
+  if (scan.performance_mode === 'auto') domains.delete('performance');
+  if (domain) domains.add(domain);
 
   return (
     <>
@@ -511,7 +631,11 @@ export function ScanDetailPage() {
             key={tab.id}
             className={`scan-detail-tab ${activeTab === tab.id ? 'active' : ''}`}
             onClick={() =>
-              updateParams({ tab: tab.id === 'summary' ? null : tab.id })
+              updateParams({
+                tab: tab.id === 'summary' ? null : tab.id,
+                page: null,
+                advisory_domain: null,
+              })
             }
           >
             {tab.label}
@@ -521,7 +645,42 @@ export function ScanDetailPage() {
 
       <div id="scan-tab-content">
         {activeTab === 'summary' && <SummaryTab scan={scan} />}
-        {activeTab === 'findings' && <FindingsTab key={id} scanId={id!} />}
+        {activeTab === 'findings' && domains.size > 0 && (
+          <div className="filter-bar">
+            <select
+              aria-label="Advisory domains"
+              value={domain ?? ''}
+              onChange={(e) =>
+                updateParams({
+                  tab: 'findings',
+                  advisory_domain: e.target.value,
+                  page: null,
+                })
+              }
+            >
+              <option value="">All findings</option>
+              {Array.from(domains, (value) => (
+                <option key={value} value={value}>
+                  {domainName(value)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {(activeTab === 'findings' || activeTab === 'performance') && (
+          <FindingsTab
+            key={id}
+            scanId={id!}
+            performance={activeTab === 'performance'}
+            domain={activeTab === 'findings' ? domain : undefined}
+          />
+        )}
+        {activeTab === 'cpu-profiles' && (
+          <CpuProfiles
+            profiles={profiles}
+            scope={{ target_id: scan.target_id, scan_id: scan.id }}
+          />
+        )}
         {activeTab === 'logs' && <LogsTab scanId={id!} />}
         {activeTab === 'metrics' && <MetricsTab scanId={id!} scan={scan} />}
       </div>

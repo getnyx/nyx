@@ -387,6 +387,18 @@ impl Indexer {
             file_hash,
             now,
         } = write;
+        // A scan may stop between committing these definitions and pass 2
+        // stamping the file. Never let restoring the old bytes then reuse
+        // different (or removed) definitions. The empty blob cannot match a
+        // BLAKE3 digest. Preserve a matching stamp on standalone rebuilds.
+        tx.execute(
+            // New paths need a row too, so a deletion after interruption
+            // can prune these definitions on the next scan.
+            "INSERT INTO files (project, path, hash, mtime, scanned_at)
+             VALUES (?1, ?2, X'', 0, 0)
+             ON CONFLICT(project, path) DO UPDATE SET hash = X'' WHERE files.hash <> ?3",
+            params![project, path_str, file_hash],
+        )?;
         tx.execute(
             "DELETE FROM cross_package_imports WHERE project = ?1 AND file_path = ?2",
             params![project, path_str],

@@ -1,7 +1,17 @@
 import type { RelatedFindingView } from './findings';
+import type { PerformanceMode } from './scans';
+
+export interface AdvisorySettings {
+  performance: PerformanceMode;
+  database: boolean;
+  infrastructure: boolean;
+  apis: boolean;
+}
 
 export interface RuleListItem {
+  advisory_domain?: string;
   required_setting?: string;
+  performance_tier?: 'auto' | 'full';
   id: string;
   title: string;
   language: string;

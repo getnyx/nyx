@@ -1,6 +1,7 @@
 //! Phase 25 — JSON output that pairs findings with composed chains.
 //!
-//! Two top-level keys on the emitted JSON:
+//! Automatic performance suggestions are in an optional, separate
+//! `performance_advisories` array. Ordinary results are kept in:
 //!
 //! - `findings` — every [`crate::commands::scan::Diag`] from the scan,
 //!   each with `chain_member_of` set when the finding participates in
@@ -38,17 +39,20 @@ pub(crate) fn build_report(
     fingerprint_root: Option<&std::path::Path>,
 ) -> Value {
     let chain_member_of = build_chain_member_map(chains);
-    let findings: Vec<Value> = diags
-        .iter()
-        .map(|d| {
-            let mut row = diag_to_value(d, &chain_member_of);
-            if let Some(root) = fingerprint_root {
-                row["fingerprint"] =
-                    crate::server::models::compute_portable_fingerprint(d, root).into();
-            }
-            row
-        })
-        .collect();
+    let mut findings = Vec::new();
+    let mut performance = Vec::new();
+    for d in diags {
+        let mut value = diag_to_value(d, &chain_member_of);
+        if let Some(root) = fingerprint_root {
+            value["fingerprint"] =
+                crate::server::models::compute_portable_fingerprint(d, root).into();
+        }
+        if d.is_automatic_performance() {
+            performance.push(value);
+        } else {
+            findings.push(value);
+        }
+    }
 
     let chains_array: Vec<Value> = chains
         .iter()
@@ -60,6 +64,9 @@ pub(crate) fn build_report(
         "chains": chains_array,
         "dynamic_verification": DynamicVerificationSummary::from_diags(diags),
     });
+    if !performance.is_empty() {
+        out["performance_advisories"] = Value::Array(performance);
+    }
     if let Some(diff) = verdict_diff {
         out["verdict_diff"] = diff.clone();
     }

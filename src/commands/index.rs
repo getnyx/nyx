@@ -1,5 +1,5 @@
 use crate::cli::IndexAction;
-use crate::database::index::{IndexWriteQueue, Indexer, IssueRow};
+use crate::database::index::{IndexWriteQueue, Indexer, ScanIssue};
 use crate::errors::NyxResult;
 use crate::server::progress::{ScanMetrics, ScanProgress, ScanStage};
 use crate::server::scan_log::ScanLogCollector;
@@ -279,7 +279,8 @@ pub fn build_index_with_observer(
     let writer = IndexWriteQueue::start(project_name.to_owned(), Arc::clone(&pool));
     let write_tx = writer.sender();
     let panic_recovery = config.scanner.enable_panic_recovery;
-    let index_result = paths.into_par_iter().try_for_each(|path| -> NyxResult<()> {
+    let source_config = crate::advisory::source_config(config);
+    let index_result = paths.par_iter().try_for_each(|path| -> NyxResult<()> {
         // Read once, hash once, pass bytes to both rule execution and
         // summary extraction.  Use pre-computed hash for upsert to avoid
         // a redundant file read inside upsert_file.
@@ -288,7 +289,7 @@ pub fn build_index_with_observer(
         // (delete/rename race) or that is unreadable (permission denied)
         // must not abort the entire index build: log and skip it, matching
         // the non-indexed scan paths (`scan.rs` pass-1 fold).
-        let bytes = match std::fs::read(&path) {
+        let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!("index build: cannot read {}: {e}", path.display());
@@ -311,11 +312,11 @@ pub fn build_index_with_observer(
         // file does not abort the whole build when the user enabled
         // `scanner.enable_panic_recovery`; an analysis error (or a caught
         // panic) is logged and the file skipped, matching the scan paths.
-        let fused = match recover_or_propagate(panic_recovery, &path, logs.as_ref(), || {
+        let fused = match recover_or_propagate(panic_recovery, path, logs.as_ref(), || {
             crate::commands::scan::analyse_file_fused(
                 &bytes,
-                &path,
-                config,
+                path,
+                source_config.as_ref(),
                 None,
                 Some(project_path),
             )
@@ -345,18 +346,7 @@ pub fn build_index_with_observer(
             m.cfg_nodes.fetch_add(fused.cfg_nodes as u64, Relaxed);
         }
 
-        let issue_rows: Vec<(String, String, i64, i64)> = fused
-            .diags
-            .iter()
-            .map(|d| {
-                (
-                    d.id.clone(),
-                    d.severity.as_db_str().to_string(),
-                    d.line as i64,
-                    d.col as i64,
-                )
-            })
-            .collect();
+        let issue_rows: Vec<_> = fused.diags.iter().map(ScanIssue::from).collect();
 
         let summaries = fused.summaries;
         let ssa_rows: Vec<_> = fused
@@ -432,17 +422,7 @@ pub fn build_index_with_observer(
         write_tx.enqueue(move |idx| {
             let body_rows = body_rows?;
             let file_id = idx.upsert_file_with_hash(&path_for_write, &hash)?;
-            idx.replace_issues(
-                file_id,
-                issue_rows
-                    .iter()
-                    .map(|(rule_id, severity, line, col)| IssueRow {
-                        rule_id: rule_id.as_str(),
-                        severity: severity.as_str(),
-                        line: *line,
-                        col: *col,
-                    }),
-            )?;
+            idx.replace_scan_issues(file_id, &issue_rows)?;
 
             // Single transaction for all summary caches, matching the
             // indexed pass-1 rescan path (`replace_all_for_file`): one
@@ -476,6 +456,10 @@ pub fn build_index_with_observer(
     let writer_result = writer.finish("Index rebuild");
     index_result?;
     writer_result?;
+    if config.advisory.infrastructure {
+        let idx = Indexer::from_pool(project_name, &pool)?;
+        crate::advisory::infrastructure::scan_project(project_path, &paths, config, Some(&idx))?;
+    }
     pb.finish_and_clear();
     if let Some(p) = &progress {
         p.record_pass1_ms(pass1_start.elapsed().as_millis() as u64);

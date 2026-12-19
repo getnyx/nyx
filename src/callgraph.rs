@@ -14,7 +14,8 @@ use crate::interop::InteropEdge;
 use crate::labels::{self, LangAnalysisRules};
 use crate::rust_resolve::RustUseMap;
 use crate::summary::{
-    CallReceiver, CalleeQuery, CalleeResolution, GlobalSummaries, classify_call_receiver,
+    CallReceiver, CalleeQuery, CalleeResolution, CalleeSite, GlobalSummaries,
+    classify_call_receiver,
 };
 use crate::symbol::{FuncKey, Lang};
 use crate::utils::config::Config;
@@ -32,6 +33,30 @@ pub struct CallEdge {
     /// The raw callee string as it appeared in source (e.g. `"env::var"`).
     /// Preserved for diagnostics, **not** the normalized form used for resolution.
     pub call_site: String,
+    /// Call ordinal within the caller, shared by every target of this site.
+    pub ordinal: u32,
+    /// One-based (line, column) in the caller's file, when available.
+    pub span: Option<(u32, u32)>,
+    /// A possible dispatch target or a namespace guess after ambiguous lookup.
+    pub speculative: bool,
+}
+
+impl CallEdge {
+    fn resolved(site: &CalleeSite) -> Self {
+        Self {
+            call_site: site.name.clone(),
+            ordinal: site.ordinal,
+            span: site.span,
+            speculative: false,
+        }
+    }
+
+    fn speculative(site: &CalleeSite) -> Self {
+        Self {
+            speculative: true,
+            ..Self::resolved(site)
+        }
+    }
 }
 
 /// A callee that could not be resolved to any known function definition.
@@ -40,6 +65,8 @@ pub struct UnresolvedCallee {
     pub caller: FuncKey,
     pub callee_name: String,
     pub has_return_model: bool,
+    pub ordinal: u32,
+    pub span: Option<(u32, u32)>,
 }
 
 /// A callee that matched multiple function definitions, ambiguous.
@@ -47,6 +74,8 @@ pub struct UnresolvedCallee {
 pub struct AmbiguousCallee {
     pub caller: FuncKey,
     pub callee_name: String,
+    pub ordinal: u32,
+    pub span: Option<(u32, u32)>,
     pub candidates: Vec<FuncKey>,
 }
 
@@ -740,13 +769,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                 let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                     }
                     continue;
                 }
@@ -774,13 +797,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     // `resolve_callee` block so we don't double-add.
                     for &target_key in &arity_filtered {
                         if let Some(&target_node) = index.get(target_key) {
-                            graph.add_edge(
-                                caller_node,
-                                target_node,
-                                CallEdge {
-                                    call_site: raw_callee.to_string(),
-                                },
-                            );
+                            graph.add_edge(caller_node, target_node, CallEdge::speculative(site));
                         }
                     }
                     continue;
@@ -808,13 +825,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     if let CalleeResolution::Resolved(key) = resolution
                         && let Some(&target_node) = index.get(&key)
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                         continue;
                     }
                     // Authoritative receiver_type miss with multiple
@@ -891,13 +902,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     if let Some(&target_node) = index.get(&target_key)
                         && (may_call_self || target_node != caller_node)
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                     }
                 }
                 CalleeResolution::NotFound => {
@@ -906,19 +911,15 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                         resolve_via_interop(raw_callee, caller_key, interop_edges)
                         && let Some(&target_node) = index.get(&target_key)
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                         continue;
                     }
                     unresolved_not_found.push(UnresolvedCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
                         has_return_model: site.has_return_model,
+                        ordinal: site.ordinal,
+                        span: site.span,
                     });
                 }
                 CalleeResolution::Ambiguous(candidates) => {
@@ -937,19 +938,15 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                             && let Some(&target_node) = index.get(&narrowed[0])
                             && (may_call_self || target_node != caller_node)
                         {
-                            graph.add_edge(
-                                caller_node,
-                                target_node,
-                                CallEdge {
-                                    call_site: raw_callee.to_string(),
-                                },
-                            );
+                            graph.add_edge(caller_node, target_node, CallEdge::speculative(site));
                             continue;
                         }
                     }
                     unresolved_ambiguous.push(AmbiguousCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
+                        ordinal: site.ordinal,
+                        span: site.span,
                         candidates,
                     });
                 }
@@ -1042,13 +1039,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                 let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                     }
                     continue;
                 }
@@ -1076,13 +1067,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     // `resolve_callee` block so we don't double-add.
                     for &target_key in &arity_filtered {
                         if let Some(&target_node) = index.get(target_key) {
-                            graph.add_edge(
-                                caller_node,
-                                target_node,
-                                CallEdge {
-                                    call_site: raw_callee.to_string(),
-                                },
-                            );
+                            graph.add_edge(caller_node, target_node, CallEdge::speculative(site));
                         }
                     }
                     continue;
@@ -1112,13 +1097,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     if let CalleeResolution::Resolved(key) = resolution
                         && let Some(&target_node) = index.get(&key)
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                         continue;
                     }
                     // Authoritative receiver_type miss with multiple
@@ -1206,13 +1185,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     if let Some(&target_node) = index.get(target_key)
                         && target_node != caller_node
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::speculative(site));
                         added = true;
                     }
                 }
@@ -1227,13 +1200,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                         && let Some(&target_node) = index.get(&target_key)
                         && (may_call_self || target_node != caller_node)
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                     }
                 }
                 CalleeResolution::NotFound => {
@@ -1242,19 +1209,15 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                         resolve_via_interop(raw_callee, caller_key, interop_edges)
                         && let Some(&target_node) = index.get(&target_key)
                     {
-                        graph.add_edge(
-                            caller_node,
-                            target_node,
-                            CallEdge {
-                                call_site: raw_callee.to_string(),
-                            },
-                        );
+                        graph.add_edge(caller_node, target_node, CallEdge::resolved(site));
                         continue;
                     }
                     unresolved_not_found.push(UnresolvedCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
                         has_return_model: site.has_return_model,
+                        ordinal: site.ordinal,
+                        span: site.span,
                     });
                 }
                 CalleeResolution::Ambiguous(candidates) => {
@@ -1274,19 +1237,15 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                             && let Some(&target_node) = index.get(&narrowed[0])
                             && (may_call_self || target_node != caller_node)
                         {
-                            graph.add_edge(
-                                caller_node,
-                                target_node,
-                                CallEdge {
-                                    call_site: raw_callee.to_string(),
-                                },
-                            );
+                            graph.add_edge(caller_node, target_node, CallEdge::speculative(site));
                             continue;
                         }
                     }
                     unresolved_ambiguous.push(AmbiguousCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
+                        ordinal: site.ordinal,
+                        span: site.span,
                         candidates,
                     });
                 }
@@ -1312,7 +1271,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
 fn declared_dispatch_targets(
     summaries: &GlobalSummaries,
     caller_key: &FuncKey,
-    site: &crate::summary::CalleeSite,
+    site: &CalleeSite,
     receiver_hint: Option<&str>,
     leaf: &str,
     declared_receivers: &HashMap<u32, &str>,
@@ -1935,7 +1894,7 @@ pub(super) fn scc_file_batches<'a>(
 mod tests {
     use super::*;
     use crate::interop::CallSiteKey;
-    use crate::summary::{CalleeSite, FuncSummary, merge_summaries};
+    use crate::summary::{FuncSummary, merge_summaries};
     use crate::symbol::Lang;
 
     /// Helper to create a minimal FuncSummary.
@@ -2186,14 +2145,18 @@ mod tests {
 
     #[test]
     fn unresolved_callee_recorded_as_not_found() {
-        let caller = make_summary("caller", "lib.rs", "rust", 0, vec!["nonexistent"]);
+        let mut caller = make_summary("caller", "lib.rs", "rust", 0, vec!["nonexistent"]);
+        caller.callees[0].ordinal = 3;
+        caller.callees[0].span = Some((8, 14));
 
         let gs = merge_summaries(vec![caller], None);
         let cg = build_call_graph(&gs, &[]);
 
         assert_eq!(cg.graph.edge_count(), 0);
         assert_eq!(cg.unresolved_not_found.len(), 1);
-        assert_eq!(cg.unresolved_not_found[0].callee_name, "nonexistent");
+        let missing = &cg.unresolved_not_found[0];
+        assert_eq!(missing.callee_name, "nonexistent");
+        assert_eq!((missing.ordinal, missing.span), (3, Some((8, 14))));
         assert!(cg.unresolved_ambiguous.is_empty());
     }
 
@@ -2285,7 +2248,9 @@ mod tests {
         let helper_a = make_summary("helper", "a.rs", "rust", 0, vec![]);
         let helper_b = make_summary("helper", "b.rs", "rust", 0, vec![]);
         // Caller is in a THIRD namespace, so neither is preferred.
-        let caller = make_summary("caller", "c.rs", "rust", 0, vec!["helper"]);
+        let mut caller = make_summary("caller", "c.rs", "rust", 0, vec!["helper"]);
+        caller.callees[0].ordinal = 5;
+        caller.callees[0].span = Some((17, 9));
 
         let gs = merge_summaries(vec![helper_a, helper_b, caller], None);
         let cg = build_call_graph(&gs, &[]);
@@ -2293,8 +2258,10 @@ mod tests {
         assert_eq!(cg.graph.edge_count(), 0); // no edge, ambiguous
         assert!(cg.unresolved_not_found.is_empty());
         assert_eq!(cg.unresolved_ambiguous.len(), 1);
-        assert_eq!(cg.unresolved_ambiguous[0].callee_name, "helper");
-        assert_eq!(cg.unresolved_ambiguous[0].candidates.len(), 2);
+        let ambiguous = &cg.unresolved_ambiguous[0];
+        assert_eq!(ambiguous.callee_name, "helper");
+        assert_eq!(ambiguous.candidates.len(), 2);
+        assert_eq!((ambiguous.ordinal, ambiguous.span), (5, Some((17, 9))));
         assert!(cg.model_priorities(&Config::default()).is_empty());
     }
 
@@ -2347,7 +2314,9 @@ mod tests {
 
     #[test]
     fn interop_edge_resolution() {
-        let py_caller = make_summary("process", "handler.py", "python", 0, vec!["js_func"]);
+        let mut py_caller = make_summary("process", "handler.py", "python", 0, vec!["js_func"]);
+        py_caller.callees[0].ordinal = 2;
+        py_caller.callees[0].span = Some((6, 5));
         let js_target = make_summary("js_func", "util.js", "javascript", 1, vec![]);
 
         let gs = merge_summaries(vec![py_caller, js_target], None);
@@ -2401,6 +2370,9 @@ mod tests {
             .filter(|e| e.target() == target_node)
             .collect();
         assert_eq!(edges.len(), 1);
+        let edge = edges[0].weight();
+        assert_eq!((edge.ordinal, edge.span), (2, Some((6, 5))));
+        assert!(!edge.speculative);
         assert!(cg.unresolved_not_found.is_empty());
     }
 
@@ -3135,6 +3107,9 @@ mod tests {
             "qualified name should resolve the ambiguity"
         );
         assert_eq!(edges[0].target(), send_http_node);
+        // Only a substring of the target's file name broke the tie.
+        assert!(edges[0].weight().speculative);
+        assert_eq!(edges[0].weight().span, None);
         assert!(cg.unresolved_ambiguous.is_empty());
     }
 
@@ -3206,6 +3181,35 @@ mod tests {
             callees: sites,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn repeated_imported_calls_keep_distinct_sites_on_the_same_line() {
+        let mut helper = make_summary("helper", "src/util.rs", "rust", 0, vec![]);
+        helper.module_path = Some("util".into());
+        let mut caller = make_summary("main", "src/main.rs", "rust", 0, vec!["run", "run"]);
+        caller.rust_use_map = Some(BTreeMap::from([(
+            "run".into(),
+            "crate::util::helper".into(),
+        )]));
+        caller.callees[0].ordinal = 4;
+        caller.callees[0].span = Some((7, 5));
+        caller.callees[1].ordinal = 6;
+        caller.callees[1].span = Some((7, 12));
+
+        let gs = merge_summaries(vec![helper, caller], None);
+        let cg = build_call_graph(&gs, &[]);
+        let mut sites = cg
+            .graph
+            .edge_weights()
+            .map(|edge| {
+                assert_eq!(edge.call_site, "run");
+                assert!(!edge.speculative);
+                (edge.ordinal, edge.span)
+            })
+            .collect::<Vec<_>>();
+        sites.sort_unstable();
+        assert_eq!(sites, [(4, Some((7, 5))), (6, Some((7, 12)))]);
     }
 
     /// Arity in the structured `CalleeSite` must disambiguate two same-name
@@ -3673,6 +3677,7 @@ mod tests {
             repo_node,
             "edge must point to Repository::findById, not Cache::findById"
         );
+        assert!(!edges[0].weight().speculative);
         assert!(cg.unresolved_ambiguous.is_empty());
     }
 
@@ -3846,7 +3851,8 @@ mod tests {
                 name: "findById".into(),
                 arity: Some(1),
                 receiver: Some("r".into()),
-                ordinal: 0,
+                ordinal: 7,
+                span: Some((14, 3)),
                 ..Default::default()
             }],
         );
@@ -3864,7 +3870,7 @@ mod tests {
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
-                typed_call_receivers: vec![(0, "Repository".to_string())],
+                typed_call_receivers: vec![(7, "Repository".to_string())],
                 ..Default::default()
             },
         );
@@ -3882,6 +3888,33 @@ mod tests {
             "B-2: edges must reach BOTH UserRepo::findById and CacheRepo::findById; got {targets:?}"
         );
         assert_eq!(targets.len(), 2, "B-2: exactly two fan-out edges expected");
+        for edge in cg.graph.edges(caller_node) {
+            let site = edge.weight();
+            assert!(site.speculative);
+            assert_eq!((site.ordinal, site.span), (7, Some((14, 3))));
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    #[test]
+    fn declared_dispatch_after_ambiguous_lookup_is_speculative() {
+        let mut caller = make_method_summary("run", "Base", "src/Base.java", "java", 0);
+        caller.callees.push(CalleeSite {
+            ordinal: 4,
+            span: Some((9, 8)),
+            ..CalleeSite::bare("step")
+        });
+        let mut derived = make_method_summary("step", "Derived", "src/Derived.java", "java", 0);
+        derived.hierarchy_edges = vec![("Derived".into(), "Base".into())];
+        let other = make_method_summary("step", "Other", "src/Other.java", "java", 0);
+        let mut gs = merge_summaries(vec![caller, derived, other], None);
+        gs.install_hierarchy();
+
+        let cg = build_call_graph(&gs, &[]);
+        assert_eq!(cg.graph.edge_count(), 1);
+        let edge = cg.graph.edge_weights().next().unwrap();
+        assert!(edge.speculative);
+        assert_eq!((edge.ordinal, edge.span), (4, Some((9, 8))));
     }
 
     /// B-3: Java extends, `Base b; b.foo()` reaches Base AND Derived

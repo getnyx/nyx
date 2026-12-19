@@ -200,6 +200,7 @@ impl ParsedFile<'_> {
         cfg: &Config,
         global_summaries: Option<&GlobalSummaries>,
         scan_root: Option<&Path>,
+        summaries: &mut [crate::summary::FuncSummary],
     ) -> Vec<Diag> {
         // Reset before lowering: probes during lowering may publish
         // path-safe-suppressed sink spans that state analysis consumes,
@@ -209,7 +210,7 @@ impl ParsedFile<'_> {
         crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
         crate::taint::ssa_transfer::reset_all_validated_spans();
         let (ssa_summaries, callee_bodies) =
-            self.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
+            self.lower_with_performance(cfg, global_summaries, scan_root, summaries);
         self.run_cfg_analyses_with_lowered(
             cfg,
             global_summaries,

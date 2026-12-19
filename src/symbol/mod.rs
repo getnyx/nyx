@@ -74,7 +74,7 @@ impl Lang {
     ///
     /// Mirrors the extension→language mapping in `ast::lang_for_path()` so that
     /// callers outside `ast` can obtain a `Lang` from a path without needing a
-    /// `FuncSummary`. Match is case-insensitive (ASCII).
+    /// `FuncSummary`. Match is case-insensitive (ASCII) except for the C++ suffix .C.
     ///
     /// Extension coverage is intentionally broader than the tree-sitter loader
     /// in `ast::lang_for_path` because this function is consumed by the
@@ -84,6 +84,9 @@ impl Lang {
     /// to [`Lang::Java`] because the spec/toolchain layer is JVM-aware even
     /// where the tree-sitter grammar is not.
     pub fn from_extension(ext: &str) -> Option<Lang> {
+        if ext == "C" {
+            return Some(Lang::Cpp);
+        }
         let lower = ext.to_ascii_lowercase();
         match lower.as_str() {
             "rs" => Some(Lang::Rust),

@@ -410,6 +410,9 @@ mod tests {
             do_eval,
             crate::callgraph::CallEdge {
                 call_site: "do_eval".into(),
+                ordinal: 0,
+                span: None,
+                speculative: false,
             },
         );
         cg.index.insert(

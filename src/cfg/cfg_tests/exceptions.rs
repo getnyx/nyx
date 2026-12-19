@@ -844,3 +844,28 @@ fn throw_escaping_a_typed_catch_runs_the_finally_copy() {
         "the throw the typed catch may miss runs the finally clause on its way out"
     );
 }
+
+#[test]
+fn ruby_bare_rescue_separates_exception_entry_from_loop_back_edge() {
+    let src = b"def advance(n)\n  seek(n)\nrescue IOError\n  while n > 0\n    n -= consume(n)\n  end\nend";
+    let (cfg, _) = parse_and_build(src, "ruby", Language::from(tree_sitter_ruby::LANGUAGE));
+    let handler = cfg
+        .edge_references()
+        .find(|e| *e.weight() == EdgeKind::Exception)
+        .expect("seek can enter rescue")
+        .target();
+    assert!(!cfg[handler].catch_param);
+    assert!(
+        cfg.edges_directed(handler, petgraph::Direction::Incoming)
+            .all(|e| *e.weight() == EdgeKind::Exception)
+    );
+    let header = cfg
+        .edges(handler)
+        .find(|e| *e.weight() == EdgeKind::Seq)
+        .unwrap()
+        .target();
+    assert!(
+        cfg.edges_directed(header, petgraph::Direction::Incoming)
+            .any(|e| *e.weight() == EdgeKind::Back)
+    );
+}

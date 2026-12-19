@@ -1,5 +1,5 @@
 import { useState, useMemo, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useScans } from '../api/queries/scans';
 import { useDeleteScan } from '../api/mutations/scans';
 import { useSSE } from '../contexts/SSEContext';
@@ -266,6 +266,7 @@ export function ScansPage() {
                 <th className="scan-root-col">Root</th>
                 <th className="scan-duration-col">Duration</th>
                 <th className="scan-findings-col">Findings</th>
+                <th className="scan-performance-col">Performance</th>
                 <th className="scan-languages-col">Languages</th>
                 <th className="scan-started-col">Started</th>
                 <th className="scan-actions-col"></th>
@@ -313,6 +314,23 @@ export function ScansPage() {
                     </td>
                     <td className="scan-number-cell">
                       {s.finding_count ?? '-'}
+                    </td>
+                    <td className="scan-number-cell">
+                      {s.performance_mode === 'auto' &&
+                      s.performance_count != null ? (
+                        <Link
+                          to={`/scans/${s.id}?tab=performance`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {s.performance_count.toLocaleString()}
+                        </Link>
+                      ) : s.performance_mode === 'full' ? (
+                        'Full review'
+                      ) : s.performance_mode === 'off' ? (
+                        'Off'
+                      ) : (
+                        '—'
+                      )}
                     </td>
                     <td className="scan-languages-cell">
                       {languages.length > 0 ? (

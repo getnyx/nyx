@@ -2,10 +2,12 @@ import { useQuery } from '@tanstack/react-query';
 import { apiGet } from '../client';
 import type { LabelEntryView, TerminatorView, ProfileView } from '../types';
 
-export function useConfig() {
+export function useConfig(enabled = true) {
   return useQuery({
     queryKey: ['config'],
-    queryFn: ({ signal }) => apiGet<unknown>('/config', signal),
+    queryFn: ({ signal }) =>
+      apiGet<Record<string, Record<string, unknown>>>('/config', signal),
+    enabled,
   });
 }
 

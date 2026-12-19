@@ -318,3 +318,23 @@
 .settings-row-toggle {
   margin-top: var(--space-2);
 }
+
+.config-advisory-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-5);
+}
+.config-advisory-controls label {
+  flex-wrap: wrap;
+}
+.config-advisory-controls select {
+  width: auto;
+  max-width: 100%;
+}
+.config-advisory-controls .btn {
+  margin-left: auto;
+}
+.config-advisory-controls [role='alert'] {
+  flex-basis: 100%;
+}

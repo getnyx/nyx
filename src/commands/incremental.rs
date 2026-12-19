@@ -23,7 +23,7 @@
 
 use crate::callgraph::{CallGraph, FileBatch};
 use crate::commands::scan::Diag;
-use crate::database::index::Indexer;
+use crate::database::index::{Indexer, Pass2File};
 use crate::errors::NyxResult;
 use crate::summary::deps::{self, DepTrace};
 use crate::summary::ssa_summary::SsaFuncSummary;
@@ -82,7 +82,24 @@ impl GsOp {
         use crate::summary::deps::{DepOracle, KeyedRead};
         let _quiet = deps::Suppress::new();
         let (kind, key, fp) = match self {
-            GsOp::Func(k, s) => (KeyedRead::Func, k, deps::fp_value(s)),
+            GsOp::Func(k, s) => {
+                // A pass-2 refinement inherits pass-1 facts when it has no
+                // snapshot of its own. Compare only the fields it supplies.
+                // Full read fingerprints still include the snapshot.
+                if s.performance.is_none()
+                    && let Some(old) = gs
+                        .get(k)
+                        .filter(|old| old.performance.is_some() || old.cpu_span.is_some())
+                {
+                    let mut coarse = old.clone();
+                    coarse.performance = None;
+                    if s.cpu_span.is_none() {
+                        coarse.cpu_span = None;
+                    }
+                    return deps::fp_value(&coarse) == deps::fp_value(s);
+                }
+                (KeyedRead::Func, k, deps::fp_value(s))
+            }
             GsOp::Ssa(k, s) => (KeyedRead::Ssa, k, deps::fp_value(s)),
             GsOp::Body(k, b) => (KeyedRead::Body, k, deps::fp_value(b)),
             GsOp::Auth(k, a) => (KeyedRead::Auth, k, deps::fp_value(a)),
@@ -561,16 +578,20 @@ impl Pass2Cache {
 
     /// Persist new units, drop units this scan no longer has, and publish
     /// the counters.
-    pub(crate) fn finish(self, idx: &mut Indexer) -> NyxResult<Pass2Stats> {
+    pub(crate) fn finish(
+        self,
+        idx: &mut Indexer,
+        files: &[Pass2File<'_>],
+    ) -> NyxResult<Pass2Stats> {
         let stats = Pass2Stats {
             units_reused: self.reused.load(Ordering::Relaxed),
             units_analysed: self.analysed.load(Ordering::Relaxed),
             verify_mismatches: self.verify_mismatches.load(Ordering::Relaxed),
         };
-        *LAST_STATS.lock().unwrap_or_else(|e| e.into_inner()) = stats;
         let fresh = self.fresh.into_inner().unwrap_or_else(|e| e.into_inner());
         let used = self.used.into_inner().unwrap_or_else(|e| e.into_inner());
-        idx.write_pass2_units(&fresh, &used)?;
+        idx.write_pass2_results(&fresh, &used, files)?;
+        *LAST_STATS.lock().unwrap_or_else(|e| e.into_inner()) = stats;
         Ok(stats)
     }
 }

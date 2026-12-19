@@ -7,8 +7,9 @@ use crate::server::jobs::{JobStatus, ScanJob};
 use crate::server::models::{
     BacklogStats, BaselineInfo, ConfidenceDistribution, HotSink, Insight, LanguageHealth,
     NoisyRule, OverviewCount, OverviewResponse, PostureSummary, ScanSummary, ScannerQuality,
-    SuppressionHygiene, TrendPoint, WeightedFile, by_language_from_findings, compute_fingerprint,
-    lang_for_finding_path, summarize_findings, top_directories_from_findings, top_n_from_map,
+    SuppressionHygiene, TrendPoint, TriageKeys, WeightedFile, by_language_from_findings,
+    compute_fingerprint, lang_for_finding_path, split_snapshot, summarize_findings,
+    top_directories_from_findings, top_n_from_map,
 };
 use crate::server::owasp;
 use axum::extract::{Path as AxPath, State};
@@ -39,7 +40,7 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
         .and_then(|pool| Indexer::from_pool("_scans", &pool).ok());
     let idx = idx.as_ref();
     let history = ScanHistory::load(completed_snapshots(&state, &root, idx, 20), idx);
-    let findings = &history.latest_findings;
+    let (findings, performance) = split_snapshot(&history.latest_findings);
     let recent_scans = collect_recent_scans(&state, &root, idx, 10);
     let summary = summarize_findings(findings);
     let by_language = by_language_from_findings(findings);
@@ -61,7 +62,8 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
     };
 
     // 7. Triage coverage
-    let (open_by_severity, triage_coverage) = review_counts(idx, findings);
+    let (open_by_severity, triage_coverage, open_performance_count) =
+        review_counts(idx, &history.latest_findings);
     let previous_scan_id = history
         .scans
         .iter()
@@ -126,6 +128,8 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
         previous_scan_id,
         state: state_str,
         total_findings: summary.total,
+        performance_count: performance.len(),
+        open_performance_count,
         new_since_last,
         fixed_since_last,
         high_confidence_rate,
@@ -166,8 +170,9 @@ async fn overview_trends(State(state): State<AppState>) -> Json<Vec<TrendPoint>>
         .and_then(|pool| Indexer::from_pool("_scans", &pool).ok());
     let mut points: Vec<_> = completed_snapshots(&state, &root, idx.as_ref(), 10)
         .map(|(scan, findings)| {
+            let (findings, _) = split_snapshot(&findings);
             let mut by_severity = HashMap::new();
-            for diag in findings.iter() {
+            for diag in findings {
                 *by_severity
                     .entry(diag.severity.as_db_str().to_owned())
                     .or_insert(0) += 1;
@@ -233,12 +238,14 @@ async fn clear_baseline(State(state): State<AppState>) -> Result<StatusCode, Sta
 
 impl From<&ScanJob> for ScanSummary {
     fn from(job: &ScanJob) -> Self {
+        let results = job.findings.as_ref().map(|d| split_snapshot(d));
         Self {
             id: job.id.clone(),
             status: format!("{:?}", job.status).to_ascii_lowercase(),
             started_at: job.started_at.map(crate::utils::time::rfc3339),
             duration_secs: job.duration_secs,
-            finding_count: job.findings.as_ref().map(|f| f.len() as i64),
+            finding_count: results.map(|(f, _)| f.len() as i64),
+            performance_count: results.map(|(_, p)| p.len() as i64),
             files_scanned: job.files_scanned.unwrap_or(0),
             files_with_cached_summaries: job.metrics.as_ref().map_or(0, |m| {
                 m.summaries_reused
@@ -256,6 +263,7 @@ impl From<&ScanRecord> for ScanSummary {
             started_at: record.started_at.clone(),
             duration_secs: record.duration_secs,
             finding_count: record.finding_count,
+            performance_count: record.performance_count,
             files_scanned: record.files_scanned.unwrap_or(0).max(0) as u64,
             files_with_cached_summaries: record.files_skipped.unwrap_or(0).max(0) as u64,
         }
@@ -337,9 +345,10 @@ impl ScanHistory {
             if history.scans.is_empty() {
                 history.latest_findings = Arc::clone(&findings);
             }
+            let (findings, _) = split_snapshot(&findings);
             history.scans.push(HistoricScan {
                 summary,
-                fingerprints: fingerprint_index(&findings),
+                fingerprints: fingerprint_index(findings),
                 total: findings.len(),
             });
         }
@@ -448,7 +457,7 @@ fn collect_recent_scans(
 }
 
 /// Count the same effective statuses used by the findings filters, including suppressions.
-fn review_counts(idx: Option<&Indexer>, findings: &[Diag]) -> (HashMap<String, usize>, f64) {
+fn review_counts(idx: Option<&Indexer>, snapshot: &[Diag]) -> (HashMap<String, usize>, f64, usize) {
     let triage = idx
         .and_then(|idx| idx.get_all_triage_states().ok())
         .unwrap_or_default();
@@ -456,32 +465,37 @@ fn review_counts(idx: Option<&Indexer>, findings: &[Diag]) -> (HashMap<String, u
         .and_then(|idx| idx.get_suppression_rules().ok())
         .unwrap_or_default();
     let mut open = HashMap::new();
+    let mut open_performance = 0;
     let mut reviewed = 0;
-    for finding in findings {
+    for finding in snapshot {
         let decision = crate::server::models::triage_override(
-            &compute_fingerprint(finding),
+            &TriageKeys::local(finding),
             &finding.id,
             &finding.path,
             &triage,
             &rules,
         );
         let status = decision
-            .map(|(state, _)| state)
+            .map(|(state, _, _)| state)
             .unwrap_or_else(|| crate::server::models::status_for_diag(finding));
+        if finding.category == crate::patterns::FindingCategory::Performance {
+            open_performance += usize::from(status == "open");
+            continue;
+        }
         if status == "open" {
             *open
                 .entry(finding.severity.as_db_str().to_owned())
                 .or_default() += 1;
         }
         let review_state = decision
-            .map(|(state, _)| state)
+            .map(|(state, _, _)| state)
             .unwrap_or_else(|| crate::server::models::triage_state_for_diag(finding));
         if !crate::commands::scan::is_default_triage_state(review_state) {
             reviewed += 1;
         }
     }
-    let coverage = reviewed as f64 / findings.len().max(1) as f64;
-    (open, coverage)
+    let coverage = reviewed as f64 / split_snapshot(snapshot).0.len().max(1) as f64;
+    (open, coverage, open_performance)
 }
 
 /// Compute noisy rules: high finding count + high suppression rate.
@@ -499,20 +513,14 @@ fn compute_noisy_rules(
 
     let mut suppressed_per_rule: HashMap<String, usize> = HashMap::new();
     for d in findings {
-        let fp = compute_fingerprint(d);
-        let is_suppressed = triage_map
-            .get(&fp)
-            .map(|(s, _, _)| s == "suppressed" || s == "false_positive")
-            .unwrap_or(false)
-            || suppression_rules
-                .iter()
-                .any(|rule| match rule.suppress_by.as_str() {
-                    "fingerprint" => fp == rule.match_value,
-                    "rule" => d.id == rule.match_value,
-                    "rule_in_file" => format!("{}:{}", d.id, d.path) == rule.match_value,
-                    "file" => d.path == rule.match_value,
-                    _ => false,
-                });
+        let is_suppressed = crate::server::models::triage_override(
+            &TriageKeys::local(d),
+            &d.id,
+            &d.path,
+            &triage_map,
+            &suppression_rules,
+        )
+        .is_some_and(|(state, _, _)| matches!(state, "suppressed" | "false_positive"));
         if is_suppressed {
             *suppressed_per_rule.entry(d.id.clone()).or_insert(0) += 1;
         }
@@ -875,33 +883,23 @@ fn compute_suppression_hygiene(idx: Option<&Indexer>, findings: &[Diag]) -> Supp
     let suppression_rules = idx.get_suppression_rules().unwrap_or_default();
     let mut total_suppressed = 0usize;
     for d in findings {
-        let fp = compute_fingerprint(d);
-        if let Some((s, _, _)) = triage_map.get(&fp) {
-            if s == "suppressed" || s == "false_positive" {
-                hygiene.fingerprint_level += 1;
-                total_suppressed += 1;
-                continue;
+        if let Some(("suppressed" | "false_positive", _, level)) =
+            crate::server::models::triage_override(
+                &TriageKeys::local(d),
+                &d.id,
+                &d.path,
+                &triage_map,
+                &suppression_rules,
+            )
+        {
+            match level {
+                "fingerprint" => hygiene.fingerprint_level += 1,
+                "rule" => hygiene.rule_level += 1,
+                "file" => hygiene.file_level += 1,
+                "rule_in_file" => hygiene.rule_in_file_level += 1,
+                _ => {}
             }
-        }
-        for rule in &suppression_rules {
-            let matched = match rule.suppress_by.as_str() {
-                "fingerprint" => fp == rule.match_value,
-                "rule" => d.id == rule.match_value,
-                "rule_in_file" => format!("{}:{}", d.id, d.path) == rule.match_value,
-                "file" => d.path == rule.match_value,
-                _ => false,
-            };
-            if matched {
-                match rule.suppress_by.as_str() {
-                    "fingerprint" => hygiene.fingerprint_level += 1,
-                    "rule" => hygiene.rule_level += 1,
-                    "file" => hygiene.file_level += 1,
-                    "rule_in_file" => hygiene.rule_in_file_level += 1,
-                    _ => {}
-                }
-                total_suppressed += 1;
-                break;
-            }
+            total_suppressed += 1;
         }
     }
     if total_suppressed > 0 {
@@ -1010,7 +1008,13 @@ fn compute_baseline_info(
         .findings_json
         .as_deref()
         .and_then(|j| serde_json::from_str::<Vec<Diag>>(j).ok())
-        .map(|diags| diags.iter().map(compute_fingerprint).collect())
+        .map(|diags| {
+            split_snapshot(&diags)
+                .0
+                .iter()
+                .map(compute_fingerprint)
+                .collect()
+        })
         .unwrap_or_default();
     let current_fps: HashSet<String> = findings.iter().map(compute_fingerprint).collect();
     let drift_new = current_fps.difference(&baseline_fps).count();

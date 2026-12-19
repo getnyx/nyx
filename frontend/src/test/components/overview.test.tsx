@@ -54,6 +54,8 @@ it('shows running factor scores, opens score details, and links queue rows and c
     state: 'fresh',
     open_by_severity: { HIGH: 1 },
     total_findings: 2,
+    performance_count: 4,
+    open_performance_count: 1,
     health: {
       score: 80,
       grade: 'B',
@@ -108,6 +110,14 @@ it('shows running factor scores, opens score details, and links queue rows and c
             line: 12,
             severity: 'HIGH',
           },
+          {
+            index: 10,
+            rule_id: 'postgres.workload.execution_regression',
+            message: 'Execution time increased',
+            path: '/project/orders.pg-workload.json',
+            line: 1,
+            severity: 'LOW',
+          },
         ],
       });
     }
@@ -127,6 +137,9 @@ it('shows running factor scores, opens score details, and links queue rows and c
   expect(
     await screen.findByRole('link', { name: 'lint-rule' }),
   ).toHaveAttribute('href', '/targets/example/scans/new/findings/9');
+  expect(
+    screen.getByRole('link', { name: 'Execution time increased' }),
+  ).toHaveClass('measured-regression');
   expect(screen.getByText('src/app.js:12')).toBeInTheDocument();
   expect(
     screen.getByRole('heading', { name: 'Findings by language' }),
@@ -141,6 +154,9 @@ it('shows running factor scores, opens score details, and links queue rows and c
     'href',
     '/findings',
   );
+  expect(
+    screen.getByRole('link', { name: '1 open performance advisory' }),
+  ).toHaveAttribute('href', '/findings?category=Performance&status=open');
   const factors = screen.getByRole('group', {
     name: 'Score after each factor',
   });

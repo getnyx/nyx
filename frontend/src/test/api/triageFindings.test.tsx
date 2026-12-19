@@ -25,7 +25,7 @@ function renderTriage() {
   const wrapper = ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return { ...renderHook(useTriageFindings, { wrapper }), wrapper };
+  return { ...renderHook(useTriageFindings, { wrapper }), wrapper, client };
 }
 
 beforeEach(() => {
@@ -86,7 +86,10 @@ it('refreshes the state on later pages after a triage decision', async () => {
   vi.mocked(apiPost).mockImplementation(async () => {
     state = 'fixed';
   });
-  const { result, wrapper } = renderTriage();
+  const { result, wrapper, client } = renderTriage();
+  const saved = ['scans', row.scan_id, 'findings', { category: 'Performance' }];
+  client.setQueryData(saved, { findings: [row] });
+  client.setQueryData(['overview'], { open_performance_count: 1 });
   const mutation = renderHook(useBulkTriage, { wrapper });
   const lastState = () =>
     result.current.data?.findings[row.index]?.triage_state;
@@ -101,6 +104,8 @@ it('refreshes the state on later pages after a triage decision', async () => {
   );
   await waitFor(() => expect(lastState()).toBe('fixed'));
   expect(apiGet).toHaveBeenCalledTimes(4);
+  expect(client.getQueryState(saved)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(['overview'])?.isInvalidated).toBe(true);
 });
 
 it.each([{ target_id: 'other-project' }, { scan_id: 'new-scan' }])(

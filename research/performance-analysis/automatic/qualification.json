@@ -1,0 +1,76 @@
+{
+  "binary_sha256": "4976c5e48b16235e7dec4d051dff01384c2edb5eb78b95ebcf8f50b1228680df",
+  "sample_sha256": "31da2926039316cce31a1cdc8d5225580d4aca176d0654f5fff0847875dd2302",
+  "rules": {
+    "perf.python.blocking_sleep": {
+      "positives": 65,
+      "negatives": 32,
+      "automatic": 58,
+      "true_positives": 58,
+      "precision": 1.0,
+      "recall": 0.8923076923076924,
+      "false_positives": [],
+      "misses": [
+        "billing/ledger.py:32",
+        "editor/sync.py:20",
+        "gateway/proxy.py:13",
+        "queue/worker.py:42",
+        "sensor/recorder.py:37",
+        "warehouse/inventory.py:14",
+        "warehouse/inventory.py:7"
+      ],
+      "full": 76,
+      "full_only": [
+        "backup/mirror.py:61",
+        "backup/mirror.py:64",
+        "billing/ledger.py:32",
+        "billing/ledger.py:64",
+        "editor/sync.py:20",
+        "editor/sync.py:54",
+        "editor/sync.py:58",
+        "gateway/proxy.py:13",
+        "gateway/proxy.py:54",
+        "queue/worker.py:42",
+        "queue/worker.py:63",
+        "sensor/recorder.py:37",
+        "sensor/recorder.py:56",
+        "studio/player.py:53",
+        "studio/player.py:59",
+        "warehouse/inventory.py:14",
+        "warehouse/inventory.py:7",
+        "warehouse/inventory.py:72"
+      ],
+      "absent_from_full": [],
+      "duplicates_in_full": []
+    },
+    "perf.rust.redundant_buffer_clone": {
+      "positives": 65,
+      "negatives": 33,
+      "automatic": 56,
+      "true_positives": 56,
+      "precision": 1.0,
+      "recall": 0.8615384615384616,
+      "false_positives": [],
+      "misses": [
+        "backup/archive.rs:9",
+        "billing/amounts.rs:14",
+        "editor/text.rs:8",
+        "gateway/packet.rs:18",
+        "gateway/packet.rs:20",
+        "gateway/packet.rs:9",
+        "queue/batch.rs:9",
+        "sensor/record.rs:10",
+        "studio/samples.rs:17"
+      ],
+      "full": 60,
+      "full_only": [
+        "backup/archive.rs:20",
+        "billing/amounts.rs:14",
+        "editor/text.rs:8",
+        "gateway/packet.rs:23"
+      ],
+      "absent_from_full": [],
+      "duplicates_in_full": []
+    }
+  }
+}

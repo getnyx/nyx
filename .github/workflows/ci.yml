@@ -101,6 +101,53 @@ jobs:
         if: github.ref == 'refs/heads/master'
         run: python3 .github/scripts/compact-z3-cache.py
 
+  advisory-collectors:
+    name: Advisory collector tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache: false
+
+      - name: Run collector tests
+        run: |
+          python3 -B -m unittest discover -s tools/aws
+          python3 -B -m unittest discover -s tools/cargo
+          python3 -B -m unittest discover -s tools/postgres
+
+      - name: Build Nyx for the live collector test
+        run: cargo build --locked --no-default-features --bin nyx
+
+      - name: Verify PostgreSQL 17 workload collection
+        run: |
+          container=$(docker run --detach --rm --network none \
+            -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=nyx_workload_test \
+            postgres:17-bookworm -c shared_preload_libraries=pg_stat_statements \
+            -c listen_addresses=)
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+
+          for _ in {1..60}; do
+            if docker exec "$container" sh -ec \
+              'test "$(cat /proc/1/comm)" = postgres && pg_isready -q -U postgres -d nyx_workload_test'; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker exec -i "$container" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d nyx_workload_test <<'SQL'
+          CREATE SCHEMA workload_stats;
+          CREATE EXTENSION pg_stat_statements WITH SCHEMA workload_stats;
+          CREATE ROLE workload_reader;
+          GRANT pg_read_all_stats TO workload_reader;
+          GRANT USAGE ON SCHEMA workload_stats TO workload_reader;
+          SQL
+          python3 -B tools/postgres/verify-workload-live.py --nyx target/debug/nyx \
+            --reader-role workload_reader \
+            --psql docker exec -i "$container" psql -U postgres -d nyx_workload_test
+
   cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
